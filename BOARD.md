@@ -12,7 +12,7 @@ urgent. Finished things move to the end and are deleted after a while.
 | what | where | notes |
 | --- | --- | --- |
 | Agent sessions open as ordinary windows on the workspace the user looks at, without taking the focus; no workspace 11 of their own anymore | branch of the subagent "sesje agentów" | changes decision 4 in README. Hovering must not stop the agent; a desktop size that does not depend on the tile |
-| Agent sessions: `type` loses letters like `ł` in Chromium; a session's private D-Bus starts services that fight with the user's over the shared `XDG_RUNTIME_DIR` (document portal, darkman, keyring); `launch` always says success; no tool for i3 commands in the MCP; Chromium says it crashed after `session stop` | branch of the subagent "sesje agentów" | reported by an agent that used one |
+| Agent sessions: `type` loses letters like `ł` in Chromium and mixes up the order of long texts with many different characters; a session's private D-Bus starts services that fight with the user's over the shared `XDG_RUNTIME_DIR` (document portal, darkman, keyring); `launch` always says success; no tool for i3 commands in the MCP; Chromium says it crashed after `session stop` | branch of the subagent "sesje agentów" | reported by an agent that used one |
 | Managing windows feels slower than i3: opening, moving, closing | branch `perf-latency-benchmark-vs-i3` | in final tests. Layouts wait 30 ms at most instead of 200, and not for slow apps; also cuts windows off at their tile (Chromium is at least 500 px wide and covered its neighbor); benchmark next to the real i3; `ri3-msg -t timings`. Before merging: drop the committed `tests/perf/__pycache__` |
 | Nothing under the pointer while dragging; text-input and input-method; shortcuts for remote desktops | branch `ri3-dnd-icon-text-input-shortcuts-inhibit` | |
 | Portals: GlobalShortcuts (push-to-talk on a single key), Screenshot, PickColor | branch `portal-global-shortcuts-screenshot` | afterwards install the changed `contrib/ri3.portal` and `ri3-portals.conf` |
@@ -22,6 +22,10 @@ tell the developer what to try, remove the worktree.
 
 ## Next
 
+0. Agent sessions, second round (the agent that tested the MCP server took 11.7 s for five calls, nearly all of it round
+   trips): a `batch` tool that runs a list of actions, stops at an error or when the user takes over, and ends with a
+   screenshot; `structuredContent` with error codes; who is in control, and waiting for it; typing the output of a command
+   such as `op read`, so that secrets never reach the model.
 1. The small protocols of group 2 in [docs/protocols.md](docs/protocols.md): gamma-control, ext-workspace,
    security-context, xdg-dialog, system-bell, content-type, tearing, fifo, commit-timing, pointer-gestures,
    virtual-pointer, capture of single windows, alpha-modifier, pointer-warp, `wl_fixes`.
@@ -33,6 +37,7 @@ tell the developer what to try, remove the worktree.
 
 ## Waiting for the developer
 
+- Should agent sessions be private by default: a home of their own and one shared folder, instead of all files? (asked)
 - Do windows feel as quick as on i3, once the latency work is live?
 - Log out and in once, then restart twice with $mod+Shift+r: the monitor should not go dark anymore. `~/.xsession-errors`
   says `the monitors go on as they are`, or why not.
