@@ -41,6 +41,7 @@ run clipboard 1280x720 test.config
 run input 1280x720 input.config $(agent input)
 run keymap 1280x720 input.config
 run mouse 1280x720 mouse.config $(agent mouse)
+run menus 1280x720 test.config $(agent menus)
 RI3_LAYOUT_TIMEOUT_MS=2000 run transactions 1280x720 test.config
 # On the GPU, where there is one (any scenario runs there with RI3_E2E_BACKEND=headless-gpu).
 [ -e /dev/dri/renderD128 ] && RI3_E2E_BACKEND=headless-gpu RI3_LAYOUT_TIMEOUT_MS=2000 run fences 1280x720 test.config

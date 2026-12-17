@@ -246,6 +246,10 @@ impl Ri3 {
             self.mouse.consumed.push(button);
             return self.picker_click(location);
         }
+        if pressed && self.outside_popup_grab(location) == Some(true) {
+            self.mouse.consumed.push(button);
+            return self.dismiss_popups();
+        }
         // A client holds the pointer (another button is down in it, or a drag and drop): it gets the event, as
         // X11 gives it to the client with the implicit grab rather than to i3.
         if self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
