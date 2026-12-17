@@ -1,0 +1,16 @@
+[package]
+name = "ri3-bar"
+description = "i3bar for ri3: workspace buttons, binding mode and the i3bar protocol status line, as a layer-shell panel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ri3-ipc = { path = "../ri3-ipc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+pangocairo = "0.22"
+smithay-client-toolkit = "0.21"
+wayland-client = "0.31"
+rustix = { version = "1", features = ["process"] }

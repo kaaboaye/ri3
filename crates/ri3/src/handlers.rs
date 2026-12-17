@@ -58,6 +58,7 @@ impl CompositorHandler for Ri3 {
             }
         }
         handle_xdg_commit(&mut self.popups, surface);
+        self.layer_surface_commit(surface);
         self.manage_if_pending(surface);
         self.needs_redraw = true;
     }

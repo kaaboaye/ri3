@@ -12,6 +12,9 @@ use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
 use smithay::output::Output;
 use smithay::utils::Scale;
 
+use smithay::wayland::shell::wlr_layer::Layer;
+
+use crate::layer_shell::push_layer_elements;
 use crate::text::Text;
 use crate::windows::Windows;
 
@@ -271,13 +274,19 @@ impl Scene<'_> {
         let origin = (tree.get(out_con).rect.x, tree.get(out_con).rect.y);
         let Some(ws) = tree.visible_workspace(out_con) else { return Vec::new() };
         let mut elements: Vec<OutputElements<R>> = Vec::new();
+        let fullscreen = tree.fullscreen_covering(ws);
+
+        // Layer surfaces in front of windows: overlay ones always, top ones unless a fullscreen window covers them.
+        push_layer_elements(renderer, output, Layer::Overlay, &mut elements);
+        if fullscreen.is_none() {
+            push_layer_elements(renderer, output, Layer::Top, &mut elements);
+        }
 
         // X11 menus and tooltips above everything.
         let unmanaged = crate::xwayland::unmanaged_elements(self.windows, renderer, tree.get(out_con).rect);
         elements.extend(unmanaged.into_iter().map(OutputElements::Surface));
 
         // Floating windows on top, last in the list is topmost.
-        let fullscreen = tree.fullscreen_covering(ws);
         for &f in tree.get(ws).floating_nodes.iter().rev() {
             if fullscreen.is_some() && !tree.get(f).mapped {
                 continue;
@@ -312,6 +321,10 @@ impl Scene<'_> {
             }
             stack.extend(c.nodes.iter().copied());
         }
+
+        // Layer surfaces behind the windows.
+        push_layer_elements(renderer, output, Layer::Bottom, &mut elements);
+        push_layer_elements(renderer, output, Layer::Background, &mut elements);
         elements
     }
 

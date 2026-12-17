@@ -134,10 +134,14 @@ impl Ri3 {
 
     /// Sends an event to every client subscribed to it.
     pub fn broadcast(&mut self, event: EventType, payload: &serde_json::Value) {
-        let bytes = json(payload);
+        self.broadcast_json(event, &json(payload));
+    }
+
+    /// Sends an already serialized event to every client subscribed to it.
+    pub fn broadcast_json(&mut self, event: EventType, bytes: &[u8]) {
         let mut dead = Vec::new();
         for (&id, client) in &self.ipc_clients.clients {
-            if client.subscriptions.contains(&(event as u32)) && send(&client.stream, event as u32, &bytes).is_err() {
+            if client.subscriptions.contains(&(event as u32)) && send(&client.stream, event as u32, bytes).is_err() {
                 dead.push(id);
             }
         }
@@ -201,14 +205,7 @@ impl Ri3 {
                 self.broadcast(EventType::Tick, &tick);
                 json(&reply::Success { success: true })
             }
-            Some(MessageType::GetBarConfig) => {
-                let id = String::from_utf8_lossy(payload);
-                if id.is_empty() {
-                    json(&self.config.config.bars.iter().map(|b| b.id.clone()).collect::<Vec<_>>())
-                } else {
-                    json(&serde_json::json!({ "id": id }))
-                }
-            }
+            Some(MessageType::GetBarConfig) => self.bar_config_reply(&String::from_utf8_lossy(payload)),
             Some(MessageType::Ri3Agent) => json(&self.handle_agent_request(payload)),
             // SYNC is an X11 mechanism.
             Some(MessageType::Sync) | None => json(&reply::Success { success: false }),

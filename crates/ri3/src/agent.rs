@@ -424,7 +424,7 @@ impl Ri3 {
 
     fn button(&mut self, button: u32, pressed: bool) {
         let pointer = self.seat.get_pointer().unwrap();
-        if pressed && !pointer.is_grabbed() {
+        if pressed && !pointer.is_grabbed() && !self.layer_click(pointer.current_location()) {
             let target = self.space.element_under(pointer.current_location()).map(|(w, _)| w.clone());
             if let Some(window) = target {
                 self.focus_window(&window);
@@ -456,6 +456,7 @@ impl Ri3 {
         keyboard.input::<(), _>(self, keycode.into(), state, SERIAL_COUNTER.next_serial(), time, |_, _, _| {
             FilterResult::Forward
         });
+        self.update_bar_modifiers();
     }
 
     fn keymap_string(&mut self) -> String {

@@ -2,12 +2,14 @@
 
 mod agent;
 mod backend;
+mod bars;
 mod bindings;
 mod config;
 mod focus;
 mod handlers;
 mod input;
 mod ipc;
+mod layer_shell;
 mod render;
 mod state;
 mod text;
@@ -119,10 +121,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     state.apply_layout();
     state.run_startup_execs(true);
+    state.start_bars();
     if let Some(command) = &options.startup_command {
         state.spawn(command);
     }
 
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;
+    state.stop_bars();
     Ok(())
 }

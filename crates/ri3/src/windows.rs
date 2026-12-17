@@ -151,7 +151,8 @@ impl Ri3 {
 
     /// Recomputes the layout and pushes it to the windows: sizes, positions, visibility, focus.
     pub fn apply_layout(&mut self) {
-        self.tree.render(&[]);
+        let usable = self.usable_areas();
+        self.tree.render(&usable);
         let focused = self.tree.focused(&Owner::User);
 
         let mut floating: Vec<(ConId, Window, Rect)> = Vec::new();
@@ -230,15 +231,16 @@ impl Ri3 {
 
     /// Gives keyboard focus to the user's focused window, if it changed.
     pub fn update_keyboard_focus(&mut self) {
-        let target = self
-            .tree
-            .focused(&Owner::User)
-            .and_then(|con| self.tree.get(con).window.as_ref().and_then(|w| w.id))
-            .and_then(|id| self.windows.get(id))
-            .and_then(|w| match w.x11_surface() {
-                Some(x11) => Some(KeyboardFocusTarget::from(x11.clone())),
-                None => w.toplevel().map(|t| KeyboardFocusTarget::Surface(t.wl_surface().clone())),
-            });
+        let target = self.layer_keyboard_focus().map(KeyboardFocusTarget::Surface).or_else(|| {
+            self.tree
+                .focused(&Owner::User)
+                .and_then(|con| self.tree.get(con).window.as_ref().and_then(|w| w.id))
+                .and_then(|id| self.windows.get(id))
+                .and_then(|w| match w.x11_surface() {
+                    Some(x11) => Some(KeyboardFocusTarget::from(x11.clone())),
+                    None => w.toplevel().map(|t| KeyboardFocusTarget::Surface(t.wl_surface().clone())),
+                })
+        });
         if target == self.windows.keyboard_focus {
             return;
         }
