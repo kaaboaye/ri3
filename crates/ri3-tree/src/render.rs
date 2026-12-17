@@ -321,6 +321,9 @@ impl Tree {
 
     /// Recomputes all rectangles. `usable` gives each output's area minus panels (layer-shell exclusive
     /// zones), by output id; outputs not listed use their full rectangle.
+    ///
+    /// Workspaces that are not visible are laid out as if they were shown on their output, but stay unmapped:
+    /// their windows get their real sizes, and a hidden container can be screen cast as it would look.
     pub fn render(&mut self, usable: &[(ConId, Rect)]) {
         self.mark_unmapped(self.root);
         let outputs = self.outputs();
@@ -355,6 +358,31 @@ impl Tree {
                 }
                 self.render_con(f);
             }
+        }
+
+        for &o in &outputs {
+            let area = usable.iter().find(|(id, _)| *id == o).map(|(_, r)| *r);
+            self.render_hidden_workspaces(o, area);
+        }
+    }
+
+    /// Lays out the workspaces of `output` that are not shown, then marks them unmapped again.
+    fn render_hidden_workspaces(&mut self, output: ConId, usable: Option<Rect>) {
+        if self.is_internal_output(output) {
+            return;
+        }
+        let output_rect = self.get(output).rect;
+        let area = usable.unwrap_or(output_rect);
+        let visible = self.visible_workspace(output);
+        for ws in self.get(self.output_content(output)).nodes.clone() {
+            if Some(ws) == visible {
+                continue;
+            }
+            self.render_workspace(ws, area, output_rect);
+            for f in self.get(ws).floating_nodes.clone() {
+                self.render_con(f);
+            }
+            self.mark_unmapped(ws);
         }
     }
 
@@ -411,6 +439,12 @@ impl Tree {
         self.get_mut(content).rect = area;
         self.get_mut(content).mapped = true;
         let Some(ws) = self.visible_workspace(output) else { return };
+        self.render_workspace(ws, area, output_rect);
+    }
+
+    /// Lays out a workspace in `area` (its output's usable area); a fullscreen container in it covers the whole
+    /// `output_rect`.
+    fn render_workspace(&mut self, ws: ConId, area: Rect, output_rect: Rect) {
         if let Some(fs) = self.fullscreen_con(ws, FullscreenMode::Output) {
             self.get_mut(ws).rect = area;
             self.get_mut(ws).mapped = true;
