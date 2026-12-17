@@ -212,7 +212,8 @@ impl Ri3 {
         match (ToCompositor::decode(text), socket) {
             (Some(ToCompositor::Client { id, pid }), Some(socket)) => {
                 tracing::debug!(id, pid, "client from ri3-session");
-                let data = Arc::new(ClientState { keeper_id: Some(id), ..ClientState::default() });
+                let origin = crate::security::origin_of(u32::try_from(pid).ok(), &self.sessions.pids());
+                let data = Arc::new(ClientState { keeper_id: Some(id), origin, ..ClientState::default() });
                 if let Err(err) = self.display_handle.insert_client(UnixStream::from(socket), data) {
                     tracing::warn!(?err, "failed to add Wayland client");
                 }

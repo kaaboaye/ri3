@@ -196,6 +196,7 @@ impl Ri3 {
         // In an agent session the agent types, and writes into text fields.
         if options.agent.is_none() {
             crate::virtual_keyboard::create_global(&dh);
+            crate::virtual_pointer::create_global(&dh);
             crate::input_method::create_global(&dh);
         }
         crate::text_input::create_global(&dh);
@@ -345,7 +346,10 @@ impl Ri3 {
                 let socket = name.map_or_else(ListeningSocketSource::new_auto, ListeningSocketSource::with_name)?;
                 let name = socket.socket_name().to_os_string();
                 loop_handle.insert_source(socket, |stream, _, state| {
-                    if let Err(err) = state.display_handle.insert_client(stream, Arc::new(ClientState::default())) {
+                    let pid = crate::security::peer_pid(&stream);
+                    let origin = crate::security::origin_of(pid, &state.sessions.pids());
+                    let data = Arc::new(ClientState { origin, ..ClientState::default() });
+                    if let Err(err) = state.display_handle.insert_client(stream, data) {
                         tracing::warn!(?err, "failed to add Wayland client");
                     }
                 })?;
@@ -580,6 +584,7 @@ pub struct ClientState {
     pub compositor_state: CompositorClientState,
     /// The connection's number at `ri3-session`, which outlives this ri3.
     pub keeper_id: Option<u64>,
+    pub origin: crate::security::Origin,
 }
 
 impl ClientData for ClientState {

@@ -1413,7 +1413,11 @@ impl Ri3 {
     /// A frame reached the monitor at `time` (the kernel's timestamp of the vblank).
     fn on_vblank(&mut self, id: OutputId, metadata: Option<DrmEventMetadata>) {
         let Backend::Udev(udev) = &mut self.backend else { return };
-        let pace_wanted = udev.late_frames;
+        let Some(output) = udev.connector(id).map(|c| c.output.clone()) else { return };
+        // Video and games keep an even pace when each frame is drawn right after the previous one (`content-type`).
+        let moving = self.shows_moving_pictures(&output);
+        let Backend::Udev(udev) = &mut self.backend else { return };
+        let pace_wanted = udev.late_frames && !moving;
         let Some(conn) = udev.connector(id) else { return };
         if let Some(surface) = conn.surface.as_mut()
             && let Err(err) = surface.frame_submitted()

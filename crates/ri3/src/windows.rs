@@ -15,6 +15,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::compositor::{get_parent, with_states};
 use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::shell::xdg::dialog::ToplevelDialogHint;
 use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface, XdgToplevelSurfaceData};
 use smithay::xwayland::X11Surface;
 
@@ -106,9 +107,9 @@ pub fn root_surface(surface: &WlSurface) -> WlSurface {
 }
 
 fn toplevel_info(toplevel: &ToplevelSurface) -> WindowInfo {
-    let (title, app_id, parent) = with_states(toplevel.wl_surface(), |states| {
+    let (title, app_id, parent, hint) = with_states(toplevel.wl_surface(), |states| {
         let data = states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap();
-        (data.title.clone(), data.app_id.clone(), data.parent.clone())
+        (data.title.clone(), data.app_id.clone(), data.parent.clone(), data.dialog_hint)
     });
     let (min, max) = with_states(toplevel.wl_surface(), |states| {
         let mut cached = states.cached_state.get::<SurfaceCachedState>();
@@ -120,12 +121,24 @@ fn toplevel_info(toplevel: &ToplevelSurface) -> WindowInfo {
         class: app_id.clone(),
         instance: app_id,
         title,
-        // A toplevel with a parent is a dialog; `transient_for` is resolved by the caller.
-        window_type: Some(if parent.is_some() { "dialog" } else { "normal" }.into()),
+        // A toplevel with a parent is a dialog, and so is one that says so (`xdg-dialog`); `transient_for` is resolved
+        // by the caller.
+        window_type: Some(window_type(parent.is_some(), hint).into()),
+        modal: hint == ToplevelDialogHint::Modal,
         min_size: size(min),
         max_size: size(max),
         ..Default::default()
     }
+}
+
+fn window_type(has_parent: bool, hint: ToplevelDialogHint) -> &'static str {
+    if has_parent || hint != ToplevelDialogHint::Unknown { "dialog" } else { "normal" }
+}
+
+fn dialog_hint(toplevel: &ToplevelSurface) -> ToplevelDialogHint {
+    with_states(toplevel.wl_surface(), |states| {
+        states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap().dialog_hint
+    })
 }
 
 fn toplevel_parent(toplevel: &ToplevelSurface) -> Option<WlSurface> {
@@ -293,11 +306,25 @@ impl Ri3 {
         let Some(con) = Windows::id_of(&window).and_then(|id| self.tree.find_window(id)) else { return };
         let parent = toplevel_parent(surface).and_then(|p| self.windows.find_by_surface(&p));
         let transient_for = parent.and_then(|w| Windows::id_of(&w));
+        let kind = window_type(transient_for.is_some(), dialog_hint(surface));
         self.tree.update_window(con, |w| {
             w.transient_for = transient_for;
-            w.window_type = Some(if transient_for.is_some() { "dialog" } else { "normal" }.into());
+            w.window_type = Some(kind.into());
         });
         if transient_for.is_some() && !self.tree.get(con).drawn {
+            self.tree.float_automatically(con, &Owner::User);
+        }
+        self.apply_layout();
+    }
+
+    /// A window says it is a dialog, modal or not, or no longer (`xdg-dialog`). Like one that got a parent: it floats if
+    /// it has not drawn anything yet; `for_window` rules see its new type.
+    pub fn toplevel_dialog_changed(&mut self, surface: &ToplevelSurface) {
+        let Some(window) = self.windows.find_by_surface(surface.wl_surface()) else { return };
+        let Some(con) = Windows::id_of(&window).and_then(|id| self.tree.find_window(id)) else { return };
+        let kind = window_type(toplevel_parent(surface).is_some(), dialog_hint(surface));
+        self.tree.update_window(con, |w| w.window_type = Some(kind.into()));
+        if kind == "dialog" && !self.tree.get(con).drawn {
             self.tree.float_automatically(con, &Owner::User);
         }
         self.apply_layout();

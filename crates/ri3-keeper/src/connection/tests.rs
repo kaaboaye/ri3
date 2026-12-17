@@ -660,3 +660,21 @@ fn explicit_sync_goes_with_the_contents() {
     points.sort();
     assert_eq!(points, [3, 8]);
 }
+
+#[test]
+fn a_registry_destroyed_through_wl_fixes_stays_gone() {
+    let mut w = World::new();
+    w.request(1, "get_registry", &[new(9)]);
+    w.server();
+    w.bind(10, "wl_fixes");
+    w.request(10, "destroy_registry", &[o(9)]);
+    assert_eq!(w.server(), ["wl_fixes@10.destroy_registry(@9)"]);
+    w.event(1, "delete_id", &[n(9)]);
+    assert!(w.connection.client.get(9).is_none(), "the id is free again");
+    let asked = w.restart();
+    assert!(!asked.iter().any(|m| m.contains("get_registry")), "{asked:?}");
+    // The id can be used again (the new compositor has its own for it).
+    w.request(1, "get_registry", &[new(9)]);
+    assert_eq!(w.server().len(), 1);
+    assert!(w.connection.client.get(9).is_some_and(|r| r.is("wl_registry")));
+}

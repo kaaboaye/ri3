@@ -21,6 +21,7 @@ use wayland_protocols::wp::{
     keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1,
     linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1, linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1,
     pointer_constraints::zv1::client::zwp_pointer_constraints_v1, pointer_gestures::zv1::client::zwp_pointer_gestures_v1,
+    pointer_warp::v1::client::wp_pointer_warp_v1,
     presentation_time::client::wp_presentation, primary_selection::zv1::client::zwp_primary_selection_device_manager_v1,
     relative_pointer::zv1::client::zwp_relative_pointer_manager_v1,
     single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1, tablet::zv2::client::zwp_tablet_manager_v2,
@@ -77,6 +78,8 @@ fn globals() -> &'static [&'static Interface] {
             wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1::interface(),
             zwp_pointer_constraints_v1::ZwpPointerConstraintsV1::interface(),
             zwp_pointer_gestures_v1::ZwpPointerGesturesV1::interface(),
+            wp_pointer_warp_v1::WpPointerWarpV1::interface(),
+            wl_fixes::WlFixes::interface(),
             wp_presentation::WpPresentation::interface(),
             zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1::interface(),
             zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1::interface(),
@@ -167,7 +170,9 @@ pub fn keep(interface: &str, request: &'static str) -> Keep {
         ("zwp_virtual_keyboard_v1", "keymap") => Keep::Last("keymap"),
         // Text input starts over when the surface gets the focus again.
         ("zwp_text_input_v3" | "zwp_input_method_v2" | "zwp_virtual_keyboard_v1", _) => Keep::Nothing,
-        ("zwlr_virtual_pointer_v1", _) => Keep::Nothing,
+        ("zwlr_virtual_pointer_v1", _) | ("wp_pointer_warp_v1", "warp_pointer") => Keep::Nothing,
+        // Ends the registry it names, see `Connection::change`.
+        ("wl_fixes", "destroy_registry") => Keep::Nothing,
         ("zwlr_screencopy_frame_v1" | "ext_image_copy_capture_frame_v1", _) => Keep::Nothing,
         ("zwlr_output_configuration_v1", "apply" | "test") => Keep::Nothing,
         ("zwlr_foreign_toplevel_handle_v1", _) => Keep::Nothing,

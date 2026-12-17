@@ -7,7 +7,7 @@
 //! keymap only after the first keys, so X11 windows may get the wrong ones.
 //!
 //! Agent sessions do not have it: what happens there goes through the agent's actions, which stop while the user
-//! is in control.
+//! is in control. Nor do their programs if they connect to the user's ri3 (see [`crate::security`]).
 
 use smithay::backend::input::{Event, InputEvent, KeyboardKeyEvent};
 use smithay::input::keyboard::{KeymapFile, SerializedMods};
@@ -29,7 +29,7 @@ pub struct SeatKeymap {
 }
 
 pub fn create_global(dh: &DisplayHandle) {
-    VirtualKeyboardManagerState::new::<Ri3, _>(dh, |_| true);
+    VirtualKeyboardManagerState::new::<Ri3, _>(dh, crate::security::may_make_input);
 }
 
 impl VirtualKeyboardHandler for Ri3 {

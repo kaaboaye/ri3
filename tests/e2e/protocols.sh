@@ -1,0 +1,123 @@
+#!/bin/sh
+# The smaller protocols, each with crates/ri3-bar/examples/protocols_client.rs: dialogs float, the bell makes a window
+# urgent, a window drawn half transparent, a virtual pointer moves, clicks and scrolls (and a program of an agent
+# session gets none in the user's ri3), a client moves the pointer in its window, wl_fixes, gestures are offered.
+M=/src/target/debug/ri3-msg
+A=/src/target/debug/ri3-agent
+P=/src/target/debug/examples/protocols_client
+DIR=$(mktemp -d /tmp/ri3-protocols.XXXXXX)
+fails=0
+check() { # description got want
+    if [ "$2" = "$3" ]; then echo "ok   $1: $2"; else echo "FAIL $1: got '$2', want '$3'"; fails=$((fails + 1)); fi
+}
+node() { # title expression: the expression for the window's node in the tree, `n`
+    $M -t get_tree | python3 -c '
+import json, sys
+def walk(n):
+    if n.get("name") == sys.argv[1] and n["type"] == "con" and not n["nodes"]:
+        print(eval(sys.argv[2]))
+        return True
+    return any(walk(c) for c in n["nodes"] + n["floating_nodes"])
+walk(json.load(sys.stdin)) or print("gone")' "$1" "$2"
+}
+wait_for() { for _ in $(seq 50); do [ "$(node "$1" 1)" = 1 ] && return; sleep 0.1; done; }
+eventually() { # description want command…
+    what=$1 want=$2
+    shift 2
+    for _ in $(seq 30); do [ "$("$@")" = "$want" ] && break; sleep 0.1; done
+    check "$what" "$("$@")" "$want"
+}
+
+# xdg-dialog: a toplevel that says it is a dialog floats, modal or not.
+$P dialog plain-dialog dialog &
+wait_for plain-dialog
+check "a dialog floats" "$(node plain-dialog 'n["floating"], n["window_type"]')" "('auto_on', 'dialog')"
+$P dialog modal-dialog modal &
+wait_for modal-dialog
+check "a modal dialog floats" "$(node modal-dialog 'n["floating"]')" auto_on
+$M '[app_id="protocols_client"] kill' >/dev/null
+
+# xdg-system-bell: urgent unless it has the focus.
+$P bell ringing 1.5 >"$DIR/bell" &
+wait_for ringing
+$P pointer other >/dev/null &
+wait_for other
+eventually "the bell rang" rang cat "$DIR/bell"
+check "the bell makes a window in the background urgent" "$(node ringing 'n["urgent"]')" True
+$M '[app_id="protocols_client"] kill' >/dev/null
+$P bell focused 1 >"$DIR/bell" &
+wait_for focused
+eventually "the bell rang" rang cat "$DIR/bell"
+check "not the window with the focus" "$(node focused 'n["urgent"]')" False
+$M '[app_id="protocols_client"] kill' >/dev/null
+
+# alpha-modifier: pure red at 50% over the black background.
+$M 'workspace alpha' >/dev/null
+$P alpha half 50 &
+wait_for half
+sleep 0.5
+grim "$DIR/alpha.png"
+check "drawn half transparent" "$(python3 /src/tests/e2e/png.py "$DIR/alpha.png" 640 400 | sed 's/^80/7f/')" 7f0000
+$M '[app_id="protocols_client"] kill' >/dev/null
+
+# content-type is taken (what it changes is the pace of real monitors).
+$P content film video >/dev/null 2>"$DIR/content" &
+wait_for film
+check "a window that shows video" "$(node film 'n["window_type"]') $(cat "$DIR/content")" "normal "
+$M '[app_id="protocols_client"] kill' >/dev/null
+
+# wlr-virtual-pointer, onto a window that prints what its pointer does.
+$M 'workspace pointer' >/dev/null
+$P pointer pointed >"$DIR/pointer" &
+wait_for pointed
+set -- $(node pointed 'n["rect"]["x"] + n["window_rect"]["x"], n["rect"]["y"] + n["window_rect"]["y"]' | tr -d '(),')
+check "the virtual pointer moved, clicked and scrolled" "$($P vpointer abs 500 500 rel 10 0 click scroll 1)" done
+sleep 0.3
+check "it came in at the middle of the layout" "$(grep -m1 enter "$DIR/pointer")" "enter $((640 - $1)) $((360 - $2))"
+check "relative motion" "$(grep -m1 motion "$DIR/pointer")" "motion $((650 - $1)) $((360 - $2))"
+check "a click" "$(grep button "$DIR/pointer" | xargs)" "button 272 pressed button 272 released"
+check "a wheel click" "$(grep -m1 axis "$DIR/pointer")" "axis vertical 15"
+$P vpointer abs-on HEADLESS-1 0 0 >/dev/null
+sleep 0.3
+check "on an output" "$(grep leave "$DIR/pointer")" leave
+$M '[app_id="protocols_client"] kill' >/dev/null
+
+# wayvnc, as remote controls use it: a pointer for the output it shares.
+if command -v wayvnc >/dev/null; then
+    $M 'workspace vnc' >/dev/null
+    $P pointer remote >"$DIR/vnc" &
+    wait_for remote
+    set -- $(node remote 'n["rect"]["x"] + n["window_rect"]["x"], n["rect"]["y"] + n["window_rect"]["y"]' | tr -d '(),')
+    wayvnc -o HEADLESS-1 127.0.0.1 5959 >"$DIR/wayvnc.log" 2>&1 &
+    vnc=$!
+    for _ in $(seq 50); do python3 -c 'import socket; socket.create_connection(("127.0.0.1", 5959))' 2>/dev/null && break; sleep 0.1; done
+    check "a VNC viewer moves and clicks through wayvnc" "$(python3 /src/tests/e2e/vnc_pointer.py 5959 click 300 200 | xargs)" "screen 1280x720 done"
+    sleep 0.3
+    check "the click arrived where it was made" "$(grep -m1 enter "$DIR/vnc") $(grep -c 'button 272' "$DIR/vnc")" "enter $((300 - $1)) $((200 - $2)) 2"
+    kill $vnc
+    $M '[app_id="protocols_client"] kill' >/dev/null
+fi
+
+# A program of an agent session that reaches the user's ri3 gets no virtual pointer there, and none in the session.
+$A session start protocols >/dev/null
+$A --session protocols launch "sh -c '$P vpointer abs 1 1 >$DIR/from-session; WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY $P vpointer abs 1 1 >>$DIR/from-session'" >/dev/null
+eventually "an agent session's programs move no pointer" "refused refused" sh -c "xargs <$DIR/from-session"
+$A session stop protocols >/dev/null
+
+# pointer-warp: the window moves the pointer once it comes in.
+$M 'workspace warp' >/dev/null
+$P warp warped 10 20 >"$DIR/warp" &
+wait_for warped
+$P vpointer abs 500 500 >/dev/null
+eventually "the window put the pointer at 10,20" "motion 10 20" sh -c "grep -A1 'warp asked' $DIR/warp | tail -1"
+$M '[app_id="protocols_client"] kill' >/dev/null
+
+check "wl_fixes" "$($P fixes)" fixed
+$P gestures touchpad >"$DIR/gestures" 2>&1 &
+wait_for touchpad
+check "touchpad gestures are offered" "$(node touchpad 1) $(cat "$DIR/gestures" | grep -c 'Error')" "1 0"
+$M '[app_id="protocols_client"] kill' >/dev/null
+
+rm -rf "$DIR"
+[ $fails = 0 ] && echo "all checks passed"
+$M exit >/dev/null

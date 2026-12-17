@@ -86,6 +86,11 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// The first process of every session.
+    pub fn pids(&self) -> Vec<u32> {
+        self.sessions.values().map(|s| s.pid).collect()
+    }
+
     pub fn save(&self) -> Vec<SavedSession> {
         let save = |(name, s): (&String, &Session)| SavedSession {
             name: name.clone(),

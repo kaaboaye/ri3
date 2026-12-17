@@ -287,6 +287,15 @@ impl Connection {
                 }
                 true
             }
+            // The registry it names is gone, as if it had a destructor of its own.
+            ("wl_fixes", "destroy_registry") => {
+                if let Some(Value::Object(Some(registry))) = args.first() {
+                    let registry = registry.clone();
+                    self.send(&target, opcode, &args, None);
+                    self.destroyed(&registry);
+                }
+                false
+            }
             ("wl_data_device", "start_drag") => {
                 self.drag = args.iter().find_map(|a| match a {
                     Value::Object(Some(source)) if source.is("wl_data_source") => Some(source.clone()),

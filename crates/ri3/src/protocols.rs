@@ -11,6 +11,14 @@
 //! - `single-pixel-buffer`, `xdg-foreign` (portal dialogs parented to the app's window), `xdg-toplevel-icon`
 //!   (accepted; ri3 draws no icons yet) and KDE's server-decoration (Qt/KDE apps: server side, like
 //!   `xdg-decoration`).
+//! - `xdg-dialog`: a toplevel that says it is a dialog floats like other dialogs, modal or not (see
+//!   [`crate::windows`]). `xdg-system-bell`: the bell makes a window that does not have the focus urgent, as terminals
+//!   do on X11; one without a window rings nowhere.
+//! - `content-type`: while a window shows video or a game, its monitor draws each frame right after the previous one
+//!   instead of as late as possible (what `RI3_LATE_FRAMES=0` does everywhere), which keeps their pace even.
+//! - `alpha-modifier` (smithay's surface elements apply it), `wl_fixes`, `pointer-warp` (honored for the surface
+//!   with the pointer, or holding it, at the serial of its last enter, inside the surface).
+//! - `pointer-gestures`: touchpad swipes, pinches and holds reach the client under the pointer.
 //!
 //! Agent sessions are separate ri3 processes with their own globals, so nothing here reaches across sessions.
 
@@ -44,6 +52,18 @@ use smithay::wayland::xdg_activation::{
 };
 use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
 use smithay::wayland::xdg_toplevel_icon::{XdgToplevelIconHandler, XdgToplevelIconManager};
+use smithay::wayland::alpha_modifier::AlphaModifierState;
+use smithay::wayland::content_type::{ContentTypeState, ContentTypeSurfaceCachedState};
+use smithay::wayland::fixes::FixesState;
+use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::pointer_gestures::PointerGesturesState;
+use smithay::wayland::pointer_warp::{PointerWarpHandler, PointerWarpManager};
+use smithay::wayland::shell::xdg::ToplevelSurface;
+use smithay::wayland::shell::xdg::dialog::{ToplevelDialogHint, XdgDialogHandler, XdgDialogState};
+use smithay::wayland::xdg_system_bell::{XdgSystemBellHandler, XdgSystemBellState};
+use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as ContentType;
+use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
+use smithay::utils::Serial;
 
 use ri3_config::config::FocusOnWindowActivation;
 use ri3_tree::ConId;
@@ -68,6 +88,13 @@ pub struct Protocols {
     _pointer_constraints: PointerConstraintsState,
     _single_pixel_buffer: SinglePixelBufferState,
     _toplevel_icon: XdgToplevelIconManager,
+    _dialog: XdgDialogState,
+    _system_bell: XdgSystemBellState,
+    _content_type: ContentTypeState,
+    _alpha_modifier: AlphaModifierState,
+    _fixes: FixesState,
+    _pointer_warp: PointerWarpManager,
+    _pointer_gestures: PointerGesturesState,
 }
 
 impl Protocols {
@@ -89,6 +116,13 @@ impl Protocols {
             _pointer_constraints: PointerConstraintsState::new::<Ri3>(dh),
             _single_pixel_buffer: SinglePixelBufferState::new::<Ri3>(dh),
             _toplevel_icon: XdgToplevelIconManager::new::<Ri3>(dh),
+            _dialog: XdgDialogState::new::<Ri3>(dh),
+            _system_bell: XdgSystemBellState::new::<Ri3>(dh),
+            _content_type: ContentTypeState::new::<Ri3>(dh),
+            _alpha_modifier: AlphaModifierState::new::<Ri3>(dh),
+            _fixes: FixesState::new::<Ri3>(dh),
+            _pointer_warp: PointerWarpManager::new::<Ri3>(dh),
+            _pointer_gestures: PointerGesturesState::new::<Ri3>(dh),
         }
     }
 }
@@ -282,5 +316,72 @@ impl PointerConstraintsHandler for Ri3 {
         if let Some(origin) = origin {
             pointer.set_location(origin + location);
         }
+    }
+}
+
+impl XdgDialogHandler for Ri3 {
+    fn dialog_hint_changed(&mut self, toplevel: ToplevelSurface, _hint: ToplevelDialogHint) {
+        self.toplevel_dialog_changed(&toplevel);
+    }
+}
+
+impl XdgSystemBellHandler for Ri3 {
+    fn ring(&mut self, surface: Option<WlSurface>) {
+        let Some(surface) = surface else { return };
+        let root = crate::windows::root_surface(&surface);
+        let root = match self.popups.find_popup(&root) {
+            Some(popup) => smithay::desktop::find_popup_root_surface(&popup).unwrap_or(root),
+            None => root,
+        };
+        let Some(con) = self.windows.find_by_surface(&root).and_then(|w| Windows::id_of(&w)).and_then(|id| self.tree.find_window(id))
+        else {
+            return;
+        };
+        if self.tree.focused(&self.tree.get(con).owner) != Some(con) {
+            self.tree.update_window(con, |w| w.urgent = true);
+            self.apply_layout();
+        }
+    }
+}
+
+impl PointerWarpHandler for Ri3 {
+    fn warp_pointer(&mut self, surface: WlSurface, _pointer: WlPointer, pos: Point<f64, Logical>, serial: Serial) {
+        let pointer = self.seat.get_pointer().unwrap();
+        if pointer.last_enter() != Some(serial) {
+            return;
+        }
+        // Where the surface is: under the pointer, or where it was when a button went down in it.
+        let origin = match self.surface_under(pointer.current_location()) {
+            Some((under, origin)) if under == surface => Some(origin),
+            _ => pointer
+                .grab_start_data()
+                .and_then(|start| start.focus)
+                .filter(|(focus, _)| focus.surface == surface)
+                .map(|(_, origin)| origin),
+        };
+        let size = smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |s| s.surface_size()).flatten();
+        let (Some(origin), Some(size)) = (origin, size) else { return };
+        if pos.x < 0.0 || pos.y < 0.0 || pos.x >= size.w as f64 || pos.y >= size.h as f64 {
+            return;
+        }
+        let at = origin + pos;
+        self.warp_pointer(at.x.floor() as i32, at.y.floor() as i32);
+    }
+}
+
+impl Ri3 {
+    /// Whether a window on `output` that can be seen says it shows video or a game (`content-type`).
+    pub fn shows_moving_pictures(&self, output: &Output) -> bool {
+        let layout = self.layouts.current();
+        self.space.elements().filter(|w| self.space.outputs_for_element(w).contains(output)).any(|window| {
+            let visible = Windows::id_of(window).and_then(|id| layout.placement(id)).is_some_and(|p| p.visible);
+            visible
+                && window.wl_surface().is_some_and(|surface| {
+                    with_states(&surface, |states| {
+                        let mut cached = states.cached_state.get::<ContentTypeSurfaceCachedState>();
+                        matches!(cached.current().content_type(), ContentType::Video | ContentType::Game)
+                    })
+                })
+        })
     }
 }

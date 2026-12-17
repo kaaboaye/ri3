@@ -4,12 +4,16 @@
 
 use ri3_config::config::Binding;
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisSource, Event, InputBackend, InputEvent, InputTime, KeyState, KeyboardKeyEvent,
-    PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+    AbsolutePositionEvent, Axis, AxisSource, Event, GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent as _,
+    GestureSwipeUpdateEvent as _, InputBackend, InputEvent, InputTime, KeyState, KeyboardKeyEvent, PointerAxisEvent,
+    PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::input::keyboard::{FilterResult, KeyboardSource, Keycode, Keysym, ModifiersState, xkb};
-use smithay::input::pointer::AxisFrame;
-use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use smithay::input::pointer::{
+    AxisFrame, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent,
+    GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, PointerHandle,
+};
+use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
 
 use crate::backend::Backend;
 use crate::bindings::{KeyEvent, current_modifiers};
@@ -77,10 +81,46 @@ impl Ri3 {
                 }
                 self.pointer_axis(frame);
             }
+            InputEvent::GestureSwipeBegin { event } => self.gesture(event.time(), |pointer, state, serial, time| {
+                pointer.gesture_swipe_begin(state, &GestureSwipeBeginEvent { serial, time, fingers: event.fingers() });
+            }),
+            InputEvent::GestureSwipeUpdate { event } => self.gesture(event.time(), |pointer, state, _, time| {
+                pointer.gesture_swipe_update(state, &GestureSwipeUpdateEvent { time, delta: event.delta() });
+            }),
+            InputEvent::GestureSwipeEnd { event } => self.gesture(event.time(), |pointer, state, serial, time| {
+                pointer.gesture_swipe_end(state, &GestureSwipeEndEvent { serial, time, cancelled: event.cancelled() });
+            }),
+            InputEvent::GesturePinchBegin { event } => self.gesture(event.time(), |pointer, state, serial, time| {
+                pointer.gesture_pinch_begin(state, &GesturePinchBeginEvent { serial, time, fingers: event.fingers() });
+            }),
+            InputEvent::GesturePinchUpdate { event } => self.gesture(event.time(), |pointer, state, _, time| {
+                let (delta, scale, rotation) = (event.delta(), event.scale(), event.rotation());
+                pointer.gesture_pinch_update(state, &GesturePinchUpdateEvent { time, delta, scale, rotation });
+            }),
+            InputEvent::GesturePinchEnd { event } => self.gesture(event.time(), |pointer, state, serial, time| {
+                pointer.gesture_pinch_end(state, &GesturePinchEndEvent { serial, time, cancelled: event.cancelled() });
+            }),
+            InputEvent::GestureHoldBegin { event } => self.gesture(event.time(), |pointer, state, serial, time| {
+                pointer.gesture_hold_begin(state, &GestureHoldBeginEvent { serial, time, fingers: event.fingers() });
+            }),
+            InputEvent::GestureHoldEnd { event } => self.gesture(event.time(), |pointer, state, serial, time| {
+                pointer.gesture_hold_end(state, &GestureHoldEndEvent { serial, time, cancelled: event.cancelled() });
+            }),
             // Not handled yet, but the user is there.
             InputEvent::TouchDown { .. } | InputEvent::TabletToolTip { .. } => self.user_activity(true),
             _ => {}
         }
+    }
+
+    /// A touchpad gesture, for the client under the pointer (`pointer-gestures`). Not while a drag of ri3's own holds the
+    /// pointer.
+    fn gesture(&mut self, time: InputTime, send: impl FnOnce(&PointerHandle<Ri3>, &mut Ri3, Serial, InputTime)) {
+        self.user_activity(true);
+        if self.mouse_dragging() {
+            return;
+        }
+        let pointer = self.seat.get_pointer().unwrap();
+        send(&pointer, self, SERIAL_COUNTER.next_serial(), time);
     }
 
     /// A key press or release: bindings of the active mode (none while the session is locked), else the
