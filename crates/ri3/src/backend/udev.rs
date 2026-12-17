@@ -414,10 +414,9 @@ impl Udev {
     /// After a monitor is gone: the others may have had to do with simpler framebuffers to fit it into the memory
     /// bandwidth, and can have better ones again.
     fn restore_modifiers(&mut self, node: DrmNode) {
-        let active = self.session.is_active();
         let Some(device) = self.devices.get_mut(&node) else { return };
         // It draws on all of them, which would turn on those that are off.
-        if !active || device.connectors.values().any(|c| c.powered_off) {
+        if !device.drm.device().is_active() || device.connectors.values().any(|c| c.powered_off) {
             return;
         }
         let Ok(mut renderer) = self.gpus.renderer(device.render_node.unwrap_or(self.gpus.primary)) else { return };
@@ -919,7 +918,9 @@ impl Ri3 {
 
     fn device_removed(&mut self, node: DrmNode) {
         let Backend::Udev(udev) = &mut self.backend else { return };
-        let Some(device) = udev.devices.get(&node) else { return };
+        let Some(device) = udev.devices.get_mut(&node) else { return };
+        // It is gone: nothing can be turned off or restored anymore.
+        device.drm.pause();
         let connectors: Vec<(connector::Info, crtc::Handle)> =
             device.scanner.crtcs().map(|(info, crtc)| (info.clone(), crtc)).collect();
         for (info, crtc) in connectors {
@@ -945,16 +946,22 @@ impl Ri3 {
                 }
             }
             UdevEvent::Changed { device_id } => {
-                if let Ok(node) = DrmNode::from_dev_id(device_id) {
+                if let Some(node) = self.device_node(device_id) {
                     self.device_changed(node);
                 }
             }
             UdevEvent::Removed { device_id } => {
-                if let Ok(node) = DrmNode::from_dev_id(device_id) {
+                if let Some(node) = self.device_node(device_id) {
                     self.device_removed(node);
                 }
             }
         }
+    }
+
+    /// The open GPU with this device number. (`DrmNode::from_dev_id` cannot find one that was just removed.)
+    fn device_node(&self, device_id: u64) -> Option<DrmNode> {
+        let Backend::Udev(udev) = &self.backend else { return None };
+        udev.devices.keys().copied().find(|node| node.dev_id() == device_id)
     }
 
     fn handle_libinput_event(&mut self, mut event: InputEvent<LibinputInputBackend>) {
