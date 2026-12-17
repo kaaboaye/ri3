@@ -11,6 +11,8 @@ urgent. Finished things move to the end and are deleted after a while.
 
 | what | where | notes |
 | --- | --- | --- |
+| MCP second round: `batch`, structured errors, who is in control, typing the output of `op read` without the model seeing it, emoji through text-input | subagent "sesje agentów", second task | |
+| Small protocols of group 2 and the X11 requests i3 answers (sticky, `_NET_WM_DESKTOP`, EWMH lists for wmctrl/xdotool, fullscreen X11 windows on their monitor) | subagent "małe protokoły" | |
 | A stopped Xwayland freezes ri3; ri3-session does not notice a hung ri3 | bug hunter, next | watchdog in ri3, ping from ri3-session (that part from the next login) |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
@@ -19,17 +21,10 @@ tell the developer what to try, remove the worktree.
 
 ## Next
 
-0. Agent sessions, second round (the agent that tested the MCP server took 11.7 s for five calls, nearly all of it round
-   trips): a `batch` tool that runs a list of actions, stops at an error or when the user takes over, and ends with a
-   screenshot; `structuredContent` with error codes; who is in control, and waiting for it; typing the output of a command
-   such as `op read`, so that secrets never reach the model.
-1. The small protocols of group 2 in [docs/protocols.md](docs/protocols.md): gamma-control, ext-workspace,
-   security-context, xdg-dialog, system-bell, content-type, tearing, fifo, commit-timing, pointer-gestures,
-   virtual-pointer, capture of single windows, alpha-modifier, pointer-warp, `wl_fixes`.
-2. X11 requests i3 answers and ri3 does not: sticky, `_NET_WM_DESKTOP`, `_NET_CURRENT_DESKTOP`, `_NET_CLOSE_WINDOW`. X11
-   windows that open fullscreen go to the monitor their geometry is on.
-3. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
-4. xdg-toplevel-drag (browser tabs dragged out as windows), portals RemoteDesktop and InputCapture, tablets,
+
+
+1. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
+2. xdg-toplevel-drag (browser tabs dragged out as windows), portals RemoteDesktop and InputCapture, tablets,
    xdg-session-management.
 
 ## Waiting for the developer
