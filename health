@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""How the ri3 that runs on this desktop is doing. Looks for about 12 seconds, changes nothing, prints what it found and
+exits with 1 if something needs attention. `./health --all` also prints log lines seen before.
+
+Only ri3's own log lines are read: the session's log has private things of other programs in it.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOG = os.path.expanduser("~/.xsession-errors")
+STATE = f"{HERE}/target/health.json"
+SECONDS = 10
+# What i3 and the X server need for the same: next to nothing while nothing happens. A video or an animation costs ri3 a
+# few percent, as it also does the X server's work.
+CPU_LIMIT = {"ri3": 12.0, "ri3-session": 4.0, "ri3-bar": 2.0}
+WAKEUPS_LIMIT = {"ri3": 1500, "ri3-session": 2500, "ri3-bar": 100}
+MEMORY_LIMIT = {"ri3": 150, "ri3-session": 12, "ri3-bar": 40}
+# A change of the layout should be on the monitor within this time in 95 of 100 cases (milliseconds).
+SLOW_CHANGE = 60
+HARMLESS = [
+    "Unable to become drm master", "Failed to destroy old mode property blob", "only works on X11, not starting it",
+    "failed to test cursor",
+]
+
+
+def running():
+    """{name: pid} of the ri3 on the monitors and what belongs to it, agent sessions and tests left out."""
+    found = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+                continue
+            arguments = open(f"/proc/{pid}/cmdline").read().split("\0")
+            directory = os.path.dirname(os.readlink(f"/proc/{pid}/exe")).removesuffix(" (deleted)")
+        except OSError:
+            continue
+        if directory != f"{HERE}/dist" and not arguments[0].startswith(("ri3", f"{HERE}/dist/")):
+            continue
+        name = os.path.basename(arguments[0])
+        if name in CPU_LIMIT and (name == "ri3-bar" or "udev" in arguments):
+            found.setdefault(name, int(pid))
+    return found
+
+
+def sample(pid):
+    stat = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+    switches = re.findall(r"ctxt_switches:\s+(\d+)", open(f"/proc/{pid}/status").read())
+    return (int(stat[11]) + int(stat[12])) / os.sysconf("SC_CLK_TCK"), sum(map(int, switches))
+
+
+def private_mb(pid):
+    text = open(f"/proc/{pid}/smaps_rollup").read()
+    return sum(int(n) for n in re.findall(r"Private_(?:Clean|Dirty):\s+(\d+)", text)) / 1024
+
+
+def log_lines():
+    """Warnings and errors of ri3 with their first place in the log, numbers and times taken out to count alike ones."""
+    found = {}
+    if not os.path.exists(LOG):
+        return found
+    for line in open(LOG, errors="replace"):
+        line = re.sub(r"\x1b\[[0-9;]*m", "", line.rstrip())
+        own = re.match(r"^\S+Z +(WARN|ERROR) (?:\S+: )*((?:ri3|smithay|calloop|zbus)\S*: .*)", line)
+        keeper = re.match(r"^(ri3-session: .*)", line)
+        panic = "panicked at" in line and "ri3" in line
+        text = own.group(2) if own else keeper.group(1) if keeper else line if panic else None
+        if not text or text == "ri3-session: restarting ri3" or any(h in text for h in HARMLESS):
+            continue
+        key = re.sub(r"0x[0-9a-f]+|\d+", "#", text)[:100]
+        found.setdefault(key, [0, text[:300]])[0] += 1
+    return found
+
+
+def timings():
+    """Milliseconds from a command or a new window to the monitor, for the last changes."""
+    try:
+        reply = subprocess.run([f"{HERE}/dist/ri3-msg", "-t", "timings"], capture_output=True, text=True, timeout=5)
+        changes = json.loads(reply.stdout)
+        changes = changes.get("changes", []) if isinstance(changes, dict) else changes
+        return sorted(c["presented"] for c in changes if c.get("presented") is not None)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return []
+
+
+def main():
+    try:
+        before = json.load(open(STATE))
+    except (OSError, ValueError):
+        before = {}
+    problems = []
+    pids = running()
+    if "ri3" not in pids:
+        print("ri3 does not run on the monitors of this machine")
+        return 0
+    first = {name: sample(pid) for name, pid in pids.items()}
+    time.sleep(SECONDS)
+    print(f"{'':12} {'CPU':>6} {'wakeups/s':>10} {'private MB':>11}")
+    memory = {}
+    for name, pid in pids.items():
+        try:
+            cpu, wakeups = ((b - a) / SECONDS for a, b in zip(first[name], sample(pid)))
+        except OSError:
+            print(f"{name:12} restarted meanwhile")
+            continue
+        cpu, memory[name] = cpu * 100, private_mb(pid)
+        print(f"{name:12} {cpu:5.1f}% {wakeups:10.0f} {memory[name]:11.1f}")
+        for value, limit, what in ((cpu, CPU_LIMIT, "% CPU"), (wakeups, WAKEUPS_LIMIT, " wakeups a second"), (memory[name], MEMORY_LIMIT, " MB")):
+            if value > limit[name]:
+                problems.append(f"{name} uses {value:.0f}{what} (limit {limit[name]:g})")
+        old = before.get("memory", {}).get(name)
+        if old and before.get("pids", {}).get(name) == pid and memory[name] > old * 1.5 + 10:
+            problems.append(f"{name} grew from {old:.0f} to {memory[name]:.0f} MB since the last look")
+
+    changes = timings()
+    if changes:
+        median, late = changes[len(changes) // 2], changes[int(len(changes) * 0.95)]
+        print(f"layout changes to the monitor: {len(changes)}, median {median:.0f} ms, 95% within {late:.0f} ms")
+        if len(changes) >= 20 and late > SLOW_CHANGE:
+            problems.append(f"5% of the layout changes took longer than {late:.0f} ms (limit {SLOW_CHANGE})")
+
+    lines = log_lines()
+    seen = before.get("log", {})
+    for key, (count, text) in lines.items():
+        new = count - seen.get(key, 0) if count >= seen.get(key, 0) else count
+        if new > 0 or "--all" in sys.argv:
+            problems.append(f"log, {new} new of {count}: {text}")
+
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE, "w") as file:
+        json.dump({"pids": pids, "memory": {n: before.get("memory", {}).get(n, m) if before.get("pids", {}).get(n) == pids[n] else m
+                                            for n, m in memory.items()},
+                   "log": {key: count for key, (count, _) in lines.items()}}, file)
+    for problem in problems:
+        print(f"! {problem}")
+    if not problems:
+        print("nothing needs attention")
+    return 1 if problems else 0
+
+
+sys.exit(main())

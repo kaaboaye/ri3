@@ -13,6 +13,7 @@ urgent. Finished things move to the end and are deleted after a while.
 | --- | --- | --- |
 | Agent sessions open as ordinary windows on the workspace the user looks at, without taking the focus; no workspace 11 of their own anymore | branch of the subagent "sesje agentów" | changes decision 4 in README. Hovering must not stop the agent; a desktop size that does not depend on the tile |
 | Agent sessions: `type` loses letters like `ł` in Chromium and mixes up the order of long texts with many different characters; a session's private D-Bus starts services that fight with the user's over the shared `XDG_RUNTIME_DIR` (document portal, darkman, keyring); command line tools that ask the user's desktop for approval (`op`) have to keep working in a session; `launch` always says success; no tool for i3 commands in the MCP; Chromium says it crashed after `session stop` | branch of the subagent "sesje agentów" | reported by an agent that used one |
+| Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 | Managing windows feels slower than i3: opening, moving, closing | branch `perf-latency-benchmark-vs-i3` | in final tests. Layouts wait 30 ms at most instead of 200, and not for slow apps; also cuts windows off at their tile (Chromium is at least 500 px wide and covered its neighbor); benchmark next to the real i3; `ri3-msg -t timings`. Before merging: drop the committed `tests/perf/__pycache__` |
 | Nothing under the pointer while dragging; text-input and input-method; shortcuts for remote desktops | branch `ri3-dnd-icon-text-input-shortcuts-inhibit` | |
 | Portals: GlobalShortcuts (push-to-talk on a single key), Screenshot, PickColor | branch `portal-global-shortcuts-screenshot` | afterwards install the changed `contrib/ri3.portal` and `ri3-portals.conf` |
@@ -54,6 +55,8 @@ tell the developer what to try, remove the worktree.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
   `display_manager` watches for it.
 - `surface missing from known popups` in the log, a few seconds after a restart.
+- `Failed to render texture …, import for wrong devices` in the log now and then: a window's contents were not drawn for a
+  frame. Found by `./health` on 2026-12-17.
 - `vt_switch` failed once at its first step (Mod+Return opened no terminal), not seen again in 40 runs.
 - Chromium puts its "press Esc" hint off center when a window in tabs goes fullscreen.
 - Every ri3 that starts under `ri3-session` leaves one defunct `Xwayland` child.
