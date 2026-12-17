@@ -1,0 +1,463 @@
+//! What is on screen, as plain data: every output's windows, borders and titlebars in stacking order, and the
+//! size and state of every window. The compositor renders from a snapshot and finds what is under the pointer in
+//! it, so the tree can already hold the next layout while the previous one is still shown (see
+//! [`crate::transaction`]), and two equal snapshots mean there is nothing to repaint.
+
+use crate::con::{BorderStyle, ConId, ConKind, FullscreenMode, Layout, Owner, WindowId};
+use crate::rect::Rect;
+use crate::tree::Tree;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Snapshot {
+    /// Every window, on screen or not.
+    pub windows: Vec<Placement>,
+    pub outputs: Vec<OutputLayout>,
+}
+
+/// Size and state of one window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub con: ConId,
+    pub window: WindowId,
+    /// The window's content area, without border and titlebar, in absolute coordinates.
+    pub rect: Rect,
+    pub visible: bool,
+    pub floating: bool,
+    pub fullscreen: bool,
+    pub focused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputLayout {
+    pub output: ConId,
+    pub name: String,
+    pub rect: Rect,
+    /// A fullscreen container covers the output (panels go below it).
+    pub fullscreen: bool,
+    /// What the output shows, front to back, in absolute coordinates.
+    pub items: Vec<Item>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Window { con: ConId, window: WindowId, rect: Rect },
+    /// One side of a window's border.
+    Border { con: ConId, side: Side, rect: Rect, role: Role },
+    /// A titlebar, tab or stack line.
+    Title(Title),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Side {
+    Left,
+    Right,
+    Bottom,
+    Top,
+    /// The side where the next window opens, in the indicator color: only for the single child of a split.
+    IndicatorRight,
+    IndicatorBottom,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Title {
+    pub con: ConId,
+    pub rect: Rect,
+    pub role: Role,
+    pub text: String,
+    /// The container's marks as i3 shows them, `[a][b]`, without those starting with `_`.
+    pub marks: String,
+    /// The window whose icon to draw, and its horizontal padding, when `title_window_icon` is on.
+    pub icon: Option<(WindowId, i32)>,
+}
+
+/// Which `client.*` color class a container is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    Focused,
+    /// The tab of a split container with the focused window; falls back to `FocusedInactive` when
+    /// `client.focused_tab_title` is not configured.
+    FocusedTabTitle,
+    FocusedInactive,
+    Unfocused,
+    Urgent,
+}
+
+impl Snapshot {
+    pub fn output(&self, name: &str) -> Option<&OutputLayout> {
+        self.outputs.iter().find(|o| o.name == name)
+    }
+
+    pub fn placement(&self, window: WindowId) -> Option<&Placement> {
+        self.windows.iter().find(|w| w.window == window)
+    }
+}
+
+impl Tree {
+    /// The current layout as computed by the last [`Tree::render`].
+    pub fn snapshot(&self) -> Snapshot {
+        let outputs = self.outputs();
+        let global = self.fullscreen_con(self.root, FullscreenMode::Global);
+        Snapshot {
+            windows: self.all_windows().into_iter().filter_map(|con| self.placement_of(con)).collect(),
+            outputs: outputs.iter().map(|&o| self.output_layout(o, &outputs, global)).collect(),
+        }
+    }
+
+    fn placement_of(&self, con: ConId) -> Option<Placement> {
+        let c = self.get(con);
+        Some(Placement {
+            con,
+            window: c.window.as_ref()?.id?,
+            rect: self.content_rect(con),
+            visible: self.is_window_visible(con),
+            floating: self.is_floating(con),
+            fullscreen: c.fullscreen != FullscreenMode::None,
+            focused: self.focused(&Owner::User) == Some(con),
+        })
+    }
+
+    fn content_rect(&self, con: ConId) -> Rect {
+        let c = self.get(con);
+        Rect::new(c.rect.x + c.window_rect.x, c.rect.y + c.window_rect.y, c.window_rect.width, c.window_rect.height)
+    }
+
+    fn output_layout(&self, output: ConId, outputs: &[ConId], global: Option<ConId>) -> OutputLayout {
+        let rect = self.get(output).rect;
+        let ws = self.visible_workspace(output);
+        let fullscreen = global.or_else(|| ws.and_then(|ws| self.fullscreen_con(ws, FullscreenMode::Output)));
+
+        let mut items = Vec::new();
+        // Floating windows first (they are on top), including those reaching over from other outputs.
+        let others = outputs.iter().copied().filter(|&o| o != output).filter_map(|o| self.visible_workspace(o));
+        for (own, ws) in ws.into_iter().map(|ws| (true, ws)).chain(others.map(|ws| (false, ws))) {
+            for &floating in self.get(ws).floating_nodes.iter().rev() {
+                let c = self.get(floating);
+                if c.mapped && (own || c.rect.intersects(&rect)) {
+                    self.push_items(floating, &mut items);
+                }
+            }
+        }
+        match global {
+            // A container across all outputs: each output shows its part of it.
+            Some(con) if !self.is_floating(con) => self.push_items(con, &mut items),
+            Some(_) => {}
+            None => items.extend(ws.into_iter().flat_map(|ws| {
+                let mut tiling = Vec::new();
+                self.push_items(ws, &mut tiling);
+                tiling
+            })),
+        }
+        let name = self.get(output).name().to_string();
+        OutputLayout { output, name, rect, fullscreen: fullscreen.is_some(), items }
+    }
+
+    /// The mapped tiling containers from `con` down, front to back.
+    fn push_items(&self, con: ConId, items: &mut Vec<Item>) {
+        let c = self.get(con);
+        if c.window.is_some() {
+            if let Some(window) = c.window.as_ref().and_then(|w| w.id)
+                && self.is_window_visible(con)
+            {
+                items.push(Item::Window { con, window, rect: self.content_rect(con) });
+                self.push_border(con, items);
+                if self.draws_deco_into_frame(con) {
+                    let d = c.deco_rect;
+                    self.push_title(con, Rect::new(c.rect.x, c.rect.y, d.width, d.height), items);
+                }
+            }
+            return;
+        }
+        if matches!(c.layout, Layout::Tabbed | Layout::Stacked) && self.is_window_visible(con) {
+            for &child in &c.nodes {
+                let d = self.get(child).deco_rect;
+                if self.effective_border_style(child) == BorderStyle::Normal {
+                    self.push_title(child, Rect::new(c.rect.x + d.x, c.rect.y + d.y, d.width, d.height), items);
+                }
+            }
+        }
+        for &child in &c.nodes {
+            if self.get(child).mapped {
+                self.push_items(child, items);
+            }
+        }
+    }
+
+    /// The border around a window, side by side with it (i3's `x_get_border_rectangles`).
+    fn push_border(&self, con: ConId, items: &mut Vec<Item>) {
+        if self.effective_border_style(con) == BorderStyle::None {
+            return;
+        }
+        let c = self.get(con);
+        let (r, w) = (c.rect, c.window_rect);
+        let titlebar = if self.draws_deco_into_frame(con) { c.deco_rect.height } else { 0 };
+        let right = r.width - (w.x + w.width);
+        let bottom = r.height - (w.y + w.height);
+
+        // The single window of a split container shows where the next one will open.
+        let split = c.parent.map(|p| self.get(p)).filter(|p| p.nodes.len() == 1 && p.kind != ConKind::FloatingCon);
+        let indicator = match split.map(|p| p.layout) {
+            Some(Layout::SplitH) => Some(Side::IndicatorRight),
+            Some(Layout::SplitV) => Some(Side::IndicatorBottom),
+            _ => None,
+        };
+        let role = self.role(con);
+        let mut side = |side: Side, x: i32, y: i32, width: i32, height: i32| {
+            if width > 0 && height > 0 {
+                items.push(Item::Border { con, side, rect: Rect::new(r.x + x, r.y + y, width, height), role });
+            }
+        };
+        match indicator {
+            Some(Side::IndicatorRight) => side(Side::IndicatorRight, w.x + w.width, w.y, right, w.height),
+            Some(_) => side(Side::IndicatorBottom, w.x, w.y + w.height, w.width, bottom),
+            None => {}
+        }
+        // Listed after the indicator, so the indicator is drawn over them.
+        side(Side::Left, 0, titlebar, w.x, r.height - titlebar);
+        side(Side::Right, w.x + w.width, titlebar, right, r.height - titlebar);
+        side(Side::Bottom, w.x, w.y + w.height, w.width, bottom);
+        side(Side::Top, w.x, titlebar, w.width, w.y - titlebar);
+    }
+
+    fn push_title(&self, con: ConId, rect: Rect, items: &mut Vec<Item>) {
+        if rect.width <= 0 || rect.height <= 0 {
+            return;
+        }
+        let c = self.get(con);
+        let marks = c.marks.iter().filter(|m| !m.starts_with('_')).map(|m| format!("[{m}]")).collect();
+        let window = c.window.as_ref().and_then(|w| w.id);
+        items.push(Item::Title(Title {
+            con,
+            rect,
+            role: self.role(con),
+            text: self.title(con),
+            marks,
+            icon: window.filter(|_| c.window_icon_padding > -1).map(|w| (w, c.window_icon_padding.max(1))),
+        }));
+    }
+
+    /// The color class of a container (i3's `x_draw_decoration`).
+    fn role(&self, con: ConId) -> Role {
+        let c = self.get(con);
+        let Some(focused) = self.focused(&Owner::User) else { return Role::Unfocused };
+        if c.urgent {
+            Role::Urgent
+        } else if con == focused || self.has_ancestor(con, focused) {
+            // Also everything inside a focused container (`focus parent`).
+            Role::Focused
+        } else if c.parent.is_some_and(|p| self.get(p).focus.first() == Some(&con)) {
+            if !c.is_leaf() && self.has_ancestor(focused, con) { Role::FocusedTabTitle } else { Role::FocusedInactive }
+        } else {
+            Role::Unfocused
+        }
+    }
+
+    /// A titlebar's text: the window title, the container's layout (`i3: H[foot foot]`), or `title_format` with
+    /// its placeholders filled in.
+    fn title(&self, con: ConId) -> String {
+        let c = self.get(con);
+        let title = match &c.window {
+            Some(w) => w.title.clone().unwrap_or_default(),
+            None => format!("i3: {}", self.layout_summary(con)),
+        };
+        let Some(format) = &c.title_format else { return title };
+        let field = |f: fn(&crate::con::WindowInfo) -> &Option<String>| {
+            c.window.as_ref().and_then(|w| f(w).as_deref()).unwrap_or("").to_string()
+        };
+        format
+            .replace("%title", &title)
+            .replace("%class", &field(|w| &w.class))
+            .replace("%instance", &field(|w| &w.instance))
+            .replace("%machine", &field(|w| &w.machine))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::con::WindowInfo;
+    use crate::settings::Settings;
+
+    fn info(id: u64) -> WindowInfo {
+        let name = format!("w{id}");
+        WindowInfo { id: Some(WindowId(id)), title: Some(name.clone()), class: Some(name), ..Default::default() }
+    }
+
+    fn tree() -> Tree {
+        let mut tree = Tree::new(Settings::default());
+        tree.add_output("A", Rect::new(0, 0, 1000, 600), Owner::User);
+        tree
+    }
+
+    fn snapshot(tree: &mut Tree) -> Snapshot {
+        tree.render(&[]);
+        tree.snapshot()
+    }
+
+    fn run(tree: &mut Tree, command: &str) {
+        let out = tree.run_command_str(command, &Owner::User);
+        assert!(out.results.iter().all(|r| r.success), "{command}: {:?}", out.results);
+    }
+
+    fn titles(layout: &OutputLayout) -> Vec<(&str, Role)> {
+        let title = |i: &'_ Item| matches!(i, Item::Title(_));
+        layout
+            .items
+            .iter()
+            .filter(|i| title(i))
+            .map(|i| match i {
+                Item::Title(t) => (t.text.as_str(), t.role),
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+
+    fn windows(layout: &OutputLayout) -> Vec<u64> {
+        layout.items.iter().filter_map(|i| if let Item::Window { window, .. } = i { Some(window.0) } else { None }).collect()
+    }
+
+    #[test]
+    fn border_and_titlebar_surround_the_window_without_gaps_or_overlap() {
+        let mut tree = tree();
+        tree.manage(info(1));
+        tree.manage(info(2));
+        let s = snapshot(&mut tree);
+        let out = s.output("A").unwrap();
+        let area = |r: &Rect| i64::from(r.width) * i64::from(r.height);
+        let covered: i64 = out
+            .items
+            .iter()
+            .map(|i| match i {
+                Item::Window { rect, .. } | Item::Border { rect, .. } => area(rect),
+                Item::Title(t) => area(&t.rect),
+            })
+            .sum();
+        assert_eq!(covered, 1000 * 600);
+        assert_eq!(titles(out), [("w1", Role::Unfocused), ("w2", Role::Focused)]);
+    }
+
+    #[test]
+    fn the_only_window_of_a_split_shows_where_the_next_one_opens() {
+        let mut tree = tree();
+        tree.manage(info(1));
+        let side = |s: &Snapshot| {
+            s.outputs[0].items.iter().find_map(|i| match i {
+                Item::Border { side: side @ (Side::IndicatorRight | Side::IndicatorBottom), .. } => Some(*side),
+                _ => None,
+            })
+        };
+        assert_eq!(side(&snapshot(&mut tree)), Some(Side::IndicatorRight));
+        run(&mut tree, "split v");
+        assert_eq!(side(&snapshot(&mut tree)), Some(Side::IndicatorBottom));
+        tree.manage(info(2));
+        assert_eq!(side(&snapshot(&mut tree)), None);
+    }
+
+    #[test]
+    fn tabs_show_the_selected_window_and_all_titles() {
+        let mut tree = tree();
+        tree.manage(info(1));
+        tree.manage(info(2));
+        run(&mut tree, "layout tabbed");
+        let s = snapshot(&mut tree);
+        let out = s.output("A").unwrap();
+        assert_eq!(windows(out), [2]);
+        assert_eq!(titles(out), [("w1", Role::Unfocused), ("w2", Role::Focused)]);
+        assert!(!s.placement(WindowId(1)).unwrap().visible);
+        assert_eq!(s.placement(WindowId(1)).unwrap().rect, s.placement(WindowId(2)).unwrap().rect);
+    }
+
+    #[test]
+    fn the_tab_of_a_split_with_the_focus_is_not_focused_itself_like_in_i3() {
+        let mut tree = tree();
+        tree.manage(info(1));
+        tree.manage(info(2));
+        run(&mut tree, "layout tabbed, split v");
+        tree.manage(info(3));
+        let s = snapshot(&mut tree);
+        let all = titles(s.output("A").unwrap());
+        assert!(all.contains(&("i3: V[w2 w3]", Role::FocusedTabTitle)), "{all:?}");
+        assert!(all.contains(&("w3", Role::Focused)), "{all:?}");
+        assert!(all.contains(&("w2", Role::Unfocused)), "{all:?}");
+
+        run(&mut tree, "focus parent");
+        let s = snapshot(&mut tree);
+        let all = titles(s.output("A").unwrap());
+        assert!(all.contains(&("i3: V[w2 w3]", Role::Focused)), "{all:?}");
+        assert!(all.contains(&("w2", Role::Focused)), "everything in a focused container: {all:?}");
+    }
+
+    #[test]
+    fn title_format_marks_and_icons() {
+        let mut tree = tree();
+        tree.manage(info(1));
+        run(&mut tree, "title_format \"%class: %title\", mark --add a, mark --add _hidden, title_window_icon padding 3px");
+        let s = snapshot(&mut tree);
+        let title = s.outputs[0].items.iter().find_map(|i| if let Item::Title(t) = i { Some(t) } else { None }).unwrap();
+        assert_eq!(title.text, "w1: w1");
+        assert_eq!(title.marks, "[a]");
+        assert_eq!(title.icon, Some((WindowId(1), 3)));
+    }
+
+    #[test]
+    fn floating_windows_are_on_top_and_reach_over_to_other_outputs() {
+        let mut tree = tree();
+        tree.add_output("B", Rect::new(1000, 0, 1000, 600), Owner::User);
+        tree.manage(info(1));
+        tree.manage(info(2));
+        run(&mut tree, "floating enable, resize set 400 px 300 px, move position 800 px 100 px");
+        let s = snapshot(&mut tree);
+        assert_eq!(windows(s.output("A").unwrap()), [2, 1]);
+        assert_eq!(windows(s.output("B").unwrap()), [2]);
+        run(&mut tree, "move position 100 px 100 px");
+        assert!(windows(snapshot(&mut tree).output("B").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn fullscreen_hides_the_rest() {
+        let mut tree = tree();
+        tree.add_output("B", Rect::new(1000, 0, 1000, 600), Owner::User);
+        tree.manage(info(1));
+        tree.manage(info(2));
+        run(&mut tree, "fullscreen enable");
+        let s = snapshot(&mut tree);
+        let a = s.output("A").unwrap();
+        assert!(a.fullscreen && !s.output("B").unwrap().fullscreen);
+        assert_eq!(a.items, [Item::Window { con: a_con(&s, 2), window: WindowId(2), rect: Rect::new(0, 0, 1000, 600) }]);
+
+        run(&mut tree, "fullscreen disable, fullscreen enable global");
+        let s = snapshot(&mut tree);
+        for name in ["A", "B"] {
+            let out = s.output(name).unwrap();
+            assert!(out.fullscreen);
+            assert_eq!(windows(out), [2], "{name} shows its part of the window");
+        }
+        assert_eq!(s.placement(WindowId(2)).unwrap().rect, Rect::new(0, 0, 2000, 600));
+    }
+
+    fn a_con(s: &Snapshot, window: u64) -> ConId {
+        s.placement(WindowId(window)).unwrap().con
+    }
+
+    #[test]
+    fn hidden_workspaces_are_laid_out_but_not_shown() {
+        let mut tree = tree();
+        tree.manage(info(1));
+        run(&mut tree, "workspace 2");
+        let s = snapshot(&mut tree);
+        assert!(s.output("A").unwrap().items.is_empty());
+        let hidden = s.placement(WindowId(1)).unwrap();
+        assert!(!hidden.visible);
+        assert!(hidden.rect.width > 900, "has its real size already: {:?}", hidden.rect);
+    }
+
+    #[test]
+    fn nothing_changed_means_equal_snapshots() {
+        let mut tree = tree();
+        tree.manage(info(1));
+        tree.manage(info(2));
+        let before = snapshot(&mut tree);
+        assert_eq!(before, snapshot(&mut tree));
+        run(&mut tree, "focus left");
+        assert_ne!(before, snapshot(&mut tree));
+    }
+}

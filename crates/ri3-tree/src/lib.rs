@@ -16,6 +16,7 @@ mod outputs;
 pub mod rect;
 pub mod render;
 pub mod settings;
+pub mod snapshot;
 pub mod transaction;
 pub mod tree;
 
