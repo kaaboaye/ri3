@@ -1,0 +1,21 @@
+#!/bin/busybox sh
+# First process of the guest: mounts the container's file system (read-only, shared over 9p) under a writable layer
+# in memory and starts systemd from it.
+/bin/busybox mkdir -p /proc /sys /dev /lower /layer /root
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t devtmpfs dev /dev
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+while read -r module; do insmod "/modules/${module}"; done </modules/order
+
+options=trans=virtio,version=9p2000.L,msize=512000,cache=loose,ro
+mount -t 9p -o "${options}" rootfs /lower
+mount -t tmpfs layer /layer
+mkdir /layer/upper /layer/work
+mount -t overlay -o lowerdir=/lower,upperdir=/layer/upper,workdir=/layer/work overlay /root
+mount -t 9p -o "${options}" src /root/src
+# Docker's mark would make systemd think it runs in a container.
+rm -f /root/.dockerenv
+for dir in dev proc sys; do mount --move "/${dir}" "/root/${dir}"; done
+exec switch_root /root /usr/lib/systemd/systemd
