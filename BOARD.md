@@ -21,8 +21,6 @@ tell the developer what to try, remove the worktree.
 
 ## Next
 
-
-
 1. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
 2. xdg-toplevel-drag (browser tabs dragged out as windows), portals RemoteDesktop and InputCapture, tablets,
    xdg-session-management.
