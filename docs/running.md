@@ -123,6 +123,7 @@ Other knobs, read when ri3 starts:
 | `XCURSOR_THEME`, `XCURSOR_SIZE` | pointer theme and size (default `default`, 24) |
 | `RI3_DRM_DEVICE` | render with this GPU, e.g. `/dev/dri/card1`, instead of the boot GPU |
 | `RI3_PLANES` | what the display controller may show by itself: `default` the pointer and fullscreen windows, `none` nothing (try it when the picture flickers or the pointer misbehaves), `overlays` other windows too (saves power, can drop frames) |
+| `RI3_LATE_FRAMES` | `0` draws each frame right after the previous one is on the monitor, not as late as possible. Try it when videos or animations stutter; everything else answers a little later then |
 | `RUST_LOG` | log level |
 
 Current versions of Chromium, Electron, Firefox, GTK and Qt run as Wayland clients by themselves (see

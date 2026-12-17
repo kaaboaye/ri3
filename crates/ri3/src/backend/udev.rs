@@ -7,7 +7,8 @@
 //! Victoria Brekenfeld).
 //!
 //! Frame scheduling, per connector: when something changed (`Ri3::needs_redraw`) every idle connector renders
-//! at once. A frame with damage is queued and the connector waits for its vblank; a frame without damage
+//! at once. A frame with damage is queued and the connector waits for its vblank, and then for the last moment at which
+//! the next frame can be drawn in time (see [`super::pace`]); a frame without damage
 //! waits one refresh period on a timer instead, so clients that keep committing invisible frames are throttled
 //! to the refresh rate; a new layout is drawn without waiting for that. Frame callbacks go out whenever a connector renders.
 
@@ -61,6 +62,7 @@ use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use ri3_config::config::{AvailableMode, OutputConfig, select_mode};
 
 use super::cursor::CursorTheme;
+use super::pace::Pace;
 use super::gpu::{BufferHints, GpuRenderer, Gpus};
 use super::seat::Seat;
 use super::{Backend, CLEAR_COLOR, takeover};
@@ -112,6 +114,9 @@ pub struct Udev {
     pub cursor_status: CursorImageStatus,
     cursor_theme: CursorTheme,
     planes: PlaneUse,
+    /// Draw frames as late as possible. `RI3_LATE_FRAMES=0` turns that off, for finding out whether it makes pictures
+    /// stutter.
+    late_frames: bool,
     /// Connectors that rendered since decoration buffers were last cleaned up (see [`Scene::finish_frame`]).
     rendered_since_cleanup: HashSet<OutputId>,
     libinput: Libinput,
@@ -144,6 +149,7 @@ struct Connector {
     kept: Option<Mode>,
     hints: Option<BufferHints>,
     frame: FrameState,
+    pace: Pace,
     /// Something changed since the last frame.
     redraw: bool,
     /// Turned off through output power management: not drawn until it is turned on again.
@@ -159,8 +165,16 @@ enum FrameState {
     Idle,
     /// A frame is queued; the next one can render after its vblank.
     Queued,
-    /// The last frame had no damage; wait about one refresh period before trying again.
-    Throttled(RegistrationToken),
+    /// The next frame is rendered when this timer fires.
+    Waiting(RegistrationToken, Wait),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// The last frame had no damage; about one refresh period passes before trying again.
+    NoDamage,
+    /// There is time until the next vblank, in which more may change.
+    Pace,
 }
 
 /// What may be shown by the display controller itself instead of being drawn into the monitor's framebuffer.
@@ -275,6 +289,7 @@ impl Udev {
             cursor_status: CursorImageStatus::default_named(),
             cursor_theme: CursorTheme::load(),
             planes: PlaneUse::from_env(),
+            late_frames: std::env::var("RI3_LATE_FRAMES").as_deref() != Ok("0"),
             rendered_since_cleanup: HashSet::new(),
         })
     }
@@ -320,7 +335,7 @@ impl Udev {
             if let Some(global) = conn.global.take() {
                 remove_global_later(&self.dh, &self.loop_handle, global);
             }
-            if let FrameState::Throttled(token) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
+            if let FrameState::Waiting(token, _) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
                 self.loop_handle.remove(token);
             }
             conn.kept = None;
@@ -477,7 +492,7 @@ impl Udev {
         } else if let Err(err) = surface.with_compositor(|c| c.clear()) {
             tracing::warn!(output = %output.name(), ?err, "could not turn the monitor off");
         }
-        if let FrameState::Throttled(token) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
+        if let FrameState::Waiting(token, _) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
             self.loop_handle.remove(token);
         }
         false
@@ -647,6 +662,12 @@ fn remove_global_later(dh: &DisplayHandle, loop_handle: &LoopHandle<'static, Ri3
     if let Err(err) = inserted {
         tracing::warn!(?err, "could not schedule removing an output global");
     }
+}
+
+/// How long a monitor shows a picture.
+fn refresh_period(output: &Output) -> Duration {
+    let refresh = output.current_mode().map_or(60_000, |m| m.refresh.max(1000));
+    Duration::from_nanos(1_000_000_000_000 / refresh as u64)
 }
 
 /// Whether a frame failed because the kernel rejected the display state.
@@ -1052,6 +1073,7 @@ impl Ri3 {
             kept: None,
             hints: None,
             frame: FrameState::Idle,
+            pace: Pace::default(),
             redraw: true,
             powered_off: asleep,
             feedback: None,
@@ -1073,7 +1095,7 @@ impl Ri3 {
         if let Some(global) = conn.global {
             remove_global_later(&udev.dh, &self.loop_handle, global);
         }
-        if let FrameState::Throttled(token) = conn.frame {
+        if let FrameState::Waiting(token, _) = conn.frame {
             self.loop_handle.remove(token);
         }
         udev.outputs.retain(|o| o != &conn.output);
@@ -1215,7 +1237,7 @@ impl Ri3 {
                 for device in udev.devices.values_mut() {
                     device.drm.pause();
                     for conn in device.connectors.values_mut() {
-                        if let FrameState::Throttled(token) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
+                        if let FrameState::Waiting(token, _) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
                             self.loop_handle.remove(token);
                         }
                     }
@@ -1275,7 +1297,7 @@ impl Ri3 {
         for (&node, device) in &mut udev.devices {
             for (&crtc, conn) in &mut device.connectors {
                 conn.redraw |= mark_all;
-                if at_once && let FrameState::Throttled(token) = conn.frame {
+                if at_once && let FrameState::Waiting(token, Wait::NoDamage) = conn.frame {
                     self.loop_handle.remove(token);
                     conn.frame = FrameState::Idle;
                 }
@@ -1297,7 +1319,13 @@ impl Ri3 {
 
         let (mut scene, backend) = self.scene();
         let Backend::Udev(udev) = backend else { return };
+        let started = frame_time();
         let outcome = udev.render(&mut scene, id, geometry, pointer);
+        if matches!(outcome, RenderOutcome::Queued(_))
+            && let Some(conn) = udev.connector(id)
+        {
+            conn.pace.queued(started, frame_time());
+        }
         if !matches!(outcome, RenderOutcome::Skipped) {
             // Decoration and text buffers not used for a while are dropped once every lit monitor drew a frame.
             udev.rendered_since_cleanup.insert(id);
@@ -1335,18 +1363,17 @@ impl Ri3 {
                     self.lock_frame_done(&output);
                 }
                 self.send_frame_callbacks(&output);
-                let refresh = output.current_mode().map_or(60_000, |m| m.refresh.max(1000));
-                let period = Duration::from_micros(1_000_000_000 / refresh as u64);
+                let period = refresh_period(&output);
                 let token = self
                     .loop_handle
                     .insert_source(Timer::from_duration(period), move |_, _, state| {
-                        state.on_throttle_done(id);
+                        state.on_wait_done(id);
                         TimeoutAction::Drop
                     })
                     .ok();
                 let Backend::Udev(udev) = &mut self.backend else { return };
                 if let (Some(conn), Some(token)) = (udev.connector(id), token) {
-                    conn.frame = FrameState::Throttled(token);
+                    conn.frame = FrameState::Waiting(token, Wait::NoDamage);
                 }
             }
         }
@@ -1370,6 +1397,7 @@ impl Ri3 {
     /// A frame reached the monitor at `time` (the kernel's timestamp of the vblank).
     fn on_vblank(&mut self, id: OutputId, metadata: Option<DrmEventMetadata>) {
         let Backend::Udev(udev) = &mut self.backend else { return };
+        let pace_wanted = udev.late_frames;
         let Some(conn) = udev.connector(id) else { return };
         if let Some(surface) = conn.surface.as_mut()
             && let Err(err) = surface.frame_submitted()
@@ -1391,15 +1419,36 @@ impl Ri3 {
         if locked {
             self.lock_frame_done(&output);
         }
-        if redraw {
-            self.render_connector(id);
+        let start = vblank.filter(|_| pace_wanted).and_then(|(time, _)| {
+            let Backend::Udev(udev) = &mut self.backend else { return None };
+            let (now, pace) = (frame_time(), &mut udev.connector(id)?.pace);
+            let start = pace.presented(time, refresh_period(&output), now);
+            tracing::debug!(target: "ri3::frames", output = output.name(), ?now, ?start, ?pace, "vblank");
+            Some(start?.saturating_sub(now))
+        });
+        let timer = start.and_then(|delay| {
+            let timer = Timer::from_duration(delay);
+            let wait = self.loop_handle.insert_source(timer, move |_, _, state| {
+                state.on_wait_done(id);
+                TimeoutAction::Drop
+            });
+            wait.ok()
+        });
+        match (timer, &mut self.backend) {
+            (Some(timer), Backend::Udev(udev)) => {
+                if let Some(conn) = udev.connector(id) {
+                    conn.frame = FrameState::Waiting(timer, Wait::Pace);
+                }
+            }
+            _ if redraw => self.render_connector(id),
+            _ => {}
         }
     }
 
-    fn on_throttle_done(&mut self, id: OutputId) {
+    fn on_wait_done(&mut self, id: OutputId) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let Some(conn) = udev.connector(id) else { return };
-        if matches!(conn.frame, FrameState::Throttled(_)) {
+        if matches!(conn.frame, FrameState::Waiting(..)) {
             conn.frame = FrameState::Idle;
         }
         if conn.redraw {

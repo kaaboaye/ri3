@@ -6,6 +6,7 @@ pub mod headless;
 pub mod nested;
 mod missed_input;
 mod nested_frames;
+mod pace;
 pub mod seat;
 mod takeover;
 pub mod udev;
