@@ -336,7 +336,8 @@ def vt_switch(run):
         vm.key("ctrl-alt-f1")
         run.eventually("hasty switching ends at ri3", lambda: (run.active_vt(), run.primary_plane_owner()), ("tty1", "ri3"))
         run.eventually("with the picture", lambda: run.shows("242424"))
-        run.check("and the keyboard", run.typed(f"hasty{attempt}"))
+        # Keys typed before ri3 noticed are lost, so this may take a second try.
+        run.eventually("and the keyboard", lambda: run.typed(f"hasty{attempt}"))
     print(f"      (ri3 had to notice by itself {run.log().count('away for a moment')} times)")
 
     vm.key("ctrl-alt-f2")
@@ -460,7 +461,7 @@ def crash(run):
     run.eventually("and back", run.active_vt, "tty1")
     run.start()
     run.check("ri3 starts again", run.primary_plane_owner() == "ri3")
-    sockets = run.sh("ls /run/user/1000/ri3").split()
+    sockets = run.sh("ls -d /run/user/1000/ri3/*.*").split()
     run.check("the dead one's socket is cleaned up", len(sockets) == 1, sockets)
     run.stop()
 

@@ -226,6 +226,10 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.stop_bars();
     state.stop_nagbars();
     if !state.restarting {
+        // Nothing that ri3 started is left to use it.
+        if let Some(dir) = &state.stand_ins {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         environment::restore_session_env(std::mem::take(&mut state.env_before));
     }
     Ok(())
