@@ -9,7 +9,7 @@
 //! Frame scheduling, per connector: when something changed (`Ri3::needs_redraw`) every idle connector renders
 //! at once. A frame with damage is queued and the connector waits for its vblank; a frame without damage
 //! waits one refresh period on a timer instead, so clients that keep committing invisible frames are throttled
-//! to the refresh rate. Frame callbacks go out whenever a connector renders.
+//! to the refresh rate; a new layout is drawn without waiting for that. Frame callbacks go out whenever a connector renders.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
@@ -1267,6 +1267,7 @@ impl Ri3 {
     pub fn udev_render_pending(&mut self) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let mark_all = std::mem::take(&mut self.needs_redraw);
+        let at_once = std::mem::take(&mut self.layout_changed);
         if !udev.session.is_active() || udev.interrupted {
             return; // Resuming redraws everything.
         }
@@ -1274,6 +1275,10 @@ impl Ri3 {
         for (&node, device) in &mut udev.devices {
             for (&crtc, conn) in &mut device.connectors {
                 conn.redraw |= mark_all;
+                if at_once && let FrameState::Throttled(token) = conn.frame {
+                    self.loop_handle.remove(token);
+                    conn.frame = FrameState::Idle;
+                }
                 if conn.redraw && conn.surface.is_some() && !conn.powered_off && matches!(conn.frame, FrameState::Idle) {
                     ready.push(OutputId { node, crtc });
                 }

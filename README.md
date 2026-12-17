@@ -88,8 +88,11 @@ and `nested` (agent sessions: a CPU-rendered window in the parent ri3).
 
 How a change gets on screen: a command or a new window changes the tree at once. The resulting layout becomes an
 immutable snapshot, its windows are asked for their new sizes, and the snapshot replaces the one on screen in a
-single frame once all of them have drawn themselves (at most 200 ms later), so there are no half-resized frames.
-Rendering reads the snapshot, not the tree. A frame is only drawn when something changed.
+single frame once they have drawn themselves, so there are no half-resized frames. Most windows need a few
+milliseconds for that. Nobody waits longer than 30 ms, and not at all for a window that was slower the last time: it
+is cut off at its new place, or its edge is continued, until it has drawn itself. Rendering reads the snapshot, not the
+tree. A frame is only drawn when something changed. `ri3-msg -t timings` tells how long each change took and what it
+waited for; [tests/perf](tests/perf/README.md) compares that with i3.
 
 How apps survive a restart: on Wayland the compositor is the display server, so apps end with it. `ri3-session`
 therefore starts ri3 and stands between it and the apps. It reads every message on the way, so it knows each app's

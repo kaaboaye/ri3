@@ -155,6 +155,10 @@ class Desktop:
         with open(self.text, "w") as file:
             file.write("#!/bin/sh\nseq -s ' ' 3000\nexec sleep 1000\n")
         os.chmod(self.text, 0o755)
+        # GTK's scrollbars fade for half a second after everything that matters is there.
+        os.makedirs(f"{directory}/config.d/gtk-3.0", exist_ok=True)
+        with open(f"{directory}/config.d/gtk-3.0/settings.ini", "w") as file:
+            file.write("[Settings]\ngtk-enable-animations=0\n")
         page = f"{directory}/page.html"
         with open(page, "w") as file:
             file.write("<body style='background:#223; color:#ccc'>" + "<p>Some text that wraps. " * 400)
@@ -162,7 +166,8 @@ class Desktop:
 
     def run(self, command, **environment):
         processors = PROCESSORS[self.which][0]
-        env = {**os.environ, "XDG_RUNTIME_DIR": self.directory, "NO_AT_BRIDGE": "1", **environment}
+        env = {**os.environ, "XDG_RUNTIME_DIR": self.directory, "NO_AT_BRIDGE": "1",
+               "XDG_CONFIG_HOME": f"{self.directory}/config.d", **environment}
         log = open(f"{self.directory}/log", "a")
         process = subprocess.Popen(["taskset", "-c", processors, *command], env=env, stdin=subprocess.DEVNULL, stdout=log,
                                    stderr=log, start_new_session=True)

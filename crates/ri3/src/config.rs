@@ -152,6 +152,7 @@ impl Ri3 {
         let deco_height = self.text.deco_height(loaded.config.font.as_deref());
         self.tree.settings = Settings::from_config(&loaded.config, deco_height);
         self.colors = colors(&loaded.config);
+        self.needs_redraw = true;
         self.binding_mode = "default".into();
         self.config = loaded;
         if !self.config.config.primary_selection {

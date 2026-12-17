@@ -12,12 +12,12 @@ use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
-use smithay::backend::renderer::element::{AsRenderElements, surface::WaylandSurfaceRenderElement};
+use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
 use smithay::desktop::Window;
 use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
 use smithay::output::Output;
-use smithay::utils::{Buffer, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
+use smithay::utils::{Buffer, IsAlive, Logical, Physical, Point, Rectangle, Size, Transform};
 use smithay::wayland::compositor::with_states;
 
 use ri3_tree::Rect;
@@ -25,14 +25,14 @@ use ri3_tree::Rect;
 use super::stream::{CastStream, Frame, Negotiated};
 use crate::backend::{AnyRenderer, CLEAR_COLOR};
 use crate::backend::cursor::CursorTheme;
-use crate::render::{Origin, OutputElements, Scene};
+use crate::render::{Origin, OutputElements, Scene, push_window};
 
 /// Where a cast's picture comes from this frame.
 pub enum Source {
     /// The output as the user sees it.
     Output(Output),
-    /// Windows, front to back, each with the absolute logical position of its surface's origin.
-    Windows(Vec<(Window, (i32, i32))>),
+    /// Windows, front to back, each with its place (absolute, logical).
+    Windows(Vec<(Window, Rect)>),
 }
 
 /// The area a cast covers this frame.
@@ -225,10 +225,8 @@ where
     match &cast.source {
         Source::Output(output) => elements.extend(scene.output_elements(renderer, output)),
         Source::Windows(windows) => {
-            for (window, (x, y)) in windows {
-                let surfaces: Vec<WaylandSurfaceRenderElement<R>> =
-                    window.render_elements(renderer, origin.point(*x, *y), Scale::from(geometry.scale), 1.0);
-                elements.extend(surfaces.into_iter().map(OutputElements::Surface));
+            for (window, place) in windows {
+                push_window(renderer, window, *place, origin, false, &mut elements);
             }
         }
     }

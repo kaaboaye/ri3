@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use ri3_tree::con::FullscreenMode;
+use ri3_tree::snapshot::Placement;
 use ri3_tree::{ConId, Owner, WindowId, WindowInfo};
 use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::desktop::Window;
@@ -87,6 +88,11 @@ impl Windows {
     /// Whether a Wayland window has drawn something.
     pub fn has_content(&self, id: WindowId) -> bool {
         self.with_content.contains(&id)
+    }
+
+    /// Whether a window chooses its own size and has not done so yet. It is not shown before that.
+    pub fn is_unborn(&self, p: &Placement) -> bool {
+        p.natural_size && !self.has_content(p.window) && self.get(p.window).is_some_and(|w| w.toplevel().is_some())
     }
 }
 

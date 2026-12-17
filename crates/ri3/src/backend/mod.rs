@@ -43,15 +43,20 @@ pub enum Backend {
 }
 
 impl Backend {
-    pub fn render(&mut self, scene: &mut Scene) {
-        match self {
+    /// Draws all outputs. Returns whether the picture changed.
+    pub fn render(&mut self, scene: &mut Scene) -> bool {
+        let changed = match self {
             Backend::Headless(b) => b.render(scene),
             Backend::Nested(b) => b.render(scene),
-            Backend::Winit(b) => b.render(scene),
+            Backend::Winit(b) => {
+                b.render(scene);
+                true
+            }
             // Monitors render on their own schedule, see `Ri3::udev_render_pending`.
-            Backend::Udev(_) => return,
-        }
+            Backend::Udev(_) => return false,
+        };
         scene.finish_frame();
+        changed
     }
 
     /// Renders `output` offscreen and returns its pixels.

@@ -9,13 +9,16 @@ use ri3_tree::snapshot::{Item, Role, Side, Snapshot, Title};
 use ri3_tree::{ConId, Rect};
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
-use smithay::backend::renderer::element::Kind;
+use smithay::backend::renderer::element::utils::{CropRenderElement, RescaleRenderElement};
+use smithay::backend::renderer::element::{Element, Kind};
 use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::element::surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree};
+use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
 use smithay::desktop::{PopupManager, Window};
 use smithay::output::Output;
-use smithay::utils::{Logical, Physical, Point, Rectangle, Scale};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::wlr_layer::Layer;
 
@@ -31,6 +34,8 @@ smithay::backend::renderer::element::render_elements! {
     Solid=SolidColorRenderElement,
     Text=MemoryRenderBufferRenderElement<R>,
     Closing=TextureRenderElement<R::TextureId>,
+    Cut=CropRenderElement<WaylandSurfaceRenderElement<R>>,
+    Stretched=RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<R>>>,
 }
 
 /// A decoration piece before it is turned into a renderer-specific element.
@@ -272,15 +277,19 @@ impl Scene<'_> {
         let unmanaged = crate::xwayland::unmanaged_elements(self.windows, renderer, shown.rect, origin);
         elements.extend(unmanaged.into_iter().map(OutputElements::Surface));
 
+        // Nobody knows yet how large these windows are.
+        let unborn: Vec<ConId> = layout.windows.iter().filter(|p| self.windows.is_unborn(p)).map(|p| p.con).collect();
         for item in &shown.items {
+            if unborn.contains(&item.con()) {
+                continue;
+            }
             match item {
                 Item::Window { window, rect, .. } => {
-                    let at = |offset: Point<i32, Logical>| origin.point(rect.x - offset.x, rect.y - offset.y);
                     if let Some(window) = self.windows.get(*window) {
-                        let location = at(window.geometry().loc);
-                        push_window(renderer, window, location, origin.scale, shown.fullscreen, &mut elements);
+                        push_window(renderer, window, *rect, origin, shown.fullscreen, &mut elements);
                     } else if let Some(closed) = self.closing.get(*window) {
-                        let contents = closed.elements::<R>(at(closed.offset), origin.scale);
+                        let at = origin.point(rect.x - closed.offset.x, rect.y - closed.offset.y);
+                        let contents = closed.elements::<R>(at, origin.scale);
                         elements.extend(contents.into_iter().map(OutputElements::Closing));
                     }
                 }
@@ -310,13 +319,32 @@ impl Scene<'_> {
     }
 }
 
-/// A window with its popups. A fullscreen window is offered for direct scanout: when nothing is in front of it,
-/// the display shows its buffer as it is, without the GPU copying it first.
-fn push_window<R>(
+/// How large a window's contents are. That is not the size it was given while it has not drawn that.
+fn drawn_size(window: &Window) -> Size<i32, Logical> {
+    match window.x11_surface() {
+        // Its geometry is what it was given.
+        Some(_) => window
+            .wl_surface()
+            .and_then(|surface| with_renderer_surface_state(&surface, |state| state.surface_size()).flatten())
+            .unwrap_or_default(),
+        None => window.geometry().size,
+    }
+}
+
+/// Whether a window's contents reach over the edge of `rect`, its place in the layout: it has not drawn a smaller size
+/// yet, or cannot be that small. What is outside is neither drawn nor clickable.
+pub fn is_cut_off(window: &Window, rect: Rect) -> bool {
+    let drawn = drawn_size(window);
+    drawn.w > rect.width || drawn.h > rect.height
+}
+
+/// A window with its popups, `rect` being its place. A fullscreen window is offered for direct scanout: when nothing is
+/// in front of it, the display shows its buffer as it is, without the GPU copying it first.
+pub fn push_window<R>(
     renderer: &mut R,
     window: &Window,
-    location: Point<i32, Physical>,
-    scale: f64,
+    rect: Rect,
+    origin: Origin,
     fullscreen: bool,
     elements: &mut Vec<OutputElements<R>>,
 ) where
@@ -324,6 +352,8 @@ fn push_window<R>(
     R::TextureId: Send + Clone + Texture + 'static,
 {
     let Some(surface) = window.wl_surface() else { return };
+    let offset = window.geometry().loc;
+    let (location, scale) = (origin.point(rect.x - offset.x, rect.y - offset.y), origin.scale);
     let kind = if fullscreen { Kind::ScanoutCandidate } else { Kind::Unspecified };
     if window.toplevel().is_some() {
         for (popup, offset) in PopupManager::popups_for_surface(&surface) {
@@ -332,7 +362,62 @@ fn push_window<R>(
             elements.extend(render_elements_from_surface_tree(renderer, popup.wl_surface(), at, scale, 1.0, Kind::Unspecified));
         }
     }
-    elements.extend(render_elements_from_surface_tree(renderer, &surface, location, scale, 1.0, kind));
+    if !is_cut_off(window, rect) {
+        elements.extend(render_elements_from_surface_tree(renderer, &surface, location, scale, 1.0, kind));
+    } else {
+        let surfaces: Vec<WaylandSurfaceRenderElement<R>> =
+            render_elements_from_surface_tree(renderer, &surface, location, scale, 1.0, Kind::Unspecified);
+        let cut = surfaces.into_iter().filter_map(|s| CropRenderElement::from_element(s, scale, origin.rect(rect)));
+        elements.extend(cut.map(OutputElements::Cut));
+    }
+    // It may be smaller than its place because that is how it wants to be. If it has just not drawn that size yet (X11
+    // windows always take what they are given), its last column and row fill the rest meanwhile: most windows have their
+    // background there.
+    let asked = window.toplevel().map(|t| t.with_committed_state(|state| state.and_then(|s| s.size)));
+    if asked != Some(Some((rect.width, rect.height).into())) {
+        let drawn = drawn_size(window);
+        let contents = origin.rect(Rect::new(rect.x, rect.y, drawn.w.min(rect.width), drawn.h.min(rect.height)));
+        push_stretched_edges(renderer, &surface, location, scale, contents, origin.rect(rect), elements);
+    }
+}
+
+/// Fills what `contents` (the part of a window that is drawn) leaves free on the right and at the bottom of `place`.
+fn push_stretched_edges<R>(
+    renderer: &mut R,
+    surface: &WlSurface,
+    location: Point<i32, Physical>,
+    scale: f64,
+    contents: Rectangle<i32, Physical>,
+    place: Rectangle<i32, Physical>,
+    elements: &mut Vec<OutputElements<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + Texture + 'static,
+{
+    let free = place.size - contents.size;
+    if contents.is_empty() || (free.w <= 0 && free.h <= 0) {
+        return;
+    }
+    // The pixel in the corner next to the free space, and how far it reaches into it. Not quite the last one: enlarging
+    // that would mix in what is beyond the edge.
+    let inset = 1 + scale.ceil() as i32;
+    let corner = Point::from(((contents.size.w - inset).max(0), (contents.size.h - inset).max(0)));
+    let left = contents.size - Size::from((corner.x, corner.y));
+    let reach = (f64::from(free.w.max(0) + left.w), f64::from(free.h.max(0) + left.h));
+    let corner = contents.loc + corner;
+    let right = (Rectangle::new((corner.x, contents.loc.y).into(), (1, contents.size.h).into()), (reach.0, 1.0));
+    let bottom = (Rectangle::new((contents.loc.x, corner.y).into(), (contents.size.w, 1).into()), (1.0, reach.1));
+    let both = (Rectangle::new(corner, (1, 1).into()), reach);
+    for (edge, stretch) in [(right, free.w > 0), (bottom, free.h > 0), (both, free.w > 0 && free.h > 0)]
+        .into_iter()
+        .filter_map(|(edge, needed)| needed.then_some(edge))
+    {
+        let surfaces: Vec<WaylandSurfaceRenderElement<R>> =
+            render_elements_from_surface_tree(renderer, surface, location, scale, 1.0, Kind::Unspecified);
+        let on_top = surfaces.into_iter().find(|s| s.geometry(scale.into()).contains(corner));
+        let Some(strip) = on_top.and_then(|s| CropRenderElement::from_element(s, scale, edge)) else { return };
+        elements.push(OutputElements::Stretched(RescaleRenderElement::from_element(strip, edge.loc, stretch)));
+    }
 }
 
 /// Moves finished decorations over to `elements`.

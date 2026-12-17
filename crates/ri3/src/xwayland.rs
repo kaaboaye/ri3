@@ -493,7 +493,7 @@ impl Ri3 {
         if let Some(con) = self.x11_con(surface) {
             let urgent = is_urgent(surface);
             self.tree.update_window(con, |w| w.urgent = urgent);
-            self.needs_redraw = true;
+            self.apply_layout();
         }
     }
 

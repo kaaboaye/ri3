@@ -29,7 +29,7 @@ use ri3_tree::{Owner, Rect, Settings, Tree};
 use crate::backend::Backend;
 use crate::config::LoadedConfig;
 use crate::ipc::IpcClients;
-use crate::render::{Colors, Decorations, Scene};
+use crate::render::{Colors, Decorations, Scene, is_cut_off};
 use crate::text::Text;
 use crate::windows::Windows;
 use crate::environment::SharedEnv;
@@ -78,6 +78,8 @@ pub struct Ri3 {
     pub closing: crate::closing::ClosingWindows,
     /// Something changed since the last frame.
     pub needs_redraw: bool,
+    /// A new layout is to be drawn: this does not wait for the pace of clients that draw nothing new.
+    pub layout_changed: bool,
     /// Rectangles drawn above everything (drop target and resize indicators while dragging), absolute logical.
     pub overlays: Vec<(Rect, [f32; 4])>,
     pub frame_clock: FrameClock,
@@ -260,6 +262,7 @@ impl Ri3 {
             fences: Default::default(),
             closing: Default::default(),
             needs_redraw: true,
+            layout_changed: false,
             overlays: Vec::new(),
             frame_clock: FrameClock::default(),
             config,
@@ -455,6 +458,7 @@ impl Ri3 {
         pointer.motion(self, under, &smithay::input::pointer::MotionEvent { location, serial, time });
         pointer.frame(self);
         self.tree.set_pointer_position(&Owner::User, x, y);
+        self.needs_redraw |= self.draws_pointer();
     }
 
     /// Starts `command` through `sh -c` in the session environment (with our Xwayland as `DISPLAY`).
@@ -479,14 +483,18 @@ impl Ri3 {
         if let Some(hit) = self.layer_surface_under(pos, true) {
             return Some(hit);
         }
-        self.space
-            .element_under(pos)
-            .and_then(|(window, location)| {
-                window
-                    .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
-                    .map(|(s, p)| (s, (p + location).to_f64()))
-            })
-            .or_else(|| self.layer_surface_under(pos, false))
+        let layout = self.layouts.current();
+        let under = self.space.elements().rev().find_map(|window| {
+            let location = self.space.element_location(window)? - window.geometry().loc;
+            let place = Windows::id_of(window).and_then(|id| layout.placement(id)).map(|p| p.rect);
+            let outside = |r: &Rect| !r.contains(pos.x.floor() as i32, pos.y.floor() as i32);
+            let kinds = match place.filter(outside) {
+                Some(place) if is_cut_off(window, place) => WindowSurfaceType::ALL - WindowSurfaceType::TOPLEVEL,
+                _ => WindowSurfaceType::ALL,
+            };
+            window.surface_under(pos - location.to_f64(), kinds).map(|(s, p)| (s, (p + location).to_f64()))
+        });
+        under.or_else(|| self.layer_surface_under(pos, false))
     }
 }
 

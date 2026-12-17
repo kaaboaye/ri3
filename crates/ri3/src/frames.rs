@@ -7,6 +7,7 @@ use smithay::backend::renderer::element::RenderElementStates;
 use smithay::desktop::utils::send_frames_surface_tree;
 use smithay::desktop::{Window, layer_map_for_output};
 use smithay::output::Output;
+use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::utils::{Clock, Monotonic};
 
@@ -19,9 +20,11 @@ pub const HIDDEN_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub struct FrameClock {
-    /// A render of headless or nested outputs is scheduled.
-    render_scheduled: bool,
+    /// A render of headless or nested outputs is scheduled for this time.
+    scheduled: Option<(RegistrationToken, Instant)>,
     last_render: Option<Instant>,
+    /// The last render that changed the picture.
+    last_change: Option<Instant>,
     /// The 1 Hz timer that sends frame callbacks to hidden windows is running.
     hidden_armed: bool,
 }
@@ -34,22 +37,26 @@ pub fn frame_time() -> Duration {
 
 impl Ri3 {
     /// Headless and nested outputs have no vblank: render once something changed, at most once per frame
-    /// interval. Nothing changes → no wakeups.
+    /// interval. Nothing changes → no wakeups. A new layout does not wait for a frame that showed nothing new, as it
+    /// does not on a monitor.
     pub fn schedule_render(&mut self) {
-        if self.frame_clock.render_scheduled {
-            return;
+        let clock = &mut self.frame_clock;
+        let last = if std::mem::take(&mut self.layout_changed) { clock.last_change } else { clock.last_render };
+        let now = Instant::now();
+        let due = last.map_or(now, |at| (at + FRAME_INTERVAL).max(now));
+        if let Some((token, at)) = clock.scheduled.take() {
+            if at <= due {
+                clock.scheduled = Some((token, at));
+                return;
+            }
+            self.loop_handle.remove(token);
         }
-        self.frame_clock.render_scheduled = true;
-        let due = self.frame_clock.last_render.map(|at| at + FRAME_INTERVAL);
-        let delay = due.map_or(Duration::ZERO, |at| at.saturating_duration_since(Instant::now()));
-        let scheduled = self.loop_handle.insert_source(Timer::from_duration(delay), |_, _, state| {
-            state.frame_clock.render_scheduled = false;
+        let token = self.loop_handle.insert_source(Timer::from_deadline(due), |_, _, state| {
+            state.frame_clock.scheduled = None;
             state.render();
             TimeoutAction::Drop
         });
-        if scheduled.is_err() {
-            self.frame_clock.render_scheduled = false;
-        }
+        self.frame_clock.scheduled = token.ok().map(|token| (token, due));
     }
 
     /// Renders all outputs and sends frame callbacks.
@@ -59,9 +66,12 @@ impl Ri3 {
             tracing::debug!(target: "ri3::frames", torn = self.layout_is_torn(), "frame");
         }
         let (mut scene, backend) = self.scene();
-        backend.render(&mut scene);
+        let changed = backend.render(&mut scene);
         self.needs_redraw = false;
-        self.timings.rendered(true);
+        if changed {
+            self.frame_clock.last_change = self.frame_clock.last_render;
+        }
+        self.timings.rendered(changed);
         self.timings.presented(Duration::ZERO);
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
             self.lock_frame_done(&output);

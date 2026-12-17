@@ -2,7 +2,7 @@
 
 use std::os::fd::OwnedFd;
 
-use smithay::backend::renderer::utils::on_commit_buffer_handler;
+use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
 use smithay::desktop::{PopupKind, PopupManager, Window};
 use smithay::input::keyboard::LedState;
 use smithay::input::pointer::CursorImageStatus;
@@ -15,7 +15,8 @@ use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState, add_pre_commit_hook, get_parent, is_sync_subsurface,
+    CompositorClientState, CompositorHandler, CompositorState, add_destruction_hook, add_pre_commit_hook, get_parent, get_role,
+    is_sync_subsurface,
 };
 use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
 use smithay::wayland::output::OutputHandler;
@@ -27,7 +28,7 @@ use smithay::wayland::selection::primary_selection::{
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+    PopupSurface, PositionerState, ToplevelSurface, XDG_TOPLEVEL_ROLE, XdgShellHandler, XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::xwayland::XWaylandClientData;
@@ -50,6 +51,12 @@ impl CompositorHandler for Ri3 {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         add_pre_commit_hook::<Ri3, _>(surface, |state, _, surface| state.wait_for_buffer(surface));
+        // Menus, pointer images and lock screens may go away without any other commit. The end of a window is a new
+        // layout, which is drawn when the others have filled its place.
+        add_destruction_hook::<Ri3, _>(surface, |state, surface| {
+            let showed = with_renderer_surface_state(surface, |contents| contents.buffer().is_some()).unwrap_or(false);
+            state.needs_redraw |= showed && get_role(surface) != Some(XDG_TOPLEVEL_ROLE);
+        });
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -57,27 +64,25 @@ impl CompositorHandler for Ri3 {
         on_commit_buffer_handler::<Self>(surface);
         // Before a commit that takes a window off the screen is handled: only the one after it announces it again.
         self.toplevel_announced(surface);
-        if !is_sync_subsurface(surface) {
-            let mut root = surface.clone();
-            while let Some(parent) = get_parent(&root) {
-                root = parent;
-            }
-            if let Some(window) = self.windows.find_by_surface(&root) {
-                window.on_commit();
-                if root == *surface {
-                    self.toplevel_committed(&window, surface);
-                }
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let window = self.windows.find_by_surface(&root);
+        let synced = is_sync_subsurface(surface);
+        if let Some(window) = window.as_ref().filter(|_| !synced) {
+            window.on_commit();
+            if root == *surface {
+                self.toplevel_committed(window, surface);
             }
         }
         handle_xdg_commit(&mut self.popups, surface);
         self.layer_surface_commit(surface);
         self.drag_icon_committed(surface);
-        self.needs_redraw = true;
-    }
-
-    /// Menus, pointer images and lock screens may go away without any other commit.
-    fn destroyed(&mut self, _surface: &WlSurface) {
-        self.needs_redraw = true;
+        // A frame for nothing would make what comes next wait for another one. The commit of a synchronized subsurface
+        // is part of its parent's, which follows.
+        let hidden = window.is_some_and(|w| self.space.element_location(&w).is_none());
+        self.needs_redraw |= !synced && (!hidden || self.screencast.is_casting());
     }
 }
 

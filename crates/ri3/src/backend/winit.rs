@@ -57,6 +57,7 @@ pub fn init(
                 b.output.change_current_state(Some(Mode { size, refresh: 60_000 }), None, None, None);
             }
             state.apply_layout();
+            state.needs_redraw = true;
         }
         WinitEvent::Input(event) => state.process_input_event(event),
         // Redraws are requested only when something changed (see `Ri3::after_dispatch`).

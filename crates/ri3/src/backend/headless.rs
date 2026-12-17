@@ -54,18 +54,25 @@ impl<B> Screen<B> {
         Screen { buffer, damage_tracker: OutputDamageTracker::from_output(output), rendered_once: false }
     }
 
-    fn render<R>(&mut self, renderer: &mut R, scene: &mut Scene, output: &Output)
+    /// Returns whether the picture changed.
+    fn render<R>(&mut self, renderer: &mut R, scene: &mut Scene, output: &Output) -> bool
     where
         R: Renderer + ImportAll + ImportMem + Bind<B>,
         R::TextureId: Send + Clone + Texture + 'static,
     {
         let elements = scene.output_elements(renderer, output);
-        let Ok(mut framebuffer) = renderer.bind(&mut self.buffer) else { return };
+        let Ok(mut framebuffer) = renderer.bind(&mut self.buffer) else { return false };
         // The buffer keeps the previous frame, so only damaged regions need repainting.
         let age = if self.rendered_once { 1 } else { 0 };
         match self.damage_tracker.render_output(renderer, &mut framebuffer, age, &elements, CLEAR_COLOR) {
-            Ok(_) => self.rendered_once = true,
-            Err(err) => tracing::warn!(?err, output = output.name(), "render failed"),
+            Ok(result) => {
+                self.rendered_once = true;
+                result.damage.is_some()
+            }
+            Err(err) => {
+                tracing::warn!(?err, output = output.name(), "render failed");
+                false
+            }
         }
     }
 }
@@ -115,20 +122,23 @@ impl Headless {
         self.outputs.clone()
     }
 
-    pub fn render(&mut self, scene: &mut Scene) {
+    /// Returns whether any picture changed.
+    pub fn render(&mut self, scene: &mut Scene) -> bool {
+        let mut changed = false;
         match &mut self.painter {
             Painter::Cpu { renderer, screens } => {
                 for (screen, output) in screens.iter_mut().zip(&self.outputs) {
-                    screen.render(renderer, scene, output);
+                    changed |= screen.render(renderer, scene, output);
                 }
             }
             Painter::Gpu { gpus, screens, .. } => {
-                let Ok(mut renderer) = gpus.renderer(gpus.primary) else { return };
+                let Ok(mut renderer) = gpus.renderer(gpus.primary) else { return false };
                 for (screen, output) in screens.iter_mut().zip(&self.outputs) {
-                    screen.render(&mut renderer, scene, output);
+                    changed |= screen.render(&mut renderer, scene, output);
                 }
             }
         }
+        changed
     }
 
     pub fn with_renderer<J: RendererJob>(&mut self, job: J) -> Result<J::Output, String> {

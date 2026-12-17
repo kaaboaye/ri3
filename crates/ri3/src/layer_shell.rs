@@ -91,6 +91,7 @@ impl WlrLayerShellHandler for Ri3 {
         }
         // Re-tile into the freed space; the keyboard returns to the tree if the surface had it.
         self.apply_layout();
+        self.needs_redraw = true;
     }
 }
 

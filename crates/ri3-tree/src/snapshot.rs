@@ -52,6 +52,15 @@ pub enum Item {
     Title(Title),
 }
 
+impl Item {
+    /// The container it belongs to.
+    pub fn con(&self) -> ConId {
+        match self {
+            Item::Window { con, .. } | Item::Border { con, .. } | Item::Title(Title { con, .. }) => *con,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Side {
     Left,

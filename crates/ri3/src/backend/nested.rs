@@ -192,15 +192,18 @@ impl Nested {
         self.damage_tracker = OutputDamageTracker::from_output(&self.output);
     }
 
-    pub fn render(&mut self, scene: &mut Scene) {
+    /// Returns whether the picture changed.
+    pub fn render(&mut self, scene: &mut Scene) -> bool {
         let elements = scene.output_elements(&mut self.renderer, &self.output);
-        let Ok(mut framebuffer) = self.renderer.bind(&mut self.buffer) else { return };
+        let Ok(mut framebuffer) = self.renderer.bind(&mut self.buffer) else { return false };
+        let mut changed = false;
         // The buffer keeps the previous frame (until a resize replaces it).
         let age = if self.rendered_once { 1 } else { 0 };
         match self.damage_tracker.render_output(&mut self.renderer, &mut framebuffer, age, &elements, CLEAR_COLOR) {
             Ok(result) => {
                 self.rendered_once = true;
                 if let Some(damage) = result.damage {
+                    changed = true;
                     self.frames.damage(damage);
                 }
             }
@@ -208,6 +211,7 @@ impl Nested {
         }
         drop(framebuffer);
         self.present();
+        changed
     }
 
     /// Shows what has been drawn in the parent's window, if it is ready for a frame.
@@ -249,6 +253,7 @@ impl Ri3 {
                             self.tree.set_output_rect(o, ri3_tree::Rect::new(0, 0, w, h));
                         }
                         self.apply_layout();
+                        self.needs_redraw = true;
                     }
                 }
             }

@@ -1,9 +1,13 @@
 //! Getting layouts from the tree onto the screen.
 //!
 //! Every change of the tree ends in [`Ri3::apply_layout`]: the new layout becomes a snapshot, its windows are
-//! asked for their new sizes, and it replaces the one on screen once all of them have drawn themselves (see
+//! asked for their new sizes, and it replaces the one on screen once they have drawn themselves (see
 //! `ri3_tree::transaction`). Until then the old layout stays, with the old contents: commits of windows that are
 //! ready early are held back, so everything changes in the same frame.
+//!
+//! That is worth a frame or two, which most windows do not need, but not more ([`TIMEOUT`]). A window that took longer
+//! the last time is not waited for at all, until it is quick again. It gets its place at once, where its old contents
+//! are cut off or continued at the edge (see `crate::render::push_window`) until it has drawn itself.
 //!
 //! Keyboard focus does not wait. It follows the tree at once, so typing never goes to the wrong window.
 //!
@@ -32,7 +36,7 @@ use crate::state::Ri3;
 use crate::windows::Windows;
 
 /// How long windows may take to draw themselves at a new size before the layout is shown without them.
-const TIMEOUT: Duration = Duration::from_millis(200);
+const TIMEOUT: Duration = Duration::from_millis(30);
 /// Overrides [`TIMEOUT`] in milliseconds, for tests.
 const TIMEOUT_ENV: &str = "RI3_LAYOUT_TIMEOUT_MS";
 
@@ -44,6 +48,10 @@ pub struct Layouts {
     /// The transaction completes at the end of this event loop iteration.
     finishing: bool,
     timeout: Duration,
+    /// Windows that have not drawn the size they were asked for, and since when.
+    asked: HashMap<WindowId, Instant>,
+    /// Windows that took too long the last time: layouts do not wait for them.
+    slow: HashSet<WindowId>,
 }
 
 struct HeldCommit {
@@ -65,6 +73,8 @@ impl Default for Layouts {
             timer: None,
             finishing: false,
             timeout: timeout.unwrap_or(TIMEOUT),
+            asked: HashMap::new(),
+            slow: HashSet::new(),
         }
     }
 }
@@ -96,17 +106,21 @@ impl Ri3 {
             self.configure_windows(&layout);
         }
         self.update_foreign_toplevels();
-        self.needs_redraw = true;
     }
 
     /// Starts the queued layout, unless another one is still waiting for its windows.
     fn start_layouts(&mut self) {
         while let Some(layout) = self.layouts.transactions.take_next() {
             let resized = self.configure_windows(&layout);
+            self.let_draw(resized.iter().map(|(id, _)| *id));
             let names: Vec<_> = resized.iter().map(|(id, _)| (*id, self.name_in_timings(*id))).collect();
             self.timings.asked(&names);
-            let deadline = Instant::now() + self.layouts.timeout;
-            if !self.layouts.transactions.begin(layout, resized, deadline) {
+            let now = Instant::now();
+            // How long a window takes to open says nothing about how quick it is then.
+            let open = resized.iter().map(|(id, _)| *id).filter(|id| self.windows.has_content(*id));
+            self.layouts.asked.extend(open.map(|id| (id, now)));
+            let waited = resized.into_iter().filter(|(id, _)| !self.layouts.slow.contains(id)).collect::<Vec<_>>();
+            if !self.layouts.transactions.begin(layout, waited, now + self.layouts.timeout) {
                 self.arm_layout_timer();
                 return;
             }
@@ -114,11 +128,25 @@ impl Ri3 {
         }
     }
 
+    /// Lets windows draw at once that were just asked for a new size. Otherwise they wait for their turn (a frame
+    /// callback), which comes with the next picture, or once in a while for a window in a background tab or on another
+    /// workspace.
+    fn let_draw(&self, windows: impl Iterator<Item = WindowId>) {
+        let Some(first) = self.space.outputs().next() else { return };
+        let time = crate::frames::frame_time();
+        for window in windows.filter_map(|id| self.windows.get(id)) {
+            let output = self.space.outputs_for_element(window).into_iter().next().unwrap_or_else(|| first.clone());
+            window.send_frame(&output, time, Some(Duration::ZERO), |_, _| Some(output.clone()));
+        }
+    }
+
     fn arm_layout_timer(&mut self) {
         let timer = Timer::from_duration(self.layouts.timeout);
         let token = self.loop_handle.insert_source(timer, |_, _, state| {
             state.layouts.timer = None;
-            tracing::debug!(missing = ?state.layouts.transactions.missing(), "layout shown without waiting any longer");
+            let missing = state.layouts.transactions.missing();
+            tracing::debug!(?missing, "layout shown without waiting any longer");
+            state.layouts.slow.extend(missing.into_iter().filter(|id| state.windows.has_content(*id)));
             state.finish_layout();
             TimeoutAction::Drop
         });
@@ -165,10 +193,23 @@ impl Ri3 {
     /// Counts a window as ready for the layout once the GPU finished its first contents for it.
     fn window_ready(&mut self, window: WindowId) {
         let Some(first) = self.layouts.held.iter().find(|c| c.window == window) else { return };
-        if first.fences.is_empty() {
-            self.timings.drew(window);
-            if self.layouts.transactions.drew(window, first.serial) {
-                self.finish_layout_soon();
+        if !first.fences.is_empty() {
+            return;
+        }
+        if self.layouts.transactions.drew(window, first.serial) {
+            self.finish_layout_soon();
+        }
+        self.window_answered(window);
+    }
+
+    /// A window drew the size it was asked for last.
+    fn window_answered(&mut self, window: WindowId) {
+        self.timings.drew(window);
+        if let Some(asked) = self.layouts.asked.remove(&window) {
+            if asked.elapsed() > self.layouts.timeout {
+                self.layouts.slow.insert(window);
+            } else {
+                self.layouts.slow.remove(&window);
             }
         }
     }
@@ -189,6 +230,8 @@ impl Ri3 {
 
     /// Stops waiting for a window that is gone.
     pub fn forget_in_layouts(&mut self, window: WindowId) {
+        self.layouts.asked.remove(&window);
+        self.layouts.slow.remove(&window);
         if self.layouts.transactions.forget(window) {
             self.finish_layout_soon();
         }
@@ -254,6 +297,7 @@ impl Ri3 {
         self.refresh_pointer_focus();
         self.arm_hidden_frames();
         self.needs_redraw = true;
+        self.layout_changed = true;
     }
 
     /// Tells every window its size and state. Returns the ones somebody sees that have to draw a new size first, with
@@ -268,6 +312,7 @@ impl Ri3 {
                 let serial = configure_toplevel(toplevel, p);
                 if let Some(serial) = serial
                     && layout.is_seen(p)
+                    && !self.windows.is_unborn(p)
                     && !(self.windows.has_content(p.window) && has_drawn(window, toplevel, p))
                 {
                     resized.push((p.window, serial.into()));
@@ -293,7 +338,7 @@ impl Ri3 {
         let asked = toplevel.with_committed_state(|state| state.and_then(|s| s.size));
         let latest = toplevel.with_pending_state(|state| state.size);
         if asked == latest {
-            self.timings.drew(id);
+            self.window_answered(id);
         }
         // A layout that waits for its turn may give it another size, for example the end of a resize by mouse.
         let queued = self.layouts.transactions.latest().placement(id).filter(|p| !p.natural_size);

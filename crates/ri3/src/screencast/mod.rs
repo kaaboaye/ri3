@@ -140,6 +140,10 @@ impl ScreenCast {
         self.casts.iter().filter_map(con).collect()
     }
 
+    pub fn is_casting(&self) -> bool {
+        !self.casts.is_empty()
+    }
+
     /// Whether a cast draws the pointer into its frames.
     pub fn shows_cursor(&self) -> bool {
         self.casts.iter().any(|cast| cast.cursor)
@@ -484,11 +488,7 @@ impl Ri3 {
                 let layout = self.layouts.current();
                 let group = layout.group(*con).cloned().or_else(|| self.tree.exists(*con).then(|| self.tree.group(*con))?)?;
                 let scale = self.output_of_con(*con).map_or(1.0, |o| o.current_scale().fractional_scale());
-                let windows = group.windows.iter().filter_map(|(id, rect)| {
-                    let window = self.windows.get(*id)?.clone();
-                    let offset = window.geometry().loc;
-                    Some((window, (rect.x - offset.x, rect.y - offset.y)))
-                });
+                let windows = group.windows.iter().filter_map(|(id, place)| Some((self.windows.get(*id)?.clone(), *place)));
                 let (windows, rect) = (windows.collect(), group.rect);
                 Some((Source::Windows(windows), Geometry::new(rect, scale)))
             }
