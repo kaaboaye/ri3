@@ -1,0 +1,152 @@
+#!/bin/sh
+# What X11 pagers, wmctrl and xdotool get from the window manager (EWMH, ICCCM), from ri3 and from the real i3 on Xvfb
+# with the same two outputs (i3's fake-outputs): the same steps have to give the same answers.
+#   ./dev sh -c 'target/debug/ri3 --backend headless --headless-outputs 1280x720,1024x768 \
+#       -c /src/tests/e2e/ewmh.config --exec /src/tests/e2e/ewmh.sh'
+M=/src/target/debug/ri3-msg
+W="python3 /src/tests/e2e/x11_window.py"
+DIR=$(mktemp -d /tmp/ri3-ewmh.XXXXXX)
+fails=0
+
+msg() { $M -s "$SOCK" "$@"; }
+win() { xdotool search --name "^$1\$" 2>/dev/null | head -1; }
+wait_win() { for _ in $(seq 50); do [ -n "$(win "$1")" ] && return; sleep 0.1; done; }
+settle() { sleep 0.4; }
+# Where a window is, as the tree says: workspace, output, floating, sticky, fullscreen, urgent.
+where() {
+    msg -t get_tree | python3 -c '
+import json, sys
+def walk(n, ws=None, out=None):
+    if n["type"] == "output": out = n["name"]
+    if n["type"] == "workspace": ws = n["name"]
+    if n.get("name") == sys.argv[1] and n.get("window"):
+        output = {"HEADLESS-1": "first", "fake-0": "first", "HEADLESS-2": "second", "fake-1": "second"}.get(out, out)
+        print(ws, output,
+              n["floating"], "sticky" if n["sticky"] else "-", "fullscreen" if n["fullscreen_mode"] else "-",
+              "urgent" if n["urgent"] else "-")
+        return True
+    return any(walk(c, ws, out) for c in n["nodes"] + n["floating_nodes"])
+walk(json.load(sys.stdin)) or print("gone")' "$1"
+}
+focused_ws() { msg -t get_workspaces | python3 -c 'import json,sys; print([w["name"] for w in json.load(sys.stdin) if w["focused"]])'; }
+active() { xprop -root _NET_ACTIVE_WINDOW | awk '{print $NF}' | xargs printf '%d\n' 2>/dev/null; }
+
+# The same for both window managers; prints one line per answer.
+steps() {
+    msg 'workspace 1' >/dev/null
+    xterm -T ewmh-a -e sleep 600 &
+    wait_win ewmh-a
+    msg 'workspace 3' >/dev/null
+    xterm -T ewmh-b -e sleep 600 &
+    wait_win ewmh-b
+    a=$(win ewmh-a) b=$(win ewmh-b)
+    settle
+    xprop -root _NET_NUMBER_OF_DESKTOPS _NET_CURRENT_DESKTOP _NET_DESKTOP_NAMES _NET_DESKTOP_VIEWPORT _NET_WORKAREA
+    echo "the active window is b: $([ "$(active)" = "$b" ] && echo yes || echo no)"
+    wmctrl -d | sed 's/  */ /g'
+    wmctrl -l | awk '{print "wmctrl -l:", $2, $4}'
+    echo "a: $(xprop -id "$a" _NET_WM_DESKTOP)"
+    wmctrl -s 0 && settle
+    echo "wmctrl -s 0: $(focused_ws), xdotool get_desktop: $(xdotool get_desktop)"
+    xdotool set_desktop 2 && settle
+    echo "xdotool set_desktop 2: $(focused_ws)"
+    xdotool set_desktop_for_window "$a" 1 && settle
+    echo "a to desktop 1: $(where ewmh-a), $(xprop -id "$a" _NET_WM_DESKTOP)"
+    wmctrl -i -r "$a" -b add,sticky && settle
+    echo "a sticky: $(where ewmh-a), $(xprop -id "$a" _NET_WM_STATE | grep -o STICKY)"
+    wmctrl -i -r "$a" -b remove,sticky && settle
+    echo "a not sticky: $(where ewmh-a), $(xprop -id "$a" _NET_WM_STATE | grep -c STICKY)"
+    wmctrl -i -r "$a" -t -1 && settle
+    echo "a on all desktops: $(where ewmh-a), $(xprop -id "$a" _NET_WM_DESKTOP)"
+    wmctrl -s 0 && settle
+    echo "a follows to desktop 0: $(where ewmh-a)"
+    xdotool windowactivate "$b" && settle
+    echo "a pager activates b: $(focused_ws), active is b: $([ "$(active)" = "$b" ] && echo yes || echo no)"
+    msg '[title="^ewmh-a$"] sticky disable, move scratchpad' >/dev/null && settle
+    echo "a in the scratchpad: $(xprop -id "$a" _NET_WM_DESKTOP)"
+    $W --send _NET_ACTIVE_WINDOW "$a" 1 && settle
+    echo "the app activates a in the scratchpad: $(where ewmh-a)"
+    $W --send _NET_ACTIVE_WINDOW "$a" 2 && settle
+    echo "a pager activates a in the scratchpad: $(where ewmh-a)"
+    # Without a border of its own, which i3 keeps and ri3 does not.
+    $W ewmh-c >/dev/null &
+    wait_win ewmh-c
+    msg '[title="^ewmh-c$"] floating enable' >/dev/null && settle
+    wmctrl -r ewmh-c -e 0,100,120,400,300 && settle
+    echo "c moves and resizes: $(xdotool getwindowgeometry "$(win ewmh-c)" | sed 1d | xargs)"
+    msg '[title="^ewmh-c$"] kill' >/dev/null
+    $W --send _NET_WM_DESKTOP "$a" 0xFFFFFFFF && settle
+    echo "a asks for all desktops: $(where ewmh-a), $(xprop -id "$a" _NET_WM_DESKTOP)"
+    wmctrl -s 2 && settle
+    echo "a follows to desktop 2: $(where ewmh-a)"
+    msg 'workspace 4' >/dev/null && settle
+    $W --send _NET_ACTIVE_WINDOW "$b" 1 && settle
+    echo "the app activates b elsewhere: $(where ewmh-b), $(focused_ws)"
+    xdotool windowminimize "$b" && settle
+    echo "b asks to be iconic: $(xprop -id "$b" WM_STATE | grep state)"
+    $W --send _NET_WM_DESKTOP "$b" 0xFFFFFFFF && settle
+    echo "b asks for all desktops: $(where ewmh-b), $(xprop -id "$b" _NET_WM_DESKTOP)"
+    wmctrl -i -c "$b" && settle
+    echo "wmctrl -c b: $(where ewmh-b)"
+    echo "frame extents: $($W --frame-extents)"
+    $W ewmh-fs --geometry 1024x768+1280+0 --state FULLSCREEN >/dev/null &
+    wait_win ewmh-fs && settle
+    echo "opens fullscreen on the second monitor: $(where ewmh-fs)"
+    msg '[title="^ewmh-fs$"] kill' >/dev/null
+    $W ewmh-d --desktop 2 >/dev/null &
+    wait_win ewmh-d && settle
+    echo "opens on desktop 2: $(where ewmh-d)"
+    $W ewmh-modal --state MODAL STICKY >/dev/null &
+    wait_win ewmh-modal && settle
+    echo "opens modal and sticky: $(where ewmh-modal)"
+    $W ewmh-all --desktop -1 >/dev/null &
+    wait_win ewmh-all && settle
+    echo "opens on all desktops: $(where ewmh-all)"
+}
+
+# The real i3, on a virtual X server of its own. Far from the displays the Xwaylands of other scenarios take.
+for n in $(seq 90 120); do
+    [ -e "/tmp/.X$n-lock" ] && continue
+    Xvfb ":$n" -screen 0 2304x768x24 >/dev/null 2>&1 &
+    xvfb=$!
+    for _ in $(seq 30); do [ -e "/tmp/.X11-unix/X$n" ] && break; sleep 0.1; done
+    kill -0 $xvfb 2>/dev/null && echo "$n" >"$DIR/display" && break
+done
+cp /src/tests/e2e/ewmh.config "$DIR/i3.config"
+echo "fake-outputs 1280x720+0+0,1024x768+1280+0" >>"$DIR/i3.config"
+ri3_display=$DISPLAY ri3_socket=$I3SOCK
+export DISPLAY=":$(cat "$DIR/display")"
+env -u I3SOCK i3 -c "$DIR/i3.config" >/src/target/e2e/ewmh-i3.log 2>&1 &
+i3=$!
+for _ in $(seq 100); do SOCK=$(env -u I3SOCK i3 --get-socketpath 2>/dev/null) && [ -S "$SOCK" ] && break; sleep 0.1; done
+[ -S "$SOCK" ] || echo "FAIL i3 did not start on $DISPLAY, see target/e2e/ewmh-i3.log"
+xprop -root _NET_SUPPORTED | tr -d ',' | tr ' ' '\n' | grep '^_' | sort >"$DIR/supported.i3"
+steps >"$DIR/i3" 2>&1
+pkill -f "xterm -T ewmh-" 2>/dev/null
+pkill -f x11_window.py 2>/dev/null
+kill $i3 $xvfb 2>/dev/null
+
+export DISPLAY=$ri3_display SOCK=$ri3_socket
+xprop -root _NET_SUPPORTED | tr -d ',' | tr ' ' '\n' | grep '^_' | sort >"$DIR/supported.ri3"
+steps >"$DIR/ri3" 2>&1
+
+echo "only i3 supports: $(comm -23 "$DIR/supported.i3" "$DIR/supported.ri3" | xargs)"
+echo "only ri3 supports: $(comm -13 "$DIR/supported.i3" "$DIR/supported.ri3" | xargs)"
+# Line by line: ri3's answer, and i3's where it differs.
+python3 - "$DIR/i3" "$DIR/ri3" <<'PY'
+import sys
+i3, ri3 = (open(p).read().splitlines() for p in sys.argv[1:])
+fails = 0
+for n in range(max(len(i3), len(ri3))):
+    want, got = (i3[n] if n < len(i3) else "<nothing>"), (ri3[n] if n < len(ri3) else "<nothing>")
+    if want == got:
+        print("ok  ", got)
+    else:
+        print("FAIL", got, "\n     i3:", want)
+        fails += 1
+print(f"{fails} difference(s) from i3")
+PY
+pkill -f "x11_window.py" 2>/dev/null
+pkill -f "xterm -T ewmh-" 2>/dev/null
+rm -rf "$DIR"
+$M -s "$ri3_socket" exit >/dev/null

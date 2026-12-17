@@ -11,6 +11,7 @@ mod config;
 mod crash;
 mod drag;
 mod environment;
+mod ewmh;
 mod fences;
 mod focus;
 mod foreign_toplevel;

@@ -111,6 +111,7 @@ impl Ri3 {
             self.configure_windows(&layout);
         }
         self.update_foreign_toplevels();
+        self.update_ewmh();
     }
 
     /// Starts the queued layout, unless another one is still waiting for its windows.

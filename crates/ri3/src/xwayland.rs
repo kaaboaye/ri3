@@ -39,7 +39,7 @@ use smithay::wayland::selection::primary_selection::{
     set_primary_selection,
 };
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
-use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, WmWindowType, XwmId};
+use smithay::xwayland::xwm::{Reorder, ResizeEdge, SpaceAssignment, WmWindowProperty, WmWindowType, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 
 use crate::focus::KeyboardFocusTarget;
@@ -56,7 +56,7 @@ pub struct XwaylandState {
     /// Xwayland's Wayland connection, until the window manager takes it.
     client: Option<Client>,
     /// Our own connection, for what smithay's window manager does not track.
-    conn: Option<XConnection>,
+    pub conn: Option<XConnection>,
 }
 
 impl XwaylandState {
@@ -65,18 +65,30 @@ impl XwaylandState {
     }
 }
 
-/// A second X11 connection for `WM_WINDOW_ROLE` and `WM_CLIENT_MACHINE` (which smithay does not read) and for
-/// `kill client` (`XKillClient`).
-struct XConnection {
-    conn: RustConnection<Impatient>,
+/// A second X11 connection for `WM_WINDOW_ROLE` and `WM_CLIENT_MACHINE` (which smithay does not read), for
+/// `kill client` (`XKillClient`) and for what [`crate::ewmh`] does.
+pub struct XConnection {
+    pub conn: RustConnection<Impatient>,
     wm_window_role: Atom,
+    pub ewmh: Option<crate::ewmh::Ewmh>,
+    /// Requests to the window manager that came in and wait for [`Ri3::x11_messages`].
+    messages: std::cell::RefCell<Vec<smithay::reexports::x11rb::protocol::xproto::ClientMessageEvent>>,
+    /// Tells this connection from the next one, after Xwayland was started again.
+    generation: u64,
 }
 
 impl XConnection {
     fn connect(display: u32) -> Result<XConnection, Box<dyn std::error::Error>> {
+        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let conn = connect(display)?;
         let wm_window_role = conn.intern_atom(false, b"WM_WINDOW_ROLE")?.reply()?.atom;
-        Ok(XConnection { conn, wm_window_role })
+        let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(XConnection { conn, wm_window_role, ewmh: None, messages: Default::default(), generation })
+    }
+
+    pub fn take_messages(&self) -> Vec<smithay::reexports::x11rb::protocol::xproto::ClientMessageEvent> {
+        self.drain();
+        std::mem::take(&mut self.messages.borrow_mut())
     }
 
     /// Puts ri3's name where X11 programs like `wmctrl -m` look for the window manager's, instead of smithay's.
@@ -113,9 +125,10 @@ impl XConnection {
         self.drain();
     }
 
-    /// Drops queued errors of requests whose replies nobody waits for, so they do not pile up.
+    /// Keeps the requests that came in meanwhile and drops queued errors of requests whose replies nobody waits for, so
+    /// they do not pile up.
     fn drain(&self) {
-        while let Ok(Some(_)) = self.conn.poll_for_event() {}
+        crate::ewmh::read_events(&self.conn, &mut self.messages.borrow_mut());
     }
 }
 
@@ -295,19 +308,47 @@ impl Ri3 {
         }
         // Xwayland accepts clients now that the window manager owns WM_S0, so this does not block for long.
         match XConnection::connect(display_number) {
-            Ok(conn) => {
+            Ok(mut conn) => {
                 if let Err(err) = conn.set_window_manager_name() {
                     tracing::debug!(?err, "X11 programs see another name for the window manager");
                 }
+                let sync = self.xwayland.wm.as_ref().is_some_and(|wm| wm.sync_supported());
+                match crate::ewmh::Ewmh::new(&conn.conn, sync) {
+                    Ok(ewmh) => conn.ewmh = Some(ewmh),
+                    Err(err) => tracing::warn!(?err, "X11 pagers, wmctrl and xdotool get no answers"),
+                }
+                self.listen_to_x11(&conn);
                 self.xwayland.conn = Some(conn);
+                self.update_ewmh();
             }
             Err(err) => tracing::warn!(?err, "no second X11 connection: no window_role, machine, `kill client`"),
         }
         tracing::info!(display = format!(":{display_number}"), "Xwayland is ready");
     }
 
+    /// Reads what comes in on the second connection: requests that smithay's window manager does not answer.
+    fn listen_to_x11(&self, x: &XConnection) {
+        use smithay::reexports::calloop::generic::Generic;
+        use smithay::reexports::calloop::{Interest, Mode, PostAction};
+        use std::os::fd::AsFd;
+        let Ok(fd) = x.conn.stream().as_fd().try_clone_to_owned() else { return };
+        let generation = x.generation;
+        let source = Generic::new(fd, Interest::READ, Mode::Level);
+        let inserted = self.loop_handle.insert_source(source, move |_, _, state| {
+            let Some(x) = state.xwayland.conn.as_ref().filter(|x| x.generation == generation) else {
+                return Ok(PostAction::Remove);
+            };
+            x.drain();
+            state.x11_messages();
+            Ok(PostAction::Continue)
+        });
+        if let Err(err) = inserted {
+            tracing::warn!(?err, "cannot hear X11 requests to the window manager");
+        }
+    }
+
     /// The tree container of a managed X11 window.
-    fn x11_con(&self, surface: &X11Surface) -> Option<ConId> {
+    pub(crate) fn x11_con(&self, surface: &X11Surface) -> Option<ConId> {
         self.windows.find_x11(surface).and_then(|w| Windows::id_of(&w)).and_then(|id| self.tree.find_window(id))
     }
 
@@ -327,6 +368,13 @@ impl Ri3 {
     /// What the tree needs to know about an X11 window (i3's `manage_window` reads the same properties).
     fn x11_window_info(&self, surface: &X11Surface) -> WindowInfo {
         let geometry = surface.last_configure();
+        let x = self.xwayland.conn.as_ref();
+        let desktop = x.and_then(|x| Some(crate::ewmh::wm_desktop(&x.conn, &x.ewmh.as_ref()?.atoms, surface.window_id())));
+        // Like i3: on the monitor it covers, for presentations on a second monitor (LibreOffice Impress).
+        let fullscreen_output = surface.is_fullscreen().then(|| {
+            let outputs = self.space.outputs();
+            outputs.filter(|o| self.space.output_geometry(o) == Some(geometry)).map(|o| o.name()).next()
+        });
         WindowInfo {
             class: non_empty(surface.class()),
             instance: non_empty(surface.instance()),
@@ -339,6 +387,10 @@ impl Ri3 {
             min_size: size(surface.min_size()),
             max_size: size(surface.max_size()),
             fullscreen: surface.is_fullscreen(),
+            fullscreen_output: fullscreen_output.flatten(),
+            desktop: desktop.flatten(),
+            sticky: surface.is_sticky(),
+            modal: surface.is_modal(),
             requested_size: size(Some(geometry.size)),
             pid: surface.pid(),
             x11_id: Some(surface.window_id()),
@@ -393,7 +445,7 @@ impl Ri3 {
     /// i3's `handle_configure_request`: windows that are not managed yet and floating windows get what they
     /// ask for; tiled and fullscreen windows keep the tree's geometry (smithay answers with a synthetic
     /// configure after this).
-    fn x11_configure_request(
+    pub(crate) fn x11_configure_request(
         &mut self,
         surface: &X11Surface,
         (x, y): (Option<i32>, Option<i32>),
@@ -503,7 +555,7 @@ impl Ri3 {
     /// `_NET_ACTIVE_WINDOW`, handled per `focus_on_window_activation` like i3.
     fn x11_activation_request(&mut self, surface: &X11Surface) {
         if let Some(con) = self.x11_con(surface) {
-            self.activation_request(con);
+            self.x11_activation(con, false);
         }
     }
 
@@ -642,14 +694,49 @@ impl XwmHandler for Ri3 {
         self.x11_attention(&surface, false);
     }
 
+    /// ri3's own connection hears these too, with where they come from (see [`crate::ewmh`]).
     fn active_window_request(&mut self, _xwm: XwmId, surface: X11Surface, _time: u32, _current: Option<X11Surface>) {
-        self.x11_activation_request(&surface);
+        if self.xwayland.conn.as_ref().is_none_or(|x| x.ewmh.is_none()) {
+            self.x11_activation_request(&surface);
+        }
     }
 
-    // Like i3, windows cannot move or resize themselves interactively (`_NET_WM_MOVERESIZE`).
-    fn resize_request(&mut self, _xwm: XwmId, _surface: X11Surface, _button: u32, _edge: ResizeEdge) {}
+    fn resize_request(&mut self, _xwm: XwmId, surface: X11Surface, _button: u32, edge: ResizeEdge) {
+        self.x11_drag_request(&surface, Some(edge));
+    }
 
-    fn move_request(&mut self, _xwm: XwmId, _surface: X11Surface, _button: u32) {}
+    fn move_request(&mut self, _xwm: XwmId, surface: X11Surface, _button: u32) {
+        self.x11_drag_request(&surface, None);
+    }
+
+    fn stick_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if let Some(con) = self.x11_con(&surface) {
+            self.run_on_con(con, "sticky enable");
+        }
+    }
+
+    fn unstick_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if let Some(con) = self.x11_con(&surface) {
+            self.run_on_con(con, "sticky disable");
+        }
+    }
+
+    fn space_assignment_request(&mut self, _xwm: XwmId, surface: X11Surface, assignment: SpaceAssignment) {
+        self.x11_desktop_request(&surface, assignment);
+    }
+
+    fn minimize_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        self.x11_iconify_request(&surface);
+    }
+
+    /// Like i3, only a window that is modal when it opens floats because of it. The state is kept for the client.
+    fn modal_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        let _ = surface.set_modal(true);
+    }
+
+    fn unmodal_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        let _ = surface.set_modal(false);
+    }
 
     /// X11 clients may read the Wayland selection while one of them has keyboard focus.
     fn allow_selection_access(&mut self, xwm: XwmId, _selection: SelectionTarget) -> bool {

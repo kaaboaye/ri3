@@ -8,6 +8,7 @@ pub mod commands;
 pub mod con;
 pub mod dump;
 pub mod event;
+pub mod ewmh;
 mod floating;
 mod groups;
 pub mod manage;

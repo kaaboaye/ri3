@@ -224,15 +224,23 @@ impl XdgShellHandler for Ri3 {
         surface.send_repositioned(token);
     }
 
-    fn move_request(&mut self, _surface: ToplevelSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+    /// Dragging a client-side titlebar: floating windows follow the pointer, like X11's `_NET_WM_MOVERESIZE` in i3.
+    fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, serial: Serial) {
+        if let Some(con) = self.toplevel_con(&surface) {
+            self.client_drag(con, false, Some(serial));
+        }
+    }
 
     fn resize_request(
         &mut self,
-        _surface: ToplevelSurface,
+        surface: ToplevelSurface,
         _seat: wl_seat::WlSeat,
-        _serial: Serial,
+        serial: Serial,
         _edges: xdg_toplevel::ResizeEdge,
     ) {
+        if let Some(con) = self.toplevel_con(&surface) {
+            self.client_drag(con, true, Some(serial));
+        }
     }
 
     fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, serial: Serial) {

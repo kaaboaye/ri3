@@ -449,6 +449,43 @@ impl Ri3 {
         matches!(press, Routed::Taken) || matches!(release, Routed::Taken) || click.dest != ClickDest::Inside
     }
 
+    /// A window asks to be moved or resized with the pointer while a button is held in it (X11's `_NET_WM_MOVERESIZE`,
+    /// `xdg_toplevel.move` and `resize`; the press has `serial` if the client names one). As in i3 only floating windows
+    /// can, like with `floating_modifier`: moving at once, resizing at the corner nearest to the pointer.
+    pub fn client_drag(&mut self, con: ConId, resize: bool, serial: Option<smithay::utils::Serial>) {
+        let pointer = self.seat.get_pointer().unwrap();
+        let grabbed = match serial {
+            Some(serial) => pointer.has_grab(serial),
+            None => pointer.is_grabbed(),
+        };
+        let Some(floating_con) = self.tree.floating_con_of(con) else { return };
+        let Some(start) = pointer.grab_start_data().filter(|_| grabbed && self.mouse.drag.is_none()) else { return };
+        let location = pointer.current_location();
+        pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), InputTime::now());
+        let rect = self.tree.get(floating_con).rect;
+        let kind = if resize {
+            let (x, y) = point(location);
+            let corner = match (x <= rect.x + rect.width / 2, y <= rect.y + rect.height / 2) {
+                (true, true) => Corner::TopLeft,
+                (false, true) => Corner::TopRight,
+                (true, false) => Corner::BottomLeft,
+                (false, false) => Corner::BottomRight,
+            };
+            DragKind::FloatingResize { con: floating_con, rect, corner, proportional: false }
+        } else {
+            DragKind::FloatingMove { con: floating_con, rect }
+        };
+        // From where the button went down, as the app waited for the pointer to move a little before it asked.
+        self.start_mouse_drag(kind, start.button, start.location, false);
+        self.drag_motion(location);
+    }
+
+    /// The tree container of a Wayland window.
+    pub fn toplevel_con(&self, surface: &smithay::wayland::shell::xdg::ToplevelSurface) -> Option<ConId> {
+        let window = self.windows.find_by_surface(surface.wl_surface())?;
+        crate::windows::Windows::id_of(&window).and_then(|id| self.tree.find_window(id))
+    }
+
     fn start_mouse_drag(&mut self, kind: DragKind, button: u32, start: Point<f64, Logical>, use_threshold: bool) {
         let icon = match &kind {
             DragKind::FloatingMove { .. } | DragKind::TilingDrag { .. } => CursorIcon::Move,

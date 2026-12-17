@@ -19,16 +19,21 @@ const FLOATING_TYPES: &[&str] =
 
 impl Tree {
     /// Places a new window like i3's `manage_window`: on the workspace an `assign` rule names (marking it
-    /// urgent if that workspace is hidden), on its transient parent's workspace, in the focused empty
-    /// container left by `open`, or next to the owner's focused container. `assign … output` rules then move
-    /// it, dialogs, transient and fixed-size windows float, `for_window` rules run (their effects are queued
-    /// for [`Tree::take_effects`]), and it is focused if it opened on the owner's focused output and neither a
+    /// urgent if that workspace is hidden), on the EWMH desktop it asks for, on its transient parent's workspace, in
+    /// the focused empty container left by `open`, or next to the owner's focused container. `assign … output`
+    /// rules then move it, dialogs (modal ones too), transient and fixed-size windows float, so does one that asks
+    /// to be on all desktops (and sticks), `for_window` rules run (their effects are queued for
+    /// [`Tree::take_effects`]), and it is focused if it opened on the owner's focused output and neither a
     /// fullscreen window nor `no_focus` prevent it. One that wants to be fullscreen replaces another one that is.
     pub fn manage(&mut self, mut info: WindowInfo) -> ConId {
         let wants_fullscreen = std::mem::take(&mut info.fullscreen);
         let fullscreen_output = info.fullscreen_output.take();
         let opens_unfocused = std::mem::take(&mut info.opens_unfocused);
+        let (desktop, sticky, modal) = (info.desktop.take(), std::mem::take(&mut info.sticky), std::mem::take(&mut info.modal));
         let owner = info.owner.clone();
+        let desktop_ws = desktop
+            .filter(|&d| d != crate::ewmh::ALL_DESKTOPS && owner == Owner::User)
+            .and_then(|d| self.ewmh_desktop(d));
         let focused = self.focused(&owner).or_else(|| {
             let o = self.outputs_of(&owner).first().copied()?;
             self.visible_workspace(o)
@@ -40,6 +45,10 @@ impl Tree {
             if !self.is_visible_workspace(ws) {
                 urgency_hint = true;
             }
+            let at = self.descend_tiling_focused(ws);
+            let parent = if self.get(at).kind == ConKind::Workspace { at } else { self.get(at).parent.unwrap() };
+            self.open_con_in(parent, Some(info.clone()))
+        } else if let Some(ws) = desktop_ws {
             let at = self.descend_tiling_focused(ws);
             let parent = if self.get(at).kind == ConKind::Workspace { at } else { self.get(at).parent.unwrap() };
             self.open_con_in(parent, Some(info.clone()))
@@ -91,7 +100,14 @@ impl Tree {
 
         let fixed_size =
             matches!((info.min_size, info.max_size), (Some(min), Some(max)) if min == max && min.0 > 0 && min.1 > 0);
-        let mut want_floating = info.window_type.as_deref().is_some_and(|t| FLOATING_TYPES.contains(&t)) || fixed_size;
+        let mut want_floating =
+            info.window_type.as_deref().is_some_and(|t| FLOATING_TYPES.contains(&t)) || fixed_size || modal;
+        self.get_mut(nc).sticky |= sticky;
+        // Not after a restart, when windows in the scratchpad say so too.
+        if desktop == Some(crate::ewmh::ALL_DESKTOPS) && !self.get(ws).is_internal() {
+            self.get_mut(nc).sticky = true;
+            want_floating = true;
+        }
         if info.transient_for.is_some() {
             want_floating = true;
             match (self.settings.popup_during_fullscreen, fullscreen) {

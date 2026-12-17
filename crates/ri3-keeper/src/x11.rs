@@ -65,6 +65,12 @@ impl Stream for Impatient {
     }
 }
 
+impl AsFd for Impatient {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.1.as_fd()
+    }
+}
+
 /// Connects to the X server of a display like any app.
 pub fn connect(display: u32) -> Result<RustConnection<Impatient>, Failure> {
     let socket = UnixStream::connect(socket_path(display))?;

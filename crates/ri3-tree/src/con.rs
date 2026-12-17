@@ -233,6 +233,21 @@ pub struct WindowInfo {
     ///
     /// [`Tree::manage`]: crate::tree::Tree::manage
     pub opens_unfocused: bool,
+    /// The EWMH desktop it asks to open on (X11's `_NET_WM_DESKTOP`), or [`ALL_DESKTOPS`]. Only matters for
+    /// [`Tree::manage`].
+    ///
+    /// [`ALL_DESKTOPS`]: crate::ewmh::ALL_DESKTOPS
+    /// [`Tree::manage`]: crate::tree::Tree::manage
+    pub desktop: Option<u32>,
+    /// It asks to be sticky (`_NET_WM_STATE_STICKY`). Only matters for [`Tree::manage`].
+    ///
+    /// [`Tree::manage`]: crate::tree::Tree::manage
+    pub sticky: bool,
+    /// A modal dialog (`_NET_WM_STATE_MODAL`, `xdg-dialog`): it floats, like other dialogs. Only matters for
+    /// [`Tree::manage`].
+    ///
+    /// [`Tree::manage`]: crate::tree::Tree::manage
+    pub modal: bool,
     pub pid: Option<u32>,
     pub owner: Owner,
     /// Whether this is an X11 window (shows up as `window` in IPC replies).
