@@ -1,0 +1,11 @@
+[package]
+name = "ri3-icons"
+description = "Finds and loads application icons: app id → .desktop file → icon theme → pixels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+png = "0.18"
+resvg = { version = "0.51", default-features = false }
