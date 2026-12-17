@@ -1,14 +1,23 @@
 //! Display backends: where outputs come from and how they are drawn.
 
+pub mod cursor;
 pub mod headless;
 pub mod nested;
+pub mod udev;
 pub mod winit;
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture};
+use ri3_config::config::OutputConfig;
+use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::input::keyboard::LedState;
+use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
-use smithay::utils::{Buffer, Rectangle, Size};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::backend::renderer::element::RenderElement;
+use smithay::utils::{Buffer, Physical, Rectangle, Size, Transform};
+use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 
 use crate::render::Scene;
 
@@ -17,8 +26,9 @@ pub const CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 pub enum Backend {
     Headless(headless::Headless),
-    Nested(nested::Nested),
-    Winit(winit::WinitBackend),
+    Nested(Box<nested::Nested>),
+    Winit(Box<winit::WinitBackend>),
+    Udev(Box<udev::Udev>),
 }
 
 impl Backend {
@@ -27,6 +37,8 @@ impl Backend {
             Backend::Headless(b) => b.render(scene),
             Backend::Nested(b) => b.render(scene),
             Backend::Winit(b) => b.render(scene),
+            // Monitors render on their own schedule, see `Ri3::udev_render_pending`.
+            Backend::Udev(_) => return,
         }
         scene.finish_frame();
     }
@@ -34,9 +46,10 @@ impl Backend {
     /// Renders `output` offscreen and returns its pixels.
     pub fn screenshot(&mut self, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
         match self {
-            Backend::Headless(b) => capture(&mut b.renderer, scene, output),
-            Backend::Nested(b) => capture(&mut b.renderer, scene, output),
+            Backend::Headless(b) => capture(&mut b.renderer, scene, output, Transform::Normal),
+            Backend::Nested(b) => capture(&mut b.renderer, scene, output, Transform::Normal),
             Backend::Winit(b) => b.screenshot(scene, output),
+            Backend::Udev(b) => b.screenshot(scene, output),
         }
     }
 
@@ -45,6 +58,65 @@ impl Backend {
             Backend::Headless(b) => b.outputs(),
             Backend::Nested(b) => vec![b.output().clone()],
             Backend::Winit(b) => vec![b.output().clone()],
+            Backend::Udev(b) => b.outputs(),
+        }
+    }
+
+    /// Puts an output into the configured state where the backend controls it (mode, on/off). Returns whether
+    /// the output is on.
+    pub fn apply_output_config(&mut self, output: &Output, config: &OutputConfig) -> bool {
+        match self {
+            Backend::Udev(b) => b.apply_output_config(output, config),
+            _ => config.enabled != Some(false),
+        }
+    }
+
+    /// Switches to another virtual terminal (only when ri3 owns the seat).
+    pub fn change_vt(&mut self, vt: i32) {
+        if let Backend::Udev(b) = self {
+            b.change_vt(vt);
+        }
+    }
+
+    /// The pointer image clients asked for; only backends that draw the pointer care.
+    pub fn set_cursor(&mut self, image: CursorImageStatus) {
+        if let Backend::Udev(b) = self {
+            b.cursor_status = image;
+        }
+    }
+
+    pub fn update_leds(&mut self, leds: LedState) {
+        if let Backend::Udev(b) = self {
+            b.update_leds(leds);
+        }
+    }
+
+    /// Called on surface commits before the buffer is used.
+    pub fn early_import(&mut self, surface: &WlSurface) {
+        if let Backend::Udev(b) = self {
+            b.early_import(surface);
+        }
+    }
+
+    fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
+        match self {
+            Backend::Udev(b) => b.import_dmabuf(dmabuf),
+            Backend::Winit(b) => b.import_dmabuf(dmabuf),
+            Backend::Headless(_) | Backend::Nested(_) => false,
+        }
+    }
+}
+
+impl DmabufHandler for crate::state::Ri3 {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        if self.backend.import_dmabuf(&dmabuf) {
+            let _ = notifier.successful::<crate::state::Ri3>();
+        } else {
+            notifier.failed();
         }
     }
 }
@@ -69,23 +141,41 @@ impl Screenshot {
     }
 }
 
-/// Draws `output` into a fresh offscreen buffer of any renderer and reads it back.
-pub fn capture<R, T>(renderer: &mut R, scene: &mut Scene, output: &Output) -> Result<Screenshot, String>
+/// Draws `output` into a fresh offscreen buffer of any renderer and reads it back. `transform` is applied
+/// while drawing; `Transform::Normal` gives the picture as the user sees it, whatever the output's rotation.
+pub fn capture<R, T>(renderer: &mut R, scene: &mut Scene, output: &Output, transform: Transform) -> Result<Screenshot, String>
 where
     R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
     R::TextureId: Send + Clone + Texture + 'static,
 {
     let mode = output.current_mode().ok_or("output has no mode")?;
-    let size: Size<i32, Buffer> = (mode.size.w, mode.size.h).into();
+    let physical = output.current_transform().transform_size(mode.size);
     let elements = scene.output_elements(renderer, output);
-    let mut buffer = renderer.create_buffer(Fourcc::Abgr8888, size).map_err(|e| format!("{e:?}"))?;
+    render_to_image(renderer, &elements, physical, output.current_scale().fractional_scale(), transform)
+}
+
+/// Renders `elements` into a fresh offscreen buffer of `size` and reads it back as RGBA.
+pub fn render_to_image<R, T, E>(
+    renderer: &mut R,
+    elements: &[E],
+    size: Size<i32, Physical>,
+    scale: f64,
+    transform: Transform,
+) -> Result<Screenshot, String>
+where
+    R: Renderer + Offscreen<T> + Bind<T> + ExportMem,
+    R::TextureId: Texture + 'static,
+    E: RenderElement<R>,
+{
+    let buffer_size: Size<i32, Buffer> = (size.w, size.h).into();
+    let mut buffer = renderer.create_buffer(Fourcc::Abgr8888, buffer_size).map_err(|e| format!("{e:?}"))?;
     let mut framebuffer = renderer.bind(&mut buffer).map_err(|e| format!("{e:?}"))?;
-    let mut damage_tracker = OutputDamageTracker::from_output(output);
+    let mut damage_tracker = OutputDamageTracker::new(size, scale, transform);
     damage_tracker
-        .render_output(renderer, &mut framebuffer, 0, &elements, CLEAR_COLOR)
+        .render_output(renderer, &mut framebuffer, 0, elements, CLEAR_COLOR)
         .map_err(|e| format!("{e:?}"))?;
     let mapping = renderer
-        .copy_framebuffer(&framebuffer, Rectangle::from_size(size), Fourcc::Abgr8888)
+        .copy_framebuffer(&framebuffer, Rectangle::from_size(buffer_size), Fourcc::Abgr8888)
         .map_err(|e| format!("{e:?}"))?;
     let bytes = renderer.map_texture(&mapping).map_err(|e| format!("{e:?}"))?;
 
@@ -96,4 +186,71 @@ where
         rgba.extend_from_slice(&bytes[row * stride..row * stride + width * 4]);
     }
     Ok(Screenshot { width: width as u32, height: height as u32, rgba })
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay::backend::allocator::gbm::GbmDevice;
+    use smithay::backend::egl::{EGLContext, EGLDisplay};
+    use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+    use smithay::backend::renderer::element::{Id, Kind};
+    use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+    use smithay::backend::renderer::pixman::PixmanRenderer;
+    use smithay::backend::renderer::utils::CommitCounter;
+    use smithay::utils::DeviceFd;
+
+    use super::*;
+
+    const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+
+    /// A red square in the top-left corner of a 40x20 picture.
+    fn red_corner() -> [SolidColorRenderElement; 1] {
+        let geometry = Rectangle::new((0, 0).into(), (10, 5).into());
+        [SolidColorRenderElement::new(Id::new(), geometry, CommitCounter::default(), RED, Kind::Unspecified)]
+    }
+
+    fn pixel(shot: &Screenshot, x: usize, y: usize) -> [u8; 4] {
+        let i = (y * shot.width as usize + x) * 4;
+        shot.rgba[i..i + 4].try_into().unwrap()
+    }
+
+    fn assert_red_top_left(shot: &Screenshot) {
+        assert_eq!((shot.width, shot.height), (40, 20));
+        assert_eq!(pixel(shot, 0, 0), [255, 0, 0, 255], "top-left is red");
+        assert_eq!(pixel(shot, 9, 4), [255, 0, 0, 255]);
+        assert_eq!(pixel(shot, 10, 4), [0, 0, 0, 255], "right of the square is the background");
+        assert_eq!(pixel(shot, 0, 19), [0, 0, 0, 255], "bottom-left is the background");
+    }
+
+    #[test]
+    fn cpu_capture_is_upright() {
+        let mut renderer = PixmanRenderer::new().unwrap();
+        let shot = render_to_image::<_, smithay::reexports::pixman::Image<'static, 'static>, _>(
+            &mut renderer,
+            &red_corner(),
+            (40, 20).into(),
+            1.0,
+            Transform::Normal,
+        )
+        .unwrap();
+        assert_red_top_left(&shot);
+    }
+
+    /// The udev backend's screenshot path: GLES on a GBM device, as on real hardware. Needs a render node
+    /// (`./dev` passes `/dev/dri/renderD128` through when the host has one); skipped otherwise.
+    #[test]
+    fn gpu_capture_is_upright() {
+        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/dri/renderD128") else {
+            eprintln!("no render node, skipping");
+            return;
+        };
+        let gbm = GbmDevice::new(DeviceFd::from(std::os::fd::OwnedFd::from(file))).unwrap();
+        let display = unsafe { EGLDisplay::new(gbm) }.expect("EGL display on the render node");
+        let context = EGLContext::new(&display).expect("EGL context");
+        let mut renderer = unsafe { GlesRenderer::new(context) }.expect("GLES renderer");
+        let shot =
+            render_to_image::<_, GlesTexture, _>(&mut renderer, &red_corner(), (40, 20).into(), 1.0, Transform::Normal)
+                .unwrap();
+        assert_red_top_left(&shot);
+    }
 }

@@ -19,6 +19,12 @@ base64 = "0.22"
 pangocairo = "0.22"
 smithay-client-toolkit = "0.21"
 wayland-client = "0.31"
+xcursor = "0.3"
+
+# DRM connector scanning and EDID (make, model, serial) for the udev backend; same revision as smithay.
+[dependencies.smithay-drm-extras]
+git = "https://github.com/Smithay/smithay"
+rev = "af83268ff7ff058625599378edcea95e9de3fe1f"
 
 [dependencies.smithay]
 git = "https://github.com/Smithay/smithay"

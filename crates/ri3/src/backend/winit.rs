@@ -1,13 +1,17 @@
 //! ri3 as a window inside another session (Wayland or X11), for development.
 
+use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::egl::EGLDevice;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::ImportDma;
 use smithay::backend::winit::{self, WinitEvent, WinitGraphicsBackend};
 use smithay::desktop::{Space, Window};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::utils::{Rectangle, Transform};
+use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufState};
 
 use super::{CLEAR_COLOR, Screenshot};
 use crate::render::Scene;
@@ -23,8 +27,9 @@ pub fn init(
     dh: &DisplayHandle,
     loop_handle: &LoopHandle<'static, Ri3>,
     space: &mut Space<Window>,
+    dmabuf_state: &mut DmabufState,
 ) -> Result<WinitBackend, Box<dyn std::error::Error>> {
-    let (backend, winit) = winit::init::<GlesRenderer>()?;
+    let (mut backend, winit) = winit::init::<GlesRenderer>()?;
     let mode = Mode { size: backend.window_size(), refresh: 60_000 };
     let output = Output::new(
         "WINIT-1".to_string(),
@@ -35,6 +40,16 @@ pub fn init(
     output.set_preferred(mode);
     space.map_output(&output, (0, 0));
     let damage_tracker = OutputDamageTracker::from_output(&output);
+
+    // linux-dmabuf, so GPU clients can hand over their buffers without copies.
+    let formats = backend.renderer().dmabuf_formats();
+    let render_node = EGLDevice::device_for_display(backend.renderer().egl_context().display())
+        .ok()
+        .and_then(|device| device.try_get_render_node().ok().flatten());
+    match render_node.and_then(|node| DmabufFeedbackBuilder::new(node.dev_id(), formats.clone()).build().ok()) {
+        Some(feedback) => dmabuf_state.create_global_with_default_feedback::<Ri3>(dh, &feedback),
+        None => dmabuf_state.create_global::<Ri3>(dh, formats),
+    };
 
     loop_handle.insert_source(winit, |event, _, state| match event {
         WinitEvent::Resized { size, .. } => {
@@ -75,6 +90,11 @@ impl WinitBackend {
     }
 
     pub fn screenshot(&mut self, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
-        super::capture::<_, smithay::backend::renderer::gles::GlesTexture>(self.backend.renderer(), scene, output)
+        let transform = output.current_transform();
+        super::capture::<_, smithay::backend::renderer::gles::GlesTexture>(self.backend.renderer(), scene, output, transform)
+    }
+
+    pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
+        self.backend.renderer().import_dmabuf(dmabuf, None).is_ok()
     }
 }

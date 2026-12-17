@@ -7,6 +7,8 @@ mod config;
 mod handlers;
 mod input;
 mod ipc;
+mod output_management;
+mod outputs;
 mod render;
 mod state;
 mod text;
@@ -37,11 +39,13 @@ pub enum BackendKind {
     Headless,
     Nested,
     Winit,
+    /// Real hardware: DRM/KMS, libinput, a libseat session.
+    Udev,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ri3 [--backend headless|nested|winit] [--headless-outputs WxH[,WxH…]] [-c CONFIG] [--exec COMMAND]\n\
+        "usage: ri3 [--backend udev|headless|nested|winit] [--headless-outputs WxH[,WxH…]] [-c CONFIG] [--exec COMMAND]\n\
          \x20          [--agent NAME] [--ipc-socket PATH]"
     );
     std::process::exit(2);
@@ -52,13 +56,32 @@ fn parse_size(s: &str) -> Option<(i32, i32)> {
     Some((w.parse().ok()?, h.parse().ok()?))
 }
 
+/// Whether ri3 was started on a virtual terminal (from a text console or a display manager), where it should
+/// take over the seat.
+fn on_vt() -> bool {
+    if std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "tty" || t == "wayland") {
+        return true;
+    }
+    // Started from a console login: stdin is /dev/ttyN.
+    std::fs::read_link("/proc/self/fd/0").is_ok_and(|path| {
+        path.to_str().and_then(|p| p.strip_prefix("/dev/tty")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// The backend when none is given: a window inside a running session, the hardware on a VT, else headless.
+fn default_backend() -> BackendKind {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
+        BackendKind::Winit
+    } else if on_vt() {
+        BackendKind::Udev
+    } else {
+        BackendKind::Headless
+    }
+}
+
 fn parse_options() -> Options {
     let mut options = Options {
-        backend: if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
-            BackendKind::Winit
-        } else {
-            BackendKind::Headless
-        },
+        backend: default_backend(),
         headless_outputs: vec![(1920, 1080)],
         config: None,
         startup_command: None,
@@ -75,6 +98,7 @@ fn parse_options() -> Options {
                     Some("headless") => BackendKind::Headless,
                     Some("nested") => BackendKind::Nested,
                     Some("winit") => BackendKind::Winit,
+                    Some("udev") => BackendKind::Udev,
                     _ => usage(),
                 }
             }
@@ -99,14 +123,27 @@ fn parse_options() -> Options {
     options
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let options = parse_options();
+    match run(&options) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // Everything (including the seat session, which gives the VT back) is dropped by now.
+        Err(err) => {
+            tracing::error!("{err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let mut event_loop: EventLoop<Ri3> = EventLoop::try_new()?;
     let display: Display<Ri3> = Display::new()?;
-    let mut state = Ri3::new(&mut event_loop, display, &options)?;
+    let mut state = Ri3::new(&mut event_loop, display, options)?;
+    state.start_udev()?;
+    state.configure_outputs();
 
     state.apply_layout();
     state.run_startup_execs(true);

@@ -3,7 +3,8 @@
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::desktop::{PopupKind, PopupManager, Window, find_popup_root_surface, get_popup_toplevel_coords};
 use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
-use smithay::input::pointer::Focus;
+use smithay::input::keyboard::LedState;
+use smithay::input::pointer::{CursorImageStatus, Focus};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
@@ -14,6 +15,7 @@ use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     CompositorClientState, CompositorHandler, CompositorState, get_parent, is_sync_subsurface,
 };
+use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 use smithay::wayland::selection::SelectionHandler;
@@ -38,6 +40,7 @@ impl CompositorHandler for Ri3 {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        self.backend.early_import(surface);
         on_commit_buffer_handler::<Self>(surface);
         if !is_sync_subsurface(surface) {
             let mut root = surface.clone();
@@ -77,6 +80,15 @@ impl SeatHandler for Ri3 {
         let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client);
     }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.backend.set_cursor(image);
+        self.needs_redraw = true;
+    }
+
+    fn led_state_changed(&mut self, _seat: &Seat<Self>, leds: LedState) {
+        self.backend.update_leds(leds);
+    }
 }
 
 impl SelectionHandler for Ri3 {
@@ -115,6 +127,29 @@ impl WaylandDndGrabHandler for Ri3 {
 }
 
 impl OutputHandler for Ri3 {}
+
+impl FractionalScaleHandler for Ri3 {
+    /// The scale of the output the surface's window is on (the first output until it is managed).
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let output = self
+            .windows
+            .find_by_surface(&root)
+            .and_then(|w| crate::windows::Windows::id_of(&w))
+            .and_then(|id| self.tree.find_window(id))
+            .and_then(|con| self.output_of_con(con))
+            .or_else(|| self.space.outputs().next().cloned());
+        if let Some(output) = output {
+            let scale = output.current_scale().fractional_scale();
+            smithay::wayland::compositor::with_states(&surface, |states| {
+                with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+            });
+        }
+    }
+}
 
 impl XdgShellHandler for Ri3 {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
@@ -209,10 +244,10 @@ impl Ri3 {
 /// Sends the initial configure to new popups (toplevels get theirs when they are managed).
 fn handle_xdg_commit(popups: &mut PopupManager, surface: &WlSurface) {
     popups.commit(surface);
-    if let Some(PopupKind::Xdg(xdg)) = popups.find_popup(surface) {
-        if !xdg.is_initial_configure_sent() {
-            let _ = xdg.send_configure();
-        }
+    if let Some(PopupKind::Xdg(xdg)) = popups.find_popup(surface)
+        && !xdg.is_initial_configure_sent()
+    {
+        let _ = xdg.send_configure();
     }
 }
 
