@@ -222,6 +222,7 @@ impl Ri3 {
 
     /// Takes input away from everything but the locker: ends pointer grabs (drags, DnD), moves the keyboard.
     fn lock_input(&mut self) {
+        self.dismiss_popups();
         let pointer = self.seat.get_pointer().unwrap();
         if pointer.is_grabbed() {
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), smithay::backend::input::InputTime::now());

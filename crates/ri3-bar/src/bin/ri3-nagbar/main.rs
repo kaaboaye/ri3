@@ -168,12 +168,12 @@ impl App {
     fn draw(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let (Some((width, height)), Some(layer)) = (self.size, &self.layer) else { return Ok(()) };
         let font = &self.font;
+        font.set_scale(f64::from(self.scale));
         let colors = &self.colors;
         let widths: Vec<i32> = self.args.buttons.iter().map(|b| font.text_width(&b.label, false)).collect();
         let layout = layout::layout(width, font.height, font.text_width(CLOSE_LABEL, false), &widths);
 
-        let image = paint::image(width, height, self.scale)?;
-        let cr = pangocairo::cairo::Context::new(&image)?;
+        let (mut image, cr) = paint::canvas(width, height, f64::from(self.scale))?;
         let fill = |color: Rgba, r: Rect| paint::rect(&cr, color, r.x, r.y, r.width, r.height);
         fill(colors.background, Rect { x: 0, y: 0, width, height });
         font.draw(&cr, &self.args.message, false, colors.text, layout.message, layout.message_width);
@@ -192,7 +192,7 @@ impl App {
 
         let surface = layer.wl_surface();
         surface.set_buffer_scale(self.scale);
-        attach_image(&mut self.pool, surface, image)?;
+        attach_image(&mut self.pool, surface, &mut image)?;
         layer.commit();
         self.layout = Some(layout);
         Ok(())

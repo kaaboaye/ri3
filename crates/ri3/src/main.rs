@@ -23,6 +23,7 @@ mod nagbar;
 mod output_management;
 mod output_power;
 mod outputs;
+mod popups;
 mod protocols;
 mod render;
 mod restart;

@@ -93,7 +93,7 @@ page lists what takes their place. How to start ri3 is in [running.md](running.m
 | `dex --autostart --environment i3` | the same |
 | polkit-gnome and other polkit agents, dunst, playerctl, pactl, blueman | the same |
 | `i3status \| script`, `killall -SIGUSR1 i3status` | the same |
-| tray applets | the ones that speak StatusNotifierItem (`nm-applet --indicator`); pasystray only knows the X11 tray |
+| tray applets | `nm-applet --indicator`, `blueman-applet`; pasystray only knows the X11 tray, see [tray](running.md#tray) |
 
 ## Scaling
 

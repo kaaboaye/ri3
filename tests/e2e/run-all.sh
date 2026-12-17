@@ -10,6 +10,8 @@ out=target/e2e/out
 rm -rf "$out" && mkdir -p "$out"
 names=""
 # Scenarios run side by side, each with its own runtime directory (sockets, ri3 instances).
+# `$wrapper` is put in front of ri3.
+wrapper=""
 run() { # name outputs config [ri3 options…]
     name=$1 outputs=$2 config=$3
     shift 3
@@ -17,7 +19,7 @@ run() { # name outputs config [ri3 options…]
     (
         export XDG_RUNTIME_DIR="/tmp/ri3-e2e/$name"
         mkdir -p -m 700 "$XDG_RUNTIME_DIR"
-        timeout 180 ${WRAPPER:-} "target/debug/${RI3_E2E_PROGRAM:-ri3}" --backend "${RI3_E2E_BACKEND:-headless}" --headless-outputs "$outputs" -c "/src/tests/e2e/$config" \
+        timeout 180 $wrapper "target/debug/${RI3_E2E_PROGRAM:-ri3}" --backend "${RI3_E2E_BACKEND:-headless}" --headless-outputs "$outputs" -c "/src/tests/e2e/$config" \
             --exec "/src/tests/e2e/$name.sh" "$@" >"$out/$name" 2>"target/e2e/$name.log" </dev/null
         echo "ri3 exited with $?" >>"$out/$name"
     ) &
@@ -42,11 +44,19 @@ run input 1280x720 input.config $(agent input)
 run window-list 1280x720 test.config
 command -v rofi >/dev/null && run rofi 1280x720 test.config $(agent rofi)
 command -v wtype >/dev/null && run typing 1280x720 test.config
-python3 -c 'import dbusmock' && WRAPPER=tests/e2e/with-logind.sh run move 1280x720 move.config $(agent move)
+# Locking before a suspend and by loginctl goes through logind.
+wrapper=tests/e2e/with-logind.sh
+python3 -c 'import dbusmock' && run move 1280x720 move.config $(agent move)
+wrapper=""
 run keymap 1280x720 input.config
 run mouse 1280x720 mouse.config $(agent mouse)
 printf '# a comment\nfrobnicate everything\n' >target/e2e/nagbar-extra.config
 PAGER=/src/tests/e2e/nagbar-editor.sh VISUAL=/src/tests/e2e/nagbar-editor.sh run nagbar 1280x720 nagbar.config $(agent nagbar)
+run menus 1280x720 test.config $(agent menus)
+# The tray's icons come over D-Bus.
+wrapper="dbus-run-session --"
+run tray 1280x720 tray.config $(agent tray)
+wrapper=""
 RI3_LAYOUT_TIMEOUT_MS=2000 run transactions 1280x720 test.config
 # Under ri3-session, which keeps the apps while ri3 restarts.
 RI3_E2E_PROGRAM=ri3-session run restart 1280x720 test.config

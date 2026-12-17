@@ -38,6 +38,8 @@
     - Apps that keep one instance per user (Chromium) run as a separate instance inside the session, with
       their own profile, kept per session name so logins survive.
     - Consent is given once per agent session, not per action.
+5.  ri3 can be replaced by a new version while I work. `restart` (and a crash) keeps all apps running and puts
+    their windows back where they were, like `restart` in i3.
 
 ### Computer Use API
 
@@ -68,21 +70,29 @@ Cargo workspace. Heavy dependencies stay in one crate so the rest compiles in se
 | `ri3-config` | i3 config and command parser, driven by i3's own parser specs | none |
 | `ri3-ipc` | i3 IPC wire format and message types, shared by server and clients | serde |
 | `ri3-tree` | layout tree and command semantics, layout snapshots, transactions | none |
-| `ri3-icons` | application icons from desktop files and icon themes, for titlebars | resvg |
+| `ri3-icons` | application icons from desktop files and icon themes, for titlebars and the tray | resvg |
 | `ri3` | the compositor: backends, rendering, input, Xwayland, IPC server, agent sessions, screen casting | smithay, pipewire, zbus |
+| `ri3-keeper` | `ri3-session`: keeps apps connected while ri3 restarts | none |
 | `ri3-msg` | `i3-msg` compatible client | none |
 | `ri3-compat` | stand-ins for programs i3 configs start: `i3-sensible-terminal` and its siblings, `i3lock` | none |
 | `ri3-agent` | Computer Use CLI and MCP server | none |
-| `ri3-bar` | i3bar as a layer-shell panel: workspace buttons, binding mode, i3bar protocol status line; `ri3-nagbar` | sctk, pango |
+| `ri3-bar` | i3bar as a layer-shell panel: workspace buttons, binding mode, i3bar protocol status line, tray; `ri3-nagbar` | sctk, pango, zbus |
 
-The compositor has four backends: `udev` (real hardware: DRM/KMS, libinput, a logind/seatd session; see
-[docs/running.md](docs/running.md)), `headless` (tests), `winit` (a window in another session, for development)
+The compositor has these backends: `udev` (real hardware: DRM/KMS, libinput, a logind/seatd session; see
+[docs/running.md](docs/running.md)), `headless` and `headless-gpu` (tests), `winit` (a window in another session, for development)
 and `nested` (agent sessions: a CPU-rendered window in the parent ri3).
 
 How a change gets on screen: a command or a new window changes the tree at once. The resulting layout becomes an
 immutable snapshot, its windows are asked for their new sizes, and the snapshot replaces the one on screen in a
 single frame once all of them have drawn themselves (at most 200 ms later), so there are no half-resized frames.
 Rendering reads the snapshot, not the tree. A frame is only drawn when something changed.
+
+How apps survive a restart: on Wayland the compositor is the display server, so apps end with it. `ri3-session`
+therefore starts ri3 and stands between it and the apps. It reads every message on the way, so it knows each app's
+windows, buffers, clipboard and so on. When ri3 ends, it starts ri3 again, creates all of that anew there (the app
+only sees what can happen at any time, such as losing the focus for a moment) and ri3 puts the windows into the
+layout it saved. It also runs Xwayland, from the first X11 app on. The keeper itself costs about 1.5 MB. It is small
+and changes rarely: a new version of it is used from the next login on.
 
 ## Local development setup
 

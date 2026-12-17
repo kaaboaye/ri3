@@ -8,7 +8,7 @@ use wayland_client::protocol::{wl_shm, wl_surface::WlSurface};
 pub fn attach_image(
     pool: &mut SlotPool,
     surface: &WlSurface,
-    mut image: ImageSurface,
+    image: &mut ImageSurface,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (width, height, src_stride) = (image.width(), image.height(), image.stride() as usize);
     let stride = width * 4;

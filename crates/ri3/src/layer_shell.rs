@@ -20,11 +20,11 @@ use smithay::backend::renderer::element::AsRenderElements;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer};
-use smithay::desktop::{LayerSurface, PopupKind, WindowSurfaceType, get_popup_toplevel_coords, layer_map_for_output};
+use smithay::desktop::{LayerSurface, WindowSurfaceType, layer_map_for_output};
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
-use smithay::utils::{Logical, Point, Rectangle, Scale};
+use smithay::utils::{Logical, Point, Scale};
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::wlr_layer::{
     KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler,
@@ -77,8 +77,8 @@ impl WlrLayerShellHandler for Ri3 {
         }
     }
 
-    fn new_popup(&mut self, parent: WlrLayerSurface, popup: PopupSurface) {
-        self.unconstrain_layer_popup(&parent, &popup);
+    fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
+        self.unconstrain_popup(&popup);
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
@@ -263,24 +263,5 @@ impl Ri3 {
             self.update_keyboard_focus();
         }
         true
-    }
-
-    fn unconstrain_layer_popup(&self, parent: &WlrLayerSurface, popup: &PopupSurface) {
-        for output in self.space.outputs() {
-            let map = layer_map_for_output(output);
-            let Some(layer) = map.layers().find(|l| l.layer_surface() == parent) else { continue };
-            let (Some(layer_geo), Some(output_geo)) = (map.layer_geometry(layer), self.space.output_geometry(output))
-            else {
-                return;
-            };
-            // The output in the coordinates of the popup's parent.
-            let mut target = Rectangle::from_size(output_geo.size);
-            target.loc -= layer_geo.loc;
-            target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
-            popup.with_pending_state(|state| {
-                state.geometry = state.positioner.get_unconstrained_geometry(target);
-            });
-            return;
-        }
     }
 }

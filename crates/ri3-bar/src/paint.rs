@@ -22,6 +22,11 @@ impl Rgba {
     pub fn opaque(self) -> Rgba {
         Rgba(self.0, self.1, self.2, 1.0)
     }
+
+    /// Red, green and blue as bytes.
+    pub fn bytes(self) -> [u8; 3] {
+        [self.0, self.1, self.2].map(|channel| (channel * 255.0).round() as u8)
+    }
 }
 
 /// i3's fallback font when none is configured (its X core default, `fixed`, is about this size).
@@ -56,6 +61,11 @@ impl Font {
         layout.set_font_description(Some(&description));
         let height = layout.pixel_size().1;
         Font { description, height, measure }
+    }
+
+    /// Measures for drawing at `scale`: hinted glyphs are not exactly twice as wide at scale 2.
+    pub fn set_scale(&self, scale: f64) {
+        self.measure.set_matrix(cairo::Matrix::new(scale, 0.0, 0.0, scale, 0.0, 0.0));
     }
 
     fn layout(&self, cr: &cairo::Context, text: &str, markup: bool) -> pango::Layout {
@@ -97,22 +107,39 @@ pub fn set_color(cr: &cairo::Context, c: Rgba) {
     cr.set_source_rgba(c.0, c.1, c.2, c.3);
 }
 
-/// Fills a rectangle.
+/// Fills a rectangle whose edges are moved to whole pixels.
 pub fn rect(cr: &cairo::Context, color: Rgba, x: i32, y: i32, w: i32, h: i32) {
     if w <= 0 || h <= 0 {
         return;
     }
+    let ((x0, y0), (x1, y1)) = (device(cr, x, y), device(cr, x + w, y + h));
+    let matrix = cr.matrix();
+    cr.identity_matrix();
     set_color(cr, color);
-    cr.rectangle(f64::from(x), f64::from(y), f64::from(w), f64::from(h));
+    cr.rectangle(x0, y0, x1 - x0, y1 - y0);
     let _ = cr.fill();
+    cr.set_matrix(matrix);
 }
 
-/// An image of `width` × `height` logical pixels for a buffer with `scale` times as many: drawing uses logical
-/// coordinates, text comes out sharp.
-pub fn image(width: i32, height: i32, scale: i32) -> Result<cairo::ImageSurface, cairo::Error> {
-    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width * scale, height * scale)?;
-    surface.set_device_scale(f64::from(scale), f64::from(scale));
-    Ok(surface)
+/// The whole pixel of the image nearest to a logical position.
+pub fn device(cr: &cairo::Context, x: i32, y: i32) -> (f64, f64) {
+    let (x, y) = cr.user_to_device(f64::from(x), f64::from(y));
+    (x.round(), y.round())
+}
+
+/// A new image for `width`×`height` logical pixels at `scale`, and a context to draw on it.
+pub fn canvas(width: i32, height: i32, scale: f64) -> Result<(cairo::ImageSurface, cairo::Context), cairo::Error> {
+    let (w, h) = physical_size(width, height, scale);
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)?;
+    let cr = cairo::Context::new(&surface)?;
+    cr.scale(scale, scale);
+    Ok((surface, cr))
+}
+
+/// The size of an image for `width`×`height` logical pixels, as `wp-fractional-scale-v1` rounds it.
+pub fn physical_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    let size = |v: i32| ((f64::from(v) * scale).round() as i32).max(1);
+    (size(width), size(height))
 }
 
 #[cfg(test)]

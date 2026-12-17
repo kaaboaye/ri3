@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 
 use smithay::backend::input::KeyState;
+use smithay::desktop::PopupKind;
 use smithay::input::Seat;
 use smithay::input::keyboard::{KeyboardTarget, KeysymHandle, ModifiersState};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -25,6 +26,22 @@ pub enum KeyboardFocusTarget {
 impl From<WlSurface> for KeyboardFocusTarget {
     fn from(surface: WlSurface) -> Self {
         KeyboardFocusTarget::Surface(surface)
+    }
+}
+
+impl From<PopupKind> for KeyboardFocusTarget {
+    fn from(popup: PopupKind) -> Self {
+        KeyboardFocusTarget::Surface(popup.wl_surface().clone())
+    }
+}
+
+/// Popup grabs start from the keyboard target of the popup's parent, which is never an X11 window.
+impl From<KeyboardFocusTarget> for WlSurface {
+    fn from(target: KeyboardFocusTarget) -> Self {
+        match target {
+            KeyboardFocusTarget::Surface(s) => s,
+            KeyboardFocusTarget::X11(_) => unreachable!("X11 windows have no xdg popups"),
+        }
     }
 }
 

@@ -12,6 +12,9 @@ A=/src/target/debug/ri3-agent
 E=/src/target/e2e
 PROBE=/src/target/debug/examples/layer_probe
 fails=0
+# This ri3's bar processes: other scenarios run side by side.
+RI3=$PPID
+bars() { pgrep "$@" -x -P $RI3 i3bar; }
 check() {
     if [ "$2" = "$3" ]; then echo "ok   $1: $2"; else echo "FAIL $1: got '$2', want '$3'"; fails=$((fails + 1)); fi
 }
@@ -41,7 +44,7 @@ $M workspace 1 >/dev/null; sleep 1
 echo "== bar process and status command"
 $M -t get_bar_config; echo
 $M -t get_bar_config bar-0; echo
-check "bar processes" "$(pgrep -c -x i3bar)" 1
+check "bar processes" "$(bars -c)" 1
 check "i3status processes" "$(pgrep -c -x i3status)" 1
 
 echo "== the bar reserves its space"
@@ -68,11 +71,11 @@ $M bar mode dock >/dev/null; sleep 1
 check "docked again" "$(ws_rect 1)" "0,23 1280x697"
 
 echo "== reload replaces the bar"
-old=$(pgrep -x i3bar)
+old=$(bars)
 $M reload >/dev/null; sleep 2
-check "one bar after reload" "$(pgrep -c -x i3bar)" 1
+check "one bar after reload" "$(bars -c)" 1
 check "one i3status after reload" "$(pgrep -c -x i3status)" 1
-check "new bar process" "$([ "$(pgrep -x i3bar)" != "$old" ] && echo yes)" yes
+check "new bar process" "$([ "$(bars)" != "$old" ] && echo yes)" yes
 check "space still reserved" "$(ws_rect 1)" "0,23 1280x697"
 
 echo "== agent session: clicks and launcher focus"

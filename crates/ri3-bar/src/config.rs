@@ -87,6 +87,17 @@ impl Colors {
     }
 }
 
+impl Colors {
+    /// The bar's background, text and separator color, on the output with focus or another one.
+    pub fn bar(&self, focused: bool) -> (Rgba, Rgba, Rgba) {
+        if focused {
+            (self.focus_bar_bg, self.focus_bar_fg, self.focus_sep_fg)
+        } else {
+            (self.bar_bg, self.bar_fg, self.sep_fg)
+        }
+    }
+}
+
 /// The workspace button label for a workspace name, applying `strip_workspace_numbers` and
 /// `strip_workspace_name` like i3bar (`1:mail` shows as `mail` or `1`).
 pub fn workspace_label(config: &BarConfig, name: &str, num: i32) -> String {

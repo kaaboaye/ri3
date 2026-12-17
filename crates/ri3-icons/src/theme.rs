@@ -41,8 +41,9 @@ impl Themes {
         Themes { icon_dirs, pixmap_dirs: data_dirs.iter().map(|d| d.join("pixmaps")).collect(), themes }
     }
 
-    /// The file that fits `size` pixels best: from the first theme that has the icon at all.
-    pub fn find(&self, icon: &str, size: u32) -> Option<PathBuf> {
+    /// The file that fits `size` pixels best: from the first theme that has the icon at all. `extra` is one more
+    /// directory with themes or plain image files (where an application keeps its own icons).
+    pub fn find(&self, icon: &str, size: u32, extra: Option<&Path>) -> Option<PathBuf> {
         if icon.contains('/') {
             return None;
         }
@@ -53,14 +54,18 @@ impl Themes {
                 if best.as_ref().is_some_and(|(d, _)| *d <= distance) {
                     continue;
                 }
-                let folders = self.icon_dirs.iter().map(|base| base.join(&theme.name).join(&dir.path));
-                if let Some(path) = folders.into_iter().find_map(|f| image_in(&f, icon)) {
+                let bases = self.icon_dirs.iter().map(PathBuf::as_path).chain(extra);
+                let mut folders = bases.map(|base| base.join(&theme.name).join(&dir.path));
+                if let Some(path) = folders.find_map(|f| image_in(&f, icon)) {
                     best = Some((distance, path));
                 }
             }
             best.map(|(_, path)| path)
         });
-        in_theme.or_else(|| self.icon_dirs.iter().chain(&self.pixmap_dirs).find_map(|dir| image_in(dir, icon)))
+        in_theme.or_else(|| {
+            let plain = self.icon_dirs.iter().chain(&self.pixmap_dirs).map(PathBuf::as_path);
+            extra.into_iter().chain(plain).find_map(|dir| image_in(dir, icon))
+        })
     }
 }
 

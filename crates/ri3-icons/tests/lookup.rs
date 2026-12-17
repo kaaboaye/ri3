@@ -83,6 +83,22 @@ fn the_configured_theme_wins_over_hicolor() {
 }
 
 #[test]
+fn an_applications_own_icon_directory() {
+    let d = DataDir::new("extra");
+    d.icon("Fancy", "themed", "#0000ff");
+    let own = d.path("opt/icons");
+    write(own.join("plain.svg"), &svg("#ff0000"));
+    write(own.join("themed.svg"), &svg("#ff0000"));
+    write(own.join("hicolor/scalable/apps/nested.svg"), &svg("#ff0000"));
+    let icons = d.icons(Some("Fancy"));
+    assert_eq!(icons.named("plain", 16), None);
+    assert_eq!(color(icons.named_in("plain", 16, Some(&own))), RED);
+    assert_eq!(color(icons.named_in("nested", 16, Some(&own))), RED);
+    // The user's theme may restyle an application's icon.
+    assert_eq!(color(icons.named_in("themed", 16, Some(&own))), BLUE);
+}
+
+#[test]
 fn absolute_paths_and_newly_installed_applications() {
     let d = DataDir::new("install");
     let mut icons = d.icons(None);

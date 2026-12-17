@@ -251,6 +251,7 @@ impl Ri3 {
             return;
         }
         self.windows.keyboard_focus = target.clone();
+        self.dismiss_popups();
         if let Some(KeyboardFocusTarget::X11(x11)) = &target {
             self.raise_x11(x11);
         }

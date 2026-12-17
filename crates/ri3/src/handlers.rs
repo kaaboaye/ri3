@@ -3,7 +3,7 @@
 use std::os::fd::OwnedFd;
 
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
-use smithay::desktop::{PopupKind, PopupManager, Window, find_popup_root_surface, get_popup_toplevel_coords};
+use smithay::desktop::{PopupKind, PopupManager, Window};
 use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
 use smithay::input::keyboard::LedState;
 use smithay::input::pointer::{CursorImageStatus, Focus};
@@ -178,9 +178,14 @@ impl OutputHandler for Ri3 {
 }
 
 impl FractionalScaleHandler for Ri3 {
-    /// The scale of the output the surface is on (the focused one until it is shown somewhere).
+    /// The scale of the output the surface's window, layer surface or popup is on (the first output until it is
+    /// managed).
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        let output = self.output_of_surface(&surface).or_else(|| self.focused_output());
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let output = self.output_of_surface(&root).or_else(|| self.space.outputs().next().cloned());
         if let Some(output) = output {
             let scale = output.current_scale().fractional_scale();
             smithay::wayland::compositor::with_states(&surface, |states| {
@@ -244,7 +249,9 @@ impl XdgShellHandler for Ri3 {
     ) {
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+    fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, serial: Serial) {
+        self.grab_popup(surface, serial);
+    }
 }
 
 impl XdgDecorationHandler for Ri3 {
@@ -265,24 +272,6 @@ impl XdgDecorationHandler for Ri3 {
     }
 
     fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
-}
-
-impl Ri3 {
-    fn unconstrain_popup(&self, popup: &PopupSurface) {
-        let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else { return };
-        let Some(window) = self.space.elements().find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root)) else {
-            return;
-        };
-        let Some(output) = self.space.outputs_for_element(window).into_iter().next() else { return };
-        let Some(output_geo) = self.space.output_geometry(&output) else { return };
-        let Some(window_geo) = self.space.element_geometry(window) else { return };
-        let mut target = output_geo;
-        target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
-        target.loc -= window_geo.loc;
-        popup.with_pending_state(|state| {
-            state.geometry = state.positioner.get_unconstrained_geometry(target);
-        });
-    }
 }
 
 /// Sends the initial configure to new popups (toplevels get theirs when they are managed).
