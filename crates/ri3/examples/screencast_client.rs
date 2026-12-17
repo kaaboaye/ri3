@@ -139,7 +139,9 @@ fn save(frames: &Frames, name: &str) {
     let (width, height) = (*width, *height);
     let blue_first = matches!(*format, VideoFormat::BGRx | VideoFormat::BGRA);
     let rgba: Vec<u8> = pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| if blue_first { [p[2], p[1], p[0], 255] } else { [p[0], p[1], p[2], 255] })
         .collect();
     let path = format!("{}/screencast-{name}.png", frames.out);
@@ -150,11 +152,11 @@ fn save(frames: &Frames, name: &str) {
     encoder.write_header().unwrap().write_image_data(&rgba).unwrap();
     // The two most common colors and their share of the picture.
     let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
-    for p in rgba.chunks_exact(4) {
+    for p in rgba.as_chunks::<4>().0 {
         *counts.entry([p[0], p[1], p[2]]).or_default() += 1;
     }
     let mut top: Vec<_> = counts.into_iter().collect();
-    top.sort_by(|a, b| b.1.cmp(&a.1));
+    top.sort_by_key(|color| std::cmp::Reverse(color.1));
     let total = (width * height).max(1) as f64;
     let colors: Vec<String> = top
         .iter()

@@ -105,13 +105,45 @@ scaled down. Titlebars are drawn at the monitor's resolution.
 
 `wlr-randr` and `kanshi` work through wlr-output-management; what they change lasts until the next `reload`.
 
+## Screen sharing
+
+ri3 is its own xdg-desktop-portal backend for screen casts, so Chromium, Firefox, OBS and others can share a
+monitor, a window or a *group*: any container, such as one tabbed half of the screen, or a whole workspace.
+
+Setup, once (PipeWire, WirePlumber, `xdg-desktop-portal` and `xdg-desktop-portal-gtk` have to be installed):
+
+    sudo install -m644 contrib/ri3.portal /usr/share/xdg-desktop-portal/portals/ri3.portal
+    install -Dm644 contrib/ri3-portals.conf ~/.config/xdg-desktop-portal/ri3-portals.conf
+
+and in `~/.config/ri3/config`, so the portal service sees this session even if it was already running:
+
+    exec dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP I3SOCK && systemctl --user try-restart xdg-desktop-portal
+
+When an app asks to share (in Chromium: the *Window* tab of its dialog offers windows and groups, *Entire screen*
+monitors), ri3 dims the screen, outlines what can be shared and lists it, hidden workspaces included. Groups are
+named like in i3, `T[firefox foot]`. Press the key shown or click; arrows and Enter work too, Escape cancels. The
+group around the focused window is preselected.
+
+A shared group is followed live. The stream shows the windows the container shows, without tabs, titlebars and
+borders (so nobody reads the titles of your other tabs): switching tabs switches the picture, windows moved in or
+out appear or disappear, and it keeps going on a hidden workspace. To add a window to a tabbed group, focus it and
+`move left`/`right` into the group, or mark the group once and use `move container to mark share`. Closing the
+group's last window ends the stream.
+
+`ri3-msg -t screencast` prints running casts and the open picker. `ri3-msg -t screencast '{"action":"pick","hint":"c"}'`
+(or `"con_id":12`, `"output":"DP-1"`) chooses, `{"action":"cancel"}` closes the picker, `{"action":"stop","cast":1}`
+ends a cast.
+
+If no picker appears, check that ri3 logged `screen cast portal on the session bus`, and what
+`journalctl --user -u xdg-desktop-portal -b` says.
+
 ## Not tested yet
 
 Everything that needs the GPU's display side or real input devices has only been compiled, not run: the
 container cannot take over the GPU while the X session owns it. What was tested in the container: the `output`
 parser and the mode/placement rules (unit tests), rendering at scale 1.5 and with rotated outputs on headless
 outputs, wlr-output-management with `wlr-randr`, GLES offscreen rendering for screenshots on the real render
-node, and the error path when no seat is available. Expect the first run on hardware to find problems; the log
+node, reading screen-cast regions back from it, and the error path when no seat is available. Expect the first run on hardware to find problems; the log
 is the most useful thing to bring back.
 
 Not there yet: Xwayland, a bar, input settings (tap-to-click, pointer speed, per-device layouts), custom modes

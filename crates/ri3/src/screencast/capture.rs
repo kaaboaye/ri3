@@ -253,7 +253,7 @@ fn copy_region(src: &[u8], region: Rectangle<i32, Buffer>, dst: &mut [u8], dst_s
         let (Some(from), Some(to)) = (src.get(from..from + row_bytes), dst.get_mut(to..to + row_bytes)) else { break };
         to.copy_from_slice(from);
         if swap {
-            for pixel in to.chunks_exact_mut(4) {
+            for pixel in to.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
         }

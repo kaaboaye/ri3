@@ -1,43 +1,17 @@
 #!/bin/sh
-# Screen casting a window group through xdg-desktop-portal and PipeWire, the way Chromium does it.
+# Screen casting a window group through xdg-desktop-portal and PipeWire, the way Chromium does it. Run it with
 #
-# Without arguments (from run-all.sh) this starts a session bus, PipeWire and WirePlumber in a private runtime
-# directory, then a headless ri3 that runs this script again with `inside`. Inside, it starts
-# xdg-desktop-portal with ri3's portal files, builds the developer's layout (a tabbed group on the left, a
-# window on the right), asks the *frontend* portal for a screen cast with the test client, picks the group
-# through `ri3-msg -t screencast`, and checks the frames while the group changes: tab switch, a window moved
-# in and out, its workspace hidden, the group resized. Then an output cast with persist_mode, restored without asking.
-# Frames land in target/e2e/screencast-*.png.
+#     ./dev tests/e2e/with-portal.sh debug 1280x720 /src/tests/e2e/screencast.sh
+#
+# Builds the developer's layout (a tabbed group on the left, a window on the right), asks the *frontend* portal
+# for a screen cast with the test client (crates/ri3/examples/screencast_client.rs), picks the group through
+# `ri3-msg -t screencast`, and checks the frames while the group changes: tab switch, windows moved in and out,
+# its workspace hidden, the group resized. Then an output cast with persist_mode, restored without asking.
+# The frames land in target/e2e/screencast-*.png.
 set -u
 
-if [ "${1:-}" != inside ]; then
-    cd /src || exit 1
-    mkdir -p target/e2e
-    rt=$(mktemp -d /tmp/ri3-screencast.XXXXXX)
-    chmod 700 "$rt"
-    export XDG_RUNTIME_DIR="$rt"
-    export DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus"
-    dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --nofork --nopidfile >target/e2e/screencast-dbus.log 2>&1 &
-    bus=$!
-    pipewire >target/e2e/screencast-pipewire.log 2>&1 &
-    pw=$!
-    for _ in $(seq 50); do [ -S "$rt/pipewire-0" ] && [ -S "$rt/bus" ] && break; sleep 0.1; done
-    wireplumber >target/e2e/screencast-wireplumber.log 2>&1 &
-    wp=$!
-    NO_COLOR=1 timeout 170 target/debug/ri3 --backend headless --headless-outputs 1280x720 \
-        -c /src/tests/e2e/test.config --exec "/src/tests/e2e/screencast.sh inside" 2>&1 </dev/null \
-        | tee target/e2e/screencast.log | grep --line-buffered -v " INFO \| WARN \| DEBUG "
-    status=$?
-    kill "$wp" "$pw" 2>/dev/null
-    sleep 0.3
-    kill "$bus" 2>/dev/null
-    wait 2>/dev/null
-    rm -rf "$rt"
-    exit $status
-fi
-
-msg=/src/target/debug/ri3-msg
-client=/src/target/debug/examples/screencast_client
+msg=$BIN/ri3-msg
+client=$BIN/examples/screencast_client
 out=/src/target/e2e
 work=$(mktemp -d /tmp/ri3-screencast-work.XXXXXX)
 failures=0
@@ -46,10 +20,8 @@ pass() { echo "ok: $*"; }
 
 finish() {
     exec 3>&- 2>/dev/null
-    [ -n "${portal_pid:-}" ] && kill "$portal_pid" 2>/dev/null
     rm -rf "$work"
     if [ "$failures" -eq 0 ]; then echo "screencast: all checks passed"; else echo "screencast: $failures check(s) failed"; fi
-    $msg -q exit
     exit 0
 }
 
@@ -108,19 +80,9 @@ cpu_during() { # seconds → CPU use of ri3, % of one core
     awk -v d=$((b - a)) -v s="$1" -v hz="$(getconf CLK_TCK)" 'BEGIN { printf "%.1f", d * 100 / (s * hz) }'
 }
 
-# xdg-desktop-portal with ri3's portal definition and config (as docs/running.md installs them).
-mkdir -p "$work/portals" "$work/config/xdg-desktop-portal"
-cp /usr/share/xdg-desktop-portal/portals/gtk.portal /src/contrib/ri3.portal "$work/portals/"
-cp /src/contrib/ri3-portals.conf "$work/config/xdg-desktop-portal/"
-dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP I3SOCK 2>/dev/null
-XDG_DESKTOP_PORTAL_DIR="$work/portals" XDG_CONFIG_HOME="$work/config" \
-    /usr/lib/xdg-desktop-portal -r >"$out/screencast-portal.log" 2>&1 &
-portal_pid=$!
-wait_for "gdbus introspect --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop | grep -q ScreenCast" 100 \
-    || { fail "xdg-desktop-portal has no ScreenCast"; finish; }
-version=$(gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop \
-    --method org.freedesktop.DBus.Properties.Get org.freedesktop.portal.ScreenCast AvailableSourceTypes)
-echo "portal ScreenCast AvailableSourceTypes: $version"
+echo "portal source types: $(gdbus call --session --dest org.freedesktop.portal.Desktop \
+    --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Properties.Get \
+    org.freedesktop.portal.ScreenCast AvailableSourceTypes)"
 
 # The developer's layout: workspace 1 split in two, a tabbed group of two terminals on the left (red, green),
 # a terminal on the right (grey).
@@ -141,7 +103,7 @@ wait_for "$msg -t screencast | jq -e '.picker != null'" 100 || { fail "the picke
 echo "picker offers:"
 $msg -t screencast | jq -r '.picker.candidates[] | "  \(.hint)  \(.kind)  \(.label)  (\(.detail))"'
 sleep 0.2
-/src/target/debug/ri3-agent user-screenshot -o "$out/screencast-picker.png" >/dev/null
+$BIN/ri3-agent user-screenshot -o "$out/screencast-picker.png" >/dev/null
 $msg -t screencast "{\"action\":\"pick\",\"con_id\":$group}" | jq -e .success >/dev/null || fail "pick"
 wait_for "grep -q '^started' $work/client.out" 100 || { fail "the cast did not start: $(cat "$work/client.out")"; finish; }
 grep '^started' "$work/client.out"

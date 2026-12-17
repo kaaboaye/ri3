@@ -1,5 +1,6 @@
 # ri3 development image: toolchain, compositor build deps and test clients.
 # Build and run it through ./dev at the repository root.
+# clang: libclang for bindgen, which generates the PipeWire bindings at build time.
 FROM archlinux:latest
 
 RUN pacman -Syu --noconfirm --needed \

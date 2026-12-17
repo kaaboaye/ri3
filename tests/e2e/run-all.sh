@@ -17,3 +17,5 @@ run agent 1920x1080 test.config
 run xwayland 1280x720 test.config
 run bar 1280x720 bar.config
 run outputs 1920x1080,1280x720 outputs.config
+echo "===== screencast"
+timeout 180 tests/e2e/with-portal.sh debug 1280x720 /src/tests/e2e/screencast.sh
