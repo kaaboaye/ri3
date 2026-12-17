@@ -241,9 +241,11 @@ impl Ri3 {
             }
         }
         let mut strays: Vec<Pid> = inherited.iter().filter_map(|bar| Pid::from_raw(bar.pid)).collect();
-        if self.keeper.is_some() && self.handover.is_none() {
-            // After several crashes ri3 starts without knowing anything.
-            strays.extend(self.unknown_bars());
+        if self.keeper.is_some() {
+            // After several crashes ri3 starts without knowing anything, and a ri3 that crashed right after starting a bar
+            // may not have saved it.
+            let unknown: Vec<Pid> = self.unknown_bars().into_iter().filter(|pid| !strays.contains(pid)).collect();
+            strays.extend(unknown);
         }
         for pid in strays {
             let _ = kill_process_group(pid, Signal::TERM);

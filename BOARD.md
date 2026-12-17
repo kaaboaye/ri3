@@ -11,6 +11,7 @@ urgent. Finished things move to the end and are deleted after a while.
 
 | what | where | notes |
 | --- | --- | --- |
+| A stopped Xwayland freezes ri3; ri3-session does not notice a hung ri3 | bug hunter, next | watchdog in ri3, ping from ri3-session (that part from the next login) |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 | Portals: GlobalShortcuts (push-to-talk on a single key), Screenshot, PickColor | branch `portal-global-shortcuts-screenshot` | afterwards install the changed `contrib/ri3.portal` and `ri3-portals.conf` |
 
@@ -77,6 +78,9 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-17 A program that stops reading ri3's events (a paused `i3-msg -m`, a hung i3ipc script, a stopped bar) froze
+  the whole desktop; it is dropped after 10 s now, like in i3. A hanging systemd or D-Bus no longer keeps the monitors black
+  at login. Found by the bug hunter.
 - 2026-12-17 **Windows react as quickly as on i3**: nearly every change shows within 10 ms, also next to an app that needs
   150 ms to draw (it took up to 170 ms before). Windows are cut off at their tile. `tests/perf/latency.py` compares with the
   real i3, `ri3-msg -t timings` shows the running desktop. Still behind i3: see "Later".
