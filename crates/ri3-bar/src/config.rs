@@ -1,29 +1,8 @@
 //! Colors and sizes from the bar's config, with i3bar's defaults and fallbacks (`init_colors` in
 //! `i3bar/src/xcb.c`).
 
+use ri3_bar::paint::Rgba;
 use ri3_ipc::reply::{BarColors, BarConfig};
-
-/// An RGBA color, channels 0–1.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Rgba(pub f64, pub f64, pub f64, pub f64);
-
-impl Rgba {
-    /// Parses `#rrggbb` or `#rrggbbaa` like libi3's `draw_util_hex_to_color`: anything else is `#a9a9a9`.
-    pub fn parse(text: &str) -> Rgba {
-        let channel = |i: usize| {
-            text.get(i..i + 2).and_then(|s| u8::from_str_radix(s, 16).ok()).map_or(0.0, |v| f64::from(v) / 255.0)
-        };
-        if text.len() < 7 || !text.starts_with('#') {
-            return Rgba::parse("#a9a9a9");
-        }
-        let alpha = if text.len() == 9 { channel(7) } else { 1.0 };
-        Rgba(channel(1), channel(3), channel(5), alpha)
-    }
-
-    pub fn opaque(self) -> Rgba {
-        Rgba(self.0, self.1, self.2, 1.0)
-    }
-}
 
 /// Text, background and border of a workspace button or the binding mode indicator.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -130,13 +109,6 @@ pub fn workspace_label(config: &BarConfig, name: &str, num: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_colors_like_libi3() {
-        assert_eq!(Rgba::parse("#ff0000"), Rgba(1.0, 0.0, 0.0, 1.0));
-        assert_eq!(Rgba::parse("#00ff0080").3, 128.0 / 255.0);
-        assert_eq!(Rgba::parse("red"), Rgba::parse("#A9A9A9"));
-    }
 
     #[test]
     fn defaults_and_fallbacks() {

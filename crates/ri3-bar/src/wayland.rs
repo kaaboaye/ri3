@@ -1,5 +1,6 @@
 //! The Wayland side: one layer-shell surface per output the bar is on, drawn into shm buffers, and pointer input.
 
+use ri3_bar::buffer::attach_image;
 use ri3_ipc::reply::{BarMode, BarPosition, Rect};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -14,7 +15,7 @@ use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::GlobalList;
-use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 
 use crate::app::App;
@@ -144,19 +145,9 @@ impl App {
     fn draw_bar(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
         let Some((width, height)) = self.wl.bars[i].size else { return Ok(()) };
         let output = self.wl.bars[i].output.clone();
-        let (layout, mut image) = self.render(&output, width, height)?;
-        let stride = width * 4;
-        let (buffer, canvas) = self.wl.pool.create_buffer(width, height, stride, wl_shm::Format::Argb8888)?;
-        let src_stride = image.stride() as usize;
-        let data = image.data()?;
-        // cairo's ARGB32 is premultiplied native-endian ARGB: wl_shm's Argb8888 on little-endian machines.
-        for (row, dst) in canvas.chunks_exact_mut(stride as usize).take(height as usize).enumerate() {
-            dst.copy_from_slice(&data[row * src_stride..row * src_stride + stride as usize]);
-        }
+        let (layout, image) = self.render(&output, width, height)?;
         let bar = &mut self.wl.bars[i];
-        let surface = bar.layer.wl_surface();
-        buffer.attach_to(surface)?;
-        surface.damage_buffer(0, 0, width, height);
+        attach_image(&mut self.wl.pool, bar.layer.wl_surface(), image)?;
         bar.layer.commit();
         bar.layout = layout;
         Ok(())

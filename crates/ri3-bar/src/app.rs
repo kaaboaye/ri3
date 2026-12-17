@@ -4,6 +4,7 @@
 use std::process::ChildStdout;
 use std::time::Duration;
 
+use ri3_bar::paint::Font;
 use ri3_ipc::reply::{self, BarConfig, BarHiddenState, BarMode};
 use ri3_ipc::{EventType, MessageType};
 use smithay_client_toolkit::reexports::calloop::generic::Generic;
@@ -12,9 +13,9 @@ use smithay_client_toolkit::reexports::calloop::{Interest, LoopHandle, Mode, Pos
 use wayland_client::Connection;
 
 use crate::config::{ButtonColors, Colors, workspace_label};
-use crate::draw::{self, Font, Label};
+use crate::draw::{self, Label};
 use crate::ipc::Ipc;
-use crate::layout::{self, BarLayout, Hit, Measure};
+use crate::layout::{self, BarLayout, Hit};
 use crate::protocol::{Block, Click, Update};
 use crate::status::{self, Status};
 use crate::wayland::Wl;

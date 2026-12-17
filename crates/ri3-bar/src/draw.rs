@@ -1,92 +1,16 @@
 //! Drawing a bar with cairo and pango, the way i3bar draws it (`draw_bars`, `draw_button`, `draw_statusline`).
 
-use pangocairo::{cairo, pango};
+use pangocairo::cairo;
+use ri3_bar::paint::{Font, Rgba, rect};
 
-use crate::config::{ButtonColors, Colors, Rgba};
+use crate::config::{ButtonColors, Colors};
 use crate::layout::{BarLayout, Button, Measure, SEP_VOFF};
 use crate::protocol::Block;
 
-/// i3's fallback font when none is configured (its X core default, `fixed`, is about this size).
-const DEFAULT_FONT: &str = "monospace 9";
-
-/// An i3 font spec as a pango description: `pango:DejaVu Sans 10` → `DejaVu Sans 10`. X core font names
-/// (`-misc-fixed-…`) do not exist on Wayland and fall back to a monospace font.
-pub fn font_description(spec: Option<&str>) -> pango::FontDescription {
-    let name = match spec {
-        Some(s) if s.starts_with("pango:") => s.trim_start_matches("pango:").trim(),
-        Some(s) if !s.starts_with('-') && !s.is_empty() => s,
-        _ => DEFAULT_FONT,
-    };
-    pango::FontDescription::from_string(name)
-}
-
-/// The bar's font, and text measuring.
-pub struct Font {
-    description: pango::FontDescription,
-    /// Height of a line, i3's `font.height`.
-    pub height: i32,
-    /// A context for measuring.
-    measure: cairo::Context,
-}
-
-impl Font {
-    pub fn new(spec: Option<&str>) -> Font {
-        let description = font_description(spec);
-        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).expect("cairo surface");
-        let measure = cairo::Context::new(&surface).expect("cairo context");
-        let layout = pangocairo::functions::create_layout(&measure);
-        layout.set_font_description(Some(&description));
-        let height = layout.pixel_size().1;
-        Font { description, height, measure }
-    }
-
-    fn layout(&self, cr: &cairo::Context, text: &str, markup: bool) -> pango::Layout {
-        let layout = pangocairo::functions::create_layout(cr);
-        layout.set_font_description(Some(&self.description));
-        // Invalid markup is shown as text instead of not at all.
-        if markup && pango::parse_markup(text, '\0').is_ok() {
-            layout.set_markup(text);
-        } else {
-            layout.set_text(text);
-        }
-        layout
-    }
-
-    /// Draws `text` at `(x, y)` like libi3's `draw_text_pango`: one line, ellipsized to `max_width`, vertically
-    /// centred on a line of the font.
-    fn draw(&self, cr: &cairo::Context, text: &str, markup: bool, color: Rgba, (x, y): (i32, i32), max_width: i32) {
-        if max_width <= 0 {
-            return;
-        }
-        let layout = self.layout(cr, text, markup);
-        layout.set_width(max_width * pango::SCALE);
-        layout.set_wrap(pango::WrapMode::Char);
-        layout.set_ellipsize(pango::EllipsizeMode::End);
-        layout.set_single_paragraph_mode(true);
-        let height = layout.pixel_size().1;
-        set_color(cr, color);
-        cr.move_to(f64::from(x), f64::from(y - (height - self.height) / 2));
-        pangocairo::functions::show_layout(cr, &layout);
-    }
-}
-
 impl Measure for Font {
     fn text_width(&self, text: &str, markup: bool) -> i32 {
-        self.layout(&self.measure, text, markup).pixel_size().0
+        Font::text_width(self, text, markup)
     }
-}
-
-fn set_color(cr: &cairo::Context, c: Rgba) {
-    cr.set_source_rgba(c.0, c.1, c.2, c.3);
-}
-
-fn rect(cr: &cairo::Context, color: Rgba, x: i32, y: i32, w: i32, h: i32) {
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    set_color(cr, color);
-    cr.rectangle(f64::from(x), f64::from(y), f64::from(w), f64::from(h));
-    let _ = cr.fill();
 }
 
 /// A button label.
