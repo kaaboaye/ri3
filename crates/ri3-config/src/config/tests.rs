@@ -462,6 +462,33 @@ fn x11_only_directives_are_warnings() {
 }
 
 #[test]
+fn x11_only_programs_are_warnings() {
+    let result = load(
+        "exec --no-startup-id numlockx on
+exec nm-applet
+exec_always xrandr --auto && wallpaper
+bindsym Print exec --no-startup-id maim | xclip -selection clipboard -t image/png
+bindsym Mod4+o exec loginctl lock-session && xset dpms force off
+",
+    );
+    assert!(result.errors.is_empty());
+    let warnings = warning_messages(&result);
+    let lines: Vec<(Option<usize>, &str)> =
+        warnings.iter().map(|(line, m)| (*line, m.split("; on ri3 use").next().unwrap())).collect();
+    assert_eq!(
+        lines,
+        [
+            (Some(1), "numlockx only works on X11, not starting it"),
+            (Some(3), "xrandr only works on X11"),
+            (Some(4), "maim only works on X11"),
+            (Some(5), "xset only works on X11"),
+        ]
+    );
+    assert!(result.config.exec[0].only_x11() && !result.config.exec[1].only_x11());
+    assert!(!result.config.exec_always[0].only_x11());
+}
+
+#[test]
 fn syntax_errors_and_unknown_values() {
     let result =
         load("font pango:x 8\nfrobnicate 1\nfocus_on_window_activation sometimes\nset foo bar\nshow_marks no\n");
@@ -514,6 +541,50 @@ include ~/../ri3\\ no-such-dir/x \"$HOME/../ri3-nope\"/y 'conf.d/late.cfg'
     // was preprocessed; late.cfg sees everything.
     assert_eq!(commands, ["nop a", "exec $term", "exec $browser", "exec foot"]);
     assert_eq!(result.config.mode("m").unwrap().bindings.len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A ri3 config around an i3 config: its own bindings win, before and after the `include`.
+#[test]
+fn bindings_of_the_including_file_win() {
+    let dir = std::env::temp_dir().join(format!("ri3-config-override-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write(
+        "config",
+        "bindsym Mod4+a nop ri3 a
+include i3
+bindsym Mod4+c nop ri3 c
+mode \"m\" {
+    bindsym x nop ri3 x
+}
+",
+    );
+    write(
+        "i3",
+        "bindsym Mod4+a nop i3 a
+bindsym Mod4+b nop i3 b
+bindsym Mod4+c nop i3 c
+mode \"m\" {
+    bindsym x nop i3 x
+    bindsym y nop i3 y
+}
+",
+    );
+    let result = Config::load(dir.join("config"));
+    assert!(result.errors.is_empty() && result.warnings.is_empty(), "{result:#?}");
+    let commands = |mode: &str| -> Vec<String> {
+        result.config.mode(mode).unwrap().bindings.iter().map(|b| b.command.clone()).collect()
+    };
+    assert_eq!(commands(DEFAULT_MODE), ["nop ri3 a", "nop i3 b", "nop ri3 c"]);
+    assert_eq!(commands("m"), ["nop ri3 x", "nop i3 y"]);
+
+    // Within a file, and between two files included side by side, it is i3's error.
+    write("config", "include i3\ninclude other\nbindsym Mod4+d nop\nbindsym Mod4+d nop\n");
+    write("other", "bindsym Mod4+a nop other\n");
+    let messages = error_messages(&Config::load(dir.join("config")));
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages[0].1.contains("Mod4+a") && messages[1].1.contains("Mod4+d"), "{messages:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

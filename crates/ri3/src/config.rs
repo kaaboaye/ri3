@@ -2,8 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use ri3_config::config::{Color, ColorClass as CfgColorClass, Config, LoadError};
+use ri3_config::config::{Color, ColorClass as CfgColorClass, Config, Exec, LoadError};
 use ri3_tree::Settings;
+use smithay::wayland::selection::primary_selection::clear_primary_selection;
 
 use crate::render::{ColorClass, Colors};
 use crate::state::Ri3;
@@ -63,18 +64,11 @@ pub fn load(explicit: Option<&Path>) -> LoadedConfig {
             (Config::from_str(DEFAULT_CONFIG, "<default>"), None, DEFAULT_CONFIG.to_string())
         }
     };
-    for err in &result.errors {
-        match err {
-            LoadError::Syntax { error, .. } => {
-                for line in &error.report {
-                    tracing::error!("{line}");
-                }
-            }
-            LoadError::Semantic(d) => tracing::error!(file = %d.file, line = ?d.line, "{}", d.message),
-        }
+    for line in error_lines(&result.errors) {
+        tracing::error!("{line}");
     }
     for w in &result.warnings {
-        tracing::warn!(file = %w.file, line = ?w.line, "{}", w.message);
+        tracing::warn!("{w}");
     }
     let files = result
         .files
@@ -83,6 +77,35 @@ pub fn load(explicit: Option<&Path>) -> LoadedConfig {
         .map(|f| (f.clone(), std::fs::read_to_string(f).unwrap_or_default()))
         .collect();
     LoadedConfig { config: result.config, path, raw, files }
+}
+
+/// Config errors as text: syntax errors with the place in the line marked, like i3 logs them.
+fn error_lines(errors: &[LoadError]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for error in errors {
+        match error {
+            LoadError::Syntax { error, .. } => lines.extend(error.report.iter().cloned()),
+            LoadError::Semantic(diagnostic) => lines.push(diagnostic.to_string()),
+        }
+    }
+    lines
+}
+
+/// `ri3 -C`: prints what is wrong with the config, and what in it only works on X11. Returns whether it is valid.
+pub fn check(explicit: Option<&Path>) -> bool {
+    let Some(path) = find_config(explicit) else {
+        println!("no config file found; ri3 would use i3's default config");
+        return true;
+    };
+    let result = Config::load(&path);
+    println!("config: {}", path.display());
+    for line in error_lines(&result.errors) {
+        println!("{line}");
+    }
+    for warning in &result.warnings {
+        println!("warning: {warning}");
+    }
+    result.errors.is_empty()
 }
 
 fn color(c: Color) -> [f32; 4] {
@@ -110,6 +133,11 @@ pub fn colors(config: &Config) -> Colors {
     }
 }
 
+/// The commands of `exec` lines, without those that only start X11-only programs (the config loader says so).
+fn started(execs: &[Exec]) -> impl Iterator<Item = String> {
+    execs.iter().filter(|e| !e.only_x11()).map(|e| e.command.clone())
+}
+
 impl Ri3 {
     /// Applies a freshly loaded config to the running compositor.
     pub fn apply_config(&mut self, loaded: LoadedConfig) {
@@ -118,15 +146,18 @@ impl Ri3 {
         self.colors = colors(&loaded.config);
         self.binding_mode = "default".into();
         self.config = loaded;
+        if !self.config.config.primary_selection {
+            clear_primary_selection(&self.display_handle, &self.seat);
+        }
     }
 
     /// Runs `exec` (first start only) and `exec_always` lines.
     pub fn run_startup_execs(&mut self, first_start: bool) {
         let mut commands: Vec<String> = Vec::new();
         if first_start {
-            commands.extend(self.config.config.exec.iter().map(|e| e.command.clone()));
+            commands.extend(started(&self.config.config.exec));
         }
-        commands.extend(self.config.config.exec_always.iter().map(|e| e.command.clone()));
+        commands.extend(started(&self.config.config.exec_always));
         for command in commands {
             self.spawn(&command);
         }

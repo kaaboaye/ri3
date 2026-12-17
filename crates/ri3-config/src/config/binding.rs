@@ -197,7 +197,7 @@ impl Binding {
     }
 
     /// `binding_same_key`: whether both bindings trigger on the same input (keysyms compare case-insensitively).
-    fn same_key(&self, other: &Binding) -> bool {
+    pub(super) fn same_key(&self, other: &Binding) -> bool {
         let same_input = match (&self.input, &other.input) {
             (BindingInput::Keysym(a), BindingInput::Keysym(b)) => a.eq_ignore_ascii_case(b),
             (a, b) => a == b,

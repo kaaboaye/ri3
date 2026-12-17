@@ -45,6 +45,8 @@ pub enum NestedEvent {
     Close,
     Keymap(String),
     Key { keycode: u32, pressed: bool },
+    /// Whether NumLock and CapsLock are on.
+    KeyLocks { num: bool, caps: bool },
     KeyboardFocus(bool),
     PointerMotion(f64, f64),
     PointerButton { button: u32, pressed: bool },
@@ -262,6 +264,7 @@ impl Ri3 {
                     tracing::warn!(?err, "could not use the parent's keymap");
                 }
             }
+            NestedEvent::KeyLocks { num, caps } => self.set_key_locks(Some(num), Some(caps)),
             NestedEvent::Key { keycode, pressed } => {
                 let state = if pressed { KeyState::Pressed } else { KeyState::Released };
                 // Wayland sends evdev codes; xkb keycodes are offset by 8.
@@ -381,11 +384,13 @@ impl KeyboardHandler for Client {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: Modifiers,
+        modifiers: Modifiers,
         _: RawModifiers,
         _: u32,
     ) {
-        // The session's own xkb state derives modifiers from the forwarded keys.
+        // The session's own xkb state derives modifiers from the forwarded keys, but NumLock and CapsLock may have
+        // been turned on elsewhere.
+        self.events.push(NestedEvent::KeyLocks { num: modifiers.num_lock, caps: modifiers.caps_lock });
     }
 
     fn update_keymap(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, keymap: Keymap<'_>) {

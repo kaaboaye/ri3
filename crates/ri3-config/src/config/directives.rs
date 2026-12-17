@@ -11,10 +11,12 @@ use super::{
     LoadResult, Mode, Modifiers, MouseWarping, PopupDuringFullscreen, Problem, Size, SmartGaps, TilingDrag, TitleAlign,
     WorkspaceConfig, WorkspaceLayout, include, input, output,
 };
+use crate::command::{Command, CommandList};
 use crate::criteria::Criteria;
 use crate::output_name::kernel_name;
 use crate::parser::{Call, ConfigEvent, parse_config_located};
 use crate::preprocess::{Variables, preprocess};
+use crate::x11_tools::{self, X11Tool};
 use crate::util::{boolstr, clamp_i32, long_arg, str_arg, ws_name_to_number};
 
 /// Loading state shared by the config file and everything it includes.
@@ -33,6 +35,13 @@ pub(super) struct Loader {
     mode: Option<(String, bool)>,
     /// The `bar` block being parsed.
     bar: Option<BarConfig>,
+    /// How many `include`s lead to the file being loaded.
+    depth: usize,
+    /// Where the directive being applied is.
+    file: String,
+    line: usize,
+    /// Where each binding in `config.modes` came from, in the same order.
+    binding_origins: Vec<Vec<Origin>>,
     /// Index into `config.workspaces` of the `workspace <name> output …` line being parsed, which calls
     /// `cfg_workspace` once per output.
     workspace: Option<usize>,
@@ -40,6 +49,13 @@ pub(super) struct Loader {
     output: Option<usize>,
     /// Index into `config.inputs` of the `input <identifier> …` line or block being parsed.
     input: Option<usize>,
+}
+
+/// Where a binding was configured.
+struct Origin {
+    depth: usize,
+    file: String,
+    line: usize,
 }
 
 impl Loader {
@@ -64,6 +80,8 @@ impl Loader {
                 ConfigEvent::Error(error) => self.error(LoadError::Syntax { file: file.to_string(), error }),
                 ConfigEvent::Call(call) => {
                     let mut problems = Vec::new();
+                    self.line = line;
+                    self.file = file.to_string();
                     self.apply(&call, dir, &mut problems);
                     for problem in problems {
                         let at = |message| Diagnostic { file: file.to_string(), line: Some(line), message };
@@ -83,6 +101,18 @@ impl Loader {
 
     /// Finishes loading like `load_configuration`: bars without a font get the global one.
     pub(super) fn finish(mut self) -> LoadResult {
+        // Only now, so a binding that was replaced is not worth a warning.
+        for (mode, origins) in self.config.modes.iter().zip(&self.binding_origins) {
+            for (binding, origin) in mode.bindings.iter().zip(origins) {
+                for tool in x11_tools_of_binding(&binding.command) {
+                    self.warnings.push(Diagnostic {
+                        file: origin.file.clone(),
+                        line: Some(origin.line),
+                        message: format!("{} only works on X11; on ri3 use {}", tool.program, tool.instead),
+                    });
+                }
+            }
+        }
         if let Some(font) = &self.config.font {
             for bar in &mut self.config.bars {
                 bar.font.get_or_insert_with(|| font.clone());
@@ -110,7 +140,9 @@ impl Loader {
                     )));
                     self.mode = None;
                 } else {
-                    if config.mode(&name).is_some() {
+                    // A file may add to the modes of the files it includes.
+                    let origins = config.modes.iter().position(|m| m.name == name).and_then(|i| self.binding_origins.get(i));
+                    if origins.is_some_and(|o| o.iter().any(|origin| origin.depth == self.depth)) {
                         problems.push(Problem::Warning(format!(
                             "the binding mode \"{name}\" is defined at least twice, its bindings are merged"
                         )));
@@ -120,6 +152,13 @@ impl Loader {
             }
             "cfg_exec" => {
                 let exec = Exec { command: text(2), no_startup_id: str_arg(call, 1).is_some() };
+                let skipped = if exec.only_x11() { ", not starting it" } else { "" };
+                for tool in x11_tools::used_in(&exec.command) {
+                    problems.push(Problem::Warning(format!(
+                        "{} only works on X11{skipped}; on ri3 use {}",
+                        tool.program, tool.instead
+                    )));
+                }
                 if str_arg(call, 0) == Some("exec") { config.exec.push(exec) } else { config.exec_always.push(exec) }
             }
             "cfg_for_window" => {
@@ -313,6 +352,13 @@ impl Loader {
                 let directive = call.func.trim_start_matches("cfg_");
                 problems.push(Problem::Warning(format!("{directive} only applies to X11, ignoring it")));
             }
+            "cfg_primary_selection" => match input::parse_flag(&text(0)) {
+                Some(on) => config.primary_selection = on,
+                None => problems.push(Problem::Error(format!(
+                    "invalid primary_selection \"{}\", expected enabled or disabled",
+                    text(0)
+                ))),
+            },
             "cfg_bar_start" => self.bar = Some(BarConfig::default()),
             "cfg_bar_finish" => {
                 if let Some(mut bar) = self.bar.take() {
@@ -353,15 +399,20 @@ impl Loader {
                 }
                 Ok(real) if self.files.contains(&real) => {}
                 Ok(real) => {
+                    self.depth += 1;
                     if let Err(error) = self.load_file(&real) {
                         problems.push(Problem::Error(format!("include: cannot read {}: {error}", real.display())));
                     }
+                    self.depth -= 1;
                 }
             }
         }
     }
 
     /// `cfg_binding` / `cfg_mode_binding`: adds a binding to the default mode or the current mode block.
+    ///
+    /// The same key in a file and in one it includes is an error in i3. In ri3 the including file's binding
+    /// replaces the other, so `~/.config/ri3/config` can include an i3 config and change some of its bindings.
     fn binding(&mut self, call: &Call, problems: &mut Vec<Problem>) {
         let (name, pango_markup) = match (&self.mode, call.func) {
             (_, "cfg_binding") => (DEFAULT_MODE, false),
@@ -376,7 +427,21 @@ impl Loader {
             modes.push(Mode { name: name.to_string(), pango_markup, bindings: Vec::new() });
             modes.len() - 1
         });
-        modes[index].add(binding, problems);
+        self.binding_origins.resize_with(modes.len(), Vec::new);
+        let origins = &mut self.binding_origins[index];
+        let origin = Origin { depth: self.depth, file: self.file.clone(), line: self.line };
+        let same_key = modes[index].bindings.iter().position(|earlier| earlier.same_key(&binding));
+        match same_key.filter(|&i| origins[i].depth != self.depth) {
+            Some(i) if origins[i].depth > self.depth => {
+                modes[index].bindings[i] = binding;
+                origins[i] = origin;
+            }
+            Some(_) => {}
+            None => {
+                modes[index].add(binding, problems);
+                origins.push(origin);
+            }
+        }
     }
 
     /// The criteria of the current `for_window`/`assign`/`no_focus`, unless i3 would ignore the directive.
@@ -419,4 +484,13 @@ impl Loader {
             workspaces.len() - 1
         })
     }
+}
+
+/// The X11-only programs the `exec` commands of a binding run.
+fn x11_tools_of_binding(command: &str) -> Vec<&'static X11Tool> {
+    let execs = CommandList::parse(command).groups.into_iter().flat_map(|group| group.ops).filter_map(|op| match op {
+        Command::Exec { command, .. } => Some(command),
+        _ => None,
+    });
+    execs.flat_map(|command| x11_tools::used_in(&command)).collect()
 }

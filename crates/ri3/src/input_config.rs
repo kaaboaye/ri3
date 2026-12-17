@@ -51,6 +51,8 @@ pub struct InputState {
     device_xkb: HashMap<String, Xkb>,
     /// Scroll speed per device id, where it is not 1.
     scroll_factors: HashMap<String, f64>,
+    /// `xkb_numlock` and `xkb_capslock` as last applied.
+    locks: (Option<bool>, Option<bool>),
 }
 
 /// sway's device types of a libinput device: a pointer that can tap is a touchpad.
@@ -169,6 +171,12 @@ impl Ri3 {
         if !matches!(self.backend, Backend::Nested(_)) {
             let seat_xkb = self.input.seat_xkb.clone();
             self.use_xkb(&seat_xkb);
+            // Only when the config changed: a reload must not undo what the user pressed since.
+            let locks = (keyboard.xkb_numlock, keyboard.xkb_capslock);
+            if locks != self.input.locks {
+                self.input.locks = locks;
+                self.set_key_locks(locks.0, locks.1);
+            }
         }
         let devices = match &self.backend {
             Backend::Udev(udev) => udev.input_devices(),
@@ -220,6 +228,7 @@ impl Ri3 {
             return;
         }
         let keyboard = self.seat.get_keyboard().unwrap();
+        let before = keyboard.modifier_state();
         let config = XkbConfig {
             rules: &xkb.rules,
             model: &xkb.model,
@@ -231,8 +240,24 @@ impl Ri3 {
             Ok(()) => {
                 tracing::info!(?xkb, "keyboard layout");
                 self.input.active_xkb = Some(xkb.clone());
+                // A new keymap starts with everything unlocked.
+                if before.num_lock || before.caps_lock {
+                    self.set_key_locks(Some(before.num_lock), Some(before.caps_lock));
+                }
             }
             Err(err) => tracing::error!(?xkb, ?err, "invalid keyboard layout, keeping the previous one"),
+        }
+    }
+
+    /// Turns NumLock and CapsLock on or off, where given, like pressing the key would.
+    pub fn set_key_locks(&mut self, num_lock: Option<bool>, caps_lock: Option<bool>) {
+        let keyboard = self.seat.get_keyboard().unwrap();
+        let mut mods = keyboard.modifier_state();
+        mods.num_lock = num_lock.unwrap_or(mods.num_lock);
+        mods.caps_lock = caps_lock.unwrap_or(mods.caps_lock);
+        if keyboard.set_modifier_state(mods) != 0 {
+            keyboard.advertise_modifier_state(self);
+            self.backend.update_leds(keyboard.led_state());
         }
     }
 }

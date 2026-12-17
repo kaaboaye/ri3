@@ -98,6 +98,8 @@ pub struct Config {
     pub ipc_kill_timeout: Duration,
     /// `bar { … }` blocks, in config order.
     pub bars: Vec<BarConfig>,
+    /// `primary_selection` (ri3 extension, sway's syntax): selected text can be pasted with a middle click.
+    pub primary_selection: bool,
     /// `output <name> …` (ri3 extension, sway's syntax), one entry per name in the order first seen.
     pub outputs: Vec<OutputConfig>,
     /// `input <identifier> …` (ri3 extension, sway's syntax), one entry per identifier in the order first seen.
@@ -141,6 +143,7 @@ impl Default for Config {
             ipc_socket: None,
             ipc_kill_timeout: Duration::from_secs(10),
             bars: Vec::new(),
+            primary_selection: true,
             outputs: Vec::new(),
             inputs: Vec::new(),
         }
@@ -238,6 +241,13 @@ pub struct Exec {
     pub command: String,
     /// `--no-startup-id`: do not track startup notification for it.
     pub no_startup_id: bool,
+}
+
+impl Exec {
+    /// Whether this only starts programs that do nothing without a real X server; ri3 skips it then.
+    pub fn only_x11(&self) -> bool {
+        crate::x11_tools::only_x11(&self.command)
+    }
 }
 
 /// `for_window [criteria] command`: runs `command` on every new window matching `criteria` (and on windows that

@@ -31,6 +31,7 @@ mod xwayland;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
 
@@ -42,6 +43,8 @@ pub struct Options {
     /// Output sizes for the headless backend, e.g. `1920x1080,1280x720`.
     pub headless_outputs: Vec<(i32, i32)>,
     pub config: Option<PathBuf>,
+    /// Only check the config and exit.
+    pub check_config: bool,
     /// Command to start once the compositor is up (handy for tests).
     pub startup_command: Option<String>,
     /// Run as the agent session with this name (implies the nested backend unless another is given).
@@ -65,7 +68,7 @@ pub enum BackendKind {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ri3 [--backend udev|headless|headless-gpu|nested|winit] [--headless-outputs WxH[,WxH…]] [-c CONFIG] [--exec COMMAND]\n\
+        "usage: ri3 [--backend udev|headless|headless-gpu|nested|winit] [--headless-outputs WxH[,WxH…]] [-c CONFIG] [-C] [--exec COMMAND]\n\
          \x20          [--agent NAME] [--ipc-socket PATH] [--no-xwayland]"
     );
     std::process::exit(2);
@@ -111,6 +114,7 @@ fn parse_options() -> Options {
         backend: default_backend(),
         headless_outputs: vec![(1920, 1080)],
         config: None,
+        check_config: false,
         startup_command: None,
         agent: None,
         ipc_socket: None,
@@ -139,6 +143,7 @@ fn parse_options() -> Options {
                 options.headless_outputs = spec.split(',').map(|s| parse_size(s).unwrap_or_else(|| usage())).collect();
             }
             "-c" | "--config" => options.config = Some(args.next().unwrap_or_else(|| usage()).into()),
+            "-C" => options.check_config = true,
             "--exec" => options.startup_command = Some(args.next().unwrap_or_else(|| usage())),
             "-v" | "--version" => {
                 println!("ri3 version {}", env!("CARGO_PKG_VERSION"));
@@ -153,18 +158,21 @@ fn parse_options() -> Options {
     options
 }
 
-fn main() -> std::process::ExitCode {
+fn main() -> ExitCode {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     let colors = std::io::stderr().is_terminal();
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(colors).init();
 
     let options = parse_options();
+    if options.check_config {
+        return if config::check(options.config.as_deref()) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     match run(&options) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(()) => ExitCode::SUCCESS,
         // Everything (including the seat session, which gives the VT back) is dropped by now.
         Err(err) => {
             tracing::error!("{err}");
-            std::process::ExitCode::FAILURE
+            ExitCode::FAILURE
         }
     }
 }

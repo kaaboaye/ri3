@@ -13,7 +13,9 @@ fn fixture(name: &str) -> PathBuf {
 fn load(name: &str) -> LoadResult {
     let result = Config::load(fixture(name));
     assert!(result.errors.is_empty(), "errors: {:#?}", result.errors);
-    assert!(result.warnings.is_empty(), "warnings: {:#?}", result.warnings);
+    // i3's defaults start one program that only works on X11.
+    let warnings: Vec<&str> = result.warnings.iter().map(|w| w.message.as_str()).collect();
+    assert_eq!(warnings, ["xss-lock only works on X11, not starting it; on ri3 use swayidle"]);
     assert_eq!(result.files, [fixture(name).canonicalize().unwrap()]);
     result
 }

@@ -65,6 +65,7 @@ state INITIAL:
   # ri3 extensions (not in i3) come last, so i3's tokens keep their order in error messages.
   'output'                                 -> OUTPUT
   'input'                                  -> INPUT
+  'primary_selection'                      -> PRIMARY_SELECTION
 
 # We ignore comments and 'set' lines (variables).
 state IGNORE_LINE:
@@ -865,3 +866,9 @@ state INPUT_BLOCK_IGNORE_LINE:
 state INPUT_BLOCK_VALUE:
   value = string
       -> call cfg_input_option($option, $value); INPUT_BLOCK
+
+# ri3 extension (not in i3), sway's syntax: whether selecting text copies it for a middle-click paste.
+# primary_selection enabled|disabled
+state PRIMARY_SELECTION:
+  value = word
+      -> call cfg_primary_selection($value)

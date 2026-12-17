@@ -13,12 +13,14 @@ use crate::util::str_arg;
 pub const DEVICE_TYPES: [&str; 7] = ["keyboard", "pointer", "touchpad", "touch", "tablet_tool", "tablet_pad", "switch"];
 
 /// Every option ri3 accepts, in the order of [`InputSettings`].
-const OPTIONS: [&str; 18] = [
+const OPTIONS: [&str; 20] = [
     "xkb_layout",
     "xkb_variant",
     "xkb_options",
     "xkb_model",
     "xkb_rules",
+    "xkb_numlock",
+    "xkb_capslock",
     "repeat_delay",
     "repeat_rate",
     "natural_scroll",
@@ -38,8 +40,6 @@ const OPTIONS: [&str; 18] = [
 /// error.
 const SWAY_ONLY_OPTIONS: &[&str] = &[
     "xkb_file",
-    "xkb_capslock",
-    "xkb_numlock",
     "xkb_switch_layout",
     "calibration_matrix",
     "clickfinger_button_map",
@@ -81,6 +81,10 @@ pub struct InputSettings {
     pub xkb_model: Option<String>,
     /// `xkb_rules` (`evdev`).
     pub xkb_rules: Option<String>,
+    /// `xkb_numlock`: whether NumLock is on when the keyboard is set up.
+    pub xkb_numlock: Option<bool>,
+    /// `xkb_capslock`: the same for CapsLock.
+    pub xkb_capslock: Option<bool>,
     /// `repeat_delay`: milliseconds a key is held before it repeats.
     pub repeat_delay: Option<i32>,
     /// `repeat_rate`: repeats per second; 0 turns repeat off.
@@ -272,6 +276,8 @@ impl InputSettings {
             xkb_options,
             xkb_model,
             xkb_rules,
+            xkb_numlock,
+            xkb_capslock,
             repeat_delay,
             repeat_rate,
             natural_scroll,
@@ -291,6 +297,8 @@ impl InputSettings {
         take(&mut self.xkb_options, xkb_options);
         take(&mut self.xkb_model, xkb_model);
         take(&mut self.xkb_rules, xkb_rules);
+        take(&mut self.xkb_numlock, xkb_numlock);
+        take(&mut self.xkb_capslock, xkb_capslock);
         take(&mut self.repeat_delay, repeat_delay);
         take(&mut self.repeat_rate, repeat_rate);
         take(&mut self.natural_scroll, natural_scroll);
@@ -320,6 +328,8 @@ impl InputSettings {
             xkb_options,
             xkb_model,
             xkb_rules,
+            xkb_numlock,
+            xkb_capslock,
             repeat_delay,
             repeat_rate,
             natural_scroll,
@@ -340,6 +350,8 @@ impl InputSettings {
             shown(xkb_options),
             shown(xkb_model),
             shown(xkb_rules),
+            flag(xkb_numlock),
+            flag(xkb_capslock),
             shown(repeat_delay),
             shown(repeat_rate),
             flag(natural_scroll),
@@ -372,6 +384,8 @@ impl InputSettings {
             "xkb_options" => self.xkb_options = Some(list()?),
             "xkb_model" => self.xkb_model = Some(list()?),
             "xkb_rules" => self.xkb_rules = Some(list()?),
+            "xkb_numlock" => self.xkb_numlock = Some(flag()?),
+            "xkb_capslock" => self.xkb_capslock = Some(flag()?),
             "repeat_delay" => self.repeat_delay = Some(count("milliseconds")?),
             "repeat_rate" => self.repeat_rate = Some(count("characters per second")?),
             "natural_scroll" => self.natural_scroll = Some(flag()?),
@@ -440,7 +454,7 @@ fn xkb_list(value: &str) -> Option<String> {
 }
 
 /// sway's `parse_boolean` words, except that sway takes every unknown word as "disabled".
-fn parse_flag(value: &str) -> Option<bool> {
+pub(super) fn parse_flag(value: &str) -> Option<bool> {
     let is = |words: [&str; 7]| words.iter().any(|word| value.eq_ignore_ascii_case(word));
     if is(["enabled", "enable", "yes", "on", "true", "1", "active"]) {
         Some(true)
@@ -674,6 +688,8 @@ mod tests {
              \x20   xkb_options grp:alt_shift_toggle,caps:escape\n\
              \x20   xkb_model pc105\n\
              \x20   xkb_rules evdev\n\
+             \x20   xkb_numlock enabled\n\
+             \x20   xkb_capslock disabled\n\
              \x20   repeat_delay 250\n\
              \x20   repeat_rate 0\n\
              \x20   natural_scroll enabled\n\
@@ -697,6 +713,8 @@ mod tests {
                 xkb_options: Some("grp:alt_shift_toggle,caps:escape".into()),
                 xkb_model: Some("pc105".into()),
                 xkb_rules: Some("evdev".into()),
+                xkb_numlock: Some(true),
+                xkb_capslock: Some(false),
                 repeat_delay: Some(250),
                 repeat_rate: Some(0),
                 natural_scroll: Some(true),
@@ -784,7 +802,8 @@ mod tests {
                 "<test>:8: input *: invalid scroll_factor \"-1\", expected a number from 0 to 1000",
                 "<test>:9: input *: invalid tap_button_map \"rml\", expected lrm or lmr",
                 "<test>:10: input *: unknown option \"bogus\", expected one of xkb_layout, xkb_variant, xkb_options, \
-                 xkb_model, xkb_rules, repeat_delay, repeat_rate, natural_scroll, tap, tap_button_map, accel_profile, \
+                 xkb_model, xkb_rules, xkb_numlock, xkb_capslock, repeat_delay, repeat_rate, natural_scroll, tap, \
+                 tap_button_map, accel_profile, \
                  pointer_accel, left_handed, middle_emulation, dwt, scroll_method, scroll_factor, click_method",
             ]
         );
