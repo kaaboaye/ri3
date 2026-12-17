@@ -4,13 +4,14 @@
 //! makes a directory with links of these names and puts it first in the `PATH` of everything it starts (its own
 //! environment, systemd's and D-Bus's stay as they are). So configs work unchanged, also without i3 installed,
 //! and the X11 versions never get in the way. The directory belongs to one Wayland socket and is rewritten when ri3
-//! starts, so it always leads to the programs of the ri3 that runs there.
+//! starts, so it always leads to the programs of the ri3 that runs there. ri3's own programs are in it too, so a
+//! config can use `ri3-msg` when ri3 runs from a build tree.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// The name programs are started by, and the program.
-const STAND_INS: [(&str, &str); 7] = [
+const STAND_INS: [(&str, &str); 10] = [
     ("i3-msg", "ri3-msg"),
     ("i3-nagbar", "ri3-nagbar"),
     ("i3bar", "ri3-bar"),
@@ -18,6 +19,9 @@ const STAND_INS: [(&str, &str); 7] = [
     ("i3-sensible-editor", "ri3-compat"),
     ("i3-sensible-pager", "ri3-compat"),
     ("i3lock", "ri3-compat"),
+    ("ri3-msg", "ri3-msg"),
+    ("ri3-nagbar", "ri3-nagbar"),
+    ("ri3-agent", "ri3-agent"),
 ];
 
 /// A program of ri3's own: next to the running `ri3` (a build tree or an install prefix), else from `PATH`.
@@ -37,7 +41,8 @@ pub fn install(wayland_socket: &OsStr) -> Option<PathBuf> {
         for (name, program) in STAND_INS {
             let link = dir.join(name);
             let _ = std::fs::remove_file(&link);
-            match find_program(program) {
+            // `PATH` may have this very directory, if ri3 was started by another one.
+            match find_program(program).and_then(|p| p.canonicalize().ok()) {
                 Some(program) => std::os::unix::fs::symlink(program, &link)?,
                 None => tracing::warn!("{program} is not installed, so ri3 has no {name}"),
             }

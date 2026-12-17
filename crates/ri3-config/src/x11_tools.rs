@@ -9,7 +9,7 @@
 #[derive(Debug, PartialEq, Eq)]
 pub struct X11Tool {
     pub program: &'static str,
-    /// What to use on ri3, for a message.
+    /// What to do on ri3, for a message.
     pub instead: &'static str,
 }
 
@@ -17,12 +17,12 @@ const fn tool(program: &'static str, instead: &'static str) -> X11Tool {
     X11Tool { program, instead }
 }
 
-const OUTPUTS: &str = "`output` lines, or wlr-randr and kanshi";
-const LAYOUT: &str = "`input type:keyboard xkb_layout …` and the other xkb_ options";
-const LOCK_AND_IDLE: &str = "swayidle";
-const SCREENSHOTS: &str = "grim, with slurp for a region";
-const WALLPAPER: &str = "swaybg";
-const NOT_NEEDED: &str = "nothing, ri3 does this itself";
+const OUTPUTS: &str = "use `output` lines, or wlr-randr and kanshi";
+const LAYOUT: &str = "use `input type:keyboard xkb_layout …` and the other xkb_ options";
+const LOCK_AND_IDLE: &str = "use swayidle";
+const SCREENSHOTS: &str = "use grim, with slurp for a region";
+const WALLPAPER: &str = "use swaybg; without it the background is black";
+const NOT_NEEDED: &str = "not needed, ri3 is the compositor";
 
 const TOOLS: &[X11Tool] = &[
     tool("xrandr", OUTPUTS),
@@ -30,21 +30,21 @@ const TOOLS: &[X11Tool] = &[
     tool("arandr", OUTPUTS),
     tool("setxkbmap", LAYOUT),
     tool("xmodmap", LAYOUT),
-    tool("xcape", "a tool that works on input devices, like keyd"),
-    tool("numlockx", "`input type:keyboard xkb_numlock enabled`"),
-    tool("xinput", "`input` lines"),
-    tool("xset", "swayidle for the timeouts, `output * power off`, `input type:keyboard repeat_delay …`"),
+    tool("xcape", "use a tool that works on input devices, like keyd"),
+    tool("numlockx", "use `input type:keyboard xkb_numlock enabled`"),
+    tool("xinput", "use `input` lines"),
+    tool("xset", "use swayidle for the timeouts, `output * power off`, `input type:keyboard repeat_delay …`"),
     tool("xss-lock", LOCK_AND_IDLE),
     tool("xautolock", LOCK_AND_IDLE),
     tool("xidlehook", LOCK_AND_IDLE),
-    tool("xmousepasteblock", "`primary_selection disabled`"),
+    tool("xmousepasteblock", "use `primary_selection disabled`"),
     tool("xsetroot", WALLPAPER),
     tool("hsetroot", WALLPAPER),
     tool("nitrogen", WALLPAPER),
     tool("picom", NOT_NEEDED),
     tool("compton", NOT_NEEDED),
     tool("xcompmgr", NOT_NEEDED),
-    tool("sxhkd", "bindsym"),
+    tool("sxhkd", "use bindsym"),
     tool("maim", SCREENSHOTS),
     tool("scrot", SCREENSHOTS),
 ];

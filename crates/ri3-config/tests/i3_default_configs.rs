@@ -15,7 +15,7 @@ fn load(name: &str) -> LoadResult {
     assert!(result.errors.is_empty(), "errors: {:#?}", result.errors);
     // i3's defaults start one program that only works on X11.
     let warnings: Vec<&str> = result.warnings.iter().map(|w| w.message.as_str()).collect();
-    assert_eq!(warnings, ["xss-lock only works on X11, not starting it; on ri3 use swayidle"]);
+    assert_eq!(warnings, ["xss-lock only works on X11, not starting it (on ri3: use swayidle)"]);
     assert_eq!(result.files, [fixture(name).canonicalize().unwrap()]);
     result
 }

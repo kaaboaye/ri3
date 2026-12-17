@@ -56,5 +56,4 @@ $A key super+shift+e >/dev/null
 wait_for '[ "$(bar_color)" = ffa800 ]'
 state exit "exit binding"
 click_button exit ab7100
-sleep 5
-echo "FAIL: ri3 is still there"
+wait_for '! $M -t get_version >/dev/null 2>&1'

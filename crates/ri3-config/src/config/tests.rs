@@ -474,7 +474,7 @@ bindsym Mod4+o exec loginctl lock-session && xset dpms force off
     assert!(result.errors.is_empty());
     let warnings = warning_messages(&result);
     let lines: Vec<(Option<usize>, &str)> =
-        warnings.iter().map(|(line, m)| (*line, m.split("; on ri3 use").next().unwrap())).collect();
+        warnings.iter().map(|(line, m)| (*line, m.split(" (on ri3:").next().unwrap())).collect();
     assert_eq!(
         lines,
         [

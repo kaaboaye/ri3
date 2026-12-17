@@ -1,0 +1,13 @@
+not started: numlockx xss-lock xsetroot xset xmousepasteblock xrandr picom 
+errors on the screen: 0
+keypad and AltGr+s: 17ś
+clipboard: clipboard, primary selection: Nothing is copied
+Print copied PNG
+before sleeping: 'sleep', 'swayidle', 'Swayidle is preventing sleep', 'delay'
+going to sleep: screen 1a1a1a, inhibitors: none
+woke up: 'sleep', 'swayidle', 'Swayidle is preventing sleep', 'delay'
+unlocked: screen 242424
+loginctl lock-session: screen 1a1a1a
+the binding that locks: screen 1a1a1a, power HEADLESS-1 off
+a script with i3lock: exit 0, screen 1a1a1a
+ri3 exited with 0

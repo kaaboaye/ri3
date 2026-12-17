@@ -17,7 +17,7 @@ run() { # name outputs config [ri3 options…]
     (
         export XDG_RUNTIME_DIR="/tmp/ri3-e2e/$name"
         mkdir -p -m 700 "$XDG_RUNTIME_DIR"
-        timeout 180 target/debug/ri3 --backend "${RI3_E2E_BACKEND:-headless}" --headless-outputs "$outputs" -c "/src/tests/e2e/$config" \
+        timeout 180 ${WRAPPER:-} target/debug/ri3 --backend "${RI3_E2E_BACKEND:-headless}" --headless-outputs "$outputs" -c "/src/tests/e2e/$config" \
             --exec "/src/tests/e2e/$name.sh" "$@" >"$out/$name" 2>"target/e2e/$name.log" </dev/null
         echo "ri3 exited with $?" >>"$out/$name"
     ) &
@@ -39,7 +39,9 @@ run idle 1280x720 test.config $(agent idle)
 run screencopy 1280x720 test.config $(agent screencopy)
 run clipboard 1280x720 test.config
 run input 1280x720 input.config $(agent input)
-run window-list 1280x720 test.config $(agent window-list)
+run window-list 1280x720 test.config
+command -v rofi >/dev/null && run rofi 1280x720 test.config $(agent rofi)
+python3 -c 'import dbusmock' && WRAPPER=tests/e2e/with-logind.sh run move 1280x720 move.config $(agent move)
 run keymap 1280x720 input.config
 run mouse 1280x720 mouse.config $(agent mouse)
 printf '# a comment\nfrobnicate everything\n' >target/e2e/nagbar-extra.config

@@ -129,7 +129,7 @@ impl Loader {
                     self.warnings.push(Diagnostic {
                         file: origin.file.clone(),
                         line: Some(origin.line),
-                        message: format!("{} only works on X11; on ri3 use {}", tool.program, tool.instead),
+                        message: format!("{} only works on X11 (on ri3: {})", tool.program, tool.instead),
                     });
                 }
             }
@@ -176,7 +176,7 @@ impl Loader {
                 let skipped = if exec.only_x11() { ", not starting it" } else { "" };
                 for tool in x11_tools::used_in(&exec.command) {
                     problems.push(Problem::Warning(format!(
-                        "{} only works on X11{skipped}; on ri3 use {}",
+                        "{} only works on X11{skipped} (on ri3: {})",
                         tool.program, tool.instead
                     )));
                 }
