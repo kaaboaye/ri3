@@ -51,6 +51,8 @@ impl CompositorHandler for Ri3 {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         add_pre_commit_hook::<Ri3, _>(surface, |state, _, surface| state.wait_for_buffer(surface));
+        // Before smithay's own hook of commit-timing, which takes the time.
+        add_pre_commit_hook::<Ri3, _>(surface, |state, _, surface| state.commit_timing(surface));
         // Menus, pointer images and lock screens may go away without any other commit. The end of a window is a new
         // layout, which is drawn when the others have filled its place.
         add_destruction_hook::<Ri3, _>(surface, |state, surface| {

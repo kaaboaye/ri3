@@ -27,3 +27,5 @@ zbus = { version = "6", default-features = false, features = ["default-rt", "ser
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
+# The monotonic clock, for times in `commit-timing`.
+rustix = { version = "1", features = ["process", "time"] }

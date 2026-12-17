@@ -31,6 +31,7 @@ mod mouse;
 mod nagbar;
 mod output_management;
 mod output_power;
+mod pacing;
 mod outputs;
 mod pointer_focus;
 mod popups;

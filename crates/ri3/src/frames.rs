@@ -9,7 +9,9 @@ use smithay::desktop::{Window, layer_map_for_output};
 use smithay::output::Output;
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Clock, Monotonic};
+use smithay::wayland::seat::WaylandFocus;
 
 use crate::state::Ri3;
 
@@ -87,6 +89,7 @@ impl Ri3 {
     /// Frame callbacks after `output` drew a frame, for everything visible on it: the lock surface while locked,
     /// else its windows and layer surfaces.
     pub fn send_output_frames(&self, output: &Output) {
+        self.release_fifo_on(output);
         let elapsed = frame_time();
         let now = Some(Duration::ZERO);
         if self.lock.locked {
@@ -137,6 +140,14 @@ impl Ri3 {
         }
     }
 
+    /// The surfaces of what nobody can see.
+    fn hidden_surfaces(&self) -> Vec<WlSurface> {
+        let windows = self.windows.all().filter(|w| self.is_hidden(w)).filter_map(|w| w.wl_surface().map(|s| s.into_owned()));
+        let dark = self.space.outputs().filter(|o| self.is_dark(o));
+        let layers = dark.flat_map(|o| layer_map_for_output(o).layers().map(|l| l.wl_surface().clone()).collect::<Vec<_>>());
+        windows.chain(layers).collect()
+    }
+
     fn has_hidden_surfaces(&self) -> bool {
         self.windows.all().any(|w| self.is_hidden(w))
             || self.space.outputs().any(|o| self.is_dark(o) && layer_map_for_output(o).layers().next().is_some())
@@ -150,6 +161,7 @@ impl Ri3 {
         self.frame_clock.hidden_armed = true;
         let armed = self.loop_handle.insert_source(Timer::from_duration(HIDDEN_FRAME_INTERVAL), |_, _, state| {
             state.send_hidden_frames();
+            state.release_hidden_fifo(state.hidden_surfaces().into_iter());
             if state.has_hidden_surfaces() {
                 TimeoutAction::ToDuration(HIDDEN_FRAME_INTERVAL)
             } else {

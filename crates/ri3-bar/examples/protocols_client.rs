@@ -11,6 +11,8 @@
 //!                                                  (`pointer-warp`)
 //!     protocols_client gestures TITLE              the same, and prints touchpad gestures (`pointer-gestures`):
 //!                                                  `swipe begin N`, `swipe update DX DY`, `swipe end`, `pinch …`, `hold …`
+//!     protocols_client timed TITLE MS              a window whose second picture is for MS milliseconds later
+//!                                                  (`commit-timing`); prints `shown after N ms` when it is drawn
 //!     protocols_client fixes                       makes a registry and destroys it through `wl_fixes`, prints `fixed`
 //!     protocols_client vpointer ACTION…            a virtual pointer (`wlr-virtual-pointer`) does each of: `abs X Y`
 //!                                                  (on the whole layout), `abs-on OUTPUT X Y`, `rel DX DY`, `click`,
@@ -37,6 +39,9 @@ use wayland_client::globals::{GlobalList, registry_queue_init};
 use wayland_client::protocol::{wl_fixes::WlFixes, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
+use wayland_protocols::wp::commit_timing::v1::client::{
+    wp_commit_timer_v1::WpCommitTimerV1, wp_commit_timing_manager_v1::WpCommitTimingManagerV1,
+};
 use wayland_protocols::wp::content_type::v1::client::{
     wp_content_type_manager_v1::WpContentTypeManagerV1, wp_content_type_v1,
 };
@@ -79,6 +84,10 @@ struct App {
     pointer: Option<wl_pointer::WlPointer>,
     warp: Option<(WpPointerWarpV1, f64, f64)>,
     gestures: Option<ZwpPointerGesturesV1>,
+    /// `timed`: the timer, how far ahead, and when the picture was sent.
+    timer: Option<(WpCommitTimerV1, Duration)>,
+    sent: Option<std::time::Instant>,
+    drawn: bool,
 }
 
 fn main() {
@@ -104,6 +113,9 @@ fn main() {
         pointer: None,
         warp: None,
         gestures: None,
+        timer: None,
+        sent: None,
+        drawn: false,
     };
     event_loop.dispatch(Duration::from_millis(200), &mut app).expect("dispatch");
     conn.roundtrip().expect("roundtrip");
@@ -177,6 +189,13 @@ fn main() {
                 app.follow_gestures(&qh, &pointer);
             }
         }
+        Some("timed") => {
+            let window = app.new_window(&globals, &qh, &arg(1));
+            let manager: WpCommitTimingManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("wp_commit_timing_manager_v1");
+            let timer = manager.get_timer(window.wl_surface(), &qh, Noop);
+            app.timer = Some((timer, Duration::from_millis(arg(2).parse().unwrap_or_else(|_| usage()))));
+            app.show(window);
+        }
         Some("fixes") => {
             let fixes: WlFixes = globals.bind(&qh, 1..=1, Noop).expect("wl_fixes");
             let registry = conn.display().get_registry(&qh, Noop);
@@ -226,6 +245,20 @@ impl App {
         buffer.attach_to(surface).expect("attach");
         surface.damage_buffer(0, 0, w, h);
         surface.commit();
+    }
+
+    /// `timed`: the second picture, for a moment later, with a frame callback that tells when it was drawn.
+    fn send_timed(&mut self, qh: &QueueHandle<App>) {
+        let (Some(window), Some((timer, ahead))) = (&self.window, &self.timer) else { return };
+        let surface = window.wl_surface().clone();
+        let mut now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let at = Duration::new(now.tv_sec as u64, now.tv_nsec as u32) + *ahead;
+        now.tv_sec = at.as_secs() as i64;
+        timer.set_timestamp((now.tv_sec >> 32) as u32, now.tv_sec as u32, at.subsec_nanos());
+        surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
+        self.color = 0xff_80_20_20;
+        self.sent = Some(std::time::Instant::now());
+        self.fill(&surface, 300, 200);
     }
 
     fn follow_gestures(&mut self, qh: &QueueHandle<App>, pointer: &wl_pointer::WlPointer) {
@@ -355,10 +388,19 @@ impl WindowHandler for App {
         self.exit = true;
     }
 
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window, configure: WindowConfigure, _: u32) {
+    fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, window: &Window, configure: WindowConfigure, _: u32) {
         let (w, h) = (configure.new_size.0.map_or(300, |w| w.get()), configure.new_size.1.map_or(200, |h| h.get()));
         let surface = window.wl_surface().clone();
         self.fill(&surface, w, h);
+        if self.timer.is_some() && !std::mem::replace(&mut self.drawn, true) {
+            let qh = qh.clone();
+            let settle = Timer::from_duration(Duration::from_millis(300));
+            self.loop_handle.insert_source(settle, move |_, _, app| {
+                app.send_timed(&qh);
+                TimeoutAction::Drop
+            })
+            .expect("timer");
+        }
     }
 }
 
@@ -388,7 +430,12 @@ impl SeatHandler for App {
 impl CompositorHandler for App {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        if let Some(sent) = self.sent.take() {
+            say(&format!("shown after {} ms", sent.elapsed().as_millis()));
+            self.exit = true;
+        }
+    }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }

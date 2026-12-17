@@ -140,6 +140,8 @@ pub struct Ri3 {
     pub lock: crate::lock::Lock,
     /// Data control, activation, pointer constraints and other small protocols.
     pub protocols: crate::protocols::Protocols,
+    /// When clients' next pictures may come (fifo, commit-timing).
+    pub pacing: crate::pacing::Pacing,
     /// The window list for launchers and taskbars.
     pub foreign_toplevels: crate::foreign_toplevel::ForeignToplevels,
     /// Screen capture for clients (grim, wf-recorder).
@@ -189,6 +191,7 @@ impl Ri3 {
         let output_management = crate::output_management::OutputManagementState::new(&dh);
         let lock = crate::lock::Lock::new(&dh, loop_handle.clone());
         let protocols = crate::protocols::Protocols::new(&dh, &primary_selection_state);
+        let pacing = crate::pacing::Pacing::new(&dh);
         let foreign_toplevels = crate::foreign_toplevel::ForeignToplevels::new(&dh);
         let screencopy = crate::screencopy::Screencopy::new(&dh);
         let output_power = crate::output_power::OutputPower::new(&dh);
@@ -321,6 +324,7 @@ impl Ri3 {
             output_management,
             lock,
             protocols,
+            pacing,
             foreign_toplevels,
             screencopy,
             output_power,

@@ -45,6 +45,7 @@ run xwayland-stuck 1280x720 test.config
 run ewmh 1280x720,1024x768 ewmh.config
 run moveresize 1280x720 test.config $(agent moveresize)
 run protocols 1280x720 test.config
+run pacing 1280x720 test.config
 run bar 1280x720 bar.config
 run outputs 1920x1080,1280x720 outputs.config
 run lock 1280x720 test.config $(agent lock)
