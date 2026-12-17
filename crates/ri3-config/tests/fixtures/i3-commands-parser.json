@@ -1,0 +1,127 @@
+[
+   {
+      "expected" : "cmd_move_con_to_workspace_name(3, (null))",
+      "input" : "move workspace 3",
+      "name" : "single number (move workspace 3) ok"
+   },
+   {
+      "expected" : "cmd_move_con_to_workspace_name(3, (null))\ncmd_move_con_to_workspace_name(3, (null))\ncmd_move_con_to_workspace_name(3, (null))\ncmd_move_con_to_workspace_name(foobar, (null))\ncmd_move_con_to_workspace_name(torrent, (null))\ncmd_move_con_to_output(LVDS1, 1)\ncmd_move_con_to_output(NULL, 1)\ncmd_move_con_to_output(LVDS1, 0)\ncmd_move_con_to_output(DVI1, 0)\ncmd_move_con_to_output(NULL, 0)\ncmd_move_con_to_workspace_name(3: foobar, (null))\ncmd_move_con_to_workspace_name(3: foobar, (null))\ncmd_move_con_to_workspace_name(3: foobar, baz, (null))",
+      "input" : "move to workspace 3; move window to workspace 3; move container to workspace 3; move workspace foobar; move workspace torrent; move workspace to output LVDS1; move to output LVDS1 DVI1; move workspace 3: foobar; move workspace \"3: foobar\"; move workspace \"3: foobar, baz\"; ",
+      "name" : "move ok"
+   },
+   {
+      "expected" : "cmd_move_con_to_workspace_name(3: foobar, (null))\ncmd_nop(foo)",
+      "input" : "move workspace 3: foobar, nop foo",
+      "name" : "multiple ops (move workspace 3: foobar, nop foo) ok"
+   },
+   {
+      "expected" : "cmd_exec((null), i3-sensible-terminal)\ncmd_exec(--no-startup-id, i3-sensible-terminal)",
+      "input" : "exec i3-sensible-terminal; exec --no-startup-id i3-sensible-terminal",
+      "name" : "exec ok"
+   },
+   {
+      "expected" : "cmd_resize(shrink, left, 10, 10)\ncmd_resize(shrink, left, 25, 0)\ncmd_resize(shrink, left, 25, 33)\ncmd_resize(shrink, left, 25, 0)",
+      "input" : "resize shrink left; resize shrink left 25 px; resize shrink left 25 px or 33 ppt; resize shrink left 25",
+      "name" : "simple resize ok"
+   },
+   {
+      "expected" : "cmd_resize(shrink, left, 25, 33)",
+      "input" : "resize shrink left 25 px or 33 ppt,",
+      "name" : "trailing comma resize ok"
+   },
+   {
+      "expected" : "cmd_resize(shrink, left, 25, 33)",
+      "input" : "resize shrink left 25 px or 33 ppt;",
+      "name" : "trailing semicolon resize ok"
+   },
+   {
+      "expected" : "cmd_criteria_add(con_mark, yay)\ncmd_focus(0)",
+      "input" : "[con_mark=yay] focus",
+      "name" : "criteria focus ok"
+   },
+   {
+      "expected" : "cmd_criteria_add(con_mark, yay)\ncmd_focus(1)",
+      "input" : "[con_mark=yay] focus workspace",
+      "name" : "criteria focus workspace ok"
+   },
+   {
+      "expected" : "cmd_criteria_add(con_mark, yay)\ncmd_criteria_add(con_mark, bar)\ncmd_focus(0)",
+      "input" : "[con_mark=yay con_mark=bar] focus",
+      "name" : "criteria focus ok"
+   },
+   {
+      "expected" : "cmd_criteria_add(con_mark, yay)\ncmd_criteria_add(con_mark, bar)\ncmd_focus(0)",
+      "input" : "[con_mark=yay\tcon_mark=bar] focus",
+      "name" : "criteria focus ok"
+   },
+   {
+      "expected" : "cmd_criteria_add(con_mark, yay)\ncmd_criteria_add(con_mark, bar)\ncmd_focus(0)",
+      "input" : "[con_mark=yay\tcon_mark=bar]\tfocus",
+      "name" : "criteria focus ok"
+   },
+   {
+      "expected" : "cmd_criteria_add(con_mark, yay)\ncmd_focus(0)",
+      "input" : "[con_mark=\"yay\"] focus",
+      "name" : "quoted criteria focus ok"
+   },
+   {
+      "expected" : "cmd_workspace_name(test, (null))",
+      "input" : "workspace test\n",
+      "name" : "trailing whitespace stripped off ok"
+   },
+   {
+      "expected" : "cmd_workspace_name(test, (null))",
+      "input" : "\nworkspace test",
+      "name" : "trailing whitespace stripped off ok"
+   },
+   {
+      "expected" : "ERROR: Expected one of these tokens: <end>, '[', 'move', 'exec', 'exit', 'restart', 'reload', 'shmlog', 'debuglog', 'border', 'layout', 'append_layout', 'workspace', 'focus', 'kill', 'open', 'fullscreen', 'sticky', 'split', 'floating', 'mark', 'unmark', 'resize', 'rename', 'nop', 'scratchpad', 'swap', 'title_format', 'title_window_icon', 'mode', 'bar', 'gaps'\nERROR: Your command: unknown_literal\nERROR:               ^^^^^^^^^^^^^^^",
+      "input" : "unknown_literal",
+      "name" : "error for unknown literal ok"
+   },
+   {
+      "expected" : "ERROR: Expected one of these tokens: 'window', 'container', 'to', '--no-auto-back-and-forth', 'workspace', 'output', 'mark', 'scratchpad', 'left', 'right', 'up', 'down', 'position', 'absolute'\nERROR: Your command: move something to somewhere\nERROR:                    ^^^^^^^^^^^^^^^^^^^^^^",
+      "input" : "move something to somewhere",
+      "name" : "error for unknown literal ok"
+   },
+   {
+      "expected" : "cmd_workspace_name(foo, (null))",
+      "input" : "workspace \"foo\"",
+      "name" : "Command with simple double quotes ok"
+   },
+   {
+      "expected" : "cmd_workspace_name(foo, (null))",
+      "input" : "workspace \"foo",
+      "name" : "Command without ending double quotes ok"
+   },
+   {
+      "expected" : "cmd_workspace_name(foo \"bar, (null))",
+      "input" : "workspace \"foo \\\"bar\"",
+      "name" : "Command with escaped double quotes ok"
+   },
+   {
+      "expected" : "cmd_workspace_name(foo \\, (null))",
+      "input" : "workspace \"foo \\",
+      "name" : "Command with single backslash in the end ok"
+   },
+   {
+      "expected" : "cmd_workspace_name(foo\\bar, (null))",
+      "input" : "workspace \"foo\\\\bar\"",
+      "name" : "Command with escaped backslashes ok"
+   },
+   {
+      "expected" : "cmd_workspace_name(foo\\\"bar, (null))",
+      "input" : "workspace \"foo\\\\\\\"bar\"",
+      "name" : "Command with escaped double quotes after escaped backslashes ok"
+   },
+   {
+      "expected" : "ERROR: Expected one of these tokens: <number>\nERROR: Your command: resize shrink width 10 px or\nERROR:                                           ",
+      "input" : "resize shrink width 10 px or",
+      "name" : "error for resize command with incomplete 'or'-construction ok"
+   },
+   {
+      "expected" : "cmd_resize(grow, left, 10, 20)",
+      "input" : "resize grow left 10 px or 20 ppt",
+      "name" : "resize command with 'or'-construction ok"
+   }
+]

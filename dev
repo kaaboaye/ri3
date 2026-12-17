@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run a command inside the ri3 dev container, e.g. `./dev cargo test`.
 #   ./dev build-image        rebuild the image
-#   RI3_NESTED=1 ./dev ...   also expose the host X display, to show a nested ri3 window
+#   RI3_NESTED=1 ./dev ...   also expose the host display (Wayland or X11), to show a nested ri3 window
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -23,7 +23,14 @@ args=(
 [[ -t 0 ]] && args+=(-t)
 [[ -e /dev/dri/renderD128 ]] && args+=(--device /dev/dri/renderD128)
 if [[ -n "${RI3_NESTED:-}" ]]; then
-    args+=(-e DISPLAY -v /tmp/.X11-unix:/tmp/.X11-unix:ro -v "${HOME}/.Xauthority:/home/dev/.Xauthority:ro")
+    # Show nested ri3 as a window on the host session: Wayland if the host runs a compositor, X11 otherwise.
+    if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+        host_socket="${WAYLAND_DISPLAY}"
+        [[ "${host_socket}" == /* ]] || host_socket="${XDG_RUNTIME_DIR}/${host_socket}"
+        args+=(-e WAYLAND_DISPLAY=/run/host-wayland -v "${host_socket}:/run/host-wayland")
+    else
+        args+=(-e DISPLAY -v /tmp/.X11-unix:/tmp/.X11-unix:ro -v "${HOME}/.Xauthority:/home/dev/.Xauthority:ro")
+    fi
 fi
 
 exec docker run "${args[@]}" "${image}" "$@"

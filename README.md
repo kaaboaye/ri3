@@ -74,7 +74,8 @@ Cargo workspace. Heavy dependencies stay in one crate so the rest compiles in se
 1. Everything is built and tested inside the `ri3-dev` Docker image (`docker/dev/Dockerfile`) so the host stays
    clean. `./dev <command>` runs a command in it, e.g. `./dev cargo test`.
 2. `./dev` can run ri3 headless (end-to-end tests drive it through `ri3-msg` and `ri3-agent`, screenshots
-   included) or, with `RI3_NESTED=1`, as a window on the host X display to look at it.
+   included) or, with `RI3_NESTED=1`, as a window on the host session to look at it. The host's Wayland socket
+   is forwarded if it has one, otherwise its X display.
 3. For reference, i3 is cloned into `./i3` and smithay (with its example compositor `anvil`) into
    `./refs/smithay`. Both are gitignored.
 4. Licensing: ri3 is MIT. i3 (BSD-3-Clause), sway, wlroots and smithay (MIT) are permissive; code ported from

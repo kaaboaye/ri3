@@ -1,0 +1,10 @@
+[package]
+name = "ri3-config"
+description = "i3-compatible config and command parser for ri3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dev-dependencies]
+serde_json = "1"

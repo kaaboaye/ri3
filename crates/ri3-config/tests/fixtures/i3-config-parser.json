@@ -1,0 +1,162 @@
+[
+   {
+      "expected" : "cfg_enter_mode((null), meh)\ncfg_mode_binding(bindsym, Mod1,Shift, x, (null), (null), (null), (null), resize grow)\ncfg_mode_binding(bindcode, Mod1, 44, (null), (null), (null), (null), resize shrink)\ncfg_mode_binding(bindsym, Mod1, x, --release, (null), (null), (null), exec foo)\ncfg_mode_binding(bindsym, (null), button3, (null), (null), --whole-window, (null), nop)\ncfg_mode_binding(bindsym, (null), button3, --release, (null), --whole-window, (null), nop)\ncfg_mode_binding(bindsym, (null), button3, (null), --border, (null), (null), nop)\ncfg_mode_binding(bindsym, (null), button3, --release, --border, (null), (null), nop)\ncfg_mode_binding(bindsym, (null), button3, (null), (null), (null), --exclude-titlebar, nop)\ncfg_mode_binding(bindsym, (null), button3, (null), --border, --whole-window, --exclude-titlebar, nop)\n",
+      "input" : "mode \"meh\" {\n    bindsym Mod1 + Shift +   x resize grow\n    bindcode Mod1+44 resize shrink\n    bindsym --release Mod1+x exec foo\n    bindsym --whole-window button3 nop\n    bindsym --release --whole-window button3 nop\n    bindsym --border button3 nop\n    bindsym --release --border button3 nop\n    bindsym --exclude-titlebar button3 nop\n    bindsym --whole-window --border --exclude-titlebar button3 nop\n}\n",
+      "name" : "mode bindings ok"
+   },
+   {
+      "expected" : "cfg_exec(exec, (null), geeqie)\ncfg_exec(exec, --no-startup-id, /tmp/foo.sh)\ncfg_exec(exec_always, (null), firefox)\ncfg_exec(exec_always, --no-startup-id, /tmp/bar.sh)\n",
+      "input" : "exec geeqie\nexec --no-startup-id /tmp/foo.sh\nexec_always firefox\nexec_always --no-startup-id /tmp/bar.sh\n",
+      "name" : "exec okay"
+   },
+   {
+      "expected" : "cfg_for_window(nop empty)\ncfg_criteria_add(class, ^Chrome)\ncfg_for_window(floating enable)\ncfg_criteria_add(class, ^Chrome)\ncfg_for_window(floating enable)\ncfg_criteria_add(floating_from, auto)\ncfg_criteria_add(class, ==Class==)\ncfg_for_window(nop floating)\ncfg_criteria_add(tiling_from, auto)\ncfg_criteria_add(class, ==Class==)\ncfg_for_window(nop floating)\n",
+      "input" : "for_window [] nop empty\nfor_window [class=\"^Chrome\"] floating enable\nfor_window [class=^Chrome] floating enable\nfor_window [floating_from   = \"auto\" class= ==Class==  ] nop floating\nfor_window [tiling_from=auto class=\"==Class==\"]nop floating\n",
+      "name" : "for_window okay"
+   },
+   {
+      "expected" : "ERROR: CONFIG: Expected one of these tokens: '\"', 'auto', 'user'\nERROR: CONFIG: (in file <stdin>)\nERROR: CONFIG: Line   1: for_window [tiling_from=typo] nop typo\nERROR: CONFIG:                                   ^^^^^^^^^^^^^^\nERROR: CONFIG: Line   2: for_window [tiling_from=\"typo\"] nop typo\nERROR: CONFIG: Expected one of these tokens: 'auto', 'user'\nERROR: CONFIG: (in file <stdin>)\nERROR: CONFIG: Line   1: for_window [tiling_from=typo] nop typo\nERROR: CONFIG: Line   2: for_window [tiling_from=\"typo\"] nop typo\nERROR: CONFIG:                                    ^^^^^^^^^^^^^^^\n",
+      "input" : "for_window [tiling_from=typo] nop typo\nfor_window [tiling_from=\"typo\"] nop typo\n",
+      "name" : "for_window errors okay"
+   },
+   {
+      "expected" : "cfg_criteria_add(class, ^Chrome)\ncfg_assign(4, 0)\ncfg_criteria_add(class, ^Chrome)\ncfg_assign(3, 1)\ncfg_criteria_add(class, ^Chrome)\ncfg_assign(named workspace, 0)\ncfg_criteria_add(class, ^Chrome)\ncfg_assign(quoted named workspace, 0)\ncfg_criteria_add(class, ^Chrome)\ncfg_assign(quoted named workspace, 0)\n",
+      "input" : "assign [class=\"^Chrome\"] 4\nassign [class=\"^Chrome\"] workspace number 3\nassign [class=\"^Chrome\"] named workspace\nassign [class=\"^Chrome\"] \"quoted named workspace\"\nassign [class=\"^Chrome\"] → \"quoted named workspace\"\n",
+      "name" : "for_window okay"
+   },
+   {
+      "expected" : "cfg_floating_minimum_size(80, 55)\ncfg_floating_minimum_size(80, 55)\ncfg_floating_maximum_size(73, 10)\n",
+      "input" : "floating_minimum_size 80x55\nfloating_minimum_size 80    x  55\nfloating_maximum_size 73 x 10\n",
+      "name" : "floating_minimum_size ok"
+   },
+   {
+      "expected" : "cfg_popup_during_fullscreen(ignore)\ncfg_popup_during_fullscreen(leave_fullscreen)\ncfg_popup_during_fullscreen(smart)\ncfg_popup_during_fullscreen(all)\n",
+      "input" : "popup_during_fullscreen ignore\npopup_during_fullscreen leave_fullscreen\npopup_during_fullscreen SMArt\npopup_during_fullscreen aLL\n",
+      "name" : "popup_during_fullscreen ok"
+   },
+   {
+      "expected" : "cfg_floating_modifier(Mod1)\ncfg_floating_modifier(Mod1)\n",
+      "input" : "floating_modifier Mod1\nfloating_modifier mOd1\n",
+      "name" : "floating_modifier ok"
+   },
+   {
+      "expected" : "cfg_default_orientation(horizontal)\ncfg_default_orientation(vertical)\ncfg_default_orientation(auto)\n",
+      "input" : "default_orientation horizontal\ndefault_orientation vertical\ndefault_orientation auto\n",
+      "name" : "default_orientation ok"
+   },
+   {
+      "expected" : "cfg_workspace_layout(default)\ncfg_workspace_layout(stacked)\ncfg_workspace_layout(stacking)\ncfg_workspace_layout(tabbed)\n",
+      "input" : "workspace_layout default\nworkspace_layout stacked\nworkspace_layout stacking\nworkspace_layout tabbed\n",
+      "name" : "workspace_layout ok"
+   },
+   {
+      "expected" : "cfg_workspace(3, DP-1)\ncfg_workspace(3, VGA-1)\n",
+      "input" : "workspace \"3\" output DP-1\nworkspace \"3\" output     \tVGA-1\n",
+      "name" : "workspace assignment ok"
+   },
+   {
+      "expected" : "cfg_default_border(new_window, 1pixel, -1)\ncfg_default_border(new_window, normal, 2)\ncfg_default_border(new_window, none, -1)\ncfg_default_border(default_border, 1pixel, -1)\ncfg_default_border(default_border, normal, 2)\ncfg_default_border(default_border, none, -1)\ncfg_default_border(new_float, 1pixel, -1)\ncfg_default_border(new_float, normal, 2)\ncfg_default_border(new_float, none, -1)\ncfg_default_border(default_floating_border, 1pixel, -1)\ncfg_default_border(default_floating_border, normal, 2)\ncfg_default_border(default_floating_border, none, -1)\n",
+      "input" : "new_window 1pixel\nnew_window normal\nnew_window none\ndefault_border 1pixel\ndefault_border normal\ndefault_border none\nnew_float 1pixel\nnew_float normal\nnew_float none\ndefault_floating_border 1pixel\ndefault_floating_border normal\ndefault_floating_border none\n",
+      "name" : "new_window ok"
+   },
+   {
+      "expected" : "cfg_hide_edge_borders(none)\ncfg_hide_edge_borders(vertical)\ncfg_hide_edge_borders(horizontal)\ncfg_hide_edge_borders(both)\ncfg_hide_edge_borders(smart)\n",
+      "input" : "hide_edge_borders none\nhide_edge_borders vertical\nhide_edge_borders horizontal\nhide_edge_borders both\nhide_edge_borders smart\n",
+      "name" : "hide_edge_borders ok"
+   },
+   {
+      "expected" : "cfg_focus_follows_mouse(yes)\ncfg_focus_follows_mouse(no)\n",
+      "input" : "focus_follows_mouse yes\nfocus_follows_mouse no\n",
+      "name" : "focus_follows_mouse ok"
+   },
+   {
+      "expected" : "cfg_mouse_warping(output)\ncfg_mouse_warping(none)\n",
+      "input" : "mouse_warping output\nmouse_warping none\n",
+      "name" : "mouse_warping ok"
+   },
+   {
+      "expected" : "cfg_force_display_urgency_hint(300)\n",
+      "input" : "force_display_urgency_hint 300",
+      "name" : "force_display_urgency_hint ok"
+   },
+   {
+      "expected" : "cfg_force_display_urgency_hint(500)\n",
+      "input" : "force_display_urgency_hint 500 ms",
+      "name" : "force_display_urgency_hint ok"
+   },
+   {
+      "expected" : "cfg_force_display_urgency_hint(700)\n",
+      "input" : "force_display_urgency_hint 700ms",
+      "name" : "force_display_urgency_hint ok"
+   },
+   {
+      "expected" : "cfg_force_display_urgency_hint(300)\ncfg_force_display_urgency_hint(500)\ncfg_force_display_urgency_hint(700)\ncfg_force_display_urgency_hint(700)\n",
+      "input" : "force_display_urgency_hint 300\nforce_display_urgency_hint 500 ms\nforce_display_urgency_hint 700ms\nforce_display_urgency_hint 700\n",
+      "name" : "force_display_urgency_hint ok"
+   },
+   {
+      "expected" : "cfg_workspace(3, VGA-1)\ncfg_workspace(4: output, VGA-2)\ncfg_workspace(bleh, LVDS1/I_1)\ncfg_workspace(foo, a)\ncfg_workspace((null), b)\ncfg_workspace((null), c)\ncfg_workspace((null), a b c)\n",
+      "input" : "workspace 3 output VGA-1\nworkspace \"4: output\" output VGA-2\nworkspace bleh output LVDS1/I_1\n# See #3646\nworkspace foo output a b c \"a b c\"\n",
+      "name" : "workspace ok"
+   },
+   {
+      "expected" : "cfg_ipc_socket(/tmp/i3.sock)\ncfg_ipc_socket(~/.i3/i3.sock)\n",
+      "input" : "ipc-socket /tmp/i3.sock\nipc_socket ~/.i3/i3.sock\n",
+      "name" : "ipc-socket ok"
+   },
+   {
+      "expected" : "cfg_color(client.focused, #4c7899, #285577, #ffffff, #2e9ef4, #b34d4c)\ncfg_color(client.focused_inactive, #333333, #5f676a, #ffffff, #484e50, NULL)\ncfg_color(client.focused_tab_title, #444444, #555555, #ffffff, NULL, NULL)\ncfg_color(client.unfocused, #333333, #222222, #888888, #292d2e, NULL)\ncfg_color(client.urgent, #2f343a, #900000, #ffffff, #900000, #c00000)\ncfg_color(client.placeholder, #000000, #0c0c0c, #ffffff, #000000, NULL)\n",
+      "input" : "client.focused           #4c7899 #285577 #ffffff #2e9ef4 #b34d4c\nclient.focused_inactive  #333333 #5f676a #ffffff #484e50\nclient.focused_tab_title #444444 #555555 #ffffff\nclient.unfocused         #333333 #222222 #888888 #292d2e\nclient.urgent            #2f343a #900000 #ffffff #900000 #c00000\nclient.placeholder       #000000 #0c0c0c #ffffff #000000\n",
+      "name" : "colors ok"
+   },
+   {
+      "expected" : "ERROR: CONFIG: Expected one of these tokens: <end>, '#', 'set ', 'set\t', 'set_from_resource', 'include', 'bindsym', 'bindcode', 'bind', 'bar', 'font', 'mode', 'gaps', 'smart_borders', 'smart_gaps', 'floating_minimum_size', 'floating_maximum_size', 'floating_modifier', 'default_orientation', 'workspace_layout', 'default_border', 'new_window', 'default_floating_border', 'new_float', 'hide_edge_borders', 'for_window', 'assign', 'no_focus', 'focus_follows_mouse', 'mouse_warping', 'focus_wrapping', 'force_focus_wrapping', 'force_xinerama', 'force-xinerama', 'disable_randr15', 'disable-randr15', 'workspace_auto_back_and_forth', 'fake_outputs', 'fake-outputs', 'force_display_urgency_hint', 'focus_on_window_activation', 'title_align', 'show_marks', 'workspace', 'ipc_socket', 'ipc-socket', 'ipc_kill_timeout', 'restart_state', 'popup_during_fullscreen', 'tiling_drag', 'exec_always', 'exec', 'client.background', 'client.focused_inactive', 'client.focused_tab_title', 'client.focused', 'client.unfocused', 'client.urgent', 'client.placeholder'\nERROR: CONFIG: (in file <stdin>)\nERROR: CONFIG: Line   1: hide_edge_border both\nERROR: CONFIG:           ^^^^^^^^^^^^^^^^^^^^^\nERROR: CONFIG: Line   2: client.focused          #4c7899 #285577 #ffffff #2e9ef4\ncfg_color(client.focused, #4c7899, #285577, #ffffff, #2e9ef4, NULL)\n",
+      "input" : "hide_edge_border both\nclient.focused          #4c7899 #285577 #ffffff #2e9ef4\n",
+      "name" : "errors dont harm subsequent statements"
+   },
+   {
+      "expected" : "ERROR: CONFIG: Expected one of these tokens: 'none', 'vertical', 'horizontal', 'both', 'smart_no_gaps', 'smart', '1', 'yes', 'true', 'on', 'enable', 'active'\nERROR: CONFIG: (in file <stdin>)\nERROR: CONFIG: Line   1: hide_edge_borders FOOBAR\nERROR: CONFIG:                             ^^^^^^\nERROR: CONFIG: Line   2: client.focused          #4c7899 #285577 #ffffff #2e9ef4\ncfg_color(client.focused, #4c7899, #285577, #ffffff, #2e9ef4, NULL)\n",
+      "input" : "hide_edge_borders FOOBAR\nclient.focused          #4c7899 #285577 #ffffff #2e9ef4\n",
+      "name" : "errors dont harm subsequent statements"
+   },
+   {
+      "expected" : "\n",
+      "input" : "# \"foo\" client.focused          #4c7899 #285577 #ffffff #2e9ef4\n",
+      "name" : "semicolon does not end a comment line"
+   },
+   {
+      "expected" : "cfg_font(foobar)\nERROR: CONFIG: Expected one of these tokens: <end>, '#', 'set ', 'set\t', 'set_from_resource', 'include', 'bindsym', 'bindcode', 'bind', 'bar', 'font', 'mode', 'gaps', 'smart_borders', 'smart_gaps', 'floating_minimum_size', 'floating_maximum_size', 'floating_modifier', 'default_orientation', 'workspace_layout', 'default_border', 'new_window', 'default_floating_border', 'new_float', 'hide_edge_borders', 'for_window', 'assign', 'no_focus', 'focus_follows_mouse', 'mouse_warping', 'focus_wrapping', 'force_focus_wrapping', 'force_xinerama', 'force-xinerama', 'disable_randr15', 'disable-randr15', 'workspace_auto_back_and_forth', 'fake_outputs', 'fake-outputs', 'force_display_urgency_hint', 'focus_on_window_activation', 'title_align', 'show_marks', 'workspace', 'ipc_socket', 'ipc-socket', 'ipc_kill_timeout', 'restart_state', 'popup_during_fullscreen', 'tiling_drag', 'exec_always', 'exec', 'client.background', 'client.focused_inactive', 'client.focused_tab_title', 'client.focused', 'client.unfocused', 'client.urgent', 'client.placeholder'\nERROR: CONFIG: (in file <stdin>)\nERROR: CONFIG: Line   1: font foobar\nERROR: CONFIG: Line   2: \nERROR: CONFIG: Line   3: unknown qux\nERROR: CONFIG:           ^^^^^^^^^^^\nERROR: CONFIG: Line   4: \nERROR: CONFIG: Line   5: # yay\n",
+      "input" : "font foobar\n\nunknown qux\n\n# yay\n# this should not show up\n",
+      "name" : "error message (2+2 context) ok"
+   },
+   {
+      "expected" : "ERROR: CONFIG: Expected one of these tokens: <end>, '#', 'set ', 'set\t', 'set_from_resource', 'include', 'bindsym', 'bindcode', 'bind', 'bar', 'font', 'mode', 'gaps', 'smart_borders', 'smart_gaps', 'floating_minimum_size', 'floating_maximum_size', 'floating_modifier', 'default_orientation', 'workspace_layout', 'default_border', 'new_window', 'default_floating_border', 'new_float', 'hide_edge_borders', 'for_window', 'assign', 'no_focus', 'focus_follows_mouse', 'mouse_warping', 'focus_wrapping', 'force_focus_wrapping', 'force_xinerama', 'force-xinerama', 'disable_randr15', 'disable-randr15', 'workspace_auto_back_and_forth', 'fake_outputs', 'fake-outputs', 'force_display_urgency_hint', 'focus_on_window_activation', 'title_align', 'show_marks', 'workspace', 'ipc_socket', 'ipc-socket', 'ipc_kill_timeout', 'restart_state', 'popup_during_fullscreen', 'tiling_drag', 'exec_always', 'exec', 'client.background', 'client.focused_inactive', 'client.focused_tab_title', 'client.focused', 'client.unfocused', 'client.urgent', 'client.placeholder'\nERROR: CONFIG: (in file <stdin>)\nERROR: CONFIG: Line   1: unknown qux\nERROR: CONFIG:           ^^^^^^^^^^^\n",
+      "input" : "unknown qux\n",
+      "name" : "error message (0+0 context) ok"
+   },
+   {
+      "expected" : "ERROR: CONFIG: Expected one of these tokens: <end>, '#', 'set ', 'set\t', 'set_from_resource', 'include', 'bindsym', 'bindcode', 'bind', 'bar', 'font', 'mode', 'gaps', 'smart_borders', 'smart_gaps', 'floating_minimum_size', 'floating_maximum_size', 'floating_modifier', 'default_orientation', 'workspace_layout', 'default_border', 'new_window', 'default_floating_border', 'new_float', 'hide_edge_borders', 'for_window', 'assign', 'no_focus', 'focus_follows_mouse', 'mouse_warping', 'focus_wrapping', 'force_focus_wrapping', 'force_xinerama', 'force-xinerama', 'disable_randr15', 'disable-randr15', 'workspace_auto_back_and_forth', 'fake_outputs', 'fake-outputs', 'force_display_urgency_hint', 'focus_on_window_activation', 'title_align', 'show_marks', 'workspace', 'ipc_socket', 'ipc-socket', 'ipc_kill_timeout', 'restart_state', 'popup_during_fullscreen', 'tiling_drag', 'exec_always', 'exec', 'client.background', 'client.focused_inactive', 'client.focused_tab_title', 'client.focused', 'client.unfocused', 'client.urgent', 'client.placeholder'\nERROR: CONFIG: (in file <stdin>)\nERROR: CONFIG: Line   1: # context before\nERROR: CONFIG: Line   2: unknown qux\nERROR: CONFIG:           ^^^^^^^^^^^\n",
+      "input" : "# context before\nunknown qux\n",
+      "name" : "error message (1+0 context) ok"
+   },
+   {
+      "expected" : "ERROR: CONFIG: Expected one of these tokens: <end>, '#', 'set ', 'set\t', 'set_from_resource', 'include', 'bindsym', 'bindcode', 'bind', 'bar', 'font', 'mode', 'gaps', 'smart_borders', 'smart_gaps', 'floating_minimum_size', 'floating_maximum_size', 'floating_modifier', 'default_orientation', 'workspace_layout', 'default_border', 'new_window', 'default_floating_border', 'new_float', 'hide_edge_borders', 'for_window', 'assign', 'no_focus', 'focus_follows_mouse', 'mouse_warping', 'focus_wrapping', 'force_focus_wrapping', 'force_xinerama', 'force-xinerama', 'disable_randr15', 'disable-randr15', 'workspace_auto_back_and_forth', 'fake_outputs', 'fake-outputs', 'force_display_urgency_hint', 'focus_on_window_activation', 'title_align', 'show_marks', 'workspace', 'ipc_socket', 'ipc-socket', 'ipc_kill_timeout', 'restart_state', 'popup_during_fullscreen', 'tiling_drag', 'exec_always', 'exec', 'client.background', 'client.focused_inactive', 'client.focused_tab_title', 'client.focused', 'client.unfocused', 'client.urgent', 'client.placeholder'\nERROR: CONFIG: (in file <stdin>)\nERROR: CONFIG: Line   1: unknown qux\nERROR: CONFIG:           ^^^^^^^^^^^\nERROR: CONFIG: Line   2: # context after\n",
+      "input" : "unknown qux\n# context after\n",
+      "name" : "error message (0+1 context) ok"
+   },
+   {
+      "expected" : "ERROR: CONFIG: Expected one of these tokens: <end>, '#', 'set ', 'set\t', 'set_from_resource', 'include', 'bindsym', 'bindcode', 'bind', 'bar', 'font', 'mode', 'gaps', 'smart_borders', 'smart_gaps', 'floating_minimum_size', 'floating_maximum_size', 'floating_modifier', 'default_orientation', 'workspace_layout', 'default_border', 'new_window', 'default_floating_border', 'new_float', 'hide_edge_borders', 'for_window', 'assign', 'no_focus', 'focus_follows_mouse', 'mouse_warping', 'focus_wrapping', 'force_focus_wrapping', 'force_xinerama', 'force-xinerama', 'disable_randr15', 'disable-randr15', 'workspace_auto_back_and_forth', 'fake_outputs', 'fake-outputs', 'force_display_urgency_hint', 'focus_on_window_activation', 'title_align', 'show_marks', 'workspace', 'ipc_socket', 'ipc-socket', 'ipc_kill_timeout', 'restart_state', 'popup_during_fullscreen', 'tiling_drag', 'exec_always', 'exec', 'client.background', 'client.focused_inactive', 'client.focused_tab_title', 'client.focused', 'client.unfocused', 'client.urgent', 'client.placeholder'\nERROR: CONFIG: (in file <stdin>)\nERROR: CONFIG: Line   1: unknown qux\nERROR: CONFIG:           ^^^^^^^^^^^\nERROR: CONFIG: Line   2: # context after\nERROR: CONFIG: Line   3: # context 2 after\n",
+      "input" : "unknown qux\n# context after\n# context 2 after\n",
+      "name" : "error message (0+2 context) ok"
+   },
+   {
+      "expected" : "cfg_enter_mode((null), yo)\ncfg_mode_binding(bindsym, (null), x, (null), (null), (null), (null), resize shrink left)\nERROR: CONFIG: Expected one of these tokens: <end>, '#', 'set', 'bindsym', 'bindcode', 'bind', '}'\nERROR: CONFIG: (in file <stdin>)\nERROR: CONFIG: Line   1: mode \"yo\" {\nERROR: CONFIG: Line   2:     bindsym x resize shrink left\nERROR: CONFIG: Line   3:     unknown qux\nERROR: CONFIG:               ^^^^^^^^^^^\nERROR: CONFIG: Line   4: }\n",
+      "input" : "mode \"yo\" {\n    bindsym x resize shrink left\n    unknown qux\n}\n",
+      "name" : "error message (mode block) ok"
+   },
+   {
+      "expected" : "cfg_bar_start()\ncfg_bar_output(LVDS-1)\nERROR: CONFIG: Expected one of these tokens: <end>, '#', 'set', 'i3bar_command', 'status_command', 'workspace_command', 'socket_path', 'mode', 'hidden_state', 'id', 'modifier', 'wheel_up_cmd', 'wheel_down_cmd', 'bindsym', 'position', 'output', 'tray_output', 'tray_padding', 'font', 'separator_symbol', 'binding_mode_indicator', 'workspace_buttons', 'workspace_min_width', 'strip_workspace_numbers', 'strip_workspace_name', 'verbose', 'height', 'padding', 'colors', '}'\nERROR: CONFIG: (in file <stdin>)\nERROR: CONFIG: Line   1: bar {\nERROR: CONFIG: Line   2:     output LVDS-1\nERROR: CONFIG: Line   3:     unknown qux\nERROR: CONFIG:               ^^^^^^^^^^^\nERROR: CONFIG: Line   4: }\ncfg_bar_finish()\n",
+      "input" : "bar {\n    output LVDS-1\n    unknown qux\n}\n",
+      "name" : "error message (bar block) ok"
+   }
+]
