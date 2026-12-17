@@ -172,7 +172,8 @@ impl Ri3 {
 
         layer.user_data().insert_if_missing(|| Mapped(Cell::new(false)));
         let mapped = has_buffer(surface);
-        let appeared = mapped && !layer.user_data().get::<Mapped>().unwrap().0.replace(mapped);
+        let was_mapped = layer.user_data().get::<Mapped>().unwrap().0.replace(mapped);
+        let appeared = mapped && !was_mapped;
         if appeared && layer.can_receive_keyboard_focus() && matches!(layer.layer(), Layer::Top | Layer::Overlay) {
             self.layer_shell.focus = Some((surface.clone(), self.tree.focused(&Owner::User)));
         }
