@@ -13,6 +13,7 @@ mod layer_shell;
 mod output_management;
 mod outputs;
 mod render;
+mod screencast;
 mod state;
 mod text;
 mod windows;
@@ -167,6 +168,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.apply_layout();
     state.run_startup_execs(true);
     state.start_bars();
+    state.start_screencast();
     if let Some(command) = &options.startup_command {
         state.spawn(command);
     }

@@ -207,6 +207,7 @@ impl Ri3 {
             }
             Some(MessageType::GetBarConfig) => self.bar_config_reply(&String::from_utf8_lossy(payload)),
             Some(MessageType::Ri3Agent) => json(&self.handle_agent_request(payload)),
+            Some(MessageType::Ri3ScreenCast) => json(&self.handle_screencast_ipc(payload)),
             // SYNC is an X11 mechanism.
             Some(MessageType::Sync) | None => json(&reply::Success { success: false }),
         }

@@ -231,6 +231,12 @@ impl Udev {
     }
 
     /// Renders `output` offscreen on the primary GPU.
+    /// Runs `job` with the primary GPU's renderer (screen casts).
+    pub fn with_renderer<J: super::RendererJob>(&mut self, job: J) -> Result<J::Output, String> {
+        let mut renderer = self.gpus.single_renderer(&self.primary_gpu).map_err(|err| err.to_string())?;
+        Ok(job.run::<_, GlesTexture>(renderer.as_mut()))
+    }
+
     pub fn screenshot(&mut self, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
         let mut renderer = self.gpus.single_renderer(&self.primary_gpu).map_err(|err| err.to_string())?;
         super::capture::<_, GlesTexture>(renderer.as_mut(), scene, output, smithay::utils::Transform::Normal)

@@ -139,6 +139,8 @@ pub struct Scene<'a> {
     pub colors: &'a Colors,
     pub text: &'a mut Text,
     pub font: Option<&'a str>,
+    /// The screen-cast picker, drawn above everything while it is open.
+    pub picker: Option<&'a mut crate::screencast::Picker>,
 }
 
 impl Scene<'_> {
@@ -303,6 +305,9 @@ impl Scene<'_> {
         let origin = Origin { x: rect.x, y: rect.y, scale: output.current_scale().fractional_scale() };
         let Some(ws) = tree.visible_workspace(out_con) else { return Vec::new() };
         let mut elements: Vec<OutputElements<R>> = Vec::new();
+        if let Some(picker) = self.picker.as_deref_mut() {
+            elements.extend(picker.elements(renderer, output, tree.get(out_con).rect, origin, self.text, self.font));
+        }
         let fullscreen = tree.fullscreen_covering(ws);
 
         // Layer surfaces in front of windows: overlay ones always, top ones unless a fullscreen window covers them.

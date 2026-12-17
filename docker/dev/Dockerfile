@@ -3,7 +3,7 @@
 FROM archlinux:latest
 
 RUN pacman -Syu --noconfirm --needed \
-        base-devel git rust mold pkgconf \
+        base-devel git rust mold pkgconf clang \
         wayland wayland-protocols libxkbcommon libxkbcommon-x11 libinput seatd \
         systemd-libs libdrm mesa libglvnd pixman \
         libx11 libxcursor libxrandr libxi libxcb xcb-util-wm \

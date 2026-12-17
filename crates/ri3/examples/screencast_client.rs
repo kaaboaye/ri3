@@ -1,0 +1,322 @@
+//! A screen-cast consumer for end-to-end tests, using the same path as Chromium and Firefox: the *frontend*
+//! portal (`org.freedesktop.portal.ScreenCast` on `org.freedesktop.portal.Desktop`), then PipeWire through the
+//! portal's remote.
+//!
+//!     screencast_client [--types N] [--cursor-mode N] [--persist-mode N] [--restore-token T] [--out DIR]
+//!
+//! Prints `started node=ID size=WxH restore_token=T` once the portal answered, then reads commands on stdin:
+//! `snap NAME` saves the next frame received after the command to `DIR/screencast-NAME.png` and prints
+//! `snap NAME WxH frames=N top=RRGGBB:FRACTION ...`; `quit` closes the session. Exits with 1 if the portal
+//! refused or the session was closed.
+
+use std::collections::HashMap;
+use std::io::BufRead;
+use std::os::fd::OwnedFd;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use futures_core::Stream;
+use pipewire as pw;
+use pw::spa;
+use spa::param::video::{VideoFormat, VideoInfoRaw};
+use spa::pod::{ChoiceValue, Object, Pod, Property, Value};
+use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
+
+const DEST: &str = "org.freedesktop.portal.Desktop";
+const PATH: &str = "/org/freedesktop/portal/desktop";
+const IFACE: &str = "org.freedesktop.portal.ScreenCast";
+
+type Vardict = HashMap<String, OwnedVariant>;
+
+fn variant<'a>(v: impl Into<Variant<'a>>) -> OwnedVariant {
+    OwnedVariant::try_from(v.into()).unwrap()
+}
+
+struct Options {
+    types: u32,
+    cursor_mode: u32,
+    persist_mode: u32,
+    restore_token: Option<String>,
+    out: String,
+}
+
+fn parse_args() -> Options {
+    let mut o = Options { types: 3, cursor_mode: 1, persist_mode: 0, restore_token: None, out: "target/e2e".into() };
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let mut value = || args.next().expect("missing value");
+        match a.as_str() {
+            "--types" => o.types = value().parse().unwrap(),
+            "--cursor-mode" => o.cursor_mode = value().parse().unwrap(),
+            "--persist-mode" => o.persist_mode = value().parse().unwrap(),
+            "--restore-token" => o.restore_token = Some(value()),
+            "--out" => o.out = value(),
+            _ => panic!("unknown argument {a}"),
+        }
+    }
+    o
+}
+
+async fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
+    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+}
+
+/// Calls a portal method that answers through a Request object's `Response` signal.
+async fn request(conn: &Connection, method: &str, token: &str, body: impl serde::Serialize + zbus::DynamicType) -> zbus::Result<(u32, Vardict)> {
+    let sender = conn.unique_name().unwrap().trim_start_matches(':').replace('.', "_");
+    let path = format!("{PATH}/request/{sender}/{token}");
+    let proxy = zbus::Proxy::new(conn, DEST, path.as_str(), "org.freedesktop.portal.Request").await?;
+    let mut responses = proxy.receive_signal("Response").await?;
+    let _: OwnedObjectPath = conn.call_method(Some(DEST), PATH, Some(IFACE), method, &body).await?.body().deserialize()?;
+    let message = next(&mut responses).await.ok_or_else(|| zbus::Error::Failure("no response".into()))?;
+    message.body().deserialize()
+}
+
+async fn start_portal(o: &Options) -> zbus::Result<(Connection, OwnedObjectPath, u32, OwnedFd, String)> {
+    let conn = Connection::session().await?;
+    let (code, results) = request(
+        &conn,
+        "CreateSession",
+        "create",
+        (HashMap::from([("handle_token", variant("create")), ("session_handle_token", variant("session"))]),),
+    )
+    .await?;
+    if code != 0 {
+        return Err(zbus::Error::Failure(format!("CreateSession answered {code}")));
+    }
+    let session: String = results.get("session_handle").and_then(|v| String::try_from(v.try_clone().ok()?).ok()).expect("session_handle");
+    let session = OwnedObjectPath::try_from(session).unwrap();
+
+    let mut select = HashMap::from([
+        ("handle_token", variant("select")),
+        ("types", variant(o.types)),
+        ("multiple", variant(false)),
+        ("cursor_mode", variant(o.cursor_mode)),
+    ]);
+    if o.persist_mode != 0 {
+        select.insert("persist_mode", variant(o.persist_mode));
+    }
+    if let Some(token) = &o.restore_token {
+        select.insert("restore_token", variant(token.as_str()));
+    }
+    let (code, _) = request(&conn, "SelectSources", "select", (&session, select)).await?;
+    if code != 0 {
+        return Err(zbus::Error::Failure(format!("SelectSources answered {code}")));
+    }
+
+    let (code, results) =
+        request(&conn, "Start", "start", (&session, "", HashMap::from([("handle_token", variant("start"))]))).await?;
+    if code != 0 {
+        return Err(zbus::Error::Failure(format!("Start answered {code}")));
+    }
+    let streams: Vec<(u32, Vardict)> = results.get("streams").expect("streams").try_clone()?.try_into()?;
+    let (node, props) = streams.into_iter().next().expect("one stream");
+    let size: (i32, i32) = props.get("size").and_then(|v| v.try_clone().ok()?.try_into().ok()).unwrap_or_default();
+    let token = results.get("restore_token").and_then(|v| String::try_from(v.try_clone().ok()?).ok()).unwrap_or_default();
+    println!("started node={node} size={}x{} restore_token={token}", size.0, size.1);
+
+    let fd: zbus::OwnedFd = conn
+        .call_method(Some(DEST), PATH, Some(IFACE), "OpenPipeWireRemote", &(&session, Vardict::new()))
+        .await?
+        .body()
+        .deserialize()?;
+    Ok((conn, session, node, fd.into(), token))
+}
+
+/// The latest frame as RGBA, and snapshot requests waiting for a newer one.
+#[derive(Default)]
+struct Frames {
+    format: Option<(VideoFormat, u32, u32)>,
+    count: u64,
+    /// Snapshot name and the frame count when it was asked for.
+    pending: Vec<(String, u64)>,
+    out: String,
+}
+
+fn save(frames: &Frames, name: &str, rgba: &[u8], width: u32, height: u32) {
+    let path = format!("{}/screencast-{name}.png", frames.out);
+    let file = std::fs::File::create(&path).expect("create PNG");
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().unwrap().write_image_data(rgba).unwrap();
+    // The two most common colors and their share of the picture.
+    let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+    for p in rgba.chunks_exact(4) {
+        *counts.entry([p[0], p[1], p[2]]).or_default() += 1;
+    }
+    let mut top: Vec<_> = counts.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1));
+    let total = (width * height).max(1) as f64;
+    let colors: Vec<String> = top
+        .iter()
+        .take(2)
+        .map(|(c, n)| format!("{:02x}{:02x}{:02x}:{:.2}", c[0], c[1], c[2], *n as f64 / total))
+        .collect();
+    println!("snap {name} {width}x{height} frames={} top={}", frames.count, colors.join(" second="));
+}
+
+fn enum_format() -> Vec<u8> {
+    let formats: Vec<Id> =
+        [VideoFormat::BGRx, VideoFormat::BGRA, VideoFormat::RGBx, VideoFormat::RGBA].iter().map(|f| Id(f.as_raw())).collect();
+    let object = Object {
+        type_: SpaTypes::ObjectParamFormat.as_raw(),
+        id: spa::param::ParamType::EnumFormat.as_raw(),
+        properties: vec![
+            Property::new(spa::param::format::FormatProperties::MediaType.as_raw(), Value::Id(Id(spa::param::format::MediaType::Video.as_raw()))),
+            Property::new(spa::param::format::FormatProperties::MediaSubtype.as_raw(), Value::Id(Id(spa::param::format::MediaSubtype::Raw.as_raw()))),
+            Property::new(
+                spa::param::format::FormatProperties::VideoFormat.as_raw(),
+                Value::Choice(ChoiceValue::Id(Choice(ChoiceFlags::empty(), ChoiceEnum::Enum { default: formats[0], alternatives: formats }))),
+            ),
+            Property::new(
+                spa::param::format::FormatProperties::VideoSize.as_raw(),
+                Value::Choice(ChoiceValue::Rectangle(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: Rectangle { width: 640, height: 480 },
+                        min: Rectangle { width: 1, height: 1 },
+                        max: Rectangle { width: 8192, height: 8192 },
+                    },
+                ))),
+            ),
+            Property::new(
+                spa::param::format::FormatProperties::VideoFramerate.as_raw(),
+                Value::Choice(ChoiceValue::Fraction(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: Fraction { num: 30, denom: 1 },
+                        min: Fraction { num: 0, denom: 1 },
+                        max: Fraction { num: 1000, denom: 1 },
+                    },
+                ))),
+            ),
+        ],
+    };
+    spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object)).unwrap().0.into_inner()
+}
+
+fn main() {
+    let options = parse_args();
+    let (conn, session, node, fd, _token) = match zbus::block_on(start_portal(&options)) {
+        Ok(v) => v,
+        Err(err) => {
+            println!("failed {err}");
+            std::process::exit(1);
+        }
+    };
+
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None).unwrap();
+    let context = pw::context::ContextRc::new(&mainloop, None).unwrap();
+    let core = context.connect_fd_rc(fd, None).expect("PipeWire remote from the portal");
+    let mut props = pw::properties::PropertiesBox::new();
+    props.insert(*pw::keys::MEDIA_TYPE, "Video");
+    props.insert(*pw::keys::MEDIA_CATEGORY, "Capture");
+    props.insert(*pw::keys::MEDIA_ROLE, "Screen");
+    let stream = pw::stream::StreamRc::new(core.clone(), "ri3-e2e-consumer", props).unwrap();
+    let frames = Arc::new(Mutex::new(Frames { out: options.out.clone(), ..Default::default() }));
+
+    let _listener = stream
+        .add_local_listener::<()>()
+        .state_changed(|_, _, old, new| eprintln!("consumer: {old:?} -> {new:?}"))
+        .param_changed({
+            let frames = frames.clone();
+            move |_, _, id, param| {
+                let Some(param) = param else { return };
+                if id != spa::param::ParamType::Format.as_raw() {
+                    return;
+                }
+                let mut info = VideoInfoRaw::new();
+                if info.parse(param).is_ok() {
+                    eprintln!("consumer: format {:?} {}x{}", info.format(), info.size().width, info.size().height);
+                    frames.lock().unwrap().format = Some((info.format(), info.size().width, info.size().height));
+                }
+            }
+        })
+        .process({
+            let frames = frames.clone();
+            move |stream, _| {
+                let Some(mut buffer) = stream.dequeue_buffer() else { return };
+                let datas = buffer.datas_mut();
+                let Some(data) = datas.first_mut() else { return };
+                let (offset, size, stride) =
+                    (data.chunk().offset() as usize, data.chunk().size() as usize, data.chunk().stride().max(0) as usize);
+                let mut frames = frames.lock().unwrap();
+                let Some((format, width, height)) = frames.format else { return };
+                let Some(bytes) = data.data() else { return };
+                if size == 0 || stride == 0 || offset + size > bytes.len() {
+                    return;
+                }
+                frames.count += 1;
+                let count = frames.count;
+                let due: Vec<String> =
+                    frames.pending.iter().filter(|(_, at)| count > *at).map(|(n, _)| n.clone()).collect();
+                if due.is_empty() {
+                    return;
+                }
+                frames.pending.retain(|(_, at)| count <= *at);
+                let blue_first = matches!(format, VideoFormat::BGRx | VideoFormat::BGRA);
+                let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+                for row in 0..height as usize {
+                    let start = offset + row * stride;
+                    for p in bytes[start..start + width as usize * 4].chunks_exact(4) {
+                        if blue_first {
+                            rgba.extend_from_slice(&[p[2], p[1], p[0], 255]);
+                        } else {
+                            rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+                        }
+                    }
+                }
+                for name in due {
+                    save(&frames, &name, &rgba, width, height);
+                }
+            }
+        })
+        .register()
+        .unwrap();
+
+    let format = enum_format();
+    let mut params = [Pod::from_bytes(&format).unwrap()];
+    stream
+        .connect(
+            spa::utils::Direction::Input,
+            Some(node),
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )
+        .unwrap();
+
+    // Commands from stdin reach the loop through a PipeWire channel.
+    let (tx, rx) = pw::channel::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+        let _ = tx.send("quit".into());
+    });
+    let _commands = rx.attach(mainloop.loop_(), {
+        let frames = frames.clone();
+        let mainloop = mainloop.clone();
+        move |line| {
+            let mut words = line.split_whitespace();
+            match (words.next(), words.next()) {
+                (Some("snap"), Some(name)) => {
+                    let mut frames = frames.lock().unwrap();
+                    let at = frames.count;
+                    frames.pending.push((name.to_string(), at));
+                }
+                (Some("quit"), _) => mainloop.quit(),
+                _ => eprintln!("consumer: unknown command {line:?}"),
+            }
+        }
+    });
+    mainloop.run();
+
+    let _ = zbus::block_on(conn.call_method(Some(DEST), session.as_str(), Some("org.freedesktop.portal.Session"), "Close", &()));
+    println!("closed");
+}

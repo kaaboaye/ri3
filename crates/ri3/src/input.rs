@@ -26,6 +26,7 @@ enum KeyAction {
 
 impl Ri3 {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        let Some(event) = self.picker_input(event) else { return };
         match event {
             InputEvent::Keyboard { event, .. } => {
                 let serial = SERIAL_COUNTER.next_serial();

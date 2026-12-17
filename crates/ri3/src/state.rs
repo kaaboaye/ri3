@@ -72,6 +72,8 @@ pub struct Ri3 {
     pub sessions: crate::agent::Sessions,
     /// Bar processes started for the config's `bar {}` blocks.
     pub bars: crate::bars::Bars,
+    /// Screen casts, the share picker and the portal backend.
+    pub screencast: crate::screencast::ScreenCast,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -199,6 +201,7 @@ impl Ri3 {
             user_in_control: false,
             sessions: Default::default(),
             bars: Default::default(),
+            screencast: Default::default(),
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
@@ -268,6 +271,7 @@ impl Ri3 {
                 colors: &self.colors,
                 text: &mut self.text,
                 font: self.config.config.font.as_deref(),
+                picker: self.screencast.picker.as_mut(),
             },
             &mut self.backend,
         )

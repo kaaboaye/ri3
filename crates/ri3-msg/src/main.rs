@@ -27,6 +27,8 @@ fn message_type(name: &str) -> Option<u32> {
         "get_config" => GetConfig,
         "send_tick" => SendTick,
         "get_binding_state" => GetBindingState,
+        // ri3 extension: screen casts and the share picker (`ri3-msg -t screencast '{"action":"pick","hint":"c"}'`).
+        "screencast" => Ri3ScreenCast,
         _ => return None,
     };
     Some(t as u32)

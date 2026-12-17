@@ -93,6 +93,7 @@ impl SeatHandler for Ri3 {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.screencast.cursor_image = image.clone();
         self.backend.set_cursor(image);
         self.needs_redraw = true;
     }

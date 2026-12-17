@@ -35,6 +35,8 @@ pub enum MessageType {
     GetBindingState = 12,
     /// ri3 extension: a Computer Use request for agent sessions (JSON in, JSON out).
     Ri3Agent = 0x7269_0001,
+    /// ri3 extension: screen cast state and the share picker's choice (JSON in, JSON out).
+    Ri3ScreenCast = 0x7269_0010,
 }
 
 impl MessageType {
@@ -55,6 +57,7 @@ impl MessageType {
             11 => Sync,
             12 => GetBindingState,
             0x7269_0001 => Ri3Agent,
+            0x7269_0010 => Ri3ScreenCast,
             _ => return None,
         })
     }
