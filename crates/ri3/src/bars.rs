@@ -44,9 +44,17 @@ pub struct SavedBar {
     config: String,
 }
 
-/// Whether a process number still belongs to a ri3-bar, in any version. It calls itself `i3bar`.
+/// The command line of a process, its arguments separated by null bytes.
+fn command_line(pid: Pid) -> String {
+    let text = std::fs::read(format!("/proc/{}/cmdline", pid.as_raw_nonzero())).unwrap_or_default();
+    String::from_utf8_lossy(&text).into_owned()
+}
+
+/// Whether a process number still belongs to a ri3-bar, in any version. It calls itself `i3bar`, but not yet in the
+/// moment after its start, when it may even still be the shell that starts it.
 fn is_ri3_bar(pid: Pid) -> bool {
     std::fs::read_to_string(format!("/proc/{}/comm", pid.as_raw_nonzero())).is_ok_and(|name| name.trim() == "i3bar")
+        || command_line(pid).contains("ri3-bar")
 }
 
 /// Whether a process runs this version of ri3-bar, which waits for the next ri3. Other bars end with ri3.
@@ -246,13 +254,11 @@ impl Ri3 {
 
     /// Running ri3-bars for this ri3 that it did not start.
     fn unknown_bars(&self) -> Vec<Pid> {
-        let socket = format!("--socket={}", self.ipc_socket.display());
+        let socket = self.ipc_socket.display().to_string();
         let processes = std::fs::read_dir("/proc").into_iter().flatten().flatten();
         let pids = processes.filter_map(|entry| Pid::from_raw(entry.file_name().to_str()?.parse().ok()?));
-        let is_ours = |pid: &Pid| {
-            let arguments = std::fs::read(format!("/proc/{}/cmdline", pid.as_raw_nonzero())).unwrap_or_default();
-            arguments.split(|byte| *byte == 0).any(|argument| argument == socket.as_bytes())
-        };
+        // Not `ri3-bar.config` in an editor: the socket is in no other command line.
+        let is_ours = |pid: &Pid| command_line(*pid).contains(&socket);
         let known = |pid: &Pid| self.bars.processes.iter().any(|bar| bar.pid == *pid);
         pids.filter(|pid| is_ri3_bar(*pid) && is_ours(pid) && !known(pid)).collect()
     }
