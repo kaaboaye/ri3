@@ -9,12 +9,15 @@ mkdir -p target/e2e
 out=target/e2e/out
 rm -rf "$out" && mkdir -p "$out"
 names=""
-# Scenarios run side by side, each with its own runtime directory (sockets, ri3 instances).
+# Scenarios run side by side, each with its own runtime directory (sockets, ri3 instances). Only those in $x11 have X11
+# windows: the others do without Xwayland, as there are just 33 displays for all ri3s in here, agent sessions included.
 # `$wrapper` is put in front of ri3.
 wrapper=""
+x11="xwayland drag fullscreen move restart restart-input shortcuts window-list"
 run() { # name outputs config [ri3 options…]
     name=$1 outputs=$2 config=$3
     shift 3
+    case " $x11 " in *" $name "*) ;; *) set -- --no-xwayland "$@" ;; esac
     names="$names $name"
     (
         export XDG_RUNTIME_DIR="/tmp/ri3-e2e/$name"
@@ -62,6 +65,7 @@ printf '# a comment\nfrobnicate everything\n' >target/e2e/nagbar-extra.config
 PAGER=/src/tests/e2e/nagbar-editor.sh VISUAL=/src/tests/e2e/nagbar-editor.sh run nagbar 1280x720 nagbar.config $(agent nagbar)
 run menus 1280x720 test.config $(agent menus)
 run browser 1280x720 test.config $(agent browser)
+run agent-typing 1280x720 test.config $(agent agent-typing)
 # The tray's icons come over D-Bus.
 wrapper="dbus-run-session --"
 run tray 1280x720 tray.config $(agent tray)

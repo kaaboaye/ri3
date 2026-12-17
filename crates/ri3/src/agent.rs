@@ -5,6 +5,8 @@
 //! session's own seat. Action names and parameters follow Anthropic's computer-use toolset; coordinates are
 //! pixels of the session's screenshots, which are scaled down to fit [`SCREENSHOT_MAX`].
 
+mod typing;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -182,48 +184,6 @@ fn key_keysym(name: &str) -> Option<Keysym> {
         (Some(c), None) => Some(xkb::utf32_to_keysym(c as u32)),
         _ => None,
     }
-}
-
-/// Where each keysym sits in a keymap: keycode and whether Shift is needed.
-struct KeyTable {
-    keys: HashMap<u32, (u32, bool)>,
-}
-
-impl KeyTable {
-    fn from_keymap(keymap_text: &str) -> Option<KeyTable> {
-        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let keymap =
-            xkb::Keymap::new_from_string(&ctx, keymap_text.to_string(), xkb::KEYMAP_FORMAT_TEXT_V1, xkb::COMPILE_NO_FLAGS)?;
-        let mut keys = HashMap::new();
-        for code in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
-            for level in 0..2u32 {
-                for sym in keymap.key_get_syms_by_level(code.into(), 0, level) {
-                    keys.entry(sym.raw()).or_insert((code, level == 1));
-                }
-            }
-        }
-        Some(KeyTable { keys })
-    }
-
-    fn find(&self, sym: Keysym) -> Option<(u32, bool)> {
-        self.keys.get(&sym.raw()).copied()
-    }
-}
-
-/// A keymap that puts `syms` on keycodes 9, 10, … so any Unicode text can be typed (like `wtype`).
-fn typing_keymap(syms: &[Keysym]) -> String {
-    let mut keycodes = String::new();
-    let mut symbols = String::new();
-    for (i, sym) in syms.iter().enumerate() {
-        let code = 9 + i;
-        keycodes.push_str(&format!("<K{i}> = {code};\n"));
-        symbols.push_str(&format!("key <K{i}> {{[ 0x{:08x} ]}};\n", sym.raw()));
-    }
-    format!(
-        "xkb_keymap {{\nxkb_keycodes \"ri3\" {{ minimum = 8; maximum = 255;\n{keycodes}}};\n\
-         xkb_types \"ri3\" {{ include \"complete\" }};\nxkb_compatibility \"ri3\" {{ include \"complete\" }};\n\
-         xkb_symbols \"ri3\" {{\n{symbols}}};\n}};\n"
-    )
 }
 
 impl Ri3 {
@@ -522,16 +482,6 @@ impl Ri3 {
         self.handle_key(keycode.into(), state, InputTime::now());
     }
 
-    fn keymap_string(&mut self) -> String {
-        let keyboard = self.seat.get_keyboard().unwrap();
-        keyboard.with_xkb_state(self, |ctx| ctx.xkb().lock().unwrap().keymap_as_string())
-    }
-
-    fn key_table(&mut self) -> Result<KeyTable, String> {
-        let keymap = self.keymap_string();
-        KeyTable::from_keymap(&keymap).ok_or_else(|| "could not read the keymap".into())
-    }
-
     /// Holds `mods` down around `f`.
     fn with_modifiers(&mut self, mods: &[Keysym], f: impl FnOnce(&mut Self)) -> Result<(), String> {
         let table = self.key_table()?;
@@ -575,54 +525,6 @@ impl Ri3 {
                 self.key(c, false);
             }
         }
-        Ok(())
-    }
-
-    /// Types `text`. Characters missing from the layout are typed through a temporary keymap.
-    fn type_text(&mut self, text: &str) -> Result<(), String> {
-        let table = self.key_table()?;
-        let syms: Vec<Keysym> = text
-            .chars()
-            .map(|c| match c {
-                '\n' => Keysym::Return,
-                '\t' => Keysym::Tab,
-                c => xkb::utf32_to_keysym(c as u32),
-            })
-            .collect();
-        if syms.iter().all(|s| table.find(*s).is_some()) {
-            let shift = table.find(Keysym::Shift_L).map(|(c, _)| c);
-            for sym in syms {
-                let (code, needs_shift) = table.find(sym).unwrap();
-                if needs_shift && let Some(s) = shift {
-                    self.key(s, true);
-                }
-                self.key(code, true);
-                self.key(code, false);
-                if needs_shift && let Some(s) = shift {
-                    self.key(s, false);
-                }
-            }
-            return Ok(());
-        }
-
-        // Some characters are not in the layout: map every distinct one to its own key for a moment.
-        let keyboard = self.seat.get_keyboard().unwrap();
-        let original = self.keymap_string();
-        let mut distinct: Vec<Keysym> = Vec::new();
-        for s in &syms {
-            if !distinct.contains(s) {
-                distinct.push(*s);
-            }
-        }
-        for chunk in distinct.chunks(200) {
-            keyboard.set_keymap_from_string(self, typing_keymap(chunk)).map_err(|e| format!("{e:?}"))?;
-            for s in syms.iter().filter(|s| chunk.contains(s)) {
-                let code = 9 + chunk.iter().position(|c| c == s).unwrap() as u32;
-                self.key(code, true);
-                self.key(code, false);
-            }
-        }
-        keyboard.set_keymap_from_string(self, original).map_err(|e| format!("{e:?}"))?;
         Ok(())
     }
 

@@ -6,6 +6,11 @@ use serde_json::{Value, json};
 /// Pause before screenshots so the previous action's result is on screen.
 const SETTLE_MS: u64 = 250;
 
+/// Long texts are typed in pieces of so many characters, with a pause between them: an app that does not keep up
+/// with its input loses its connection.
+const PIECE: usize = 200;
+const PIECE_PAUSE: std::time::Duration = std::time::Duration::from_millis(40);
+
 pub struct Action {
     pub name: &'static str,
     pub description: &'static str,
@@ -111,6 +116,25 @@ pub fn run(session: &str, name: &str, params: &Value) -> Result<Value, String> {
             }
             std::thread::sleep(std::time::Duration::from_secs_f64(secs));
             crate::session::to_session(session, json!({ "action": "key_up", "text": text }))
+        }
+        "type" => {
+            let text: Vec<char> = params["text"].as_str().ok_or("type needs text")?.chars().collect();
+            let mut typed = 0;
+            for piece in text.chunks(PIECE) {
+                if typed > 0 {
+                    std::thread::sleep(PIECE_PAUSE);
+                }
+                let request = json!({ "action": "type", "text": piece.iter().collect::<String>() });
+                let mut reply = crate::session::to_session(session, request)?;
+                if reply["success"] != true {
+                    if typed > 0 {
+                        reply["typed"] = json!(typed);
+                    }
+                    return Ok(reply);
+                }
+                typed += piece.len();
+            }
+            Ok(json!({ "success": true }))
         }
         "screenshot" | "zoom" => {
             // Give apps a moment to redraw after the previous action, so the image shows its result.
