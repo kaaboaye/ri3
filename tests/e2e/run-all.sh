@@ -44,6 +44,7 @@ run idle 1280x720 test.config $(agent idle)
 run screencopy 1280x720 test.config $(agent screencopy)
 run clipboard 1280x720 test.config
 run stubborn 1280x720 test.config
+run ipc-clients 1280x720 ipc-clients.config
 run input 1280x720 input.config $(agent input)
 run window-list 1280x720 test.config
 command -v rofi >/dev/null && run rofi 1280x720 test.config $(agent rofi)

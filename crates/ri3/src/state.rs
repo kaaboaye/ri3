@@ -334,6 +334,7 @@ impl Ri3 {
 
     /// Runs after every event loop iteration.
     pub fn after_dispatch(&mut self) {
+        self.next_ipc_turn();
         self.manage_new_toplevels();
         let effects = self.tree.take_effects();
         if !effects.is_empty() {

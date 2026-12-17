@@ -171,9 +171,15 @@ fn parse_header(header: &[u8]) -> io::Result<(usize, u32)> {
 #[derive(Debug, Default)]
 pub struct Decoder {
     buf: Vec<u8>,
+    limit: Option<usize>,
 }
 
 impl Decoder {
+    /// One that refuses messages longer than this, for servers.
+    pub fn with_limit(bytes: usize) -> Decoder {
+        Decoder { buf: Vec::new(), limit: Some(bytes) }
+    }
+
     pub fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
@@ -184,6 +190,9 @@ impl Decoder {
             return Ok(None);
         }
         let (len, message_type) = parse_header(&self.buf[..HEADER_LEN])?;
+        if self.limit.is_some_and(|limit| len > limit) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("a message of {len} bytes is too long")));
+        }
         if self.buf.len() < HEADER_LEN + len {
             return Ok(None);
         }

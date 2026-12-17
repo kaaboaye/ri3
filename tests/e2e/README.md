@@ -29,6 +29,9 @@ the portal around ri3, which `with-portal.sh` starts:
     ./dev cargo build --workspace --bins --examples
     ./dev tests/e2e/with-portal.sh debug 1280x720 /src/tests/e2e/screencast.sh
 
+`ipc-clients.sh` (IPC clients that stop, read slowly or ask for more than they read) needs `-c
+/src/tests/e2e/ipc-clients.config`, where ri3 loses patience sooner.
+
 `outputs.sh` (monitor setup: scale, rotation, wlr-output-management) needs two outputs and its own config:
 
     ./dev sh -c 'target/debug/ri3 --backend headless --headless-outputs 1920x1080,1280x720 \

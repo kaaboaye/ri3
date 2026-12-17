@@ -1,30 +1,23 @@
 //! The i3 IPC server: one Unix socket, i3's wire format, i3's JSON replies and events, plus ri3's agent
-//! messages.
+//! messages. [`clients`] has the connections.
 
-use std::collections::{HashMap, HashSet};
-use std::io::{self, Read};
+mod clients;
+
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
-use ri3_ipc::{Decoder, EventType, MessageType, reply};
+use ri3_ipc::{EventType, MessageType, reply};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction};
 
+pub use clients::IpcClients;
+
 use crate::state::Ri3;
 
-/// Connected IPC clients and the events each subscribed to.
-#[derive(Default)]
-pub struct IpcClients {
-    next_id: u64,
-    clients: HashMap<u64, IpcClient>,
-}
-
-struct IpcClient {
-    /// A second handle on the connection, for writing events.
-    stream: UnixStream,
-    subscriptions: HashSet<u32>,
-}
+/// Connections taken at once, so that a program that opens many does not hold up everything else.
+const AT_ONCE: usize = 32;
 
 /// Creates the socket and serves it from the event loop. Returns its path.
 pub fn listen(
@@ -45,7 +38,7 @@ pub fn listen(
     loop_handle
         .insert_source(Generic::new(listener, Interest::READ, Mode::Level), move |_, listener, state| {
             let _ = &file;
-            loop {
+            for _ in 0..AT_ONCE {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         if let Err(err) = state.add_ipc_client(stream) {
@@ -85,92 +78,14 @@ fn remove_dead_sockets(dir: &Path) {
     }
 }
 
-/// `$XDG_RUNTIME_DIR/ri3`, where ri3 keeps its sockets.
-/// Writes a whole message, temporarily blocking (replies and events are small except screenshots).
-fn send(stream: &UnixStream, message_type: u32, payload: &[u8]) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    let mut s = stream;
-    let result = ri3_ipc::write_message(&mut s, message_type, payload);
-    stream.set_nonblocking(true)?;
-    result
-}
-
 fn json(value: &impl serde::Serialize) -> Vec<u8> {
     serde_json::to_vec(value).expect("IPC reply serializes")
 }
 
 impl Ri3 {
-    fn add_ipc_client(&mut self, stream: UnixStream) -> io::Result<()> {
-        stream.set_nonblocking(true)?;
-        let id = self.ipc_clients.next_id;
-        self.ipc_clients.next_id += 1;
-        self.ipc_clients.clients.insert(id, IpcClient { stream: stream.try_clone()?, subscriptions: HashSet::new() });
-
-        let mut decoder = Decoder::default();
-        self.loop_handle
-            .insert_source(Generic::new(stream, Interest::READ, Mode::Level), move |_, stream, state| {
-                let mut reader: &UnixStream = stream;
-                let mut buf = [0u8; 8192];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => {
-                            state.ipc_clients.clients.remove(&id);
-                            return Ok(PostAction::Remove);
-                        }
-                        Ok(n) => decoder.push(&buf[..n]),
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(_) => {
-                            state.ipc_clients.clients.remove(&id);
-                            return Ok(PostAction::Remove);
-                        }
-                    }
-                }
-                loop {
-                    let (message_type, payload) = match decoder.next_message() {
-                        Ok(Some(m)) => m,
-                        Ok(None) => break,
-                        Err(_) => {
-                            state.ipc_clients.clients.remove(&id);
-                            return Ok(PostAction::Remove);
-                        }
-                    };
-                    let reply = state.handle_ipc(id, message_type, &payload);
-                    if send(stream, message_type, &reply).is_err() {
-                        state.ipc_clients.clients.remove(&id);
-                        return Ok(PostAction::Remove);
-                    }
-                    // i3 sends the first tick event right after a successful tick subscription.
-                    if message_type == MessageType::Subscribe as u32 && state.is_subscribed(id, EventType::Tick) {
-                        let tick = serde_json::json!({ "first": true, "payload": "" });
-                        let _ = send(stream, EventType::Tick as u32, &json(&tick));
-                    }
-                }
-                Ok(PostAction::Continue)
-            })
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        Ok(())
-    }
-
-    fn is_subscribed(&self, client: u64, event: EventType) -> bool {
-        self.ipc_clients.clients.get(&client).is_some_and(|c| c.subscriptions.contains(&(event as u32)))
-    }
-
     /// Sends an event to every client subscribed to it.
     pub fn broadcast(&mut self, event: EventType, payload: &serde_json::Value) {
         self.broadcast_json(event, &json(payload));
-    }
-
-    /// Sends an already serialized event to every client subscribed to it.
-    pub fn broadcast_json(&mut self, event: EventType, bytes: &[u8]) {
-        let mut dead = Vec::new();
-        for (&id, client) in &self.ipc_clients.clients {
-            if client.subscriptions.contains(&(event as u32)) && send(&client.stream, event as u32, bytes).is_err() {
-                dead.push(id);
-            }
-        }
-        for id in dead {
-            self.ipc_clients.clients.remove(&id);
-        }
     }
 
     /// Handles one request and returns the reply payload (the reply type equals the request type).
@@ -216,13 +131,8 @@ impl Ri3 {
             Some(MessageType::Subscribe) => {
                 let names: Vec<String> = serde_json::from_slice(payload).unwrap_or_default();
                 let events: Option<Vec<EventType>> = names.iter().map(|n| EventType::from_name(n)).collect();
-                match (events, self.ipc_clients.clients.get_mut(&client)) {
-                    (Some(events), Some(c)) => {
-                        c.subscriptions.extend(events.into_iter().map(|e| e as u32));
-                        json(&reply::Success { success: true })
-                    }
-                    _ => json(&reply::Success { success: false }),
-                }
+                let success = events.is_some_and(|events| self.ipc_clients.subscribe(client, events));
+                json(&reply::Success { success })
             }
             Some(MessageType::SendTick) => {
                 let tick = serde_json::json!({ "first": false, "payload": String::from_utf8_lossy(payload) });
