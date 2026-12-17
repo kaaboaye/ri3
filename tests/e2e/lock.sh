@@ -37,5 +37,15 @@ $A type after >/dev/null; $A key Return >/dev/null
 sleep 0.3
 shot after-unlock
 echo "the app got: $(tr '\n' ' ' < $E/lock-victim.txt)"
+
+# The real thing: swaylock draws its indicator only if it gets frame callbacks. It cannot check a password here,
+# so this leaves the session locked.
+swaylock -f -c 0000ff; echo "swaylock -f exit $?"; sleep 0.3
+shot swaylock
+$A type x >/dev/null; sleep 0.2
+shot swaylock-first-key
+$A key BackSpace >/dev/null; sleep 0.2
+shot swaylock-backspace
+cmp -s $E/lock-swaylock-first-key.png $E/lock-swaylock-backspace.png && echo "FAIL: swaylock stopped drawing"
 rm -f /tmp/ri3-unlock-*
 /src/target/debug/ri3-msg exit >/dev/null

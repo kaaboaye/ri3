@@ -14,7 +14,6 @@
 //! tree's focused window.
 
 use std::cell::Cell;
-use std::time::Duration;
 
 use ri3_tree::{ConId, Owner, Rect};
 use smithay::backend::renderer::element::AsRenderElements;
@@ -177,6 +176,9 @@ impl Ri3 {
         if appeared && layer.can_receive_keyboard_focus() && matches!(layer.layer(), Layer::Top | Layer::Overlay) {
             self.layer_shell.focus = Some((surface.clone(), self.tree.focused(&Owner::User)));
         }
+        if appeared {
+            self.arm_hidden_frames();
+        }
         if zone_changed {
             self.apply_layout();
         } else {
@@ -259,16 +261,6 @@ impl Ri3 {
             self.update_keyboard_focus();
         }
         true
-    }
-
-    /// Frame callbacks for every layer surface.
-    pub fn send_layer_frames(&self, elapsed: Duration) {
-        for output in self.space.outputs() {
-            let map = layer_map_for_output(output);
-            for layer in map.layers() {
-                layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
-            }
-        }
     }
 
     fn unconstrain_layer_popup(&self, parent: &WlrLayerSurface, popup: &PopupSurface) {

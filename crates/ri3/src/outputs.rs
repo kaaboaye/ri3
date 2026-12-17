@@ -98,6 +98,8 @@ impl Ri3 {
         self.apply_layout();
         self.output_management_changed();
         self.output_power_outputs_changed();
+        self.screencopy_outputs_changed();
+        self.confirm_lock();
     }
 
     /// Tells every window the scale of the output it is on, for `wp-fractional-scale-v1` (and the integer

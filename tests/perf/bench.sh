@@ -66,4 +66,15 @@ start=$(date +%s%N); $M -t get_tree >/dev/null; end=$(date +%s%N)
 echo "ipc: get_tree $(( (end - start) / 1000 )) us"
 
 $B/ri3-agent session stop bench >/dev/null
+sleep 3
+
+swayidle -w timeout 3600 true timeout 7200 true & IDLE=$!
+sleep 1
+report "swayidle waiting, 10 windows"
+weston-simple-shm >/dev/null 2>&1 & ANIM=$!
+sleep 1
+swaylock -f -c 000000
+report "locked, animation behind the lock"
+kill $ANIM $IDLE
+report "locked"
 $M exit >/dev/null

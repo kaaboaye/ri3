@@ -102,10 +102,9 @@ impl SessionLockHandler for Ri3 {
         self.lock.pending = Some((confirmation, Vec::new()));
         self.cancel_mouse_drag();
         self.lock_input();
+        self.arm_hidden_frames();
         self.needs_redraw = true;
-        if self.space.outputs().next().is_none() {
-            self.lock_frame_done(None);
-        }
+        self.confirm_lock();
     }
 
     fn unlock(&mut self) {
@@ -147,17 +146,20 @@ fn output_logical_size(output: &Output) -> Option<(i32, i32)> {
 }
 
 impl Ri3 {
-    /// Called after `output` (or every output, `None`) drew a frame: confirms a pending lock once all have.
-    pub fn lock_frame_done(&mut self, output: Option<&Output>) {
+    /// `output` shows a frame drawn with the session locked.
+    pub fn lock_frame_done(&mut self, output: &Output) {
         let Some((_, drawn)) = self.lock.pending.as_mut() else { return };
-        match output {
-            Some(o) if !drawn.contains(o) => drawn.push(o.clone()),
-            Some(_) => {}
-            None => drawn.extend(self.space.outputs().cloned()),
+        if !drawn.contains(output) {
+            drawn.push(output.clone());
         }
-        let drawn = drawn.clone();
-        // Monitors that are off cannot draw; they show nothing anyway.
-        if self.space.outputs().all(|o| drawn.contains(o) || self.output_power.is_off(o))
+        self.confirm_lock();
+    }
+
+    /// Tells the locker the session is locked once no output shows the desktop: each drew a locked frame, or
+    /// shows nothing of ri3 at all (turned off, or another VT is active).
+    pub fn confirm_lock(&mut self) {
+        let Some((_, drawn)) = &self.lock.pending else { return };
+        if self.space.outputs().all(|o| drawn.contains(o) || self.is_blank(o))
             && let Some((locker, _)) = self.lock.pending.take()
         {
             tracing::info!("session locked");
@@ -239,7 +241,8 @@ impl Ri3 {
     /// Recomputes whether a visible window inhibits idle. Runs after every dispatch.
     pub fn update_idle_inhibit(&mut self) {
         self.lock.inhibitors.retain(|s| s.is_alive());
-        let inhibited = self.lock.inhibitors.iter().any(|surface| {
+        // Nothing of an app is visible behind the lock screen, so a paused movie does not keep the monitor on.
+        let inhibited = !self.lock.locked && self.lock.inhibitors.iter().any(|surface| {
             let mut root = surface.clone();
             while let Some(parent) = get_parent(&root) {
                 root = parent;

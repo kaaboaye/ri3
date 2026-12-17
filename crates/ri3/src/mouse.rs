@@ -147,8 +147,7 @@ impl Ri3 {
     fn pointer_moved(&mut self, location: Point<f64, Logical>, time: InputTime) {
         let pointer = self.seat.get_pointer().unwrap();
         let serial = SERIAL_COUNTER.next_serial();
-        // The pointer is drawn by the compositor on real hardware.
-        self.needs_redraw = true;
+        self.needs_redraw |= self.backend.draws_pointer();
         if self.mouse.drag.is_some() {
             // Clients do not see the pointer during a drag (i3 grabs it).
             pointer.motion(self, None, &MotionEvent { location, serial, time });

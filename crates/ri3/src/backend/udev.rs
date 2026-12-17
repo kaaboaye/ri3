@@ -133,6 +133,8 @@ struct Connector {
     powered_off: bool,
     /// Clients waiting to hear when the queued frame reaches the screen (`presentation-time`).
     feedback: Option<smithay::desktop::utils::OutputPresentationFeedback>,
+    /// The queued frame was drawn with the session locked: once it is on screen, this monitor is locked.
+    locked_frame: bool,
 }
 
 #[derive(Debug)]
@@ -211,6 +213,11 @@ impl Udev {
     /// Connected monitors, enabled or not, in the order they appeared.
     pub fn outputs(&self) -> Vec<Output> {
         self.outputs.clone()
+    }
+
+    pub fn is_active(&self) -> bool {
+        use smithay::backend::session::Session;
+        self.session.is_active()
     }
 
     pub fn change_vt(&mut self, vt: i32) {
@@ -776,6 +783,7 @@ impl Ri3 {
             redraw: true,
             powered_off: false,
             feedback: None,
+            locked_frame: false,
         };
         device.connectors.insert(crtc, conn);
         udev.outputs.push(output);
@@ -880,6 +888,8 @@ impl Ri3 {
                         }
                     }
                 }
+                self.arm_hidden_frames();
+                self.confirm_lock();
             }
             SessionEvent::ActivateSession => {
                 tracing::info!("session resumed");
@@ -945,7 +955,7 @@ impl Ri3 {
             let lit: Vec<OutputId> = udev
                 .devices
                 .iter()
-                .flat_map(|(&node, d)| d.connectors.iter().filter(|(_, c)| c.surface.is_some()).map(move |(&crtc, _)| OutputId { node, crtc }))
+                .flat_map(|(&node, d)| d.connectors.iter().filter(|(_, c)| c.surface.is_some() && !c.powered_off).map(move |(&crtc, _)| OutputId { node, crtc }))
                 .collect();
             if lit.iter().all(|id| udev.rendered_since_cleanup.contains(id)) {
                 scene.finish_frame();
@@ -953,22 +963,25 @@ impl Ri3 {
             }
         }
 
-        if !matches!(outcome, RenderOutcome::Skipped) {
-            self.lock_frame_done(Some(&output));
-            self.screencopy_frame_done(Some(&output));
-        }
-        if matches!(outcome, RenderOutcome::Queued) {
-            let feedback = self.take_presentation_feedback(&output);
-            if let Backend::Udev(udev) = &mut self.backend
-                && let Some(conn) = udev.connector(id)
-            {
-                conn.feedback = Some(feedback);
-            }
-        }
         match outcome {
             RenderOutcome::Skipped => {}
-            RenderOutcome::Queued => self.send_frame_callbacks(&output),
+            RenderOutcome::Queued => {
+                let feedback = self.take_presentation_feedback(&output);
+                let locked = self.lock.locked;
+                if let Backend::Udev(udev) = &mut self.backend
+                    && let Some(conn) = udev.connector(id)
+                {
+                    conn.feedback = Some(feedback);
+                    conn.locked_frame = locked;
+                }
+                self.screencopy_frame_done(&output);
+                self.send_frame_callbacks(&output);
+            }
             RenderOutcome::NoDamage => {
+                // The monitor already shows this picture.
+                if self.lock.locked {
+                    self.lock_frame_done(&output);
+                }
                 self.send_frame_callbacks(&output);
                 let refresh = output.current_mode().map_or(60_000, |m| m.refresh.max(1000));
                 let period = Duration::from_micros(1_000_000_000 / refresh as u64);
@@ -998,8 +1011,12 @@ impl Ri3 {
         }
         conn.frame = FrameState::Idle;
         let (feedback, output, redraw) = (conn.feedback.take(), conn.output.clone(), conn.redraw);
+        let locked = std::mem::take(&mut conn.locked_frame);
         if let Some(feedback) = feedback {
             self.presented(&output, feedback);
+        }
+        if locked {
+            self.lock_frame_done(&output);
         }
         if redraw {
             self.render_connector(id);
@@ -1022,11 +1039,7 @@ impl Ri3 {
     fn send_frame_callbacks(&mut self, output: &Output) {
         let time = self.start_time.elapsed();
         let throttle = Some(Duration::ZERO);
-        for window in self.space.elements() {
-            if self.space.outputs_for_element(window).contains(output) {
-                window.send_frame(output, time, throttle, |_, _| Some(output.clone()));
-            }
-        }
+        self.send_output_frames(output);
         if self.space.outputs().next() == Some(output) {
             self.send_hidden_frames();
         }

@@ -57,7 +57,8 @@ impl Ri3 {
             }
         }
         // A lock waiting for frames does not wait for monitors that are off.
-        self.lock_frame_done(None);
+        self.confirm_lock();
+        self.arm_hidden_frames();
         self.needs_redraw = true;
     }
 

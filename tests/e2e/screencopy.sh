@@ -13,6 +13,10 @@ grim -o HEADLESS-1 $E/grim-output.png && echo "output: $($P $E/grim-output.png)"
 grim -g "10,20 300x200" $E/grim-region.png && echo "region: $($P $E/grim-region.png)"
 echo "same pixel as ri3's screenshot at 15,25: $($P $E/grim-full.png 15 25) $($P $E/grim-ri3.png 15 25)"
 echo "region starts there: $($P $E/grim-region.png 5 5)"
-echo "wlr-screencopy (copy, then copy_with_damage at the output's frame rate):"
-/src/target/debug/examples/test_client wlr-shot 3 | sed 's/after [0-9]* ms//; s/^/  /'
+echo "wlr-screencopy on a still screen: copy_with_damage waits after the first frame:"
+timeout 1 /src/target/debug/examples/test_client wlr-shot 3 | sed 's/after [0-9]* ms//; s/^/  /'
+weston-simple-shm >/dev/null 2>&1 &
+sleep 1
+echo "with an animated window it follows the output's frames:"
+/src/target/debug/examples/test_client wlr-shot 60 | tail -1 | sed 's/^/  60th /'
 /src/target/debug/ri3-msg exit >/dev/null

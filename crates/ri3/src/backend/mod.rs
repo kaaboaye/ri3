@@ -86,6 +86,19 @@ impl Backend {
         }
     }
 
+    /// Whether the outputs are ri3's to draw on; not while another virtual terminal is active.
+    pub fn is_active(&self) -> bool {
+        match self {
+            Backend::Udev(b) => b.is_active(),
+            _ => true,
+        }
+    }
+
+    /// Whether ri3 draws the pointer itself, so moving it changes the picture.
+    pub fn draws_pointer(&self) -> bool {
+        matches!(self, Backend::Udev(_))
+    }
+
     /// The pointer image clients asked for; only backends that draw the pointer care.
     pub fn set_cursor(&mut self, image: CursorImageStatus) {
         if let Backend::Udev(b) = self {

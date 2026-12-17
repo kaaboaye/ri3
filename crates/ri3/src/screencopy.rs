@@ -3,14 +3,15 @@
 //!
 //! A capture draws the output offscreen through the same scene as the screen (so a locked session shows the
 //! lock screen, never the desktop) and copies the pixels into the client's shared-memory buffer. One-shot
-//! copies happen right away; damage-driven ones (`copy_with_damage`, every image-copy-capture frame after the
-//! first) wait for the output's next frame, so a recorder follows the screen's pace. The pointer is not
-//! included.
+//! copies happen right away. Damage-driven ones (`copy_with_damage`, image-copy-capture frames) happen right
+//! away if the output drew something since the client's last one, else with the output's next frame: a recorder
+//! follows the screen's pace and costs nothing while the picture stands still. The pointer is not included.
 //!
 //! Agent sessions are separate ri3 processes: a client of the user's ri3 can capture the user's outputs, a
 //! client inside a session only the session's.
 
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use smithay::output::{Output, WeakOutput};
@@ -43,10 +44,12 @@ pub struct Screencopy {
     _image_capture_source: ImageCaptureSourceState,
     output_capture_source: OutputCaptureSourceState,
     image_copy_capture: ImageCopyCaptureState,
-    /// Open image-copy-capture sessions (dropping one stops it), with whether it got its first frame.
-    sessions: Vec<(Session, bool)>,
+    /// Open image-copy-capture sessions (dropping one stops it), with the output frame each saw last.
+    sessions: Vec<(Session, Option<u64>)>,
     /// Frames waiting for their output's next frame.
     pending: Vec<Pending>,
+    /// How many frames each output drew.
+    frames: HashMap<Output, u64>,
 }
 
 enum Pending {
@@ -63,6 +66,7 @@ impl Screencopy {
             image_copy_capture: ImageCopyCaptureState::new::<Ri3>(dh),
             sessions: Vec::new(),
             pending: Vec::new(),
+            frames: HashMap::new(),
         }
     }
 }
@@ -72,6 +76,10 @@ fn output_buffer_size(output: &Output) -> Option<(i32, i32)> {
     let mode = output.current_mode()?;
     let size = output.current_transform().transform_size(mode.size);
     Some((size.w, size.h))
+}
+
+fn constraints(size: (i32, i32)) -> BufferConstraints {
+    BufferConstraints { size: size.into(), shm: SHM_FORMATS.to_vec(), dma: None }
 }
 
 /// Copies `region` of `shot` into a client's shm buffer of the same size (B, G, R, A in memory).
@@ -109,22 +117,42 @@ impl Ri3 {
         self.protocols.clock.now().into()
     }
 
-    /// Serves frames waiting for `output` (every output: `None`) after it drew a frame.
-    pub fn screencopy_frame_done(&mut self, output: Option<&Output>) {
+    /// The number of the frame `output` shows.
+    fn output_frame(&self, output: &Output) -> u64 {
+        self.screencopy.frames.get(output).copied().unwrap_or_default()
+    }
+
+    /// `output` drew a frame: serves the captures waiting for it.
+    pub fn screencopy_frame_done(&mut self, output: &Output) {
+        *self.screencopy.frames.entry(output.clone()).or_default() += 1;
         if self.screencopy.pending.is_empty() {
             return;
         }
-        let (ready, waiting): (Vec<Pending>, Vec<Pending>) =
-            std::mem::take(&mut self.screencopy.pending).into_iter().partition(|p| match (output, self.pending_output(p)) {
-                (_, None) => true,
-                (None, Some(_)) => true,
-                (Some(o), Some(p)) => *o == p,
-            });
+        // Captures of outputs that are gone are served too: they fail.
+        let (ready, waiting): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.screencopy.pending)
+            .into_iter()
+            .partition(|p| self.pending_output(p).is_none_or(|o| o == *output));
         self.screencopy.pending = waiting;
         for pending in ready {
             match pending {
                 Pending::Wlr(frame, buffer) => self.wlr_copy(&frame, &buffer, true),
                 Pending::Ext(session, frame) => self.ext_copy(&session, frame),
+            }
+        }
+    }
+
+    /// Forgets outputs that went away; captures waiting for them fail.
+    pub fn screencopy_outputs_changed(&mut self) {
+        let outputs = self.backend.outputs();
+        self.screencopy.frames.retain(|o, _| outputs.contains(o));
+        let (waiting, gone): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.screencopy.pending)
+            .into_iter()
+            .partition(|p| self.pending_output(p).is_some_and(|o| outputs.contains(&o)));
+        self.screencopy.pending = waiting;
+        for pending in gone {
+            match pending {
+                Pending::Wlr(frame, _) => frame.failed(),
+                Pending::Ext(_, frame) => frame.fail(CaptureFailureReason::Stopped),
             }
         }
     }
@@ -140,6 +168,8 @@ impl Ri3 {
         let Some(data) = frame.data::<WlrFrameData>() else { return };
         let Some(output) = data.output.upgrade() else { return frame.failed() };
         let region = data.region;
+        let number = self.output_frame(&output);
+        data.seen.lock().unwrap().insert(output.name(), number);
         let result = self.capture_output(&output).and_then(|shot| copy_to_shm(&shot, region, buffer));
         match result {
             Ok(()) => {
@@ -161,12 +191,22 @@ impl Ri3 {
         let output = session.source().user_data().get::<WeakOutput>().and_then(WeakOutput::upgrade);
         let Some(output) = output else { return frame.fail(CaptureFailureReason::Stopped) };
         let Some((w, h)) = output_buffer_size(&output) else { return frame.fail(CaptureFailureReason::Unknown) };
+        if session.current_constraints().is_some_and(|c| (c.size.w, c.size.h) != (w, h)) {
+            // The output changed size (or rotation): the client allocates a new buffer and asks again.
+            session.update_constraints(constraints((w, h)));
+            return frame.fail(CaptureFailureReason::BufferConstraints);
+        }
+        let number = self.output_frame(&output);
+        if let Some((_, seen)) = self.screencopy.sessions.iter_mut().find(|(s, _)| s == session) {
+            *seen = Some(number);
+        }
         let region = Rectangle::from_size((w, h).into());
         let buffer = frame.buffer();
         match self.capture_output(&output).and_then(|shot| copy_to_shm(&shot, region, &buffer)) {
             Ok(()) => {
                 let t = self.now();
-                frame.success(Transform::Normal, None, t);
+                // What changed is not tracked per client.
+                frame.success(Transform::Normal, vec![Rectangle::from_size((w, h).into())], t);
             }
             Err(err) => {
                 tracing::debug!(%err, "image copy capture failed");
@@ -197,22 +237,20 @@ impl ImageCopyCaptureHandler for Ri3 {
 
     fn capture_constraints(&mut self, source: &ImageCaptureSource) -> Option<BufferConstraints> {
         let output = source.user_data().get::<WeakOutput>()?.upgrade()?;
-        let (w, h) = output_buffer_size(&output)?;
-        Some(BufferConstraints { size: (w, h).into(), shm: SHM_FORMATS.to_vec(), dma: None })
+        Some(constraints(output_buffer_size(&output)?))
     }
 
     fn new_session(&mut self, session: Session) {
-        self.screencopy.sessions.push((session, false));
+        self.screencopy.sessions.push((session, None));
     }
 
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
-        // The first frame of a session right away, later ones with the output's next frame.
-        let first = self.screencopy.sessions.iter_mut().find(|(s, _)| s == session).map(|(_, started)| !std::mem::replace(started, true));
-        if first.unwrap_or(true) {
-            self.ext_copy(session, frame);
-        } else {
+        let seen = self.screencopy.sessions.iter().find(|(s, _)| s == session).and_then(|(_, seen)| *seen);
+        let output = session.source().user_data().get::<WeakOutput>().and_then(WeakOutput::upgrade);
+        if output.is_some_and(|o| seen == Some(self.output_frame(&o))) {
             self.screencopy.pending.push(Pending::Ext(session.clone(), frame));
-            self.needs_redraw = true;
+        } else {
+            self.ext_copy(session, frame);
         }
     }
 
@@ -229,7 +267,14 @@ impl ImageCopyCaptureHandler for Ri3 {
 // ----- wlr-screencopy -----
 
 pub struct WlrGlobal;
-pub struct WlrManagerData;
+
+/// The output frame (by output name) the client captured last through one manager.
+type Seen = Arc<Mutex<HashMap<String, u64>>>;
+
+#[derive(Default)]
+pub struct WlrManagerData {
+    seen: Seen,
+}
 
 pub struct WlrFrameData {
     output: WeakOutput,
@@ -237,6 +282,7 @@ pub struct WlrFrameData {
     region: Rectangle<i32, Physical>,
     /// `copy` or `copy_with_damage` was sent; a frame captures once.
     used: Mutex<bool>,
+    seen: Seen,
 }
 
 impl GlobalDispatch2<ZwlrScreencopyManagerV1, Ri3> for WlrGlobal {
@@ -248,7 +294,7 @@ impl GlobalDispatch2<ZwlrScreencopyManagerV1, Ri3> for WlrGlobal {
         resource: New<ZwlrScreencopyManagerV1>,
         data_init: &mut DataInit<'_, Ri3>,
     ) {
-        data_init.init(resource, WlrManagerData);
+        data_init.init(resource, WlrManagerData::default());
     }
 }
 
@@ -288,6 +334,7 @@ impl Dispatch2<ZwlrScreencopyManagerV1, Ri3> for WlrManagerData {
             output: output.as_ref().map(Output::downgrade).unwrap_or_default(),
             region: region.unwrap_or_default(),
             used: Mutex::new(false),
+            seen: self.seen.clone(),
         };
         let frame = data_init.init(frame, data);
         let Some(region) = region else {
@@ -295,9 +342,8 @@ impl Dispatch2<ZwlrScreencopyManagerV1, Ri3> for WlrManagerData {
             return;
         };
         let (w, h) = (region.size.w as u32, region.size.h as u32);
-        for format in SHM_FORMATS {
-            frame.buffer(format, w, h, w * 4);
-        }
+        // One buffer event: version 1 and 2 clients copy as soon as they get it.
+        frame.buffer(SHM_FORMATS[0], w, h, w * 4);
         if frame.version() >= 3 {
             frame.buffer_done();
         }
@@ -330,11 +376,12 @@ impl Dispatch2<ZwlrScreencopyFrameV1, Ri3> for WlrFrameData {
             frame.post_error(zwlr_screencopy_frame_v1::Error::InvalidBuffer, "invalid buffer");
             return;
         }
-        if with_damage {
+        let shown = self.output.upgrade().map(|o| (o.name(), state.output_frame(&o)));
+        let up_to_date = shown.is_some_and(|(name, number)| self.seen.lock().unwrap().get(&name) == Some(&number));
+        if with_damage && up_to_date {
             state.screencopy.pending.push(Pending::Wlr(frame.clone(), buffer));
-            state.needs_redraw = true;
         } else {
-            state.wlr_copy(frame, &buffer, false);
+            state.wlr_copy(frame, &buffer, with_damage);
         }
     }
 
