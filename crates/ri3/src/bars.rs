@@ -64,6 +64,12 @@ fn runs_ri3_bar(pid: Pid) -> bool {
     program.is_ok_and(|program| find_program("ri3-bar").and_then(|p| p.canonicalize().ok()).is_some_and(|p| p == program))
 }
 
+/// Whether a process is the shell that is about to run this version of ri3-bar: ri3 saves what it knows right after it
+/// started its bars, and may end before the next save.
+fn starts_ri3_bar(pid: Pid) -> bool {
+    find_program("ri3-bar").is_some_and(|program| command_line(pid).contains(&*program.to_string_lossy()))
+}
+
 fn config_text(bar: &BarConfig) -> String {
     serde_json::to_string(&bar_reply(bar)).expect("bar config serializes")
 }
@@ -207,7 +213,7 @@ impl Ri3 {
 
     /// Bars that go on without this ri3.
     pub fn bars_to_save(&self) -> Vec<SavedBar> {
-        let lasting = self.bars.processes.iter().filter(|bar| runs_ri3_bar(bar.pid));
+        let lasting = self.bars.processes.iter().filter(|bar| runs_ri3_bar(bar.pid) || starts_ri3_bar(bar.pid));
         lasting.map(|bar| SavedBar { pid: bar.pid.as_raw_nonzero().get(), config: bar.config.clone() }).collect()
     }
 
