@@ -1,0 +1,663 @@
+//! Xwayland: X11 apps as windows of the i3 tree.
+//!
+//! Every ri3 (the user's and each agent session) starts its own Xwayland at startup rather than on first use.
+//! It costs a few milliseconds and megabytes, and in exchange `DISPLAY` is valid for the very first `exec` of
+//! the config, as i3 users expect: smithay creates the X11 sockets synchronously when it spawns Xwayland, and
+//! Xwayland only accepts clients once our window manager owns `WM_S0`, so an X11 app started before Xwayland is
+//! ready just waits in the socket's backlog. Nothing has to be queued in ri3.
+//!
+//! The window manager side follows i3: normal windows are managed through the tree, with their X11 properties
+//! mapped onto [`WindowInfo`] (so `for_window`, `assign` and criteria see `WM_CLASS`, `WM_WINDOW_ROLE`,
+//! `_NET_WM_WINDOW_TYPE`, …); tiled windows get the tree's geometry, floating ones may move and resize
+//! themselves, and override-redirect windows (menus, tooltips) are not managed but drawn on top at their own
+//! position.
+
+use std::os::unix::io::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::process::Stdio;
+
+use ri3_config::command::KillMode;
+use ri3_config::config::FocusOnWindowActivation;
+use ri3_tree::con::FullscreenMode;
+use ri3_tree::{ConId, Rect, WindowInfo};
+use smithay::backend::renderer::element::AsRenderElements;
+use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::{ImportAll, Renderer};
+use smithay::desktop::Window;
+use smithay::desktop::space::RenderZindex;
+use smithay::reexports::wayland_server::{Client, DisplayHandle};
+use smithay::reexports::x11rb::connection::Connection as _;
+use smithay::reexports::x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _};
+use smithay::reexports::x11rb::rust_connection::RustConnection;
+use smithay::utils::{Logical, Rectangle, Scale};
+use smithay::wayland::selection::SelectionTarget;
+use smithay::wayland::selection::data_device::{
+    clear_data_device_selection, current_data_device_selection_userdata, request_data_device_client_selection,
+    set_data_device_selection,
+};
+use smithay::wayland::selection::primary_selection::{
+    clear_primary_selection, current_primary_selection_userdata, request_primary_client_selection,
+    set_primary_selection,
+};
+use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
+use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, WmWindowType, XwmId};
+use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
+
+use crate::focus::KeyboardFocusTarget;
+use crate::state::Ri3;
+use crate::windows::Windows;
+
+/// The Xwayland instance of this ri3 and its window manager.
+pub struct XwaylandState {
+    pub shell_state: XWaylandShellState,
+    pub wm: Option<X11Wm>,
+    /// The X11 display number, set from the moment Xwayland is spawned (see the module docs).
+    pub display: Option<u32>,
+    /// Our own connection, for what smithay's window manager does not track.
+    conn: Option<XConnection>,
+}
+
+impl XwaylandState {
+    pub fn new(dh: &DisplayHandle) -> XwaylandState {
+        XwaylandState { shell_state: XWaylandShellState::new::<Ri3>(dh), wm: None, display: None, conn: None }
+    }
+}
+
+/// A second X11 connection for `WM_WINDOW_ROLE` and `WM_CLIENT_MACHINE` (which smithay does not read) and for
+/// `kill client` (`XKillClient`).
+struct XConnection {
+    conn: RustConnection,
+    wm_window_role: Atom,
+}
+
+impl XConnection {
+    fn connect(display: u32) -> Result<XConnection, Box<dyn std::error::Error>> {
+        let (conn, _screen) = RustConnection::connect(Some(&format!(":{display}")))?;
+        let wm_window_role = conn.intern_atom(false, b"WM_WINDOW_ROLE")?.reply()?.atom;
+        Ok(XConnection { conn, wm_window_role })
+    }
+
+    /// A text property (`STRING` or `UTF8_STRING`); unset and empty are both `None`.
+    fn text(&self, window: u32, property: Atom) -> Option<String> {
+        let cookie = self.conn.get_property(false, window, property, AtomEnum::ANY, 0, 1024);
+        let reply = cookie.ok().and_then(|c| c.reply().ok());
+        self.drain();
+        let reply = reply?;
+        if reply.format != 8 {
+            return None;
+        }
+        let bytes = reply.value.split(|&b| b == 0).next().unwrap_or_default();
+        Some(String::from_utf8_lossy(bytes).into_owned()).filter(|s| !s.is_empty())
+    }
+
+    fn kill_client(&self, window: u32) {
+        let _ = self.conn.kill_client(window);
+        let _ = self.conn.flush();
+        self.drain();
+    }
+
+    /// Drops queued errors of requests whose replies nobody waits for, so they do not pile up.
+    fn drain(&self) {
+        while let Ok(Some(_)) = self.conn.poll_for_event() {}
+    }
+}
+
+fn non_empty(s: String) -> Option<String> {
+    (!s.is_empty()).then_some(s)
+}
+
+/// i3's name for a window type; windows without one of the types i3 knows are `unknown`, like in i3.
+fn window_type_name(window_type: Option<WmWindowType>) -> &'static str {
+    match window_type {
+        Some(WmWindowType::Normal) => "normal",
+        Some(WmWindowType::Dialog) => "dialog",
+        Some(WmWindowType::Utility) => "utility",
+        Some(WmWindowType::Toolbar) => "toolbar",
+        Some(WmWindowType::Splash) => "splash",
+        Some(WmWindowType::Menu) => "menu",
+        Some(WmWindowType::DropdownMenu) => "dropdown_menu",
+        Some(WmWindowType::PopupMenu) => "popup_menu",
+        Some(WmWindowType::Tooltip) => "tooltip",
+        Some(WmWindowType::Notification) => "notification",
+        _ => "unknown",
+    }
+}
+
+fn size(s: Option<smithay::utils::Size<i32, Logical>>) -> Option<(i32, i32)> {
+    s.filter(|s| s.w > 0 || s.h > 0).map(|s| (s.w, s.h))
+}
+
+/// Urgency like i3: the `WM_HINTS` urgency flag or `_NET_WM_STATE_DEMANDS_ATTENTION`.
+fn is_urgent(surface: &X11Surface) -> bool {
+    surface.hints().is_some_and(|h| h.urgent) || surface.demands_attention()
+}
+
+/// Pushes the tree's layout to a managed X11 window. Configures are only sent when something changed: X11
+/// configures are not idempotent like Wayland's pending state.
+pub fn configure(surface: &X11Surface, rect: Rect, visible: bool, fullscreen: bool, activated: bool) {
+    if rect.width > 0 && rect.height > 0 {
+        let geometry = Rectangle::new((rect.x, rect.y).into(), (rect.width, rect.height).into());
+        if surface.last_configure() != geometry {
+            let _ = surface.configure(geometry);
+        }
+    }
+    if surface.is_fullscreen() != fullscreen {
+        let _ = surface.set_fullscreen(fullscreen);
+    }
+    if surface.is_activated() != activated {
+        let _ = surface.set_activated(activated);
+    }
+    // i3 marks windows on hidden workspaces and in background tabs as hidden.
+    if surface.is_hidden() == visible {
+        let _ = surface.set_hidden(!visible);
+    }
+}
+
+/// Override-redirect windows that overlap `output` (in global coordinates), front to back, positioned relative
+/// to the output's origin.
+pub fn unmanaged_elements<R>(windows: &Windows, renderer: &mut R, output: Rect) -> Vec<WaylandSurfaceRenderElement<R>>
+where
+    R: Renderer + ImportAll,
+    R::TextureId: Clone + 'static,
+{
+    let mut elements = Vec::new();
+    for window in windows.unmanaged.iter().rev() {
+        let Some(surface) = window.x11_surface() else { continue };
+        let loc = surface.last_configure().loc;
+        let size = surface.bbox().size;
+        let overlaps = loc.x < output.x + output.width
+            && loc.x + size.w > output.x
+            && loc.y < output.y + output.height
+            && loc.y + size.h > output.y;
+        if overlaps {
+            let at = (loc.x - output.x, loc.y - output.y);
+            elements.extend(window.render_elements::<WaylandSurfaceRenderElement<R>>(
+                renderer,
+                at.into(),
+                Scale::from(1.0),
+                1.0,
+            ));
+        }
+    }
+    elements
+}
+
+/// Makes sure the X11 socket directory exists (containers often lack it); Xorg and wlroots do the same.
+fn ensure_socket_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::path::Path::new("/tmp/.X11-unix");
+    if !dir.exists() && std::fs::create_dir(dir).is_ok() {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777));
+    }
+}
+
+impl Ri3 {
+    /// Spawns Xwayland; children get its `DISPLAY` from now on (see the module docs).
+    pub fn start_xwayland(&mut self) {
+        ensure_socket_dir();
+        let spawned = XWayland::spawn(
+            &self.display_handle,
+            None,
+            std::iter::empty::<(String, String)>(),
+            std::iter::empty::<String>(),
+            true,
+            Stdio::null(),
+            Stdio::null(),
+            |_| (),
+        );
+        let (xwayland, client) = match spawned {
+            Ok(x) => x,
+            Err(err) => {
+                tracing::warn!(?err, "could not start Xwayland; X11 apps will not run");
+                return;
+            }
+        };
+        let display_number = xwayland.display_number();
+        let inserted = self.loop_handle.insert_source(xwayland, move |event, _, state| match event {
+            XWaylandEvent::Ready { x11_socket, display_number } => {
+                state.xwayland_ready(x11_socket, display_number, client.clone())
+            }
+            XWaylandEvent::Error => {
+                tracing::warn!("Xwayland exited during startup; X11 apps will not run");
+                state.xwayland.display = None;
+            }
+        });
+        match inserted {
+            Ok(_) => {
+                self.xwayland.display = Some(display_number);
+                tracing::info!(display = format!(":{display_number}"), "starting Xwayland");
+            }
+            Err(err) => tracing::warn!(?err, "could not watch Xwayland"),
+        }
+    }
+
+    fn xwayland_ready(&mut self, socket: UnixStream, display_number: u32, client: Client) {
+        match X11Wm::start_wm(self.loop_handle.clone(), &self.display_handle, socket, client) {
+            Ok(wm) => self.xwayland.wm = Some(wm),
+            Err(err) => {
+                tracing::warn!(?err, "could not start the X11 window manager; X11 apps will not run");
+                self.xwayland.display = None;
+                return;
+            }
+        }
+        // Xwayland accepts clients now that the window manager owns WM_S0, so this does not block for long.
+        match XConnection::connect(display_number) {
+            Ok(conn) => self.xwayland.conn = Some(conn),
+            Err(err) => tracing::warn!(?err, "no second X11 connection: no window_role, machine, `kill client`"),
+        }
+        tracing::info!(display = format!(":{display_number}"), "Xwayland is ready");
+    }
+
+    /// The tree container of a managed X11 window.
+    fn x11_con(&self, surface: &X11Surface) -> Option<ConId> {
+        self.windows.find_x11(surface).and_then(|w| Windows::id_of(&w)).and_then(|id| self.tree.find_window(id))
+    }
+
+    /// Runs a command on one container as its owner, like a `for_window` rule would.
+    fn run_on_con(&mut self, con: ConId, command: &str) {
+        let owner = self.tree.get(con).owner.clone();
+        let outcome = self.tree.run_command_str(&format!("[con_id={}] {command}", con.0), &owner);
+        self.apply_effects(outcome.effects);
+        self.apply_layout();
+    }
+
+    fn x11_text(&self, surface: &X11Surface, property: impl FnOnce(&XConnection) -> Atom) -> Option<String> {
+        let conn = self.xwayland.conn.as_ref()?;
+        conn.text(surface.window_id(), property(conn))
+    }
+
+    /// What the tree needs to know about an X11 window (i3's `manage_window` reads the same properties).
+    fn x11_window_info(&self, surface: &X11Surface) -> WindowInfo {
+        let geometry = surface.last_configure();
+        WindowInfo {
+            class: non_empty(surface.class()),
+            instance: non_empty(surface.instance()),
+            title: non_empty(surface.title()),
+            window_role: self.x11_text(surface, |c| c.wm_window_role),
+            window_type: Some(window_type_name(surface.window_type()).into()),
+            machine: self.x11_text(surface, |_| AtomEnum::WM_CLIENT_MACHINE.into()),
+            transient_for: self.x11_transient_for(surface),
+            urgent: is_urgent(surface),
+            min_size: size(surface.min_size()),
+            max_size: size(surface.max_size()),
+            requested_size: size(Some(geometry.size)),
+            pid: surface.pid(),
+            x11_id: Some(surface.window_id()),
+            ..Default::default()
+        }
+    }
+
+    fn x11_transient_for(&self, surface: &X11Surface) -> Option<ri3_tree::WindowId> {
+        let parent = surface.is_transient_for()?;
+        self.windows.all().find(|w| w.x11_surface().is_some_and(|s| s.window_id() == parent)).and_then(Windows::id_of)
+    }
+
+    /// A window asked to be mapped: map it and manage it. Unlike i3, it is mapped before it gets its first
+    /// configure: X11 refuses input focus for unmapped windows, and managing focuses it.
+    fn manage_x11(&mut self, surface: X11Surface) {
+        let info = self.x11_window_info(&surface);
+        if let Err(err) = surface.set_mapped(true) {
+            tracing::warn!(?err, window = surface.window_id(), "could not map X11 window");
+            return;
+        }
+        if self.windows.find_x11(&surface).is_some() {
+            return;
+        }
+        let fullscreen = surface.is_fullscreen();
+        let con = self.manage_window(Window::new_x11_window(surface), info);
+        if fullscreen && self.tree.exists(con) {
+            self.run_on_con(con, "fullscreen enable");
+        }
+    }
+
+    /// Shows a menu, tooltip or other override-redirect window.
+    fn map_unmanaged(&mut self, surface: X11Surface) {
+        if self.windows.unmanaged.iter().any(|w| w.x11_surface() == Some(&surface)) {
+            return;
+        }
+        let window = Window::new_x11_window(surface.clone());
+        // Above every managed window, also for pointer input.
+        window.override_z_index(RenderZindex::Overlay as u8);
+        self.space.map_element(window.clone(), surface.last_configure().loc, false);
+        self.windows.unmanaged.push(window);
+        self.needs_redraw = true;
+    }
+
+    /// An X11 window was unmapped or destroyed: drop it from the tree or the unmanaged windows.
+    fn forget_x11(&mut self, surface: &X11Surface) {
+        if let Some(pos) = self.windows.unmanaged.iter().position(|w| w.x11_surface() == Some(surface)) {
+            let window = self.windows.unmanaged.remove(pos);
+            self.space.unmap_elem(&window);
+            self.needs_redraw = true;
+        }
+        if let Some(window) = self.windows.find_x11(surface) {
+            self.unmanage(&window);
+        }
+    }
+
+    /// i3's `handle_configure_request`: windows that are not managed yet and floating windows get what they
+    /// ask for; tiled and fullscreen windows keep the tree's geometry (smithay answers with a synthetic
+    /// configure after this).
+    fn x11_configure_request(
+        &mut self,
+        surface: &X11Surface,
+        (x, y): (Option<i32>, Option<i32>),
+        (w, h): (Option<u32>, Option<u32>),
+    ) {
+        let Some(con) = self.x11_con(surface) else {
+            if !surface.is_override_redirect() {
+                let mut geometry = surface.last_configure();
+                geometry.loc.x = x.unwrap_or(geometry.loc.x);
+                geometry.loc.y = y.unwrap_or(geometry.loc.y);
+                geometry.size.w = w.map_or(geometry.size.w, |w| w as i32);
+                geometry.size.h = h.map_or(geometry.size.h, |h| h as i32);
+                let _ = surface.configure(geometry);
+            }
+            return;
+        };
+        let tree = &self.tree;
+        let Some(fc) = tree.floating_con_of(con) else { return };
+        if tree.workspace_of(con).and_then(|ws| tree.fullscreen_covering(ws)) == Some(con) {
+            return;
+        }
+        // The window's rectangle sits inside the floating container's, which also holds borders and title.
+        let c = tree.get(con);
+        let (wr, f) = (c.window_rect, tree.get(fc).rect);
+        let win = Rect::new(c.rect.x + wr.x, c.rect.y + wr.y, wr.width, wr.height);
+        let mut commands = Vec::new();
+        let (nx, ny) = (x.map_or(f.x, |x| x - (win.x - f.x)), y.map_or(f.y, |y| y - (win.y - f.y)));
+        if (nx, ny) != (f.x, f.y) {
+            commands.push(format!("move absolute position {nx} px {ny} px"));
+        }
+        let nw = w.map_or(f.width, |w| w as i32 + (f.width - win.width));
+        let nh = h.map_or(f.height, |h| h as i32 + (f.height - win.height));
+        if (nw, nh) != (f.width, f.height) && nw > 0 && nh > 0 {
+            commands.push(format!("resize set {nw} px {nh} px"));
+        }
+        if !commands.is_empty() {
+            self.run_on_con(con, &commands.join(", "));
+        }
+    }
+
+    /// A property of a managed window changed: update the tree (title events, urgency, `for_window` rules
+    /// after class or type changes).
+    fn x11_property_changed(&mut self, surface: &X11Surface, property: WmWindowProperty) {
+        let Some(con) = self.x11_con(surface) else { return };
+        let role = self.xwayland.conn.as_ref().map(|c| c.wm_window_role);
+        let mut relayout = false;
+        match property {
+            WmWindowProperty::Title => {
+                let title = non_empty(surface.title());
+                self.tree.update_window(con, |w| w.title = title);
+            }
+            WmWindowProperty::Class => {
+                let (class, instance) = (non_empty(surface.class()), non_empty(surface.instance()));
+                self.tree.update_window(con, |w| (w.class, w.instance) = (class, instance));
+                relayout = true;
+            }
+            WmWindowProperty::WindowType => {
+                let window_type = Some(window_type_name(surface.window_type()).to_string());
+                self.tree.update_window(con, |w| w.window_type = window_type);
+                relayout = true;
+            }
+            WmWindowProperty::Hints => {
+                let urgent = is_urgent(surface);
+                self.tree.update_window(con, |w| w.urgent = urgent);
+            }
+            WmWindowProperty::NormalHints => {
+                let (min, max) = (size(surface.min_size()), size(surface.max_size()));
+                self.tree.update_window(con, |w| (w.min_size, w.max_size) = (min, max));
+            }
+            WmWindowProperty::TransientFor => {
+                let parent = self.x11_transient_for(surface);
+                self.tree.update_window(con, |w| w.transient_for = parent);
+            }
+            WmWindowProperty::Pid => {
+                let pid = surface.pid();
+                self.tree.update_window(con, |w| w.pid = pid);
+            }
+            WmWindowProperty::Other(atom) if Some(atom) == role => {
+                let role = self.x11_text(surface, |c| c.wm_window_role);
+                self.tree.update_window(con, |w| w.window_role = role);
+            }
+            WmWindowProperty::Other(atom) if atom == u32::from(AtomEnum::WM_CLIENT_MACHINE) => {
+                let machine = self.x11_text(surface, |_| atom);
+                self.tree.update_window(con, |w| w.machine = machine);
+            }
+            _ => return,
+        }
+        self.needs_redraw = true;
+        if relayout {
+            self.apply_layout();
+        }
+    }
+
+    fn x11_fullscreen_request(&mut self, surface: &X11Surface, enable: bool) {
+        match self.x11_con(surface) {
+            Some(con) => {
+                if (self.tree.get(con).fullscreen != FullscreenMode::None) != enable {
+                    self.run_on_con(con, if enable { "fullscreen enable" } else { "fullscreen disable" });
+                }
+            }
+            // Not managed yet: it goes fullscreen when it is mapped.
+            None => {
+                let _ = surface.set_fullscreen(enable);
+            }
+        }
+    }
+
+    fn x11_attention(&mut self, surface: &X11Surface, demands: bool) {
+        let _ = surface.set_demands_attention(demands);
+        if let Some(con) = self.x11_con(surface) {
+            let urgent = is_urgent(surface);
+            self.tree.update_window(con, |w| w.urgent = urgent);
+            self.needs_redraw = true;
+        }
+    }
+
+    /// `_NET_ACTIVE_WINDOW`, handled per `focus_on_window_activation` like i3.
+    fn x11_activation_request(&mut self, surface: &X11Surface) {
+        let Some(con) = self.x11_con(surface) else { return };
+        if self.tree.focused(&self.tree.get(con).owner) == Some(con) {
+            return;
+        }
+        let visible = self.tree.workspace_of(con).is_some_and(|ws| self.tree.is_visible_workspace(ws));
+        match self.config.config.focus_on_window_activation {
+            FocusOnWindowActivation::Focus => self.run_on_con(con, "focus"),
+            FocusOnWindowActivation::Smart if visible => self.run_on_con(con, "focus"),
+            FocusOnWindowActivation::Smart | FocusOnWindowActivation::Urgent => {
+                self.tree.update_window(con, |w| w.urgent = true);
+                self.needs_redraw = true;
+            }
+            FocusOnWindowActivation::None => {}
+        }
+    }
+
+    /// `kill` for X11 windows: `WM_DELETE_WINDOW` if the window supports it (smithay destroys it otherwise);
+    /// `kill client` disconnects the client like i3's `xcb_kill_client`.
+    pub fn kill_x11(&self, surface: &X11Surface, mode: KillMode) {
+        match (mode, &self.xwayland.conn) {
+            (KillMode::Client, Some(conn)) => conn.kill_client(surface.window_id()),
+            _ => {
+                if let Err(err) = surface.close() {
+                    tracing::warn!(?err, window = surface.window_id(), "could not close X11 window");
+                }
+            }
+        }
+    }
+
+    /// Keeps X11's stacking order in line with focus (some X11 apps rely on it, e.g. for transient windows).
+    pub fn raise_x11(&mut self, surface: &X11Surface) {
+        if let Some(wm) = self.xwayland.wm.as_mut() {
+            let _ = wm.raise_window(surface);
+        }
+    }
+
+    /// Xwayland died: its windows are gone, and new children no longer get a `DISPLAY`.
+    fn xwayland_gone(&mut self) {
+        tracing::warn!("lost the connection to Xwayland; X11 apps will not run");
+        self.xwayland.wm = None;
+        self.xwayland.display = None;
+        self.xwayland.conn = None;
+        for window in std::mem::take(&mut self.windows.unmanaged) {
+            self.space.unmap_elem(&window);
+        }
+        let x11: Vec<Window> = self.windows.all().filter(|w| w.is_x11()).cloned().collect();
+        for window in x11 {
+            self.unmanage(&window);
+        }
+    }
+
+    // ----- selections between X11 and Wayland -----
+
+    /// A Wayland client set a selection: offer it to X11 clients.
+    pub fn x11_offer_selection(&mut self, target: SelectionTarget, mime_types: Option<Vec<String>>) {
+        if let Some(wm) = self.xwayland.wm.as_mut()
+            && let Err(err) = wm.new_selection(target, mime_types)
+        {
+            tracing::warn!(?err, ?target, "could not offer the selection to X11 clients");
+        }
+    }
+
+    /// A Wayland client reads a selection an X11 client owns.
+    pub fn x11_send_selection(&mut self, target: SelectionTarget, mime_type: String, fd: OwnedFd) {
+        if let Some(wm) = self.xwayland.wm.as_mut()
+            && let Err(err) = wm.send_selection(target, mime_type, fd)
+        {
+            tracing::warn!(?err, ?target, "could not read the X11 selection");
+        }
+    }
+}
+
+impl XWaylandShellHandler for Ri3 {
+    fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+        &mut self.xwayland.shell_state
+    }
+}
+
+impl XwmHandler for Ri3 {
+    fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
+        self.xwayland.wm.as_mut().expect("X11 event without a window manager")
+    }
+
+    fn new_window(&mut self, _xwm: XwmId, _surface: X11Surface) {}
+
+    fn new_override_redirect_window(&mut self, _xwm: XwmId, _surface: X11Surface) {}
+
+    fn map_window_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        self.manage_x11(surface);
+    }
+
+    fn mapped_override_redirect_window(&mut self, _xwm: XwmId, surface: X11Surface) {
+        self.map_unmanaged(surface);
+    }
+
+    /// Smithay has already withdrawn the window on the X11 side (unparented it, `WM_STATE` withdrawn).
+    fn unmapped_window(&mut self, _xwm: XwmId, surface: X11Surface) {
+        self.forget_x11(&surface);
+    }
+
+    fn destroyed_window(&mut self, _xwm: XwmId, surface: X11Surface) {
+        self.forget_x11(&surface);
+    }
+
+    fn configure_request(
+        &mut self,
+        _xwm: XwmId,
+        surface: X11Surface,
+        x: Option<i32>,
+        y: Option<i32>,
+        w: Option<u32>,
+        h: Option<u32>,
+        _reorder: Option<Reorder>,
+    ) {
+        self.x11_configure_request(&surface, (x, y), (w, h));
+    }
+
+    fn configure_notify(
+        &mut self,
+        _xwm: XwmId,
+        surface: X11Surface,
+        geometry: Rectangle<i32, Logical>,
+        _above: Option<u32>,
+    ) {
+        if let Some(window) = self.windows.unmanaged.iter().find(|w| w.x11_surface() == Some(&surface)).cloned() {
+            self.space.relocate_element(&window, geometry.loc);
+            self.needs_redraw = true;
+        }
+    }
+
+    fn property_notify(&mut self, _xwm: XwmId, surface: X11Surface, property: WmWindowProperty) {
+        self.x11_property_changed(&surface, property);
+    }
+
+    fn fullscreen_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        self.x11_fullscreen_request(&surface, true);
+    }
+
+    fn unfullscreen_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        self.x11_fullscreen_request(&surface, false);
+    }
+
+    fn demands_attention_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        self.x11_attention(&surface, true);
+    }
+
+    fn undemands_attention_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        self.x11_attention(&surface, false);
+    }
+
+    fn active_window_request(&mut self, _xwm: XwmId, surface: X11Surface, _time: u32, _current: Option<X11Surface>) {
+        self.x11_activation_request(&surface);
+    }
+
+    // Like i3, windows cannot move or resize themselves interactively (`_NET_WM_MOVERESIZE`).
+    fn resize_request(&mut self, _xwm: XwmId, _surface: X11Surface, _button: u32, _edge: ResizeEdge) {}
+
+    fn move_request(&mut self, _xwm: XwmId, _surface: X11Surface, _button: u32) {}
+
+    /// X11 clients may read the Wayland selection while one of them has keyboard focus.
+    fn allow_selection_access(&mut self, xwm: XwmId, _selection: SelectionTarget) -> bool {
+        matches!(&self.windows.keyboard_focus, Some(KeyboardFocusTarget::X11(s)) if s.xwm_id() == Some(xwm))
+    }
+
+    fn send_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_type: String, fd: OwnedFd) {
+        let result = match selection {
+            SelectionTarget::Clipboard => {
+                request_data_device_client_selection(&self.seat, mime_type, fd).map_err(|e| e.to_string())
+            }
+            SelectionTarget::Primary => {
+                request_primary_client_selection(&self.seat, mime_type, fd).map_err(|e| e.to_string())
+            }
+        };
+        if let Err(err) = result {
+            tracing::warn!(?err, ?selection, "could not pass the Wayland selection to X11");
+        }
+    }
+
+    fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        match selection {
+            SelectionTarget::Clipboard => set_data_device_selection(&self.display_handle, &self.seat, mime_types, ()),
+            SelectionTarget::Primary => set_primary_selection(&self.display_handle, &self.seat, mime_types, ()),
+        }
+    }
+
+    fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+        match selection {
+            SelectionTarget::Clipboard => {
+                if current_data_device_selection_userdata(&self.seat).is_some() {
+                    clear_data_device_selection(&self.display_handle, &self.seat);
+                }
+            }
+            SelectionTarget::Primary => {
+                if current_primary_selection_userdata(&self.seat).is_some() {
+                    clear_primary_selection(&self.display_handle, &self.seat);
+                }
+            }
+        }
+    }
+
+    fn disconnected(&mut self, _xwm: XwmId) {
+        self.xwayland_gone();
+    }
+}

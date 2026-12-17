@@ -22,7 +22,8 @@ wayland-client = "0.31"
 
 [dependencies.smithay]
 git = "https://github.com/Smithay/smithay"
-rev = "af83268ff7ff058625599378edcea95e9de3fe1f"
+# af83268 (the next commit) deadlocks when an X11 window unmaps (UnmapNotify locks the surface state twice).
+rev = "82b88fd40dfe0c15bf2823d20964082911909d1c"
 default-features = false
 features = [
     "backend_drm",

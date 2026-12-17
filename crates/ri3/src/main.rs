@@ -4,6 +4,7 @@ mod agent;
 mod backend;
 mod bindings;
 mod config;
+mod focus;
 mod handlers;
 mod input;
 mod ipc;
@@ -11,6 +12,7 @@ mod render;
 mod state;
 mod text;
 mod windows;
+mod xwayland;
 
 use std::path::PathBuf;
 
@@ -30,6 +32,8 @@ pub struct Options {
     pub agent: Option<String>,
     /// Where to create the IPC socket instead of the default per-process path.
     pub ipc_socket: Option<PathBuf>,
+    /// Start Xwayland for X11 apps (on by default).
+    pub xwayland: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +46,7 @@ pub enum BackendKind {
 fn usage() -> ! {
     eprintln!(
         "usage: ri3 [--backend headless|nested|winit] [--headless-outputs WxH[,WxH…]] [-c CONFIG] [--exec COMMAND]\n\
-         \x20          [--agent NAME] [--ipc-socket PATH]"
+         \x20          [--agent NAME] [--ipc-socket PATH] [--no-xwayland]"
     );
     std::process::exit(2);
 }
@@ -64,6 +68,7 @@ fn parse_options() -> Options {
         startup_command: None,
         agent: None,
         ipc_socket: None,
+        xwayland: true,
     };
     let mut backend_given = false;
     let mut args = std::env::args().skip(1);
@@ -80,6 +85,7 @@ fn parse_options() -> Options {
             }
             "--agent" => options.agent = Some(args.next().unwrap_or_else(|| usage())),
             "--ipc-socket" => options.ipc_socket = Some(args.next().unwrap_or_else(|| usage()).into()),
+            "--no-xwayland" => options.xwayland = false,
             "--headless-outputs" => {
                 let spec = args.next().unwrap_or_else(|| usage());
                 options.headless_outputs = spec.split(',').map(|s| parse_size(s).unwrap_or_else(|| usage())).collect();
@@ -107,6 +113,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut event_loop: EventLoop<Ri3> = EventLoop::try_new()?;
     let display: Display<Ri3> = Display::new()?;
     let mut state = Ri3::new(&mut event_loop, display, &options)?;
+    if options.xwayland {
+        state.start_xwayland();
+    }
 
     state.apply_layout();
     state.run_startup_execs(true);

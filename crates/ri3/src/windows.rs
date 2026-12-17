@@ -1,4 +1,5 @@
-//! Bridges Wayland windows and the i3 tree: managing new toplevels, applying layout results, keyboard focus.
+//! Bridges windows (Wayland toplevels and X11 windows) and the i3 tree: managing new windows, applying layout
+//! results, keyboard focus.
 
 use std::collections::HashMap;
 
@@ -8,8 +9,11 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::compositor::with_states;
+use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface, XdgToplevelSurfaceData};
+use smithay::xwayland::X11Surface;
 
+use crate::focus::KeyboardFocusTarget;
 use crate::state::Ri3;
 
 /// The tree's id for a window, stored in the smithay `Window`'s user data.
@@ -21,8 +25,11 @@ pub struct Windows {
     next_id: u64,
     /// Toplevels created but not yet managed (they have not done their initial commit).
     pending: Vec<Window>,
-    /// The surface that has keyboard focus, to avoid re-sending focus.
-    pub keyboard_focus: Option<WlSurface>,
+    /// Override-redirect X11 windows (menus, tooltips), bottom to top: not in the tree, drawn above everything
+    /// at their own position.
+    pub unmanaged: Vec<Window>,
+    /// What has keyboard focus, to avoid re-sending focus.
+    pub keyboard_focus: Option<KeyboardFocusTarget>,
 }
 
 impl Windows {
@@ -34,8 +41,14 @@ impl Windows {
         window.user_data().get::<WindowIdData>().map(|d| d.0)
     }
 
+    /// The managed or pending window whose (root) surface is `surface`, Wayland or X11.
     pub fn find_by_surface(&self, surface: &WlSurface) -> Option<Window> {
-        self.by_id.values().chain(self.pending.iter()).find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface)).cloned()
+        self.by_id.values().chain(self.pending.iter()).find(|w| w.wl_surface().is_some_and(|s| *s == *surface)).cloned()
+    }
+
+    /// The managed window of an X11 surface.
+    pub fn find_x11(&self, surface: &X11Surface) -> Option<Window> {
+        self.by_id.values().find(|w| w.x11_surface() == Some(surface)).cloned()
     }
 
     pub fn all(&self) -> impl Iterator<Item = &Window> {
@@ -82,29 +95,42 @@ impl Ri3 {
         let window = self.windows.pending.remove(pos);
         let toplevel = window.toplevel().unwrap().clone();
 
-        self.windows.next_id += 1;
-        let id = WindowId(self.windows.next_id);
-        window.user_data().insert_if_missing(|| WindowIdData(id));
-        self.windows.by_id.insert(id, window.clone());
-
         let mut info = toplevel_info(&toplevel);
-        info.id = Some(id);
-        info.owner = Owner::User;
         let parent = with_states(toplevel.wl_surface(), |states| {
             states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap().parent.clone()
         });
         info.transient_for = parent.and_then(|p| self.windows.find_by_surface(&p)).and_then(|w| Windows::id_of(&w));
+        self.manage_window(window, info);
+    }
+
+    /// Puts a new window (Wayland or X11) into the tree and lays it out.
+    pub fn manage_window(&mut self, window: Window, mut info: WindowInfo) -> ConId {
+        self.windows.next_id += 1;
+        let id = WindowId(self.windows.next_id);
+        window.user_data().insert_if_missing(|| WindowIdData(id));
+        self.windows.by_id.insert(id, window);
+
+        info.id = Some(id);
+        info.owner = Owner::User;
         let con = self.tree.manage(info);
         tracing::debug!(?id, ?con, "managed window");
         self.apply_layout();
+        con
     }
 
     pub fn remove_toplevel(&mut self, surface: &ToplevelSurface) {
         self.windows.pending.retain(|w| w.toplevel().is_none_or(|t| t != surface));
         let Some(window) = self.windows.find_by_surface(surface.wl_surface()) else { return };
-        let Some(id) = Windows::id_of(&window) else { return };
-        self.windows.by_id.remove(&id);
-        self.space.unmap_elem(&window);
+        self.unmanage(&window);
+    }
+
+    /// Takes a closed window out of the tree.
+    pub fn unmanage(&mut self, window: &Window) {
+        let Some(id) = Windows::id_of(window) else { return };
+        if self.windows.by_id.remove(&id).is_none() {
+            return;
+        }
+        self.space.unmap_elem(window);
         if let Some(con) = self.tree.find_window(id) {
             self.tree.close(con);
         }
@@ -138,38 +164,10 @@ impl Ri3 {
             let is_floating = self.tree.is_floating(con);
             let fullscreen = c.fullscreen != ri3_tree::con::FullscreenMode::None;
 
-            let toplevel = window.toplevel().unwrap();
-            toplevel.with_pending_state(|state| {
-                if abs.width > 0 && abs.height > 0 {
-                    state.size = Some((abs.width, abs.height).into());
-                }
-                for tiled in [
-                    xdg_toplevel::State::TiledLeft,
-                    xdg_toplevel::State::TiledRight,
-                    xdg_toplevel::State::TiledTop,
-                    xdg_toplevel::State::TiledBottom,
-                ] {
-                    if is_floating {
-                        state.states.unset(tiled);
-                    } else {
-                        state.states.set(tiled);
-                    }
-                }
-                if fullscreen {
-                    state.states.set(xdg_toplevel::State::Fullscreen);
-                } else {
-                    state.states.unset(xdg_toplevel::State::Fullscreen);
-                }
-                if Some(con) == focused {
-                    state.states.set(xdg_toplevel::State::Activated);
-                } else {
-                    state.states.unset(xdg_toplevel::State::Activated);
-                }
-            });
-            if toplevel.is_initial_configure_sent() {
-                toplevel.send_pending_configure();
-            } else {
-                toplevel.send_configure();
+            if let Some(x11) = window.x11_surface() {
+                crate::xwayland::configure(x11, abs, visible, fullscreen, Some(con) == focused);
+            } else if let Some(toplevel) = window.toplevel() {
+                Self::configure_toplevel(toplevel, abs, is_floating, fullscreen, Some(con) == focused);
             }
 
             if visible {
@@ -183,14 +181,51 @@ impl Ri3 {
                 self.space.unmap_elem(&window);
             }
         }
-        // Floating windows above tiling ones, in the tree's stacking order.
+        // Floating windows above tiling ones, in the tree's stacking order. Activation is set above, not by the
+        // space.
         for (_, window, abs) in floating {
             let loc = (abs.x - window.geometry().loc.x, abs.y - window.geometry().loc.y);
-            self.space.map_element(window, loc, true);
+            self.space.map_element(window, loc, false);
         }
 
         self.update_keyboard_focus();
         self.needs_redraw = true;
+    }
+
+    /// Pushes the tree's layout to a Wayland toplevel.
+    fn configure_toplevel(toplevel: &ToplevelSurface, abs: Rect, is_floating: bool, fullscreen: bool, activated: bool) {
+        toplevel.with_pending_state(|state| {
+            if abs.width > 0 && abs.height > 0 {
+                state.size = Some((abs.width, abs.height).into());
+            }
+            for tiled in [
+                xdg_toplevel::State::TiledLeft,
+                xdg_toplevel::State::TiledRight,
+                xdg_toplevel::State::TiledTop,
+                xdg_toplevel::State::TiledBottom,
+            ] {
+                if is_floating {
+                    state.states.unset(tiled);
+                } else {
+                    state.states.set(tiled);
+                }
+            }
+            if fullscreen {
+                state.states.set(xdg_toplevel::State::Fullscreen);
+            } else {
+                state.states.unset(xdg_toplevel::State::Fullscreen);
+            }
+            if activated {
+                state.states.set(xdg_toplevel::State::Activated);
+            } else {
+                state.states.unset(xdg_toplevel::State::Activated);
+            }
+        });
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        } else {
+            toplevel.send_configure();
+        }
     }
 
     /// Gives keyboard focus to the user's focused window, if it changed.
@@ -200,11 +235,17 @@ impl Ri3 {
             .focused(&Owner::User)
             .and_then(|con| self.tree.get(con).window.as_ref().and_then(|w| w.id))
             .and_then(|id| self.windows.get(id))
-            .and_then(|w| w.toplevel().map(|t| t.wl_surface().clone()));
+            .and_then(|w| match w.x11_surface() {
+                Some(x11) => Some(KeyboardFocusTarget::from(x11.clone())),
+                None => w.toplevel().map(|t| KeyboardFocusTarget::Surface(t.wl_surface().clone())),
+            });
         if target == self.windows.keyboard_focus {
             return;
         }
         self.windows.keyboard_focus = target.clone();
+        if let Some(KeyboardFocusTarget::X11(x11)) = &target {
+            self.raise_x11(x11);
+        }
         let keyboard = self.seat.get_keyboard().unwrap();
         keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
     }
