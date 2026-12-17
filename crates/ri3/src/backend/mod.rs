@@ -5,11 +5,11 @@ pub mod winit;
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
-use smithay::backend::renderer::{Bind, ExportMem, ImportAll, Offscreen, Renderer, Texture};
-use smithay::desktop::{Space, Window};
+use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture};
 use smithay::output::Output;
 use smithay::utils::{Buffer, Rectangle, Size};
+
+use crate::render::Scene;
 
 /// Background behind all windows.
 pub const CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -20,18 +20,26 @@ pub enum Backend {
 }
 
 impl Backend {
-    pub fn render(&mut self, space: &Space<Window>) {
+    pub fn render(&mut self, scene: &mut Scene) {
         match self {
-            Backend::Headless(b) => b.render(space),
-            Backend::Winit(b) => b.render(space),
+            Backend::Headless(b) => b.render(scene),
+            Backend::Winit(b) => b.render(scene),
         }
+        scene.finish_frame();
     }
 
     /// Renders `output` offscreen and returns its pixels.
-    pub fn screenshot(&mut self, space: &Space<Window>, output: &Output) -> Result<Screenshot, String> {
+    pub fn screenshot(&mut self, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
         match self {
-            Backend::Headless(b) => capture(&mut b.renderer, space, output),
-            Backend::Winit(b) => b.screenshot(space, output),
+            Backend::Headless(b) => capture(&mut b.renderer, scene, output),
+            Backend::Winit(b) => b.screenshot(scene, output),
+        }
+    }
+
+    pub fn outputs(&self) -> Vec<Output> {
+        match self {
+            Backend::Headless(b) => b.outputs(),
+            Backend::Winit(b) => vec![b.output().clone()],
         }
     }
 }
@@ -57,28 +65,20 @@ impl Screenshot {
 }
 
 /// Draws `output` into a fresh offscreen buffer of any renderer and reads it back.
-pub fn capture<R, T>(renderer: &mut R, space: &Space<Window>, output: &Output) -> Result<Screenshot, String>
+pub fn capture<R, T>(renderer: &mut R, scene: &mut Scene, output: &Output) -> Result<Screenshot, String>
 where
-    R: Renderer + ImportAll + Offscreen<T> + Bind<T> + ExportMem,
+    R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
     R::TextureId: Clone + Texture + 'static,
 {
     let mode = output.current_mode().ok_or("output has no mode")?;
     let size: Size<i32, Buffer> = (mode.size.w, mode.size.h).into();
+    let elements = scene.output_elements(renderer, output);
     let mut buffer = renderer.create_buffer(Fourcc::Abgr8888, size).map_err(|e| format!("{e:?}"))?;
     let mut framebuffer = renderer.bind(&mut buffer).map_err(|e| format!("{e:?}"))?;
     let mut damage_tracker = OutputDamageTracker::from_output(output);
-    smithay::desktop::space::render_output::<_, WaylandSurfaceRenderElement<R>, _, _>(
-        output,
-        renderer,
-        &mut framebuffer,
-        1.0,
-        0,
-        [space],
-        &[],
-        &mut damage_tracker,
-        CLEAR_COLOR,
-    )
-    .map_err(|e| format!("{e:?}"))?;
+    damage_tracker
+        .render_output(renderer, &mut framebuffer, 0, &elements, CLEAR_COLOR)
+        .map_err(|e| format!("{e:?}"))?;
     let mapping = renderer
         .copy_framebuffer(&framebuffer, Rectangle::from_size(size), Fourcc::Abgr8888)
         .map_err(|e| format!("{e:?}"))?;

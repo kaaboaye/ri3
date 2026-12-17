@@ -22,8 +22,11 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::socket::ListeningSocketSource;
 
+use ri3_tree::{Owner, Rect, Settings, Tree};
+
 use crate::backend::Backend;
-use crate::layout::Layout;
+use crate::render::{Colors, Decorations, Scene};
+use crate::windows::Windows;
 use crate::{BackendKind, Options};
 
 pub struct Ri3 {
@@ -38,8 +41,13 @@ pub struct Ri3 {
 
     pub space: Space<Window>,
     pub popups: PopupManager,
-    pub layout: Layout,
     pub backend: Backend,
+    pub tree: Tree,
+    pub windows: Windows,
+    pub decorations: Decorations,
+    pub colors: Colors,
+    /// Something changed since the last frame.
+    pub needs_redraw: bool,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -94,6 +102,13 @@ impl Ri3 {
             })?;
         }
 
+        // The tree mirrors the backend's outputs.
+        let mut tree = Tree::new(Settings::default());
+        for output in backend.outputs() {
+            let Some(geo) = space.output_geometry(&output) else { continue };
+            tree.add_output(&output.name(), Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h), Owner::User);
+        }
+
         tracing::info!(
             wayland = ?socket_name,
             ipc = %ipc_socket.display(),
@@ -110,8 +125,12 @@ impl Ri3 {
             ipc_socket,
             space,
             popups: PopupManager::default(),
-            layout: Layout::default(),
             backend,
+            tree,
+            windows: Windows::default(),
+            decorations: Decorations::default(),
+            colors: Colors::default(),
+            needs_redraw: true,
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
@@ -151,13 +170,31 @@ impl Ri3 {
         }
     }
 
-    /// Renders all outputs that need it and sends frame callbacks.
+    pub fn scene(&mut self) -> (Scene<'_>, &mut Backend) {
+        (
+            Scene { tree: &self.tree, windows: &self.windows, decorations: &mut self.decorations, colors: &self.colors },
+            &mut self.backend,
+        )
+    }
+
+    /// Renders all outputs and sends frame callbacks.
     pub fn render(&mut self) {
-        self.backend.render(&self.space);
+        let (mut scene, backend) = self.scene();
+        backend.render(&mut scene);
+        self.needs_redraw = false;
         let elapsed = self.start_time.elapsed();
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
             for window in self.space.elements() {
                 window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+            }
+        }
+        // Hidden windows (other workspaces, background tabs) still get frame callbacks, throttled to the
+        // same rate, so clients never block waiting for one.
+        if let Some(output) = self.space.outputs().next().cloned() {
+            for window in self.windows.all() {
+                if self.space.element_location(window).is_none() {
+                    window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| None);
+                }
             }
         }
     }

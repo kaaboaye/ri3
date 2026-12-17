@@ -37,8 +37,7 @@ impl Ri3 {
                 if event.state() == ButtonState::Pressed && !pointer.is_grabbed() {
                     let target = self.space.element_under(pointer.current_location()).map(|(w, _)| w.clone());
                     if let Some(window) = target {
-                        let keyboard = self.seat.get_keyboard().unwrap();
-                        keyboard.set_focus(self, Some(window.toplevel().unwrap().wl_surface().clone()), serial);
+                        self.focus_window(&window);
                     }
                 }
                 pointer.button(

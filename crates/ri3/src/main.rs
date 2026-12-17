@@ -4,8 +4,9 @@ mod backend;
 mod handlers;
 mod input;
 mod ipc;
-mod layout;
+mod render;
 mod state;
+mod windows;
 
 use std::path::PathBuf;
 

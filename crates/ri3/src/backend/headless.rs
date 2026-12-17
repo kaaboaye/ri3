@@ -2,10 +2,11 @@
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::pixman::PixmanRenderer;
 use smithay::backend::renderer::{Bind, Offscreen};
 use smithay::desktop::{Space, Window};
+
+use crate::render::Scene;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::pixman;
 use smithay::reexports::wayland_server::DisplayHandle;
@@ -52,21 +53,15 @@ impl Headless {
         Ok(Headless { renderer, outputs })
     }
 
-    pub fn render(&mut self, space: &Space<Window>) {
+    pub fn outputs(&self) -> Vec<Output> {
+        self.outputs.iter().map(|o| o.output.clone()).collect()
+    }
+
+    pub fn render(&mut self, scene: &mut Scene) {
         for o in &mut self.outputs {
+            let elements = scene.output_elements(&mut self.renderer, &o.output);
             let Ok(mut framebuffer) = self.renderer.bind(&mut o.buffer) else { continue };
-            let result = smithay::desktop::space::render_output::<_, WaylandSurfaceRenderElement<PixmanRenderer>, _, _>(
-                &o.output,
-                &mut self.renderer,
-                &mut framebuffer,
-                1.0,
-                0,
-                [space],
-                &[],
-                &mut o.damage_tracker,
-                CLEAR_COLOR,
-            );
-            if let Err(err) = result {
+            if let Err(err) = o.damage_tracker.render_output(&mut self.renderer, &mut framebuffer, 0, &elements, CLEAR_COLOR) {
                 tracing::warn!(?err, output = o.output.name(), "render failed");
             }
         }

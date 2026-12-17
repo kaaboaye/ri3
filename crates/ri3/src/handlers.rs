@@ -1,7 +1,7 @@
 //! Wayland protocol handlers.
 
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
-use smithay::desktop::{PopupKind, PopupManager, Space, Window, find_popup_root_surface, get_popup_toplevel_coords};
+use smithay::desktop::{PopupKind, PopupManager, Window, find_popup_root_surface, get_popup_toplevel_coords};
 use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
 use smithay::input::pointer::Focus;
 use smithay::input::{Seat, SeatHandler, SeatState};
@@ -12,7 +12,7 @@ use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState, get_parent, is_sync_subsurface, with_states,
+    CompositorClientState, CompositorHandler, CompositorState, get_parent, is_sync_subsurface,
 };
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
@@ -22,7 +22,7 @@ use smithay::wayland::selection::data_device::{
 };
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
+    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 
@@ -44,11 +44,13 @@ impl CompositorHandler for Ri3 {
             while let Some(parent) = get_parent(&root) {
                 root = parent;
             }
-            if let Some(window) = self.space.elements().find(|w| w.toplevel().unwrap().wl_surface() == &root) {
+            if let Some(window) = self.windows.find_by_surface(&root) {
                 window.on_commit();
             }
         }
-        handle_xdg_commit(&mut self.popups, &self.space, surface);
+        handle_xdg_commit(&mut self.popups, surface);
+        self.manage_if_pending(surface);
+        self.needs_redraw = true;
     }
 }
 
@@ -123,28 +125,19 @@ impl XdgShellHandler for Ri3 {
         surface.with_pending_state(|state| {
             state.decoration_mode = Some(DecorationMode::ServerSide);
         });
-        let window = Window::new_wayland_window(surface);
-        self.layout.windows.push(window.clone());
-        self.space.map_element(window.clone(), (0, 0), true);
-        self.relayout();
-        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-        let keyboard = self.seat.get_keyboard().unwrap();
-        keyboard.set_focus(self, Some(window.toplevel().unwrap().wl_surface().clone()), serial);
+        self.add_toplevel(Window::new_wayland_window(surface));
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        let Some(window) =
-            self.layout.windows.iter().find(|w| w.toplevel().unwrap().wl_surface() == surface.wl_surface()).cloned()
-        else {
-            return;
-        };
-        self.layout.windows.retain(|w| w != &window);
-        self.space.unmap_elem(&window);
-        self.relayout();
-        let next = self.layout.windows.last().map(|w| w.toplevel().unwrap().wl_surface().clone());
-        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-        let keyboard = self.seat.get_keyboard().unwrap();
-        keyboard.set_focus(self, next, serial);
+        self.remove_toplevel(&surface);
+    }
+
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        self.update_toplevel_info(&surface);
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        self.update_toplevel_info(&surface);
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -213,16 +206,8 @@ impl Ri3 {
     }
 }
 
-/// Sends the initial configure to new toplevels and popups.
-fn handle_xdg_commit(popups: &mut PopupManager, space: &Space<Window>, surface: &WlSurface) {
-    if let Some(window) = space.elements().find(|w| w.toplevel().unwrap().wl_surface() == surface) {
-        let initial_configure_sent = with_states(surface, |states| {
-            states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap().initial_configure_sent
-        });
-        if !initial_configure_sent {
-            window.toplevel().unwrap().send_configure();
-        }
-    }
+/// Sends the initial configure to new popups (toplevels get theirs when they are managed).
+fn handle_xdg_commit(popups: &mut PopupManager, surface: &WlSurface) {
     popups.commit(surface);
     if let Some(PopupKind::Xdg(xdg)) = popups.find_popup(surface) {
         if !xdg.is_initial_configure_sent() {

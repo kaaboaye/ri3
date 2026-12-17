@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 ri3-config = { path = "../ri3-config" }
 ri3-ipc = { path = "../ri3-ipc" }
+ri3-tree = { path = "../ri3-tree" }
 serde = "1"
 serde_json = "1"
 tracing = "0.1"

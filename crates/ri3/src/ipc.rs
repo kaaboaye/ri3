@@ -97,6 +97,10 @@ impl Ri3 {
                 human_readable: format!("4.25.1 (ri3 {})", env!("CARGO_PKG_VERSION")),
                 loaded_config_file_name: String::new(),
             }),
+            Some(MessageType::GetTree) => json(&self.tree.dump_tree()),
+            Some(MessageType::GetWorkspaces) => json(&self.tree.workspaces_reply()),
+            Some(MessageType::GetOutputs) => json(&self.tree.outputs_reply()),
+            Some(MessageType::GetMarks) => json(&self.tree.marks_reply()),
             Some(MessageType::Ri3Agent) => json(&self.handle_agent_request(payload)),
             Some(_) => json(&reply::Success { success: false }),
             None => json(&reply::Success { success: false }),
@@ -153,7 +157,8 @@ impl Ri3 {
                 let Some(output) = output else {
                     return serde_json::json!({ "success": false, "error": "no such output" });
                 };
-                match self.backend.screenshot(&self.space, &output) {
+                let (mut scene, backend) = self.scene();
+                match backend.screenshot(&mut scene, &output) {
                     Ok(shot) => serde_json::json!({
                         "success": true,
                         "width": shot.width,

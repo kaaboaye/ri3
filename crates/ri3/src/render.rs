@@ -1,0 +1,258 @@
+//! What each output shows: windows from the tree in stacking order, plus i3-style borders and titlebars.
+
+use std::collections::HashMap;
+
+use ri3_tree::con::{BorderStyle, ConKind, Layout};
+use ri3_tree::{ConId, Owner, Rect, Tree};
+use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
+use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::element::{AsRenderElements, Kind};
+use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
+use smithay::output::Output;
+use smithay::utils::Scale;
+
+use crate::windows::Windows;
+
+smithay::backend::renderer::element::render_elements! {
+    pub OutputElements<R> where R: ImportAll + ImportMem;
+    Surface=WaylandSurfaceRenderElement<R>,
+    Solid=SolidColorRenderElement,
+}
+
+/// One i3 `client.*` color class.
+#[derive(Debug, Clone, Copy)]
+pub struct ColorClass {
+    pub border: [f32; 4],
+    pub background: [f32; 4],
+    pub text: [f32; 4],
+    pub indicator: [f32; 4],
+    pub child_border: [f32; 4],
+}
+
+fn hex(rgb: u32) -> [f32; 4] {
+    [((rgb >> 16) & 0xff) as f32 / 255.0, ((rgb >> 8) & 0xff) as f32 / 255.0, (rgb & 0xff) as f32 / 255.0, 1.0]
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Colors {
+    pub focused: ColorClass,
+    pub focused_inactive: ColorClass,
+    pub unfocused: ColorClass,
+    pub urgent: ColorClass,
+}
+
+impl Default for Colors {
+    /// i3's default colors.
+    fn default() -> Colors {
+        let class = |b, bg, t, i, c| ColorClass {
+            border: hex(b),
+            background: hex(bg),
+            text: hex(t),
+            indicator: hex(i),
+            child_border: hex(c),
+        };
+        Colors {
+            focused: class(0x4c7899, 0x285577, 0xffffff, 0x2e9ef4, 0x285577),
+            focused_inactive: class(0x333333, 0x5f676a, 0xffffff, 0x484e50, 0x5f676a),
+            unfocused: class(0x333333, 0x222222, 0x888888, 0x292d2e, 0x222222),
+            urgent: class(0x2f343a, 0x900000, 0xffffff, 0x900000, 0x900000),
+        }
+    }
+}
+
+/// Solid color buffers reused across frames, so damage tracking only repaints what changed.
+#[derive(Default)]
+pub struct Decorations {
+    buffers: HashMap<(ConId, u8), SolidColorBuffer>,
+    used: Vec<(ConId, u8)>,
+}
+
+impl Decorations {
+    fn rect(&mut self, key: (ConId, u8), r: Rect, color: [f32; 4], origin: (i32, i32), out: &mut Vec<SolidColorRenderElement>) {
+        if r.width <= 0 || r.height <= 0 {
+            return;
+        }
+        let buffer = self.buffers.entry(key).or_insert_with(|| SolidColorBuffer::new((r.width, r.height), color));
+        buffer.update((r.width, r.height), color);
+        self.used.push(key);
+        out.push(SolidColorRenderElement::from_buffer(
+            buffer,
+            (r.x - origin.0, r.y - origin.1),
+            Scale::from(1.0),
+            1.0,
+            Kind::Unspecified,
+        ));
+    }
+
+    /// Forgets buffers of containers that were not drawn this frame.
+    fn finish_frame(&mut self) {
+        let used = std::mem::take(&mut self.used);
+        self.buffers.retain(|k, _| used.contains(k));
+    }
+}
+
+/// Everything the renderer needs, borrowed from the compositor state.
+pub struct Scene<'a> {
+    pub tree: &'a Tree,
+    pub windows: &'a Windows,
+    pub decorations: &'a mut Decorations,
+    pub colors: &'a Colors,
+}
+
+impl Scene<'_> {
+    fn color_class(&self, con: ConId) -> ColorClass {
+        let tree = self.tree;
+        let c = tree.get(con);
+        let focused = tree.focused(&Owner::User);
+        if c.urgent {
+            self.colors.urgent
+        } else if focused == Some(con) || focused.is_some_and(|f| tree.has_ancestor(f, con)) {
+            self.colors.focused
+        } else if c.parent.is_some_and(|p| tree.get(p).focus.first() == Some(&con)) {
+            self.colors.focused_inactive
+        } else {
+            self.colors.unfocused
+        }
+    }
+
+    /// Borders and the in-frame titlebar of a window container.
+    fn window_decorations(&mut self, con: ConId, origin: (i32, i32), out: &mut Vec<SolidColorRenderElement>) {
+        let tree = self.tree;
+        let c = tree.get(con);
+        let style = tree.effective_border_style(con);
+        if style == BorderStyle::None {
+            return;
+        }
+        let colors = self.color_class(con);
+        let r = c.rect;
+        let w = c.window_rect;
+        let only_child = c.parent.is_some_and(|p| {
+            let p = tree.get(p);
+            p.nodes.len() == 1 && p.kind != ConKind::FloatingCon
+        });
+        let parent_layout = c.parent.map(|p| tree.get(p).layout);
+        let indicator_right = only_child && parent_layout == Some(Layout::SplitH);
+        let indicator_bottom = only_child && parent_layout == Some(Layout::SplitV);
+        let deco = &mut *self.decorations;
+
+        // Left, right, bottom, and (pixel style) top border around the window.
+        deco.rect((con, 0), Rect::new(r.x, r.y + w.y, w.x, w.height), colors.child_border, origin, out);
+        let right_color = if indicator_right { colors.indicator } else { colors.child_border };
+        deco.rect(
+            (con, 1),
+            Rect::new(r.x + w.x + w.width, r.y + w.y, r.width - (w.x + w.width), w.height),
+            right_color,
+            origin,
+            out,
+        );
+        let bottom_color = if indicator_bottom { colors.indicator } else { colors.child_border };
+        deco.rect(
+            (con, 2),
+            Rect::new(r.x, r.y + w.y + w.height, r.width, r.height - (w.y + w.height)),
+            bottom_color,
+            origin,
+            out,
+        );
+        if tree.draws_deco_into_frame(con) {
+            let title = Rect::new(r.x, r.y, r.width, tree.settings.deco_height);
+            self.titlebar(con, title, colors, origin, out);
+        } else {
+            self.decorations.rect((con, 3), Rect::new(r.x, r.y, r.width, w.y), colors.child_border, origin, out);
+        }
+    }
+
+    /// A titlebar or tab: background plus a 1px border, like i3 draws it.
+    fn titlebar(&mut self, con: ConId, t: Rect, colors: ColorClass, origin: (i32, i32), out: &mut Vec<SolidColorRenderElement>) {
+        let deco = &mut *self.decorations;
+        deco.rect((con, 4), Rect::new(t.x, t.y, t.width, 1), colors.border, origin, out);
+        deco.rect((con, 5), Rect::new(t.x, t.y + t.height - 1, t.width, 1), colors.border, origin, out);
+        deco.rect((con, 6), Rect::new(t.x, t.y + 1, 1, t.height - 2), colors.border, origin, out);
+        deco.rect((con, 7), Rect::new(t.x + t.width - 1, t.y + 1, 1, t.height - 2), colors.border, origin, out);
+        deco.rect((con, 8), Rect::new(t.x + 1, t.y + 1, t.width - 2, t.height - 2), colors.background, origin, out);
+    }
+
+    /// Tabs or stack titles of a tabbed/stacked container.
+    fn container_tabs(&mut self, con: ConId, origin: (i32, i32), out: &mut Vec<SolidColorRenderElement>) {
+        let tree = self.tree;
+        let c = tree.get(con);
+        for &child in &c.nodes {
+            let d = tree.get(child).deco_rect;
+            if d.height <= 1 {
+                continue;
+            }
+            let colors = self.color_class(child);
+            let abs = Rect::new(c.rect.x + d.x, c.rect.y + d.y, d.width, d.height);
+            self.titlebar(child, abs, colors, origin, out);
+        }
+    }
+
+    /// The elements of `output`, front to back.
+    pub fn output_elements<R>(&mut self, renderer: &mut R, output: &Output) -> Vec<OutputElements<R>>
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Clone + Texture + 'static,
+    {
+        let tree = self.tree;
+        let Some(out_con) = tree.output_by_name(&output.name()) else { return Vec::new() };
+        let origin = (tree.get(out_con).rect.x, tree.get(out_con).rect.y);
+        let Some(ws) = tree.visible_workspace(out_con) else { return Vec::new() };
+        let mut elements: Vec<OutputElements<R>> = Vec::new();
+
+        let mut add_window = |scene: &mut Self, con: ConId, elements: &mut Vec<OutputElements<R>>| {
+            let c = tree.get(con);
+            let Some(window) = c.window.as_ref().and_then(|w| w.id).and_then(|id| scene.windows.get(id)) else {
+                return;
+            };
+            let abs = (c.rect.x + c.window_rect.x - window.geometry().loc.x, c.rect.y + c.window_rect.y - window.geometry().loc.y);
+            let loc = (abs.0 - origin.0, abs.1 - origin.1);
+            let surfaces: Vec<WaylandSurfaceRenderElement<R>> =
+                window.render_elements(renderer, loc.into(), Scale::from(1.0), 1.0);
+            elements.extend(surfaces.into_iter().map(OutputElements::Surface));
+            let mut decos = Vec::new();
+            scene.window_decorations(con, origin, &mut decos);
+            elements.extend(decos.into_iter().map(OutputElements::Solid));
+        };
+
+        // Floating windows on top, last in the list is topmost.
+        let fullscreen = tree.fullscreen_covering(ws);
+        for &f in tree.get(ws).floating_nodes.iter().rev() {
+            if fullscreen.is_some() && !tree.get(f).mapped {
+                continue;
+            }
+            for con in tree.windows_below(f) {
+                if tree.is_window_visible(con) {
+                    add_window(self, con, &mut elements);
+                }
+            }
+        }
+
+        // Tiling windows and container tabs.
+        let mut stack = vec![ws];
+        while let Some(con) = stack.pop() {
+            let c = tree.get(con);
+            if !c.mapped {
+                continue;
+            }
+            if c.window.is_some() {
+                if tree.is_window_visible(con) {
+                    add_window(self, con, &mut elements);
+                }
+                continue;
+            }
+            if matches!(c.layout, Layout::Tabbed | Layout::Stacked) && c.kind == ConKind::Con {
+                let visible = tree.descend_focused(con);
+                if tree.is_window_visible(visible) || !tree.get(visible).is_leaf() {
+                    let mut tabs = Vec::new();
+                    self.container_tabs(con, origin, &mut tabs);
+                    elements.extend(tabs.into_iter().map(OutputElements::Solid));
+                }
+            }
+            stack.extend(c.nodes.iter().copied());
+        }
+        elements
+    }
+
+    pub fn finish_frame(&mut self) {
+        self.decorations.finish_frame();
+    }
+}

@@ -1,7 +1,6 @@
 //! ri3 as a window inside another session (Wayland or X11), for development.
 
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::winit::{self, WinitEvent, WinitGraphicsBackend};
 use smithay::desktop::{Space, Window};
@@ -11,6 +10,7 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::utils::{Rectangle, Transform};
 
 use super::{CLEAR_COLOR, Screenshot};
+use crate::render::Scene;
 use crate::state::Ri3;
 
 pub struct WinitBackend {
@@ -41,7 +41,7 @@ pub fn init(
             if let crate::backend::Backend::Winit(b) = &mut state.backend {
                 b.output.change_current_state(Some(Mode { size, refresh: 60_000 }), None, None, None);
             }
-            state.relayout();
+            state.apply_layout();
         }
         WinitEvent::Input(event) => state.process_input_event(event),
         WinitEvent::Redraw => {
@@ -58,29 +58,23 @@ pub fn init(
 }
 
 impl WinitBackend {
-    pub fn render(&mut self, space: &Space<Window>) {
+    pub fn output(&self) -> &Output {
+        &self.output
+    }
+
+    pub fn render(&mut self, scene: &mut Scene) {
         let size = self.backend.window_size();
         {
             let Ok((renderer, mut framebuffer)) = self.backend.bind() else { return };
-            let result = smithay::desktop::space::render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(
-                &self.output,
-                renderer,
-                &mut framebuffer,
-                1.0,
-                0,
-                [space],
-                &[],
-                &mut self.damage_tracker,
-                CLEAR_COLOR,
-            );
-            if let Err(err) = result {
+            let elements = scene.output_elements(renderer, &self.output);
+            if let Err(err) = self.damage_tracker.render_output(renderer, &mut framebuffer, 0, &elements, CLEAR_COLOR) {
                 tracing::warn!(?err, "render failed");
             }
         }
         let _ = self.backend.submit(Some(&[Rectangle::from_size(size)]));
     }
 
-    pub fn screenshot(&mut self, space: &Space<Window>, output: &Output) -> Result<Screenshot, String> {
-        super::capture::<_, smithay::backend::renderer::gles::GlesTexture>(self.backend.renderer(), space, output)
+    pub fn screenshot(&mut self, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
+        super::capture::<_, smithay::backend::renderer::gles::GlesTexture>(self.backend.renderer(), scene, output)
     }
 }

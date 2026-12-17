@@ -1201,6 +1201,7 @@ dependencies = [
  "png",
  "ri3-config",
  "ri3-ipc",
+ "ri3-tree",
  "serde",
  "serde_json",
  "smithay",
