@@ -1,0 +1,561 @@
+//! The pointer like in i3: mouse bindings (`bindsym button1..9` with `--whole-window`, `--border`,
+//! `--exclude-titlebar`, `--release`), clicks on titlebars and tabs, scrolling on tabs, `floating_modifier`
+//! drags (move with the left button, resize with the right one), resizing by dragging borders, `tiling_drag`
+//! with its drop targets and `swap_modifier`, and `focus_follows_mouse`. The decisions are the tree's
+//! (`ri3_tree::mouse`, ported from i3's click.c, tiling_drag.c, resize.c and floating.c); this module feeds
+//! it pointer events and runs drags.
+//!
+//! What i3 sees of a click follows X11: titlebars, tabs and borders are i3's own windows and every button
+//! there reaches it; inside a client only buttons 1-3 and buttons with a `--whole-window` binding do (i3
+//! grabs those), everything else goes straight to the client. Layer surfaces (bars, launchers), popup menus
+//! and X11 override-redirect windows get their clicks directly, and so does the lock screen.
+
+use ri3_config::config::{Binding, Modifiers};
+use ri3_tree::con::Orientation;
+use crate::tree_mouse_stub::{BindingScope, Click, ClickDest, ClickInput, ClickOutcome, Corner, Drop, TreeMouse};
+use ri3_tree::{ConId, Owner, Rect};
+use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime};
+use smithay::input::pointer::{AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, RelativeMotionEvent};
+use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use smithay::wayland::compositor::get_parent;
+
+use crate::protocols::ActiveConstraint;
+use crate::state::Ri3;
+
+/// i3 starts a drag with the threshold only after the pointer moved this far (logical pixels).
+const DRAG_THRESHOLD: f64 = 15.0;
+/// Scroll distance that counts as one wheel click for touchpads and other continuous sources.
+const SCROLL_STEP: f64 = 15.0;
+
+#[derive(Default)]
+pub struct Mouse {
+    drag: Option<Drag>,
+    /// Buttons (evdev codes) whose press ri3 took: their release does not reach the client either.
+    consumed: Vec<u32>,
+    /// `--release` bindings armed by a press, run on that button's release even if modifiers changed meanwhile.
+    armed: Vec<(u32, Binding, Option<ConId>)>,
+    /// What focus-follows-mouse last saw under the pointer (`None` until the pointer first moved).
+    hover: Option<Option<ConId>>,
+    /// Continuous scrolling not yet turned into wheel clicks, per axis.
+    scroll: [f64; 2],
+}
+
+struct Drag {
+    kind: DragKind,
+    /// The evdev code of the button holding the drag.
+    button: u32,
+    start: Point<f64, Logical>,
+    /// Whether the pointer moved far enough (always true for drags without threshold).
+    started: bool,
+}
+
+enum DragKind {
+    FloatingMove { con: ConId, rect: Rect },
+    FloatingResize { con: ConId, rect: Rect, corner: Corner, proportional: bool },
+    /// Dragging the boundary between two tiling containers; applied on release, like i3.
+    TilingResize { first: ConId, second: ConId, orientation: Orientation, initial: i32, position: i32 },
+    /// Moving a tiling container to a drop target.
+    TilingDrag { con: ConId, swap: bool, drop: Option<Drop> },
+}
+
+enum Routed {
+    /// The client under the pointer gets the event.
+    Forward,
+    /// ri3 took it.
+    Taken,
+}
+
+/// X11 button numbers, which i3's bindings use, for evdev button codes.
+fn i3_button(code: u32) -> u32 {
+    match code {
+        0x110 => 1,         // BTN_LEFT
+        0x112 => 2,         // BTN_MIDDLE
+        0x111 => 3,         // BTN_RIGHT
+        0x113 | 0x116 => 8, // BTN_SIDE, BTN_BACK
+        0x114 | 0x115 => 9, // BTN_EXTRA, BTN_FORWARD
+        other => other.saturating_sub(0x110) + 10,
+    }
+}
+
+fn point(p: Point<f64, Logical>) -> (i32, i32) {
+    (p.x.floor() as i32, p.y.floor() as i32)
+}
+
+fn scope_of(binding: &Binding) -> BindingScope {
+    BindingScope { border: binding.border, whole_window: binding.whole_window, exclude_titlebar: binding.exclude_titlebar }
+}
+
+/// Whether a binding with `scope` runs for a click on `dest` (i3's check in `route_click`).
+fn scope_applies(scope: &BindingScope, dest: ClickDest) -> bool {
+    match dest {
+        ClickDest::Decoration => !scope.exclude_titlebar,
+        ClickDest::Inside => scope.whole_window,
+        ClickDest::Border => scope.border,
+    }
+}
+
+impl Ri3 {
+    pub fn mouse_dragging(&self) -> bool {
+        self.mouse.drag.is_some()
+    }
+
+    fn modifiers(&self) -> smithay::input::keyboard::ModifiersState {
+        self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default()
+    }
+
+    /// Whether every modifier of `wanted` is held (i3's `(state & mod) == mod`); false for no modifiers.
+    fn holds(&self, wanted: Modifiers) -> bool {
+        let wanted = wanted.bits() & 0xff;
+        let mods = self.modifiers();
+        let held = [
+            (mods.shift, Modifiers::SHIFT),
+            (mods.ctrl, Modifiers::CONTROL),
+            (mods.alt, Modifiers::MOD1),
+            (mods.logo, Modifiers::MOD4),
+            (mods.iso_level3_shift, Modifiers::MOD5),
+            (mods.num_lock, Modifiers::MOD2),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .fold(0, |acc, (_, m)| acc | m.bits());
+        wanted != 0 && held & wanted == wanted
+    }
+
+    /// Relative motion from a mouse or touchpad, limited by an active pointer lock or confinement.
+    pub fn pointer_motion_relative(
+        &mut self,
+        delta: Point<f64, Logical>,
+        delta_unaccel: Point<f64, Logical>,
+        time: InputTime,
+    ) {
+        let pointer = self.seat.get_pointer().unwrap();
+        let current = pointer.current_location();
+        let target = self.clamp_to_outputs(current, current + delta);
+        if self.mouse.drag.is_some() || self.lock.locked {
+            return self.pointer_moved(target, time);
+        }
+        let under = self.surface_under(current);
+        let constraint = self.pointer_constraint(&pointer, under.as_ref());
+        pointer.relative_motion(self, under, &RelativeMotionEvent { delta, delta_unaccel, time });
+        match constraint {
+            ActiveConstraint::Locked => pointer.frame(self),
+            ActiveConstraint::Confined(surface, origin, region) => {
+                let inside = self.surface_under(target).is_some_and(|(s, _)| s == surface)
+                    && region.is_none_or(|r| r.contains((target - origin).to_i32_round()));
+                if inside {
+                    self.pointer_moved(target, time);
+                } else {
+                    pointer.frame(self);
+                }
+            }
+            ActiveConstraint::None => self.pointer_moved(target, time),
+        }
+    }
+
+    /// Moves the pointer to an absolute position (tablets in absolute mode, the nested window, agents).
+    pub fn pointer_motion_to(&mut self, location: Point<f64, Logical>, time: InputTime) {
+        self.pointer_moved(location, time);
+    }
+
+    fn pointer_moved(&mut self, location: Point<f64, Logical>, time: InputTime) {
+        let pointer = self.seat.get_pointer().unwrap();
+        let serial = SERIAL_COUNTER.next_serial();
+        // The pointer is drawn by the compositor on real hardware.
+        self.needs_redraw = true;
+        if self.mouse.drag.is_some() {
+            // Clients do not see the pointer during a drag (i3 grabs it).
+            pointer.motion(self, None, &MotionEvent { location, serial, time });
+            pointer.frame(self);
+            self.drag_motion(location);
+            return;
+        }
+        let under = self.surface_under(location);
+        pointer.motion(self, under, &MotionEvent { location, serial, time });
+        pointer.frame(self);
+        let (x, y) = point(location);
+        self.tree.set_pointer_position(&Owner::User, x, y);
+        self.focus_follows_mouse_at(location);
+    }
+
+    /// focus_follows_mouse: like X11's EnterNotify, only when the pointer gets onto another container.
+    fn focus_follows_mouse_at(&mut self, location: Point<f64, Logical>) {
+        let (x, y) = point(location);
+        let hover = self.tree.hover_target(x, y);
+        if self.mouse.hover == Some(hover) {
+            return;
+        }
+        self.mouse.hover = Some(hover);
+        if !self.config.config.focus_follows_mouse || self.lock.locked || self.over_unmanaged(location) {
+            return;
+        }
+        if self.tree.focus_follows_mouse(x, y) {
+            self.apply_layout();
+        }
+    }
+
+    /// Whether `location` is on something outside the tree that takes the pointer itself: a layer surface in
+    /// front of the windows, an X11 menu, or a popup.
+    fn over_unmanaged(&self, location: Point<f64, Logical>) -> bool {
+        if self.layer_surface_under(location, true).is_some() {
+            return true;
+        }
+        if self.space.element_under(location).is_some_and(|(w, _)| self.windows.unmanaged.contains(w)) {
+            return true;
+        }
+        let Some((surface, _)) = self.surface_under(location) else { return false };
+        let mut root = surface;
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        self.popups.find_popup(&root).is_some()
+    }
+
+    /// Sends a button event to the client under the pointer.
+    fn forward_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
+        let pointer = self.seat.get_pointer().unwrap();
+        let serial = SERIAL_COUNTER.next_serial();
+        pointer.button(self, &ButtonEvent { button, state, serial, time });
+        pointer.frame(self);
+    }
+
+    /// A button press or release, routed like i3's `handle_button_press`.
+    pub fn pointer_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
+        let pressed = state == ButtonState::Pressed;
+        if let Some(drag) = &self.mouse.drag {
+            if !pressed && drag.button == button {
+                self.finish_mouse_drag();
+            }
+            return;
+        }
+        let location = self.seat.get_pointer().unwrap().current_location();
+        if self.lock.locked {
+            return self.forward_button(button, state, time);
+        }
+        let i3b = i3_button(button);
+        if !pressed {
+            let consumed = self.mouse.consumed.iter().position(|&b| b == button).map(|i| self.mouse.consumed.remove(i));
+            if let Some(i) = self.mouse.armed.iter().position(|(b, ..)| *b == button) {
+                let (_, binding, con) = self.mouse.armed.remove(i);
+                self.run_binding(&binding, con.filter(|&c| self.tree.exists(c)));
+                if consumed.is_none() {
+                    self.forward_button(button, state, time);
+                }
+                return;
+            }
+            if consumed.is_some() {
+                return;
+            }
+        }
+        if (pressed && self.layer_click(location)) || self.over_unmanaged(location) {
+            return self.forward_button(button, state, time);
+        }
+        let (x, y) = point(location);
+        let Some(click) = self.tree.click_at(x, y) else {
+            // i3's root window: `--whole-window` bindings, and a press focuses the output's workspace.
+            let binding = self.match_mouse_binding(i3b, &self.modifiers(), !pressed).filter(|b| b.whole_window);
+            if let Some(binding) = binding {
+                self.run_binding(&binding, None);
+                if pressed {
+                    self.mouse.consumed.push(button);
+                }
+                return;
+            }
+            if pressed {
+                self.tree.click_on_root(x, y);
+                self.apply_layout();
+            }
+            return self.forward_button(button, state, time);
+        };
+        if click.dest == ClickDest::Inside && !(1..=3).contains(&i3b) && !self.has_whole_window_binding(i3b) {
+            return self.forward_button(button, state, time);
+        }
+        match self.route_click(click, i3b, !pressed, button) {
+            Routed::Forward => self.forward_button(button, state, time),
+            Routed::Taken => {
+                if pressed && self.mouse.drag.is_none() {
+                    self.mouse.consumed.push(button);
+                }
+            }
+        }
+    }
+
+    /// Asks the tree what a click means and starts what it says: runs bindings, starts drags.
+    fn route_click(&mut self, click: Click, button: u32, release: bool, code: u32) -> Routed {
+        let mods = self.modifiers();
+        let binding = self.match_mouse_binding(button, &mods, release);
+        if !release
+            && code != 0
+            && let Some(armed) = self.match_mouse_binding(button, &mods, true)
+            && scope_applies(&scope_of(&armed), click.dest)
+        {
+            // A `--release` binding for this button runs on release, whatever happens to the modifiers.
+            self.mouse.armed.retain(|(b, ..)| *b != code);
+            self.mouse.armed.push((code, armed, Some(click.con)));
+        }
+        let input = ClickInput {
+            button,
+            release,
+            mod_pressed: self.holds(self.config.config.floating_modifier),
+            shift: mods.shift,
+        };
+        let location = self.seat.get_pointer().unwrap().current_location();
+        let (x, y) = point(location);
+        let outcome = self.tree.route_click(click, &input, binding.as_ref().map(scope_of), x, y);
+        let routed = match outcome {
+            ClickOutcome::RunBinding => {
+                if let Some(binding) = binding {
+                    self.run_binding(&binding, Some(click.con));
+                }
+                Routed::Taken
+            }
+            ClickOutcome::PassThrough => Routed::Forward,
+            ClickOutcome::Consume => Routed::Taken,
+            ClickOutcome::FloatingMove { floating_con, use_threshold } => {
+                let rect = self.tree.get(floating_con).rect;
+                self.start_mouse_drag(DragKind::FloatingMove { con: floating_con, rect }, code, location, use_threshold);
+                Routed::Taken
+            }
+            ClickOutcome::FloatingResize { floating_con, corner, proportional } => {
+                let rect = self.tree.get(floating_con).rect;
+                let kind = DragKind::FloatingResize { con: floating_con, rect, corner, proportional };
+                self.start_mouse_drag(kind, code, location, false);
+                Routed::Taken
+            }
+            ClickOutcome::TilingResize { first, second, orientation, initial_position, use_threshold } => {
+                let kind = DragKind::TilingResize {
+                    first,
+                    second,
+                    orientation,
+                    initial: initial_position,
+                    position: initial_position,
+                };
+                self.start_mouse_drag(kind, code, location, use_threshold);
+                Routed::Taken
+            }
+            ClickOutcome::TilingDrag { con, use_threshold } => {
+                let swap = self.holds(self.config.config.tiling_drag_swap_modifier);
+                self.start_mouse_drag(DragKind::TilingDrag { con, swap, drop: None }, code, location, use_threshold);
+                Routed::Taken
+            }
+        };
+        self.apply_layout();
+        routed
+    }
+
+    /// Scrolling: on tabs it switches tabs, wheel bindings (buttons 4-7) run where i3 would see them, and
+    /// otherwise the client under the pointer scrolls.
+    pub fn pointer_axis(&mut self, frame: AxisFrame) {
+        let pointer = self.seat.get_pointer().unwrap();
+        if self.mouse.drag.is_some() {
+            return;
+        }
+        let location = pointer.current_location();
+        if !self.lock.locked && !self.over_unmanaged(location) {
+            let (x, y) = point(location);
+            let click = self.tree.click_at(x, y);
+            let mut taken = false;
+            for (index, axis) in [Axis::Horizontal, Axis::Vertical].into_iter().enumerate() {
+                let clicks = self.wheel_clicks(&frame, axis, index);
+                for _ in 0..clicks.unsigned_abs() {
+                    let button = match (axis, clicks < 0) {
+                        (Axis::Vertical, true) => 4,
+                        (Axis::Vertical, false) => 5,
+                        (Axis::Horizontal, true) => 6,
+                        (Axis::Horizontal, false) => 7,
+                    };
+                    taken |= self.wheel_click(click, button);
+                }
+            }
+            // Titlebars and borders are i3's: scrolling there never reaches a client.
+            if taken || click.is_some_and(|c| c.dest != ClickDest::Inside) {
+                return;
+            }
+        }
+        pointer.axis(self, frame);
+        pointer.frame(self);
+    }
+
+    /// Wheel clicks in a frame on one axis: discrete steps from wheels, accumulated distance from touchpads.
+    fn wheel_clicks(&mut self, frame: &AxisFrame, axis: Axis, index: usize) -> i32 {
+        let (value, v120) = match axis {
+            Axis::Horizontal => (frame.axis.0, frame.v120.map(|v| v.0)),
+            Axis::Vertical => (frame.axis.1, frame.v120.map(|v| v.1)),
+        };
+        if let Some(v120) = v120.filter(|v| *v != 0) {
+            self.mouse.scroll[index] = 0.0;
+            return v120 / 120 + if v120 % 120 != 0 { v120.signum() } else { 0 };
+        }
+        if frame.source.is_some_and(|s| matches!(s, AxisSource::Wheel | AxisSource::WheelTilt)) || value == 0.0 {
+            return 0;
+        }
+        self.mouse.scroll[index] += value;
+        let clicks = (self.mouse.scroll[index] / SCROLL_STEP).trunc();
+        self.mouse.scroll[index] -= clicks * SCROLL_STEP;
+        clicks as i32
+    }
+
+    /// One wheel click (button 4-7) where i3 would see it. Returns whether ri3 took it from the client.
+    fn wheel_click(&mut self, click: Option<Click>, button: u32) -> bool {
+        let Some(click) = click else {
+            let binding = self.match_mouse_binding(button, &self.modifiers(), false).filter(|b| b.whole_window);
+            if let Some(binding) = binding {
+                self.run_binding(&binding, None);
+                return true;
+            }
+            return false;
+        };
+        if click.dest == ClickDest::Inside && !self.has_whole_window_binding(button) {
+            return false;
+        }
+        // X11 sends a press and a release for every wheel click.
+        let press = self.route_click(click, button, false, 0);
+        let release = self.route_click(click, button, true, 0);
+        matches!(press, Routed::Taken) || matches!(release, Routed::Taken) || click.dest != ClickDest::Inside
+    }
+
+    fn start_mouse_drag(&mut self, kind: DragKind, button: u32, start: Point<f64, Logical>, use_threshold: bool) {
+        let icon = match &kind {
+            DragKind::FloatingMove { .. } | DragKind::TilingDrag { .. } => CursorIcon::Move,
+            DragKind::FloatingResize { corner, .. } => match corner {
+                Corner::TopLeft => CursorIcon::NwResize,
+                Corner::TopRight => CursorIcon::NeResize,
+                Corner::BottomLeft => CursorIcon::SwResize,
+                Corner::BottomRight => CursorIcon::SeResize,
+            },
+            DragKind::TilingResize { orientation: Orientation::Vertical, .. } => CursorIcon::RowResize,
+            DragKind::TilingResize { .. } => CursorIcon::ColResize,
+        };
+        self.mouse.drag = Some(Drag { kind, button, start, started: !use_threshold });
+        // The client under the pointer gets a leave; the pointer shows what the drag does.
+        let pointer = self.seat.get_pointer().unwrap();
+        let event = MotionEvent { location: start, serial: SERIAL_COUNTER.next_serial(), time: InputTime::now() };
+        pointer.motion(self, None, &event);
+        pointer.frame(self);
+        self.backend.set_cursor(CursorImageStatus::Named(icon));
+        self.drag_motion(start);
+    }
+
+    fn drag_motion(&mut self, location: Point<f64, Logical>) {
+        let colors = self.colors;
+        let Some(drag) = self.mouse.drag.as_mut() else { return };
+        let delta = location - drag.start;
+        if !drag.started {
+            if delta.x * delta.x + delta.y * delta.y <= DRAG_THRESHOLD * DRAG_THRESHOLD {
+                return;
+            }
+            drag.started = true;
+        }
+        let (dx, dy) = (delta.x.round() as i32, delta.y.round() as i32);
+        let (x, y) = point(location);
+        let mut overlays = Vec::new();
+        let mut relayout = false;
+        match &mut drag.kind {
+            DragKind::FloatingMove { con, rect } => {
+                if self.tree.exists(*con) {
+                    self.tree.floating_drag_to(*con, *rect, dx, dy);
+                    relayout = true;
+                }
+            }
+            DragKind::FloatingResize { con, rect, corner, proportional } => {
+                if self.tree.exists(*con) {
+                    self.tree.floating_resize_drag(*con, *rect, *corner, dx, dy, *proportional);
+                    relayout = true;
+                }
+            }
+            DragKind::TilingResize { first, second, orientation, position, .. } => {
+                if self.tree.exists(*first) && self.tree.exists(*second) {
+                    let along = if *orientation == Orientation::Vertical { y } else { x };
+                    if let Some(p) = self.tree.tiling_resize_clamp(*first, *orientation, along) {
+                        *position = p;
+                    }
+                    let s = self.tree.get(*second).rect;
+                    let bar = match orientation {
+                        Orientation::Vertical => Rect::new(s.x, *position, s.width, 2),
+                        _ => Rect::new(*position, s.y, 2, s.height),
+                    };
+                    overlays.push((bar, colors.focused.border));
+                }
+            }
+            DragKind::TilingDrag { con, drop, .. } => {
+                *drop = if self.tree.exists(*con) { self.tree.drop_target(*con, x, y) } else { None };
+                if let Some(rect) = drop.as_ref().and_then(|d| d.indicator) {
+                    let [r, g, b, _] = colors.focused.indicator;
+                    overlays.push((rect, [r * 0.6, g * 0.6, b * 0.6, 0.6]));
+                }
+            }
+        }
+        self.overlays = overlays;
+        if relayout {
+            self.apply_layout();
+        }
+        self.needs_redraw = true;
+    }
+
+    /// The drag's button was released: applies a tiling resize or drop.
+    fn finish_mouse_drag(&mut self) {
+        let Some(drag) = self.mouse.drag.take() else { return };
+        if drag.started {
+            match drag.kind {
+                DragKind::TilingResize { first, second, initial, position, .. }
+                    if position != initial && self.tree.exists(first) && self.tree.exists(second) =>
+                {
+                    self.tree.tiling_resize_finish(first, second, position - initial);
+                }
+                DragKind::TilingDrag { con, swap, drop: Some(drop) } if self.tree.exists(con) => {
+                    self.tree.apply_drop(con, &drop, swap);
+                }
+                _ => {}
+            }
+        }
+        self.end_mouse_drag();
+    }
+
+    /// A key was pressed during a drag: undo it, like i3's DRAG_REVERT. The button is still down and its
+    /// release is swallowed.
+    pub fn cancel_mouse_drag(&mut self) {
+        let Some(drag) = self.mouse.drag.take() else { return };
+        match drag.kind {
+            DragKind::FloatingMove { con, rect } | DragKind::FloatingResize { con, rect, .. } if self.tree.exists(con) => {
+                self.tree.floating_revert(con, rect);
+            }
+            _ => {}
+        }
+        self.mouse.consumed.push(drag.button);
+        self.end_mouse_drag();
+    }
+
+    fn end_mouse_drag(&mut self) {
+        self.overlays.clear();
+        self.backend.set_cursor(CursorImageStatus::default_named());
+        self.apply_layout();
+        self.mouse.hover = None;
+        self.refresh_pointer_focus();
+        self.needs_redraw = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evdev_buttons_map_to_x11_numbers() {
+        assert_eq!(i3_button(0x110), 1);
+        assert_eq!(i3_button(0x112), 2);
+        assert_eq!(i3_button(0x111), 3);
+        assert_eq!(i3_button(0x113), 8);
+        assert_eq!(i3_button(0x114), 9);
+    }
+
+    #[test]
+    fn binding_scopes() {
+        let plain = BindingScope { border: false, whole_window: false, exclude_titlebar: false };
+        assert!(scope_applies(&plain, ClickDest::Decoration));
+        assert!(!scope_applies(&plain, ClickDest::Inside));
+        assert!(!scope_applies(&plain, ClickDest::Border));
+        let all = BindingScope { border: true, whole_window: true, exclude_titlebar: true };
+        assert!(!scope_applies(&all, ClickDest::Decoration));
+        assert!(scope_applies(&all, ClickDest::Inside));
+        assert!(scope_applies(&all, ClickDest::Border));
+    }
+}

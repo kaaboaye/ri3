@@ -96,6 +96,8 @@ pub struct Udev {
     /// Connected monitors in the order they appeared (enabled or not).
     outputs: Vec<Output>,
     keyboards: Vec<libinput::Device>,
+    /// Every input device, to apply `input` settings again on reload.
+    input_devices: Vec<libinput::Device>,
     pub cursor_status: CursorImageStatus,
     cursor_theme: CursorTheme,
     /// Connectors that rendered since decoration buffers were last cleaned up (see [`Scene::finish_frame`]).
@@ -127,6 +129,10 @@ struct Connector {
     frame: FrameState,
     /// Something changed since the last frame.
     redraw: bool,
+    /// Turned off through output power management: not drawn until it is turned on again.
+    powered_off: bool,
+    /// Clients waiting to hear when the queued frame reaches the screen (`presentation-time`).
+    feedback: Option<smithay::desktop::utils::OutputPresentationFeedback>,
 }
 
 #[derive(Debug)]
@@ -191,10 +197,15 @@ impl Udev {
             initial_devices,
             outputs: Vec::new(),
             keyboards: Vec::new(),
+            input_devices: Vec::new(),
             cursor_status: CursorImageStatus::default_named(),
             cursor_theme: CursorTheme::load(),
             rendered_since_cleanup: HashSet::new(),
         })
+    }
+
+    pub fn input_devices(&self) -> Vec<libinput::Device> {
+        self.input_devices.clone()
     }
 
     /// Connected monitors, enabled or not, in the order they appeared.
@@ -338,6 +349,24 @@ impl Udev {
         true
     }
 
+    /// DPMS: an output that is off keeps its mode and place, but its CRTC is disabled until it draws again.
+    pub fn set_output_power(&mut self, output: &Output, on: bool) {
+        let Some(id) = output.user_data().get::<OutputId>().copied() else { return };
+        let Some(conn) = self.connector(id) else { return };
+        conn.powered_off = !on;
+        let Some(surface) = conn.surface.as_mut() else { return };
+        if on {
+            // The next frame is drawn in full and turns the CRTC back on.
+            surface.reset_buffers();
+            conn.redraw = true;
+        } else if let Err(err) = surface.with_compositor(|c| c.clear()) {
+            tracing::warn!(output = %output.name(), ?err, "could not turn the monitor off");
+        }
+        if let FrameState::Throttled(token) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
+            self.loop_handle.remove(token);
+        }
+    }
+
     /// Whether any monitor is lit.
     pub fn any_enabled(&self) -> bool {
         self.devices.values().flat_map(|d| d.connectors.values()).any(|c| c.surface.is_some())
@@ -363,6 +392,9 @@ impl Udev {
         let render_node = device.render_node.unwrap_or(*primary_gpu);
         let Some(conn) = device.connectors.get_mut(&id.crtc) else { return RenderOutcome::Skipped };
         let Some(surface) = conn.surface.as_mut() else { return RenderOutcome::Skipped };
+        if conn.powered_off {
+            return RenderOutcome::Skipped;
+        }
         if !matches!(conn.frame, FrameState::Idle) {
             conn.redraw = true;
             return RenderOutcome::Skipped;
@@ -735,7 +767,16 @@ impl Ri3 {
         }
         output.user_data().insert_if_missing(|| OutputId { node, crtc });
         tracing::info!(output = %name, identifier = %crate::outputs::identifier(&output), "monitor connected");
-        let conn = Connector { info, output: output.clone(), global: None, surface: None, frame: FrameState::Idle, redraw: true };
+        let conn = Connector {
+            info,
+            output: output.clone(),
+            global: None,
+            surface: None,
+            frame: FrameState::Idle,
+            redraw: true,
+            powered_off: false,
+            feedback: None,
+        };
         device.connectors.insert(crtc, conn);
         udev.outputs.push(output);
     }
@@ -800,13 +841,26 @@ impl Ri3 {
     fn handle_libinput_event(&mut self, mut event: InputEvent<LibinputInputBackend>) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         match &mut event {
-            InputEvent::DeviceAdded { device } if device.has_capability(DeviceCapability::Keyboard) => {
-                if let Some(keyboard) = self.seat.get_keyboard() {
-                    device.led_update(keyboard.led_state().into());
+            InputEvent::DeviceAdded { device } => {
+                if device.has_capability(DeviceCapability::Keyboard) {
+                    if let Some(keyboard) = self.seat.get_keyboard() {
+                        device.led_update(keyboard.led_state().into());
+                    }
+                    udev.keyboards.push(device.clone());
                 }
-                udev.keyboards.push(device.clone());
+                udev.input_devices.push(device.clone());
+                let device = device.clone();
+                self.configure_input_device(device);
             }
-            InputEvent::DeviceRemoved { device } => udev.keyboards.retain(|k| k != device),
+            InputEvent::DeviceRemoved { device } => {
+                udev.keyboards.retain(|k| k != device);
+                udev.input_devices.retain(|k| k != device);
+            }
+            InputEvent::Keyboard { event } => {
+                use smithay::backend::input::Event;
+                let device = event.device();
+                self.keyboard_device_used(device.sysname());
+            }
             _ => {}
         }
         self.process_input_event(event);
@@ -899,6 +953,18 @@ impl Ri3 {
             }
         }
 
+        if !matches!(outcome, RenderOutcome::Skipped) {
+            self.lock_frame_done(Some(&output));
+            self.screencopy_frame_done(Some(&output));
+        }
+        if matches!(outcome, RenderOutcome::Queued) {
+            let feedback = self.take_presentation_feedback(&output);
+            if let Backend::Udev(udev) = &mut self.backend
+                && let Some(conn) = udev.connector(id)
+            {
+                conn.feedback = Some(feedback);
+            }
+        }
         match outcome {
             RenderOutcome::Skipped => {}
             RenderOutcome::Queued => self.send_frame_callbacks(&output),
@@ -931,7 +997,11 @@ impl Ri3 {
             conn.redraw = true;
         }
         conn.frame = FrameState::Idle;
-        if conn.redraw {
+        let (feedback, output, redraw) = (conn.feedback.take(), conn.output.clone(), conn.redraw);
+        if let Some(feedback) = feedback {
+            self.presented(&output, feedback);
+        }
+        if redraw {
             self.render_connector(id);
         }
     }

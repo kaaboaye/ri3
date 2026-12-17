@@ -27,7 +27,7 @@ actions (coordinates are pixels of the session's screenshots):
   left_click|right_click|middle_click|double_click|triple_click [X Y] [--mod ctrl+shift]
   left_click_drag X0 Y0 X1 Y1
   mouse_move X Y
-  left_mouse_down|left_mouse_up [X Y]
+  left_mouse_down|left_mouse_up [X Y] [--mod super]
   cursor_position
   scroll X Y up|down|left|right [AMOUNT]
   type TEXT...                         type text (any Unicode)

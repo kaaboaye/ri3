@@ -139,6 +139,10 @@ pub struct Scene<'a> {
     pub colors: &'a Colors,
     pub text: &'a mut Text,
     pub font: Option<&'a str>,
+    /// While the session is locked only lock surfaces are drawn.
+    pub lock: &'a crate::lock::Lock,
+    /// Drag indicators, above everything.
+    pub overlays: &'a [(Rect, [f32; 4])],
 }
 
 impl Scene<'_> {
@@ -297,6 +301,9 @@ impl Scene<'_> {
         R: Renderer + ImportAll + ImportMem,
         R::TextureId: Send + Clone + Texture + 'static,
     {
+        if self.lock.locked {
+            return self.lock.output_elements(renderer, output);
+        }
         let tree = self.tree;
         let Some(out_con) = tree.output_by_name(&output.name()) else { return Vec::new() };
         let rect = tree.get(out_con).rect;
@@ -304,6 +311,13 @@ impl Scene<'_> {
         let Some(ws) = tree.visible_workspace(out_con) else { return Vec::new() };
         let mut elements: Vec<OutputElements<R>> = Vec::new();
         let fullscreen = tree.fullscreen_covering(ws);
+
+        // Drag indicators in front of everything, like i3's override-redirect indicator windows.
+        let mut overlays = Vec::new();
+        for (i, &(r, color)) in self.overlays.iter().enumerate() {
+            self.decorations.rect((ConId(u64::MAX - i as u64), 0), r, color, origin, &mut overlays);
+        }
+        push_decos(renderer, overlays, &mut elements);
 
         // Layer surfaces in front of windows: overlay ones always, top ones unless a fullscreen window covers them.
         push_layer_elements(renderer, output, Layer::Overlay, &mut elements);

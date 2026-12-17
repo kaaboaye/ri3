@@ -72,6 +72,13 @@ impl Backend {
         }
     }
 
+    /// Turns a monitor's display off or on (DPMS) without changing the layout. Only real monitors have one.
+    pub fn set_output_power(&mut self, output: &Output, on: bool) {
+        if let Backend::Udev(b) = self {
+            b.set_output_power(output, on);
+        }
+    }
+
     /// Switches to another virtual terminal (only when ri3 owns the seat).
     pub fn change_vt(&mut self, vt: i32) {
         if let Backend::Udev(b) = self {

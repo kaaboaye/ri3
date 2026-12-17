@@ -232,16 +232,10 @@ impl Ri3 {
 
     /// Gives keyboard focus to the user's focused window, if it changed.
     pub fn update_keyboard_focus(&mut self) {
-        let target = self.layer_keyboard_focus().map(KeyboardFocusTarget::Surface).or_else(|| {
-            self.tree
-                .focused(&Owner::User)
-                .and_then(|con| self.tree.get(con).window.as_ref().and_then(|w| w.id))
-                .and_then(|id| self.windows.get(id))
-                .and_then(|w| match w.x11_surface() {
-                    Some(x11) => Some(KeyboardFocusTarget::from(x11.clone())),
-                    None => w.toplevel().map(|t| KeyboardFocusTarget::Surface(t.wl_surface().clone())),
-                })
-        });
+        let target = match self.lock_keyboard_focus() {
+            Some(lock_target) => lock_target,
+            None => self.tree_keyboard_focus(),
+        };
         if target == self.windows.keyboard_focus {
             return;
         }
@@ -253,12 +247,17 @@ impl Ri3 {
         keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
     }
 
-    /// Focuses the window under a click, like i3's click-to-focus.
-    pub fn focus_window(&mut self, window: &Window) {
-        let Some(con) = Windows::id_of(window).and_then(|id| self.tree.find_window(id)) else { return };
-        if self.tree.focused(&Owner::User) != Some(con) {
-            self.tree.focus(con, &Owner::User);
-            self.apply_layout();
-        }
+    /// The keyboard target outside of a session lock: a launcher-like layer surface or the tree's focus.
+    fn tree_keyboard_focus(&mut self) -> Option<KeyboardFocusTarget> {
+        self.layer_keyboard_focus().map(KeyboardFocusTarget::Surface).or_else(|| {
+            self.tree
+                .focused(&Owner::User)
+                .and_then(|con| self.tree.get(con).window.as_ref().and_then(|w| w.id))
+                .and_then(|id| self.windows.get(id))
+                .and_then(|w| match w.x11_surface() {
+                    Some(x11) => Some(KeyboardFocusTarget::from(x11.clone())),
+                    None => w.toplevel().map(|t| KeyboardFocusTarget::Surface(t.wl_surface().clone())),
+                })
+        })
     }
 }

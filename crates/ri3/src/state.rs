@@ -56,6 +56,8 @@ pub struct Ri3 {
     pub text: Text,
     /// Something changed since the last frame.
     pub needs_redraw: bool,
+    /// Rectangles drawn above everything (drop target and resize indicators while dragging), absolute logical.
+    pub overlays: Vec<(Rect, [f32; 4])>,
 
     pub config: LoadedConfig,
     /// The `-c` path, kept for `reload`.
@@ -93,6 +95,18 @@ pub struct Ri3 {
     #[expect(dead_code, reason = "owns the protocol global")]
     pub fractional_scale_state: FractionalScaleManagerState,
     pub output_management: crate::output_management::OutputManagementState,
+    /// Session lock, idle notification and idle inhibition.
+    pub lock: crate::lock::Lock,
+    /// Data control, activation, pointer constraints and other small protocols.
+    pub protocols: crate::protocols::Protocols,
+    /// Screen capture for clients (grim, wf-recorder).
+    pub screencopy: crate::screencopy::Screencopy,
+    /// Monitors turned off by `wlr-output-power-management` (DPMS).
+    pub output_power: crate::output_power::OutputPower,
+    /// Keyboard layouts and device settings from the config's `input` lines.
+    pub input: crate::input_config::InputState,
+    /// Mouse bindings, drags and focus-follows-mouse.
+    pub mouse: crate::mouse::Mouse,
 }
 
 impl Ri3 {
@@ -117,6 +131,10 @@ impl Ri3 {
         let viewporter_state = ViewporterState::new::<Ri3>(&dh);
         let fractional_scale_state = FractionalScaleManagerState::new::<Ri3>(&dh);
         let output_management = crate::output_management::OutputManagementState::new(&dh);
+        let lock = crate::lock::Lock::new(&dh, loop_handle.clone());
+        let protocols = crate::protocols::Protocols::new(&dh, &primary_selection_state);
+        let screencopy = crate::screencopy::Screencopy::new(&dh);
+        let output_power = crate::output_power::OutputPower::new(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(Default::default(), 600, 25)?;
@@ -191,6 +209,7 @@ impl Ri3 {
             colors,
             text,
             needs_redraw: true,
+            overlays: Vec::new(),
             config,
             config_path_override: options.config.clone(),
             binding_mode: "default".into(),
@@ -214,6 +233,12 @@ impl Ri3 {
             viewporter_state,
             fractional_scale_state,
             output_management,
+            lock,
+            protocols,
+            screencopy,
+            output_power,
+            input: Default::default(),
+            mouse: Default::default(),
         })
     }
 
@@ -249,6 +274,8 @@ impl Ri3 {
         if let Backend::Nested(nested) = &self.backend {
             nested.flush();
         }
+        self.lock_sync_outputs();
+        self.update_idle_inhibit();
         self.space.refresh();
         self.popups.cleanup();
         if matches!(self.backend, Backend::Udev(_)) {
@@ -268,6 +295,8 @@ impl Ri3 {
                 colors: &self.colors,
                 text: &mut self.text,
                 font: self.config.config.font.as_deref(),
+                lock: &self.lock,
+                overlays: &self.overlays,
             },
             &mut self.backend,
         )
@@ -278,6 +307,12 @@ impl Ri3 {
         let (mut scene, backend) = self.scene();
         backend.render(&mut scene);
         self.needs_redraw = false;
+        self.lock_frame_done(None);
+        for output in self.space.outputs().cloned().collect::<Vec<_>>() {
+            let feedback = self.take_presentation_feedback(&output);
+            self.presented(&output, feedback);
+        }
+        self.screencopy_frame_done(None);
         let elapsed = self.start_time.elapsed();
         self.send_layer_frames(elapsed);
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
@@ -387,6 +422,9 @@ impl Ri3 {
     }
 
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if let Some(hit) = self.lock_surface_under(pos) {
+            return hit;
+        }
         if let Some(hit) = self.layer_surface_under(pos, true) {
             return Some(hit);
         }

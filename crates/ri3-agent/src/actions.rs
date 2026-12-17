@@ -32,10 +32,6 @@ fn at() -> Value {
     json!({ "coordinate": coordinate("[x, y] in screenshot pixels") })
 }
 
-fn optional_at() -> Value {
-    json!({ "coordinate": coordinate("[x, y] in screenshot pixels; optional") })
-}
-
 pub const ACTIONS: &[Action] = &[
     Action { name: "screenshot", description: "Take a screenshot of the session. Coordinates of all other actions are pixels of this image.", params: none },
     Action {
@@ -54,8 +50,8 @@ pub const ACTIONS: &[Action] = &[
         params: || json!({ "start_coordinate": coordinate("[x, y] where the drag starts"), "coordinate": coordinate("[x, y] where it ends") }),
     },
     Action { name: "mouse_move", description: "Move the pointer.", params: at },
-    Action { name: "left_mouse_down", description: "Press the left button (and keep it pressed).", params: optional_at },
-    Action { name: "left_mouse_up", description: "Release the left button.", params: optional_at },
+    Action { name: "left_mouse_down", description: "Press the left button (and keep it pressed).", params: click },
+    Action { name: "left_mouse_up", description: "Release the left button.", params: click },
     Action { name: "cursor_position", description: "Where the pointer is, in screenshot pixels.", params: none },
     Action {
         name: "scroll",

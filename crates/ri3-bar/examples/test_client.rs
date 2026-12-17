@@ -1,0 +1,374 @@
+//! Small Wayland clients for the compositor's end-to-end tests (`tests/e2e/`), one per subcommand. Each prints
+//! one line per interesting event so scripts can check them.
+//!
+//!     test_client lock UNLOCK_FILE   lock the session with a magenta lock surface on every output, print
+//!                                    `locked` and every key (`key <text>`); once UNLOCK_FILE exists, unlock
+//!                                    through the protocol, print `unlocked` and exit
+//!     test_client power on|off|get   set (or show) every output's power mode, print `power <output> on|off`
+//!     test_client inhibit TITLE      a window with an idle inhibitor, until killed
+//!     test_client activate TITLE     a window that asks to be activated (xdg-activation) after a second
+
+use std::time::Duration;
+
+use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::session_lock::{
+    SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface, SessionLockSurfaceConfigure,
+};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::shell::xdg::window::{Window, WindowConfigure, WindowDecorations, WindowHandler};
+use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::dispatch2::Dispatch2;
+use smithay_client_toolkit::{delegate_registry, registry_handlers};
+use wayland_client::globals::{GlobalList, registry_queue_init};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_seat, wl_shm, wl_surface};
+use wayland_client::{Connection, QueueHandle};
+use wayland_protocols::wp::idle_inhibit::zv1::client::{
+    zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+};
+use wayland_protocols_wlr::output_power_management::v1::client::{
+    zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1,
+    zwlr_output_power_v1::{self, ZwlrOutputPowerV1},
+};
+
+fn say(line: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+fn usage() -> ! {
+    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | inhibit TITLE | activate TITLE");
+    std::process::exit(2);
+}
+
+struct App {
+    registry: RegistryState,
+    seats: SeatState,
+    outputs: OutputState,
+    compositor: CompositorState,
+    shm: Shm,
+    pool: Option<SlotPool>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    loop_handle: LoopHandle<'static, App>,
+    exit: bool,
+    // lock
+    lock_state: Option<SessionLockState>,
+    lock: Option<SessionLock>,
+    lock_surfaces: Vec<SessionLockSurface>,
+    // window
+    window: Option<Window>,
+    activation: Option<ActivationState>,
+    // power
+    power: Vec<(ZwlrOutputPowerV1, String)>,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let conn = Connection::connect_to_env().expect("Wayland");
+    let (globals, queue) = registry_queue_init(&conn).expect("registry");
+    let qh: QueueHandle<App> = queue.handle();
+    let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("event loop");
+    WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).expect("wayland source");
+
+    let mut app = App {
+        registry: RegistryState::new(&globals),
+        seats: SeatState::new(&globals, &qh),
+        outputs: OutputState::new(&globals, &qh),
+        compositor: CompositorState::bind(&globals, &qh).expect("wl_compositor"),
+        shm: Shm::bind(&globals, &qh).expect("wl_shm"),
+        pool: None,
+        keyboard: None,
+        loop_handle: event_loop.handle(),
+        exit: false,
+        lock_state: None,
+        lock: None,
+        lock_surfaces: Vec::new(),
+        window: None,
+        activation: None,
+        power: Vec::new(),
+    };
+    // Output names arrive with the first events.
+    event_loop.dispatch(Duration::from_millis(200), &mut app).expect("dispatch");
+    conn.roundtrip().expect("roundtrip");
+    event_loop.dispatch(Duration::from_millis(50), &mut app).expect("dispatch");
+
+    match (args.first().map(String::as_str), args.get(1)) {
+        (Some("lock"), Some(file)) => app.start_lock(&globals, &qh, file.clone()),
+        (Some("power"), Some(mode)) => app.start_power(&globals, &qh, mode),
+        (Some("inhibit"), Some(title)) => {
+            app.start_window(&globals, &qh, title);
+            let manager: ZwpIdleInhibitManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("idle inhibit manager");
+            let surface = app.window.as_ref().unwrap().wl_surface().clone();
+            let _inhibitor: ZwpIdleInhibitorV1 = manager.create_inhibitor(&surface, &qh, Noop);
+            say("inhibiting");
+            std::mem::forget(_inhibitor);
+        }
+        (Some("activate"), Some(title)) => {
+            app.activation = ActivationState::bind(&globals, &qh).ok();
+            app.start_window(&globals, &qh, title);
+            let qh = qh.clone();
+            app.loop_handle
+                .insert_source(Timer::from_duration(Duration::from_secs(1)), move |_, _, app| {
+                    if let (Some(activation), Some(window)) = (&app.activation, &app.window) {
+                        let data = RequestData {
+                            app_id: Some("test_client".into()),
+                            seat_and_serial: None,
+                            surface: Some(window.wl_surface().clone()),
+                            udata: (),
+                        };
+                        activation.request_token(&qh, data);
+                    }
+                    TimeoutAction::Drop
+                })
+                .expect("timer");
+        }
+        _ => usage(),
+    }
+    while !app.exit {
+        event_loop.dispatch(Duration::from_millis(100), &mut app).expect("dispatch");
+    }
+    let _ = conn.roundtrip();
+}
+
+impl App {
+    fn start_lock(&mut self, globals: &GlobalList, qh: &QueueHandle<App>, unlock_file: String) {
+        let state = SessionLockState::new(globals, qh);
+        self.lock = Some(state.lock(qh).expect("ext-session-lock"));
+        self.lock_state = Some(state);
+        for output in self.outputs.outputs() {
+            self.add_lock_surface(qh, &output);
+        }
+        self.loop_handle
+            .insert_source(Timer::from_duration(Duration::from_millis(100)), move |_, _, app| {
+                if std::path::Path::new(&unlock_file).exists() {
+                    if let Some(lock) = app.lock.take() {
+                        lock.unlock();
+                        say("unlocked");
+                    }
+                    app.exit = true;
+                    return TimeoutAction::Drop;
+                }
+                TimeoutAction::ToDuration(Duration::from_millis(100))
+            })
+            .expect("timer");
+    }
+
+    fn add_lock_surface(&mut self, qh: &QueueHandle<App>, output: &wl_output::WlOutput) {
+        let Some(lock) = &self.lock else { return };
+        let surface = self.compositor.create_surface(qh);
+        self.lock_surfaces.push(lock.create_lock_surface(surface, output, qh));
+    }
+
+    fn start_power(&mut self, globals: &GlobalList, qh: &QueueHandle<App>, mode: &str) {
+        let manager: ZwlrOutputPowerManagerV1 = globals.bind(qh, 1..=1, Noop).expect("output power manager");
+        let wanted = match mode {
+            "on" => Some(zwlr_output_power_v1::Mode::On),
+            "off" => Some(zwlr_output_power_v1::Mode::Off),
+            "get" => None,
+            _ => usage(),
+        };
+        for output in self.outputs.outputs() {
+            let name = self.outputs.info(&output).and_then(|i| i.name).unwrap_or_default();
+            let power = manager.get_output_power(&output, qh, PowerData);
+            if let Some(mode) = wanted {
+                power.set_mode(mode);
+            }
+            self.power.push((power, name));
+        }
+        self.loop_handle
+            .insert_source(Timer::from_duration(Duration::from_millis(300)), |_, _, app| {
+                app.exit = true;
+                TimeoutAction::Drop
+            })
+            .expect("timer");
+    }
+
+    fn start_window(&mut self, globals: &GlobalList, qh: &QueueHandle<App>, title: &str) {
+        let xdg = XdgShell::bind(globals, qh).expect("xdg shell");
+        let surface = self.compositor.create_surface(qh);
+        let window = xdg.create_window(surface, WindowDecorations::RequestServer, qh);
+        window.set_title(title);
+        window.set_app_id("test_client");
+        window.commit();
+        self.window = Some(window);
+        std::mem::forget(xdg);
+    }
+
+    /// Fills `surface` with one ARGB color.
+    fn fill(&mut self, surface: &wl_surface::WlSurface, width: u32, height: u32, argb: u32) {
+        let (w, h) = (width.max(1) as i32, height.max(1) as i32);
+        let pool = self.pool.get_or_insert_with(|| SlotPool::new((w * h * 4) as usize, &self.shm).expect("pool"));
+        let (buffer, canvas) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888).expect("buffer");
+        for pixel in canvas.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&argb.to_le_bytes());
+        }
+        buffer.attach_to(surface).expect("attach");
+        surface.damage_buffer(0, 0, w, h);
+        surface.commit();
+    }
+}
+
+impl SessionLockHandler for App {
+    fn locked(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
+        say("locked");
+    }
+
+    fn finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
+        say("finished");
+        self.exit = true;
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: SessionLockSurface,
+        configure: SessionLockSurfaceConfigure,
+        _: u32,
+    ) {
+        let (w, h) = configure.new_size;
+        self.fill(surface.wl_surface(), w, h, 0xff_ff_00_ff);
+    }
+}
+
+impl WindowHandler for App {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.exit = true;
+    }
+
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window, configure: WindowConfigure, _: u32) {
+        let (w, h) = (configure.new_size.0.map_or(200, |w| w.get()), configure.new_size.1.map_or(150, |h| h.get()));
+        let surface = window.wl_surface().clone();
+        self.fill(&surface, w, h, 0xff_20_80_20);
+    }
+}
+
+impl ActivationHandler for App {
+    type RequestUdata = ();
+
+    fn new_token(&mut self, token: String, _: &RequestData<()>) {
+        if let (Some(activation), Some(window)) = (&self.activation, &self.window) {
+            activation.activate::<App>(window.wl_surface(), token);
+            say("activation requested");
+        }
+    }
+}
+
+/// User data of protocol objects whose events the test clients ignore.
+struct Noop;
+
+impl<I: wayland_client::Proxy> Dispatch2<I, App> for Noop {
+    fn event(&self, _: &mut App, _: &I, _: I::Event, _: &Connection, _: &QueueHandle<App>) {}
+}
+
+struct PowerData;
+
+impl Dispatch2<ZwlrOutputPowerV1, App> for PowerData {
+    fn event(&self, app: &mut App, power: &ZwlrOutputPowerV1, event: zwlr_output_power_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+        let name = app.power.iter().find(|(p, _)| p == power).map(|(_, n)| n.clone()).unwrap_or_default();
+        match event {
+            zwlr_output_power_v1::Event::Mode { mode } => {
+                let mode = if matches!(mode.into_result(), Ok(zwlr_output_power_v1::Mode::On)) { "on" } else { "off" };
+                say(&format!("power {name} {mode}"));
+            }
+            zwlr_output_power_v1::Event::Failed => say(&format!("power {name} failed")),
+            _ => {}
+        }
+    }
+}
+
+
+impl KeyboardHandler for App {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+        say("focus");
+    }
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        say(&format!("key {}", event.utf8.unwrap_or_else(|| format!("{:?}", event.keysym))));
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: Modifiers,
+        _: RawModifiers,
+        _: u32,
+    ) {
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, _: Capability) {}
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+    fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        // Outputs plugged in while locked need a lock surface too.
+        if self.lock.is_some() {
+            self.add_lock_surface(qh, &output);
+        }
+    }
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_registry!(App);
+smithay_client_toolkit::delegate_dispatch2!(App);

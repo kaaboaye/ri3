@@ -1,0 +1,257 @@
+//! Smaller protocols a daily session relies on, each mostly glue to smithay:
+//!
+//! - `wlr-data-control` and `ext-data-control`: clipboard managers and `wl-paste --watch` see and set the
+//!   clipboard and the primary selection without a focused window.
+//! - `xdg-activation-v1`: apps (notifications, launchers, a second instance of an app) ask for one of their
+//!   windows to be focused; handled by i3's `focus_on_window_activation`, like `_NET_ACTIVE_WINDOW` for X11.
+//! - `wp-cursor-shape-v1`: clients name the pointer image instead of drawing it.
+//! - `pointer-constraints` and `relative-pointer`: games and 3D tools lock or confine the pointer and read raw
+//!   motion. A constraint is activated while its surface has the pointer (see [`Ri3::pointer_constraint`]).
+//! - `presentation-time`: video players and games learn when frames reach the screen.
+//! - `single-pixel-buffer`, `xdg-foreign` (portal dialogs parented to the app's window), `xdg-toplevel-icon`
+//!   (accepted; ri3 draws no icons yet) and KDE's server-decoration (Qt/KDE apps: server side, like
+//!   `xdg-decoration`).
+//!
+//! Agent sessions are separate ri3 processes with their own globals, so nothing here reaches across sessions.
+
+use std::time::Duration;
+
+use smithay::desktop::utils::{OutputPresentationFeedback, surface_presentation_feedback_flags_from_states};
+use smithay::desktop::layer_map_for_output;
+use smithay::input::pointer::PointerHandle;
+use smithay::output::Output;
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::{
+    Mode as KdeMode, OrgKdeKwinServerDecoration,
+};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{DisplayHandle, WEnum};
+use smithay::utils::{Clock, Logical, Monotonic, Point};
+use smithay::wayland::cursor_shape::CursorShapeManagerState;
+use smithay::wayland::pointer_constraints::{
+    PointerConstraint, PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint,
+};
+use smithay::wayland::presentation::{PresentationState, Refresh};
+use smithay::wayland::relative_pointer::RelativePointerManagerState;
+use smithay::wayland::selection::{ext_data_control, wlr_data_control};
+use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState};
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
+use smithay::wayland::xdg_activation::{
+    XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
+};
+use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
+use smithay::wayland::xdg_toplevel_icon::{XdgToplevelIconHandler, XdgToplevelIconManager};
+
+use ri3_config::config::FocusOnWindowActivation;
+use ri3_tree::ConId;
+
+use crate::state::Ri3;
+use crate::windows::Windows;
+
+/// Activation tokens older than this are ignored, so a stale token cannot steal focus much later.
+const ACTIVATION_TOKEN_TTL: Duration = Duration::from_secs(60);
+
+pub struct Protocols {
+    pub wlr_data_control: wlr_data_control::DataControlState,
+    pub ext_data_control: ext_data_control::DataControlState,
+    pub activation: XdgActivationState,
+    pub foreign: XdgForeignState,
+    pub kde_decoration: KdeDecorationState,
+    /// The clock presentation feedback is reported in (`CLOCK_MONOTONIC`).
+    pub clock: Clock<Monotonic>,
+    _presentation: PresentationState,
+    _cursor_shape: CursorShapeManagerState,
+    _relative_pointer: RelativePointerManagerState,
+    _pointer_constraints: PointerConstraintsState,
+    _single_pixel_buffer: SinglePixelBufferState,
+    _toplevel_icon: XdgToplevelIconManager,
+}
+
+impl Protocols {
+    pub fn new(dh: &DisplayHandle, primary_selection: &smithay::wayland::selection::primary_selection::PrimarySelectionState) -> Protocols {
+        let clock = Clock::<Monotonic>::new();
+        Protocols {
+            wlr_data_control: wlr_data_control::DataControlState::new::<Ri3, _>(dh, Some(primary_selection), |_| true),
+            ext_data_control: ext_data_control::DataControlState::new::<Ri3, _>(dh, Some(primary_selection), |_| true),
+            activation: XdgActivationState::new::<Ri3>(dh),
+            foreign: XdgForeignState::new::<Ri3>(dh),
+            kde_decoration: KdeDecorationState::new::<Ri3>(
+                dh,
+                smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server,
+            ),
+            _presentation: PresentationState::new::<Ri3>(dh, clock.id() as u32),
+            clock,
+            _cursor_shape: CursorShapeManagerState::new::<Ri3>(dh),
+            _relative_pointer: RelativePointerManagerState::new::<Ri3>(dh),
+            _pointer_constraints: PointerConstraintsState::new::<Ri3>(dh),
+            _single_pixel_buffer: SinglePixelBufferState::new::<Ri3>(dh),
+            _toplevel_icon: XdgToplevelIconManager::new::<Ri3>(dh),
+        }
+    }
+}
+
+impl wlr_data_control::DataControlHandler for Ri3 {
+    fn data_control_state(&mut self) -> &mut wlr_data_control::DataControlState {
+        &mut self.protocols.wlr_data_control
+    }
+}
+
+impl ext_data_control::DataControlHandler for Ri3 {
+    fn data_control_state(&mut self) -> &mut ext_data_control::DataControlState {
+        &mut self.protocols.ext_data_control
+    }
+}
+
+/// Needed by cursor-shape (tablet tools may set shapes too); ri3 has no tablet support yet.
+impl smithay::input::tablet::TabletSeatHandler for Ri3 {
+    type ToolFocus = WlSurface;
+}
+
+impl XdgForeignHandler for Ri3 {
+    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
+        &mut self.protocols.foreign
+    }
+}
+
+impl XdgToplevelIconHandler for Ri3 {}
+
+impl KdeDecorationHandler for Ri3 {
+    fn kde_decoration_state(&self) -> &KdeDecorationState {
+        &self.protocols.kde_decoration
+    }
+
+    /// Like `xdg-decoration`: ri3 draws titlebars and borders itself, whatever the client asks for.
+    fn request_mode(&mut self, _surface: &WlSurface, decoration: &OrgKdeKwinServerDecoration, _mode: WEnum<KdeMode>) {
+        decoration.mode(KdeMode::Server);
+    }
+}
+
+impl XdgActivationHandler for Ri3 {
+    fn activation_state(&mut self) -> &mut XdgActivationState {
+        &mut self.protocols.activation
+    }
+
+    fn request_activation(&mut self, token: XdgActivationToken, data: XdgActivationTokenData, surface: WlSurface) {
+        self.protocols.activation.remove_token(&token);
+        if data.timestamp.elapsed() > ACTIVATION_TOKEN_TTL {
+            return;
+        }
+        let con = self.windows.find_by_surface(&surface).and_then(|w| Windows::id_of(&w)).and_then(|id| self.tree.find_window(id));
+        if let Some(con) = con {
+            self.activation_request(con);
+        }
+    }
+}
+
+impl Ri3 {
+    /// A window asked to be activated (`xdg-activation` or X11's `_NET_ACTIVE_WINDOW`): i3's
+    /// `focus_on_window_activation` decides between focusing it and marking it urgent.
+    pub fn activation_request(&mut self, con: ConId) {
+        if self.tree.focused(&self.tree.get(con).owner) == Some(con) {
+            return;
+        }
+        let visible = self.tree.workspace_of(con).is_some_and(|ws| self.tree.is_visible_workspace(ws));
+        match self.config.config.focus_on_window_activation {
+            FocusOnWindowActivation::Focus => self.run_on_con(con, "focus"),
+            FocusOnWindowActivation::Smart if visible => self.run_on_con(con, "focus"),
+            FocusOnWindowActivation::Smart | FocusOnWindowActivation::Urgent => {
+                self.tree.update_window(con, |w| w.urgent = true);
+                self.needs_redraw = true;
+            }
+            FocusOnWindowActivation::None => {}
+        }
+    }
+
+    /// Activates the pointer constraint of the surface under the pointer once the pointer is inside its region
+    /// (smithay deactivates it when the surface loses the pointer). Returns how the constraint limits motion.
+    pub fn pointer_constraint(
+        &self,
+        pointer: &PointerHandle<Ri3>,
+        under: Option<&(WlSurface, Point<f64, Logical>)>,
+    ) -> ActiveConstraint {
+        let Some((surface, origin)) = under else { return ActiveConstraint::None };
+        let local = pointer.current_location() - *origin;
+        with_pointer_constraint(surface, pointer, |constraint| {
+            let Some(constraint) = constraint else { return ActiveConstraint::None };
+            let inside = constraint.region().is_none_or(|r| r.contains(local.to_i32_round()));
+            if !inside {
+                return ActiveConstraint::None;
+            }
+            if !constraint.is_active() {
+                constraint.activate();
+            }
+            match &*constraint {
+                PointerConstraint::Locked(_) => ActiveConstraint::Locked,
+                PointerConstraint::Confined(confined) => {
+                    ActiveConstraint::Confined(surface.clone(), *origin, confined.region().cloned())
+                }
+            }
+        })
+    }
+
+    /// Tells clients whose surfaces were just drawn on `output` when that happened (`presentation-time`).
+    pub fn take_presentation_feedback(&self, output: &Output) -> OutputPresentationFeedback {
+        let mut feedback = OutputPresentationFeedback::new(output);
+        let flags = |surface: &WlSurface, states: &_| surface_presentation_feedback_flags_from_states(surface, None, states);
+        let primary = |_: &WlSurface, _: &_| Some(output.clone());
+        // Elements are not tracked per frame, so every visible surface counts as presented on this output.
+        let none = smithay::backend::renderer::element::RenderElementStates::default();
+        for window in self.space.elements() {
+            if self.space.outputs_for_element(window).contains(output) {
+                window.take_presentation_feedback(&mut feedback, primary, |s, _| flags(s, &none));
+            }
+        }
+        for layer in layer_map_for_output(output).layers() {
+            layer.take_presentation_feedback(&mut feedback, primary, |s, _| flags(s, &none));
+        }
+        if let Some(lock) = self.lock_surface(output) {
+            smithay::desktop::utils::take_presentation_feedback_surface_tree(
+                lock.wl_surface(),
+                &mut feedback,
+                primary,
+                |s, _| flags(s, &none),
+            );
+        }
+        feedback
+    }
+
+    /// Reports a frame of `output` as presented now.
+    pub fn presented(&self, output: &Output, mut feedback: OutputPresentationFeedback) {
+        let refresh = output
+            .current_mode()
+            .filter(|m| m.refresh > 0)
+            .map(|m| Refresh::Fixed(Duration::from_nanos(1_000_000_000_000 / m.refresh as u64)))
+            .unwrap_or(Refresh::Unknown);
+        feedback.presented(self.protocols.clock.now(), refresh, 0, wp_presentation_feedback::Kind::empty());
+    }
+}
+
+/// How an active pointer constraint limits pointer motion.
+pub enum ActiveConstraint {
+    None,
+    /// The pointer stays where it is; only relative motion reaches the client.
+    Locked,
+    /// The pointer stays within the surface (at `origin`), and within the region if there is one.
+    Confined(WlSurface, Point<f64, Logical>, Option<smithay::wayland::compositor::RegionAttributes>),
+}
+
+impl PointerConstraintsHandler for Ri3 {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        if pointer.current_focus().as_ref() == Some(surface) {
+            let under = self.surface_under(pointer.current_location());
+            let _ = self.pointer_constraint(pointer, under.as_ref());
+        }
+    }
+
+    fn cursor_position_hint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>, location: Point<f64, Logical>) {
+        // A locked pointer reappears where the client says it is, e.g. at the crosshair of a game.
+        let active = with_pointer_constraint(surface, pointer, |c| c.is_some_and(|c| c.is_active()));
+        if !active {
+            return;
+        }
+        let origin = self.surface_under(pointer.current_location()).filter(|(s, _)| s == surface).map(|(_, o)| o);
+        if let Some(origin) = origin {
+            pointer.set_location(origin + location);
+        }
+    }
+}

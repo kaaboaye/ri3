@@ -230,9 +230,7 @@ impl Ri3 {
 
     fn handle_nested_event(&mut self, event: NestedEvent) {
         use smithay::backend::input::{ButtonState, KeyState};
-        use smithay::input::keyboard::FilterResult;
-        use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
-        use smithay::utils::SERIAL_COUNTER;
+        use smithay::input::pointer::AxisFrame;
 
         let time = smithay::backend::input::InputTime::now();
         match event {
@@ -256,36 +254,22 @@ impl Ri3 {
                 }
             }
             NestedEvent::Key { keycode, pressed } => {
-                let keyboard = self.seat.get_keyboard().unwrap();
                 let state = if pressed { KeyState::Pressed } else { KeyState::Released };
                 // Wayland sends evdev codes; xkb keycodes are offset by 8.
-                keyboard.input::<(), _>(self, (keycode + 8).into(), state, SERIAL_COUNTER.next_serial(), time, |_, _, _| {
-                    FilterResult::Forward
-                });
-                self.update_bar_modifiers();
+                self.notify_activity();
+                self.handle_key((keycode + 8).into(), state, time);
             }
             NestedEvent::KeyboardFocus(focused) => self.user_in_control = focused,
             NestedEvent::PointerMotion(x, y) => {
-                let location = (x, y).into();
-                let under = self.surface_under(location);
-                let pointer = self.seat.get_pointer().unwrap();
-                pointer.motion(self, under, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
-                pointer.frame(self);
+                self.notify_activity();
+                self.pointer_motion_to((x, y).into(), time);
             }
             NestedEvent::PointerButton { button, pressed } => {
-                let pointer = self.seat.get_pointer().unwrap();
-                if pressed && !pointer.is_grabbed() && !self.layer_click(pointer.current_location()) {
-                    let target = self.space.element_under(pointer.current_location()).map(|(w, _)| w.clone());
-                    if let Some(window) = target {
-                        self.focus_window(&window);
-                    }
-                }
                 let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
-                pointer.button(self, &ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });
-                pointer.frame(self);
+                self.notify_activity();
+                self.pointer_button(button, state, time);
             }
             NestedEvent::PointerAxis { horizontal, vertical } => {
-                let pointer = self.seat.get_pointer().unwrap();
                 let mut frame = AxisFrame::new(time);
                 if horizontal != 0.0 {
                     frame = frame.value(smithay::backend::input::Axis::Horizontal, horizontal);
@@ -293,8 +277,8 @@ impl Ri3 {
                 if vertical != 0.0 {
                     frame = frame.value(smithay::backend::input::Axis::Vertical, vertical);
                 }
-                pointer.axis(self, frame);
-                pointer.frame(self);
+                self.notify_activity();
+                self.pointer_axis(frame);
             }
         }
     }

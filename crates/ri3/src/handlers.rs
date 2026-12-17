@@ -19,7 +19,6 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
 use smithay::wayland::output::OutputHandler;
-use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::data_device::{
     DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
@@ -126,8 +125,6 @@ impl DataDeviceHandler for Ri3 {
         &mut self.data_device_state
     }
 }
-
-impl PointerConstraintsHandler for Ri3 {}
 
 impl DndGrabHandler for Ri3 {}
 

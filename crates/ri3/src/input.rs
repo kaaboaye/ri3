@@ -1,18 +1,18 @@
-//! Input from backends (winit, libinput) to the seat.
+//! Input from backends (winit, libinput) to the seat. Real devices and the Computer Use actions of agent
+//! sessions go through the same entry points ([`Ri3::handle_key`] and the pointer functions in `mouse.rs`),
+//! so bindings, the session lock, focus-follows-mouse and drags behave the same for both.
 
+use ri3_config::config::Binding;
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyboardKeyEvent,
+    AbsolutePositionEvent, Axis, AxisSource, Event, InputBackend, InputEvent, InputTime, KeyState, KeyboardKeyEvent,
     PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
-use ri3_config::config::Binding;
-use smithay::backend::input::KeyState;
-use smithay::input::keyboard::{FilterResult, Keysym, xkb};
+use smithay::input::keyboard::{FilterResult, Keycode, Keysym, xkb};
+use smithay::input::pointer::AxisFrame;
+use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 
 use crate::backend::Backend;
 use crate::bindings::KeyEvent;
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent};
-use smithay::utils::{Logical, Point, SERIAL_COUNTER};
-
 use crate::state::Ri3;
 
 /// What a key press does besides reaching the focused client.
@@ -22,121 +22,126 @@ enum KeyAction {
     SwitchVt(i32),
     /// Ctrl+Alt+BackSpace: leave ri3 (when ri3 owns the seat), a way out while the config has no exit binding.
     Quit,
+    /// A key pressed during a mouse drag cancels it (like i3) and goes nowhere else.
+    CancelDrag,
 }
 
 impl Ri3 {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        if matches!(
+            event,
+            InputEvent::Keyboard { .. }
+                | InputEvent::PointerMotion { .. }
+                | InputEvent::PointerMotionAbsolute { .. }
+                | InputEvent::PointerButton { .. }
+                | InputEvent::PointerAxis { .. }
+                | InputEvent::TouchDown { .. }
+                | InputEvent::TabletToolTip { .. }
+        ) {
+            self.notify_activity();
+        }
         match event {
-            InputEvent::Keyboard { event, .. } => {
-                let serial = SERIAL_COUNTER.next_serial();
-                let time = Event::time(&event);
-                let release = event.state() == KeyState::Released;
-                let keyboard = self.seat.get_keyboard().unwrap();
-                let owns_seat = matches!(self.backend, Backend::Udev(_));
-                let action = keyboard.input::<Option<KeyAction>, _>(self, event.key_code(), event.state(), serial, time, |state, mods, handle| {
-                    let raw_syms = handle.raw_syms();
-                    if owns_seat && !release {
-                        let sym = handle.modified_sym().raw();
-                        if (xkb::keysyms::KEY_XF86Switch_VT_1..=xkb::keysyms::KEY_XF86Switch_VT_12).contains(&sym) {
-                            return FilterResult::Intercept(Some(KeyAction::SwitchVt((sym - xkb::keysyms::KEY_XF86Switch_VT_1 + 1) as i32)));
-                        }
-                        if mods.ctrl && mods.alt && raw_syms.contains(&Keysym::BackSpace) {
-                            return FilterResult::Intercept(Some(KeyAction::Quit));
-                        }
-                    }
-                    let key = KeyEvent {
-                        keycode: handle.raw_code().raw(),
-                        raw_syms: &raw_syms,
-                        modified_sym: handle.modified_sym(),
-                        release,
-                    };
-                    if let Some(binding) = state.match_binding(&key, mods) {
-                        FilterResult::Intercept(Some(KeyAction::Binding(binding)))
-                    } else if !release && state.has_release_binding(&key, mods) {
-                        FilterResult::Intercept(None)
-                    } else {
-                        FilterResult::Forward
-                    }
-                });
-                self.update_bar_modifiers();
-                match action {
-                    Some(Some(KeyAction::Binding(binding))) => self.run_binding(&binding),
-                    Some(Some(KeyAction::SwitchVt(vt))) => self.backend.change_vt(vt),
-                    Some(Some(KeyAction::Quit)) => {
-                        tracing::info!("Ctrl+Alt+BackSpace pressed, exiting");
-                        self.loop_signal.stop();
-                    }
-                    _ => {}
-                }
-            }
+            InputEvent::Keyboard { event, .. } => self.handle_key(event.key_code(), event.state(), Event::time(&event)),
             InputEvent::PointerMotion { event, .. } => {
-                let pointer = self.seat.get_pointer().unwrap();
-                let current = pointer.current_location();
-                let location = self.clamp_to_outputs(current, current + event.delta());
-                let serial = SERIAL_COUNTER.next_serial();
-                let under = self.surface_under(location);
-                pointer.motion(self, under.clone(), &MotionEvent { location, serial, time: event.time() });
-                let relative =
-                    RelativeMotionEvent { delta: event.delta(), delta_unaccel: event.delta_unaccel(), time: event.time() };
-                pointer.relative_motion(self, under, &relative);
-                pointer.frame(self);
-                // The pointer is drawn by the compositor on real hardware.
-                self.needs_redraw = true;
+                let delta = event.delta();
+                self.pointer_motion_relative(delta, event.delta_unaccel(), event.time());
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
                 let Some(output) = self.space.outputs().next().cloned() else { return };
                 let Some(geo) = self.space.output_geometry(&output) else { return };
                 let pos = event.position_transformed(geo.size) + geo.loc.to_f64();
-                let serial = SERIAL_COUNTER.next_serial();
-                let pointer = self.seat.get_pointer().unwrap();
-                let under = self.surface_under(pos);
-                pointer.motion(self, under, &MotionEvent { location: pos, serial, time: event.time() });
-                pointer.frame(self);
-                self.needs_redraw = true;
+                self.pointer_motion_to(pos, event.time());
             }
             InputEvent::PointerButton { event, .. } => {
-                let pointer = self.seat.get_pointer().unwrap();
-                let serial = SERIAL_COUNTER.next_serial();
-                if event.state() == ButtonState::Pressed && !pointer.is_grabbed() && !self.layer_click(pointer.current_location()) {
-                    let target = self.space.element_under(pointer.current_location()).map(|(w, _)| w.clone());
-                    if let Some(window) = target {
-                        self.focus_window(&window);
-                    }
-                }
-                pointer.button(
-                    self,
-                    &ButtonEvent { button: event.button_code(), state: event.state(), serial, time: event.time() },
-                );
-                pointer.frame(self);
+                self.pointer_button(event.button_code(), event.state(), event.time());
             }
             InputEvent::PointerAxis { event, .. } => {
+                use smithay::backend::input::Device;
+                let factor = self.scroll_factor(&event.device().id());
                 let source = event.source();
                 let mut frame = AxisFrame::new(event.time()).source(source);
                 for axis in [Axis::Horizontal, Axis::Vertical] {
-                    let amount = event
-                        .amount(axis)
-                        .unwrap_or_else(|| event.amount_v120(axis).unwrap_or(0.0) * 15.0 / 120.0);
+                    let amount = factor
+                        * event.amount(axis).unwrap_or_else(|| event.amount_v120(axis).unwrap_or(0.0) * 15.0 / 120.0);
                     if amount != 0.0 {
                         frame = frame.value(axis, amount);
                         if let Some(discrete) = event.amount_v120(axis) {
-                            frame = frame.v120(axis, discrete as i32);
+                            frame = frame.v120(axis, (discrete * factor) as i32);
                         }
                     }
                     if source == AxisSource::Finger && event.amount(axis) == Some(0.0) {
                         frame = frame.stop(axis);
                     }
                 }
-                let pointer = self.seat.get_pointer().unwrap();
-                pointer.axis(self, frame);
-                pointer.frame(self);
+                self.pointer_axis(frame);
             }
+            _ => {}
+        }
+    }
+
+    /// A key press or release: bindings of the active mode (none while the session is locked), else the
+    /// focused client.
+    pub fn handle_key(&mut self, keycode: Keycode, key_state: KeyState, time: InputTime) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let release = key_state == KeyState::Released;
+        let keyboard = self.seat.get_keyboard().unwrap();
+        let owns_seat = matches!(self.backend, Backend::Udev(_));
+        let locked = self.lock.locked;
+        let dragging = self.mouse_dragging();
+        let action = keyboard.input::<Option<KeyAction>, _>(self, keycode, key_state, serial, time, |state, mods, handle| {
+            let raw_syms = handle.raw_syms();
+            if owns_seat && !release {
+                let sym = handle.modified_sym().raw();
+                if (xkb::keysyms::KEY_XF86Switch_VT_1..=xkb::keysyms::KEY_XF86Switch_VT_12).contains(&sym) {
+                    return FilterResult::Intercept(Some(KeyAction::SwitchVt((sym - xkb::keysyms::KEY_XF86Switch_VT_1 + 1) as i32)));
+                }
+                // Not while locked: on a console login, leaving ri3 would leave the user's shell open.
+                if !locked && mods.ctrl && mods.alt && raw_syms.contains(&Keysym::BackSpace) {
+                    return FilterResult::Intercept(Some(KeyAction::Quit));
+                }
+            }
+            if locked {
+                return FilterResult::Forward;
+            }
+            if dragging {
+                // Modifiers may change (e.g. the swap modifier), other keys cancel the drag.
+                let is_modifier = raw_syms.iter().any(|s| is_modifier_keysym(*s));
+                return match (release, is_modifier) {
+                    (_, true) => FilterResult::Forward,
+                    (false, false) => FilterResult::Intercept(Some(KeyAction::CancelDrag)),
+                    (true, false) => FilterResult::Intercept(None),
+                };
+            }
+            let key = KeyEvent {
+                keycode: handle.raw_code().raw(),
+                raw_syms: &raw_syms,
+                modified_sym: handle.modified_sym(),
+                release,
+            };
+            if let Some(binding) = state.match_binding(&key, mods) {
+                FilterResult::Intercept(Some(KeyAction::Binding(binding)))
+            } else if !release && state.has_release_binding(&key, mods) {
+                FilterResult::Intercept(None)
+            } else {
+                FilterResult::Forward
+            }
+        });
+        self.update_bar_modifiers();
+        match action {
+            Some(Some(KeyAction::Binding(binding))) => self.run_binding(&binding, None),
+            Some(Some(KeyAction::SwitchVt(vt))) => self.backend.change_vt(vt),
+            Some(Some(KeyAction::Quit)) => {
+                tracing::info!("Ctrl+Alt+BackSpace pressed, exiting");
+                self.loop_signal.stop();
+            }
+            Some(Some(KeyAction::CancelDrag)) => self.cancel_mouse_drag(),
             _ => {}
         }
     }
 
     /// `to` if it is on an output, else `to` moved back onto the output `from` is on, so the pointer stops at
     /// screen edges without gaps between outputs.
-    fn clamp_to_outputs(&self, from: Point<f64, Logical>, to: Point<f64, Logical>) -> Point<f64, Logical> {
+    pub fn clamp_to_outputs(&self, from: Point<f64, Logical>, to: Point<f64, Logical>) -> Point<f64, Logical> {
         let geometries: Vec<_> = self.space.outputs().filter_map(|o| self.space.output_geometry(o)).collect();
         if geometries.iter().any(|g| g.to_f64().contains(to)) {
             return to;
@@ -146,4 +151,26 @@ impl Ri3 {
         let max_y = (g.loc.y + g.size.h) as f64 - 1.0;
         (to.x.clamp(g.loc.x as f64, max_x), to.y.clamp(g.loc.y as f64, max_y)).into()
     }
+}
+
+fn is_modifier_keysym(sym: Keysym) -> bool {
+    matches!(
+        sym,
+        Keysym::Shift_L
+            | Keysym::Shift_R
+            | Keysym::Control_L
+            | Keysym::Control_R
+            | Keysym::Alt_L
+            | Keysym::Alt_R
+            | Keysym::Super_L
+            | Keysym::Super_R
+            | Keysym::Meta_L
+            | Keysym::Meta_R
+            | Keysym::Hyper_L
+            | Keysym::Hyper_R
+            | Keysym::ISO_Level3_Shift
+            | Keysym::Mode_switch
+            | Keysym::Caps_Lock
+            | Keysym::Num_Lock
+    )
 }

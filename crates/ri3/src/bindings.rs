@@ -76,8 +76,24 @@ impl Ri3 {
         self.match_binding(&release, mods).is_some()
     }
 
-    /// Runs a binding's command for the user and announces it to IPC subscribers.
-    pub fn run_binding(&mut self, binding: &Binding) {
+    /// The mouse binding of the active mode for `button` (i3's numbering) with the current modifiers, on press
+    /// or release.
+    pub fn match_mouse_binding(&self, button: u32, mods: &ModifiersState, release: bool) -> Option<Binding> {
+        let mode = self.config.config.mode(&self.binding_mode)?;
+        mouse_binding(&mode.bindings, button, current_modifiers(mods), release).cloned()
+    }
+
+    /// Whether the active mode has a `--whole-window` binding for `button`: then i3 sees that button inside
+    /// windows too (it grabs it on every window), whatever the modifiers.
+    pub fn has_whole_window_binding(&self, button: u32) -> bool {
+        self.config.config.mode(&self.binding_mode).is_some_and(|mode| {
+            mode.bindings.iter().any(|b| b.whole_window && b.input == BindingInput::Button(button))
+        })
+    }
+
+    /// Runs a binding's command for the user and announces it to IPC subscribers. Mouse bindings run on the
+    /// clicked container, like i3's `[con_id=…] command`.
+    pub fn run_binding(&mut self, binding: &Binding, con: Option<ri3_tree::ConId>) {
         let (symbol, code) = match &binding.input {
             BindingInput::Keysym(s) => (Some(s.clone()), 0),
             BindingInput::Keycode(c) => (None, *c),
@@ -94,8 +110,19 @@ impl Ri3 {
             }
         });
         self.broadcast(ri3_ipc::EventType::Binding, &payload);
-        self.run_user_command(&binding.command);
+        match con {
+            Some(con) => self.run_user_command(&format!("[con_id={}] {}", con.0, binding.command)),
+            None => self.run_user_command(&binding.command),
+        };
     }
+}
+
+/// i3's `get_binding` for mouse buttons: exactly these modifiers (NumLock and layout groups do not count),
+/// press or `--release`.
+fn mouse_binding(bindings: &[Binding], button: u32, modifiers: u32, release: bool) -> Option<&Binding> {
+    bindings.iter().find(|b| {
+        b.input == BindingInput::Button(button) && b.release == release && binding_modifiers(b.modifiers) == modifiers
+    })
 }
 
 fn modifier_names(m: Modifiers) -> Vec<&'static str> {
@@ -112,4 +139,39 @@ fn modifier_names(m: Modifiers) -> Vec<&'static str> {
     .filter(|(bit, _)| m.contains(*bit) && !bit.is_empty())
     .map(|(_, name)| name)
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding(button: u32, modifiers: Modifiers, release: bool, command: &str) -> Binding {
+        Binding {
+            input: BindingInput::Button(button),
+            modifiers,
+            release,
+            border: false,
+            whole_window: false,
+            exclude_titlebar: false,
+            command: command.into(),
+        }
+    }
+
+    #[test]
+    fn mouse_bindings_match_exact_modifiers() {
+        let bindings = vec![
+            binding(2, Modifiers::NONE, false, "kill"),
+            binding(3, Modifiers::MOD4, false, "floating toggle"),
+            binding(3, Modifiers::MOD4 | Modifiers::MOD2, true, "nop release"),
+            Binding { input: BindingInput::Keysym("button3".into()), ..binding(3, Modifiers::NONE, false, "key") },
+        ];
+        let mod4 = Modifiers::MOD4.bits();
+        assert_eq!(mouse_binding(&bindings, 2, 0, false).map(|b| b.command.as_str()), Some("kill"));
+        assert!(mouse_binding(&bindings, 2, Modifiers::SHIFT.bits(), false).is_none(), "extra modifiers do not match");
+        assert_eq!(mouse_binding(&bindings, 3, mod4, false).map(|b| b.command.as_str()), Some("floating toggle"));
+        assert!(mouse_binding(&bindings, 3, 0, false).is_none(), "keysym bindings are not mouse bindings");
+        // NumLock (Mod2) in a binding is ignored, like for keys.
+        assert_eq!(mouse_binding(&bindings, 3, mod4, true).map(|b| b.command.as_str()), Some("nop release"));
+        assert!(mouse_binding(&bindings, 1, 0, false).is_none());
+    }
 }

@@ -1,0 +1,16 @@
+#!/bin/sh
+# Screenshots for clients: grim (ext-image-copy-capture, wlr-screencopy as fallback), whole output, one
+# output, a region like slurp gives, and the same picture as ri3's own screenshot.
+P="python3 /src/tests/e2e/png.py"
+E=/src/target/e2e
+rm -f $E/grim-*
+foot -T grim-me sh -c 'echo screen copy; sleep 30' &
+sleep 1.5
+/src/target/debug/ri3-agent user-screenshot -o $E/grim-ri3.png >/dev/null
+grim $E/grim-full.png && echo "full: $($P $E/grim-full.png)"
+echo "ri3:  $($P $E/grim-ri3.png)"
+grim -o HEADLESS-1 $E/grim-output.png && echo "output: $($P $E/grim-output.png)"
+grim -g "10,20 300x200" $E/grim-region.png && echo "region: $($P $E/grim-region.png)"
+echo "same pixel as ri3's screenshot at 15,25: $($P $E/grim-full.png 15 25) $($P $E/grim-ri3.png 15 25)"
+echo "region starts there: $($P $E/grim-region.png 5 5)"
+/src/target/debug/ri3-msg exit >/dev/null

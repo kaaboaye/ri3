@@ -8,13 +8,20 @@ mod config;
 mod focus;
 mod handlers;
 mod input;
+mod input_config;
 mod ipc;
 mod layer_shell;
+mod lock;
+mod mouse;
 mod output_management;
+mod output_power;
 mod outputs;
+mod protocols;
 mod render;
+mod screencopy;
 mod state;
 mod text;
+mod tree_mouse_stub;
 mod windows;
 mod xwayland;
 
@@ -158,6 +165,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let display: Display<Ri3> = Display::new()?;
     let xwayland = options.xwayland;
     let mut state = Ri3::new(&mut event_loop, display, options)?;
+    state.apply_input_config();
     state.start_udev()?;
     state.configure_outputs();
     if xwayland {

@@ -14,10 +14,10 @@ use ri3_config::config::{AssignTarget, Assignment};
 use ri3_config::criteria::Criteria;
 use ri3_tree::Owner;
 use serde_json::{Value, json};
-use smithay::backend::input::{ButtonState, KeyState};
-use smithay::input::keyboard::{FilterResult, Keysym, xkb};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
-use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use smithay::backend::input::{ButtonState, InputTime, KeyState};
+use smithay::input::keyboard::{Keysym, xkb};
+use smithay::input::pointer::AxisFrame;
+use smithay::utils::{Logical, Point};
 
 use crate::backend::Screenshot;
 use crate::ipc::runtime_dir;
@@ -369,8 +369,11 @@ impl Ri3 {
                 if let Some(p) = point(&r["coordinate"]) {
                     self.pointer_to(self.to_output(p));
                 }
-                self.button(BTN_LEFT, action == "left_mouse_down");
-                Ok(json!({ "success": true }))
+                // Modifiers are held around the press or release only, e.g. for a `floating_modifier` drag.
+                let mods: Vec<Keysym> =
+                    r["text"].as_str().unwrap_or("").split('+').filter(|s| !s.is_empty()).filter_map(modifier_keysym).collect();
+                let down = action == "left_mouse_down";
+                self.with_modifiers(&mods, |state| state.button(BTN_LEFT, down)).map(|_| json!({ "success": true }))
             }
             "left_click_drag" => match (point(&r["start_coordinate"]), point(&r["coordinate"])) {
                 (Some(a), Some(b)) => {
@@ -443,49 +446,35 @@ impl Ri3 {
         point(&r[key]).map(|p| self.to_output(p)).ok_or_else(|| format!("missing {key}: [x, y]"))
     }
 
+    // Agent input goes through the same paths as the user's devices: bindings, drags, the session lock.
+
     fn pointer_to(&mut self, location: Point<f64, Logical>) {
-        let pointer = self.seat.get_pointer().unwrap();
-        let under = self.surface_under(location);
-        let time = smithay::backend::input::InputTime::now();
-        pointer.motion(self, under, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
-        pointer.frame(self);
+        self.notify_activity();
+        self.pointer_motion_to(location, InputTime::now());
     }
 
     fn button(&mut self, button: u32, pressed: bool) {
-        let pointer = self.seat.get_pointer().unwrap();
-        if pressed && !pointer.is_grabbed() && !self.layer_click(pointer.current_location()) {
-            let target = self.space.element_under(pointer.current_location()).map(|(w, _)| w.clone());
-            if let Some(window) = target {
-                self.focus_window(&window);
-            }
-        }
         let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
-        let time = smithay::backend::input::InputTime::now();
-        pointer.button(self, &ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time });
-        pointer.frame(self);
+        self.notify_activity();
+        self.pointer_button(button, state, InputTime::now());
     }
 
     fn scroll(&mut self, horizontal: f64, vertical: f64) {
         use smithay::backend::input::{Axis, AxisSource};
-        let pointer = self.seat.get_pointer().unwrap();
-        let mut frame = AxisFrame::new(smithay::backend::input::InputTime::now()).source(AxisSource::Wheel);
+        let mut frame = AxisFrame::new(InputTime::now()).source(AxisSource::Wheel);
         for (axis, clicks) in [(Axis::Horizontal, horizontal), (Axis::Vertical, vertical)] {
             if clicks != 0.0 {
                 frame = frame.value(axis, clicks * 15.0).v120(axis, (clicks * 120.0) as i32);
             }
         }
-        pointer.axis(self, frame);
-        pointer.frame(self);
+        self.notify_activity();
+        self.pointer_axis(frame);
     }
 
     fn key(&mut self, keycode: u32, pressed: bool) {
-        let keyboard = self.seat.get_keyboard().unwrap();
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
-        let time = smithay::backend::input::InputTime::now();
-        keyboard.input::<(), _>(self, keycode.into(), state, SERIAL_COUNTER.next_serial(), time, |_, _, _| {
-            FilterResult::Forward
-        });
-        self.update_bar_modifiers();
+        self.notify_activity();
+        self.handle_key(keycode.into(), state, InputTime::now());
     }
 
     fn keymap_string(&mut self) -> String {

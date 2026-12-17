@@ -17,7 +17,6 @@ use std::os::unix::net::UnixStream;
 use std::process::Stdio;
 
 use ri3_config::command::KillMode;
-use ri3_config::config::FocusOnWindowActivation;
 use ri3_tree::con::FullscreenMode;
 use ri3_tree::{ConId, Rect, WindowInfo};
 use smithay::backend::renderer::element::AsRenderElements;
@@ -254,7 +253,7 @@ impl Ri3 {
     }
 
     /// Runs a command on one container as its owner, like a `for_window` rule would.
-    fn run_on_con(&mut self, con: ConId, command: &str) {
+    pub fn run_on_con(&mut self, con: ConId, command: &str) {
         let owner = self.tree.get(con).owner.clone();
         let outcome = self.tree.run_command_str(&format!("[con_id={}] {command}", con.0), &owner);
         self.apply_effects(outcome.effects);
@@ -457,19 +456,8 @@ impl Ri3 {
 
     /// `_NET_ACTIVE_WINDOW`, handled per `focus_on_window_activation` like i3.
     fn x11_activation_request(&mut self, surface: &X11Surface) {
-        let Some(con) = self.x11_con(surface) else { return };
-        if self.tree.focused(&self.tree.get(con).owner) == Some(con) {
-            return;
-        }
-        let visible = self.tree.workspace_of(con).is_some_and(|ws| self.tree.is_visible_workspace(ws));
-        match self.config.config.focus_on_window_activation {
-            FocusOnWindowActivation::Focus => self.run_on_con(con, "focus"),
-            FocusOnWindowActivation::Smart if visible => self.run_on_con(con, "focus"),
-            FocusOnWindowActivation::Smart | FocusOnWindowActivation::Urgent => {
-                self.tree.update_window(con, |w| w.urgent = true);
-                self.needs_redraw = true;
-            }
-            FocusOnWindowActivation::None => {}
+        if let Some(con) = self.x11_con(surface) {
+            self.activation_request(con);
         }
     }
 

@@ -1,0 +1,142 @@
+//! `wlr-output-power-management-unstable-v1`: turning monitors off and on without changing the layout, the
+//! Wayland counterpart of `xset dpms force off` (e.g. `wlopm --off '*'` from swayidle). A monitor that is off
+//! keeps its workspaces and its place in the layout; the pointer still moves across it.
+
+use smithay::output::{Output, WeakOutput};
+use smithay::reexports::wayland_protocols_wlr::output_power_management::v1::server::{
+    zwlr_output_power_manager_v1::{self, ZwlrOutputPowerManagerV1},
+    zwlr_output_power_v1::{self, Mode, ZwlrOutputPowerV1},
+};
+use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::{Client, DataInit, DisplayHandle, New, Resource, WEnum};
+use smithay::wayland::{Dispatch2, GlobalDispatch2};
+
+use crate::state::Ri3;
+
+#[derive(Default)]
+pub struct OutputPower {
+    /// Names of the outputs that are turned off.
+    off: Vec<String>,
+    /// Every client object, to tell all of them when an output's mode changes.
+    objects: Vec<(ZwlrOutputPowerV1, WeakOutput)>,
+}
+
+impl OutputPower {
+    pub fn new(dh: &DisplayHandle) -> OutputPower {
+        dh.create_global::<Ri3, ZwlrOutputPowerManagerV1, _>(1, PowerGlobal);
+        OutputPower::default()
+    }
+
+    pub fn is_off(&self, output: &Output) -> bool {
+        self.off.contains(&output.name())
+    }
+}
+
+fn mode(on: bool) -> Mode {
+    if on { Mode::On } else { Mode::Off }
+}
+
+impl Ri3 {
+    /// Turns `output` on or off and tells every client watching it.
+    pub fn set_output_power(&mut self, output: &Output, on: bool) {
+        let name = output.name();
+        if self.output_power.is_off(output) == !on {
+            return;
+        }
+        tracing::info!(output = %name, on, "output power");
+        if on {
+            self.output_power.off.retain(|n| *n != name);
+        } else {
+            self.output_power.off.push(name);
+        }
+        self.backend.set_output_power(output, on);
+        self.output_power.objects.retain(|(o, _)| o.is_alive());
+        for (object, weak) in &self.output_power.objects {
+            if weak.upgrade().as_ref() == Some(output) {
+                object.mode(mode(on));
+            }
+        }
+        // A lock waiting for frames does not wait for monitors that are off.
+        self.lock_frame_done(None);
+        self.needs_redraw = true;
+    }
+
+    /// Forgets outputs that went away: their power objects fail, as the protocol asks.
+    pub fn output_power_outputs_changed(&mut self) {
+        let outputs = self.backend.outputs();
+        self.output_power.off.retain(|name| outputs.iter().any(|o| o.name() == *name));
+        self.output_power.objects.retain(|(object, weak)| match weak.upgrade() {
+            Some(o) if outputs.contains(&o) => true,
+            _ => {
+                object.failed();
+                false
+            }
+        });
+    }
+}
+
+pub struct PowerGlobal;
+pub struct PowerManagerData;
+pub struct PowerData;
+
+impl GlobalDispatch2<ZwlrOutputPowerManagerV1, Ri3> for PowerGlobal {
+    fn bind(
+        &self,
+        _state: &mut Ri3,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwlrOutputPowerManagerV1>,
+        data_init: &mut DataInit<'_, Ri3>,
+    ) {
+        data_init.init(resource, PowerManagerData);
+    }
+}
+
+impl Dispatch2<ZwlrOutputPowerManagerV1, Ri3> for PowerManagerData {
+    fn request(
+        &self,
+        state: &mut Ri3,
+        _client: &Client,
+        _manager: &ZwlrOutputPowerManagerV1,
+        request: zwlr_output_power_manager_v1::Request,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Ri3>,
+    ) {
+        if let zwlr_output_power_manager_v1::Request::GetOutputPower { id, output } = request {
+            let object = data_init.init(id, PowerData);
+            match Output::from_resource(&output).filter(|o| state.backend.outputs().contains(o)) {
+                Some(output) => {
+                    object.mode(mode(!state.output_power.is_off(&output)));
+                    state.output_power.objects.push((object, output.downgrade()));
+                }
+                None => object.failed(),
+            }
+        }
+    }
+}
+
+impl Dispatch2<ZwlrOutputPowerV1, Ri3> for PowerData {
+    fn request(
+        &self,
+        state: &mut Ri3,
+        _client: &Client,
+        object: &ZwlrOutputPowerV1,
+        request: zwlr_output_power_v1::Request,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Ri3>,
+    ) {
+        if let zwlr_output_power_v1::Request::SetMode { mode } = request {
+            let output = state.output_power.objects.iter().find(|(o, _)| o == object).and_then(|(_, w)| w.upgrade());
+            let Some(output) = output else { return object.failed() };
+            match mode {
+                WEnum::Value(Mode::On) => state.set_output_power(&output, true),
+                WEnum::Value(Mode::Off) => state.set_output_power(&output, false),
+                _ => object.post_error(zwlr_output_power_v1::Error::InvalidMode, "unknown power mode"),
+            }
+        }
+    }
+
+    fn destroyed(&self, state: &mut Ri3, _client: ClientId, object: &ZwlrOutputPowerV1) {
+        state.output_power.objects.retain(|(o, _)| o != object);
+    }
+}
