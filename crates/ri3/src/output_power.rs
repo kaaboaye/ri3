@@ -15,8 +15,11 @@ use crate::state::Ri3;
 
 #[derive(Default)]
 pub struct OutputPower {
-    /// The outputs that are turned off. A monitor that is plugged in again is a new output, and on.
+    /// The outputs that are turned off. A monitor that is plugged in again is a new output, and on, except if:
     off: Vec<Output>,
+    /// Names of the monitors that went away while all were off. Many DisplayPort monitors do that when they fall
+    /// asleep and come back seconds later, which must not light them up again.
+    asleep: Vec<String>,
     /// Every client object, to tell all of them when an output's mode changes.
     objects: Vec<(ZwlrOutputPowerV1, WeakOutput)>,
 }
@@ -29,6 +32,16 @@ impl OutputPower {
 
     pub fn is_off(&self, output: &Output) -> bool {
         self.off.contains(output)
+    }
+
+    pub fn was_asleep(&self, name: &str) -> bool {
+        self.asleep.iter().any(|n| n == name)
+    }
+
+    /// `output` is back (see [`OutputPower::was_asleep`]) and still off.
+    pub fn plugged_in_asleep(&mut self, output: Output) {
+        self.asleep.retain(|n| *n != output.name());
+        self.off.push(output);
     }
 }
 
@@ -48,7 +61,9 @@ impl Ri3 {
         } else {
             self.output_power.off.push(output.clone());
         }
-        self.backend.set_output_power(output, on);
+        if self.backend.set_output_power(output, on) {
+            self.configure_outputs();
+        }
         self.output_power.objects.retain(|(o, _)| o.is_alive());
         for (object, weak) in &self.output_power.objects {
             if weak.upgrade().as_ref() == Some(output) {
@@ -63,6 +78,7 @@ impl Ri3 {
 
     /// Turns every monitor on if all are off. With one still on the user may be working there on purpose.
     pub fn wake_outputs(&mut self) {
+        self.output_power.asleep.clear();
         if self.output_power.off.is_empty() || !self.space.outputs().all(|o| self.output_power.is_off(o)) {
             return;
         }
@@ -96,7 +112,12 @@ impl Ri3 {
     /// Forgets outputs that went away: their power objects fail, as the protocol asks.
     pub fn output_power_outputs_changed(&mut self) {
         let outputs = self.backend.outputs();
-        self.output_power.off.retain(|o| outputs.contains(o));
+        let (off, gone): (Vec<Output>, Vec<Output>) =
+            std::mem::take(&mut self.output_power.off).into_iter().partition(|o| outputs.contains(o));
+        self.output_power.off = off;
+        if outputs.iter().all(|o| self.output_power.is_off(o)) {
+            self.output_power.asleep.extend(gone.iter().map(Output::name));
+        }
         self.output_power.objects.retain(|(object, weak)| match weak.upgrade() {
             Some(o) if outputs.contains(&o) => true,
             _ => {

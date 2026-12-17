@@ -175,6 +175,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let xwayland = options.xwayland;
     let mut state = Ri3::new(&mut event_loop, display, options)?;
     state.apply_input_config();
+    state.wait_for_session(&mut event_loop)?;
     state.start_backend()?;
     state.configure_outputs();
     if xwayland {

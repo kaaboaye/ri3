@@ -306,11 +306,12 @@ impl Ri3 {
         if self.needs_redraw {
             self.damage_casts();
             match &mut self.backend {
-                Backend::Udev(_) => self.udev_render_pending(),
+                Backend::Udev(_) => {}
                 Backend::Winit(b) => b.request_redraw(),
                 Backend::Headless(_) | Backend::Nested(_) => self.schedule_render(),
             }
         }
+        self.udev_render_pending();
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!(?err, "failed to flush clients");
         }
@@ -503,7 +504,7 @@ impl Ri3 {
         }
     }
 
-    fn warp_pointer(&mut self, x: i32, y: i32) {
+    pub fn warp_pointer(&mut self, x: i32, y: i32) {
         let pointer = self.seat.get_pointer().unwrap();
         let location = Point::from((x as f64, y as f64));
         let under = self.surface_under(location);
