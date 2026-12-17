@@ -310,6 +310,12 @@ fn identifier(token: &'static Token) -> Option<&'static str> {
 
 /// Parses config text (variables already substituted). `filename` only appears in error reports.
 pub fn parse_config(input: &str, filename: &str) -> Vec<ConfigEvent> {
+    parse_config_located(input, filename).into_iter().map(|(_, event)| event).collect()
+}
+
+/// Like [`parse_config`], with the 1-based line each event comes from (counted like i3 does for its error
+/// reports, i.e. in the preprocessed text where continuation lines are already joined).
+pub fn parse_config_located(input: &str, filename: &str) -> Vec<(usize, ConfigEvent)> {
     let spec = config_spec();
     let input = Input { bytes: c_string(input) };
     let len = input.len();
@@ -322,10 +328,10 @@ pub fn parse_config(input: &str, filename: &str) -> Vec<ConfigEvent> {
     let mut criteria_next_state = initial;
     let mut linecnt: usize = 1;
 
-    let criteria_init = |events: &mut Vec<ConfigEvent>| {
-        events.push(ConfigEvent::Call(Call { func: "cfg_criteria_init", args: vec![Value::State(initial)] }));
+    let criteria_init = |events: &mut Vec<(usize, ConfigEvent)>, line: usize| {
+        events.push((line, ConfigEvent::Call(Call { func: "cfg_criteria_init", args: vec![Value::State(initial)] })));
     };
-    criteria_init(&mut events);
+    criteria_init(&mut events, linecnt);
 
     // Moves to the token's next state, running its call if it has one.
     let next_state = |token: &Token,
@@ -333,7 +339,8 @@ pub fn parse_config(input: &str, filename: &str) -> Vec<ConfigEvent> {
                       statelist: &mut Vec<usize>,
                       stack: &mut Stack,
                       criteria_next_state: &mut usize,
-                      events: &mut Vec<ConfigEvent>| {
+                      events: &mut Vec<(usize, ConfigEvent)>,
+                      line: usize| {
         let next = match token.next {
             Next::State(s) => s,
             Next::Call(index) => {
@@ -344,7 +351,7 @@ pub fn parse_config(input: &str, filename: &str) -> Vec<ConfigEvent> {
                     "cfg_criteria_pop_state" => next = *criteria_next_state,
                     _ => {}
                 }
-                events.push(ConfigEvent::Call(call));
+                events.push((line, ConfigEvent::Call(call)));
                 stack.clear();
                 next
             }
@@ -375,7 +382,7 @@ pub fn parse_config(input: &str, filename: &str) -> Vec<ConfigEvent> {
                             stack.push_str(id, lit);
                         }
                         walk += lit.len() as isize;
-                        next_state(token, &mut state, &mut statelist, &mut stack, &mut criteria_next_state, &mut events);
+                        next_state(token, &mut state, &mut statelist, &mut stack, &mut criteria_next_state, &mut events, linecnt);
                         handled = true;
                         break;
                     }
@@ -386,7 +393,7 @@ pub fn parse_config(input: &str, filename: &str) -> Vec<ConfigEvent> {
                             stack.push_long(id, num);
                         }
                         walk = end;
-                        next_state(token, &mut state, &mut statelist, &mut stack, &mut criteria_next_state, &mut events);
+                        next_state(token, &mut state, &mut statelist, &mut stack, &mut criteria_next_state, &mut events, linecnt);
                         handled = true;
                         break;
                     }
@@ -416,7 +423,7 @@ pub fn parse_config(input: &str, filename: &str) -> Vec<ConfigEvent> {
                         if input.at(walk) == b'"' {
                             walk += 1;
                         }
-                        next_state(token, &mut state, &mut statelist, &mut stack, &mut criteria_next_state, &mut events);
+                        next_state(token, &mut state, &mut statelist, &mut stack, &mut criteria_next_state, &mut events, linecnt);
                         handled = true;
                         break;
                     }
@@ -425,7 +432,7 @@ pub fn parse_config(input: &str, filename: &str) -> Vec<ConfigEvent> {
                     while !matches!(input.at(walk), 0 | b'\n' | b'\r') {
                         walk += 1;
                     }
-                    next_state(token, &mut state, &mut statelist, &mut stack, &mut criteria_next_state, &mut events);
+                    next_state(token, &mut state, &mut statelist, &mut stack, &mut criteria_next_state, &mut events, linecnt);
                     handled = true;
                     linecnt += 1;
                     walk += 1;
@@ -433,9 +440,9 @@ pub fn parse_config(input: &str, filename: &str) -> Vec<ConfigEvent> {
                 }
                 Matcher::End => {
                     if matches!(input.at(walk), 0 | b'\n' | b'\r') {
-                        next_state(token, &mut state, &mut statelist, &mut stack, &mut criteria_next_state, &mut events);
+                        next_state(token, &mut state, &mut statelist, &mut stack, &mut criteria_next_state, &mut events, linecnt);
                         handled = true;
-                        criteria_init(&mut events);
+                        criteria_init(&mut events, linecnt);
                         linecnt += 1;
                         walk += 1;
                         break;
@@ -478,14 +485,14 @@ pub fn parse_config(input: &str, filename: &str) -> Vec<ConfigEvent> {
         let mut after = error_line;
         for i in 0..2 {
             let rest = &input.bytes[(after.max(0) as usize).min(input.bytes.len())..];
-            if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
-                if input.at(after + nl as isize + 1) != 0 {
-                    after += nl as isize + 1;
-                    report.push(format!("CONFIG: Line {:>3}: {}", linecnt + i + 1, input.single_line(after)));
-                }
+            if let Some(nl) = rest.iter().position(|&b| b == b'\n')
+                && input.at(after + nl as isize + 1) != 0
+            {
+                after += nl as isize + 1;
+                report.push(format!("CONFIG: Line {:>3}: {}", linecnt + i + 1, input.single_line(after)));
             }
         }
-        events.push(ConfigEvent::Error(ConfigError { message, line: linecnt, report }));
+        events.push((linecnt, ConfigEvent::Error(ConfigError { message, line: linecnt, report })));
 
         // Skip the rest of this line and continue in the nearest state that has an <error> token.
         while walk <= len && input.at(walk) != b'\n' {
@@ -497,7 +504,7 @@ pub fn parse_config(input: &str, filename: &str) -> Vec<ConfigEvent> {
             .rev()
             .find_map(|&s| spec.tokens[s].iter().find(|t| t.matcher == Matcher::Error))
             .expect("config spec has no <error> token to recover with");
-        next_state(recovery, &mut state, &mut statelist, &mut stack, &mut criteria_next_state, &mut events);
+        next_state(recovery, &mut state, &mut statelist, &mut stack, &mut criteria_next_state, &mut events, linecnt);
     }
 
     events

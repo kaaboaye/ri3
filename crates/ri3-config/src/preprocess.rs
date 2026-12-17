@@ -35,10 +35,10 @@ impl Variables {
             // The nearest match wins; on a tie the earlier (longer) variable.
             let mut nearest: Option<(usize, usize)> = None;
             for (i, key) in keys.iter().enumerate() {
-                if let Some(pos) = lower[walk..].find(key.as_str()) {
-                    if nearest.is_none_or(|(best, _)| pos < best) {
-                        nearest = Some((pos, i));
-                    }
+                if let Some(pos) = lower[walk..].find(key.as_str())
+                    && nearest.is_none_or(|(best, _)| pos < best)
+                {
+                    nearest = Some((pos, i));
                 }
             }
             match nearest {
@@ -92,12 +92,12 @@ pub fn preprocess(raw: &str, vars: &mut Variables) -> Preprocessed {
         let skip_line = key.is_none_or(|k| k.len() < 3);
         let comment = key.is_some_and(|k| k.starts_with('#'));
 
-        if let Some(cont) = buffer.find("\\\n") {
-            if !comment {
-                buffer.truncate(cont);
-                pending = buffer;
-                continue;
-            }
+        if let Some(cont) = buffer.find("\\\n")
+            && !comment
+        {
+            buffer.truncate(cont);
+            pending = buffer;
+            continue;
         }
 
         buf.push_str(&buffer);
