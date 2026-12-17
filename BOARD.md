@@ -13,7 +13,6 @@ urgent. Finished things move to the end and are deleted after a while.
 | --- | --- | --- |
 | A stopped Xwayland freezes ri3; ri3-session does not notice a hung ri3 | bug hunter, next | watchdog in ri3, ping from ri3-session (that part from the next login) |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
-| Portals: GlobalShortcuts (push-to-talk on a single key), Screenshot, PickColor | branch `portal-global-shortcuts-screenshot` | afterwards install the changed `contrib/ri3.portal` and `ri3-portals.conf` |
 
 Each branch has its own worktree and subagent thread. When one is done: review, rebase onto `main`, all checks, `./update`,
 tell the developer what to try, remove the worktree.
@@ -78,6 +77,9 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-17 Portals GlobalShortcuts (keys that work everywhere, press and release: push-to-talk; the user agrees on the
+  screen or with `bindsym KEY global APP SHORTCUT`), Screenshot and PickColor. Arch's Chromium needs a desktop file named
+  `org.chromium.Chromium.desktop` for them, see docs/running.md.
 - 2026-12-17 A program that stops reading ri3's events (a paused `i3-msg -m`, a hung i3ipc script, a stopped bar) froze
   the whole desktop; it is dropped after 10 s now, like in i3. A hanging systemd or D-Bus no longer keeps the monitors black
   at login. Found by the bug hunter.
