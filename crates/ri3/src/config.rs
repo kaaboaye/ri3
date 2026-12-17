@@ -138,6 +138,6 @@ impl Ri3 {
         self.run_startup_execs(false);
         self.apply_layout();
         self.broadcast(ri3_ipc::EventType::Workspace, &serde_json::json!({ "change": "reload" }));
-        self.broadcast(ri3_ipc::EventType::BarconfigUpdate, &serde_json::json!({}));
+        self.restart_bars();
     }
 }

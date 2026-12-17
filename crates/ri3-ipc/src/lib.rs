@@ -71,6 +71,8 @@ pub enum EventType {
     Binding = EVENT_MASK | 5,
     Shutdown = EVENT_MASK | 6,
     Tick = EVENT_MASK | 7,
+    /// sway's `bar_state_update`: a `hide` mode bar's modifier was pressed or released.
+    BarStateUpdate = EVENT_MASK | 20,
 }
 
 impl EventType {
@@ -85,6 +87,7 @@ impl EventType {
             EventType::Binding => "binding",
             EventType::Shutdown => "shutdown",
             EventType::Tick => "tick",
+            EventType::BarStateUpdate => "bar_state_update",
         }
     }
 
@@ -98,6 +101,7 @@ impl EventType {
             EventType::Binding,
             EventType::Shutdown,
             EventType::Tick,
+            EventType::BarStateUpdate,
         ]
         .into_iter()
         .find(|e| e.name() == name)

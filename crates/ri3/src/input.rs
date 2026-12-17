@@ -38,6 +38,7 @@ impl Ri3 {
                         FilterResult::Forward
                     }
                 });
+                self.update_bar_modifiers();
                 if let Some(Some(binding)) = action {
                     self.run_binding(&binding);
                 }
@@ -55,7 +56,7 @@ impl Ri3 {
             InputEvent::PointerButton { event, .. } => {
                 let pointer = self.seat.get_pointer().unwrap();
                 let serial = SERIAL_COUNTER.next_serial();
-                if event.state() == ButtonState::Pressed && !pointer.is_grabbed() {
+                if event.state() == ButtonState::Pressed && !pointer.is_grabbed() && !self.layer_click(pointer.current_location()) {
                     let target = self.space.element_under(pointer.current_location()).map(|(w, _)| w.clone());
                     if let Some(window) = target {
                         self.focus_window(&window);

@@ -262,6 +262,7 @@ impl Ri3 {
                 keyboard.input::<(), _>(self, (keycode + 8).into(), state, SERIAL_COUNTER.next_serial(), time, |_, _, _| {
                     FilterResult::Forward
                 });
+                self.update_bar_modifiers();
             }
             NestedEvent::KeyboardFocus(focused) => self.user_in_control = focused,
             NestedEvent::PointerMotion(x, y) => {
@@ -273,7 +274,7 @@ impl Ri3 {
             }
             NestedEvent::PointerButton { button, pressed } => {
                 let pointer = self.seat.get_pointer().unwrap();
-                if pressed && !pointer.is_grabbed() {
+                if pressed && !pointer.is_grabbed() && !self.layer_click(pointer.current_location()) {
                     let target = self.space.element_under(pointer.current_location()).map(|(w, _)| w.clone());
                     if let Some(window) = target {
                         self.focus_window(&window);

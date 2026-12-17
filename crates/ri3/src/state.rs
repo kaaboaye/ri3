@@ -66,11 +66,14 @@ pub struct Ri3 {
     pub user_in_control: bool,
     /// Agent sessions started from this (the user's) ri3.
     pub sessions: crate::agent::Sessions,
+    /// Bar processes started for the config's `bar {}` blocks.
+    pub bars: crate::bars::Bars,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
     #[expect(dead_code, reason = "owns the protocol global")]
     pub xdg_decoration_state: XdgDecorationState,
+    pub layer_shell: crate::layer_shell::LayerShell,
     pub shm_state: ShmState,
     #[expect(dead_code, reason = "owns the protocol global")]
     pub output_manager_state: OutputManagerState,
@@ -91,6 +94,7 @@ impl Ri3 {
         let compositor_state = CompositorState::new::<Ri3>(&dh);
         let xdg_shell_state = XdgShellState::new::<Ri3>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Ri3>(&dh);
+        let layer_shell = crate::layer_shell::LayerShell::new(&dh);
         let shm_state = ShmState::new::<Ri3>(&dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Ri3>(&dh);
         let data_device_state = DataDeviceState::new::<Ri3>(&dh);
@@ -172,9 +176,11 @@ impl Ri3 {
             agent_name: options.agent.clone(),
             user_in_control: false,
             sessions: Default::default(),
+            bars: Default::default(),
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
+            layer_shell,
             shm_state,
             output_manager_state,
             seat_state,
@@ -242,6 +248,7 @@ impl Ri3 {
         backend.render(&mut scene);
         self.needs_redraw = false;
         let elapsed = self.start_time.elapsed();
+        self.send_layer_frames(elapsed);
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
             for window in self.space.elements() {
                 window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
@@ -288,10 +295,7 @@ impl Ri3 {
                 }
                 // On Wayland a restart would end every client's connection; like sway, restart reloads.
                 Effect::Reload | Effect::Restart => self.reload_config(),
-                Effect::Bar { command } => {
-                    tracing::debug!(?command, "bar command");
-                    self.broadcast(ri3_ipc::EventType::BarconfigUpdate, &serde_json::json!({}));
-                }
+                Effect::Bar { command } => self.bar_command(&command),
                 Effect::WarpPointer { x, y } => self.warp_pointer(x, y),
             }
         }
@@ -340,11 +344,17 @@ impl Ri3 {
     }
 
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
-        self.space.element_under(pos).and_then(|(window, location)| {
-            window
-                .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
-                .map(|(s, p)| (s, (p + location).to_f64()))
-        })
+        if let Some(hit) = self.layer_surface_under(pos, true) {
+            return Some(hit);
+        }
+        self.space
+            .element_under(pos)
+            .and_then(|(window, location)| {
+                window
+                    .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                    .map(|(s, p)| (s, (p + location).to_f64()))
+            })
+            .or_else(|| self.layer_surface_under(pos, false))
     }
 }
 
