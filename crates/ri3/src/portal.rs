@@ -3,6 +3,7 @@
 //! frontend) forwards their requests here (see `contrib/ri3.portal` and `contrib/ri3-portals.conf`).
 //!
 //! - ScreenCast, in `screencast/portal.rs`
+//! - Screenshot, in `screenshot/portal.rs`
 //! - GlobalShortcuts, in `app_shortcuts/portal.rs`
 //!
 //! The D-Bus side runs on a thread of its own and only translates: requests go to the compositor, which asks the user and
@@ -24,6 +25,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::{ObjectServer, OwnedObjectPath, OwnedVariant, Variant, interface};
 
 use crate::screencast::portal::{ScreenCastPortal, StartRequest};
+use crate::screenshot::portal::{ColorRequest, ScreenshotPortal, ShotRequest};
 use crate::app_shortcuts::portal::{self as shortcuts, ShortcutsPortal, ShortcutsRequest};
 use crate::state::Ri3;
 
@@ -50,6 +52,8 @@ pub fn variant<'a>(value: impl Into<Variant<'a>>) -> OwnedVariant {
 /// Requests from the portal thread to the compositor.
 pub enum ToCompositor {
     Cast(StartRequest),
+    Screenshot(ShotRequest),
+    Color(ColorRequest),
     Shortcuts(ShortcutsRequest),
     /// The app (or the frontend) gave up waiting for the answer to this request.
     CancelRequest { handle: String },
@@ -138,7 +142,12 @@ impl Ri3 {
         match message {
             ToCompositor::Cast(request) => self.screencast_start(request),
             ToCompositor::Shortcuts(request) => self.shortcuts_request(request),
-            ToCompositor::CancelRequest { handle } => self.cancel_questions(|q| q.handle() == handle),
+            ToCompositor::Screenshot(request) => self.screenshot_request(request),
+            ToCompositor::Color(request) => self.color_request(request),
+            ToCompositor::CancelRequest { handle } => {
+                self.cancel_waiting_screenshots(&handle);
+                self.cancel_questions(|q| q.handle() == handle);
+            }
             ToCompositor::CloseSession { session } => {
                 self.cancel_questions(|q| q.session() == Some(&session));
                 self.close_casts(&session);
@@ -166,6 +175,7 @@ impl Ri3 {
         if !self.restarting {
             self.end_casts("ri3 exits");
             self.end_shortcut_sessions();
+            self.delete_screenshots();
         }
         if let Some(portal) = &self.portal {
             portal.flush();
@@ -190,6 +200,7 @@ async fn run(
     let sessions = Sessions { to_compositor: to_compositor.clone(), to_self, open: Arc::default() };
     let mut builder = zbus::connection::Builder::session()
         .serve_at(OBJECT_PATH, ScreenCastPortal::new(sessions.clone()))
+        .serve_at(OBJECT_PATH, ScreenshotPortal::new(sessions.clone()))
         .serve_at(OBJECT_PATH, ShortcutsPortal::new(sessions.clone()));
     for session in &restored {
         builder = builder.serve_at(session.handle.as_str(), sessions.object(&session.handle));

@@ -976,12 +976,21 @@ def restart_never(run):
     run.eventually("and back", run.active_vt, "tty1")
 
 
+def install_portal(run, *apps):
+    """Sets the desktop portal up as docs/running.md says, and installs programs it should know."""
+    run.sh("""cp /src/contrib/ri3.portal /usr/share/xdg-desktop-portal/portals/
+        cp /src/contrib/ri3-portals.conf /usr/share/xdg-desktop-portal/""", root=True)
+    for app in apps:
+        run.sh(f"printf '[Desktop Entry]\\nType=Application\\nName={app}\\nExec=true\\n' "
+               f">/usr/share/applications/org.ri3.{app}.desktop", root=True)
+    # It asks ri3 once what it can do, like a service left over from another session.
+    run.sh("systemctl --user stop xdg-desktop-portal xdg-desktop-portal-gtk")
+
+
 def app_shortcuts(run):
     """An app's shortcuts (the GlobalShortcuts portal) on a real keyboard and mouse: push-to-talk on a single key."""
     vm = run.vm
-    run.sh("""cp /src/contrib/ri3.portal /usr/share/xdg-desktop-portal/portals/
-        cp /src/contrib/ri3-portals.conf /usr/share/xdg-desktop-portal/
-        printf '[Desktop Entry]\\nType=Application\\nName=Talk\\nExec=true\\n' >/usr/share/applications/org.ri3.Talk.desktop""", root=True)
+    install_portal(run, "Talk")
     run.write("/tmp/talk.sh", "sleep 1000 | /src/target/debug/examples/shortcuts_client org.ri3.Talk "
               "'talk=Talk while held=Scroll_Lock' 'caps=Caps=Caps_Lock' 'button=Button' >/tmp/talk 2>&1")
     run.start("""bindsym --whole-window button8 global org.ri3.Talk button
@@ -1076,6 +1085,108 @@ def app_shortcuts(run):
     run.eventually("the app is told that it is over", lambda: run.sh("tail -n1 /tmp/talk"), "closed")
 
 
+def screenshots(run):
+    """Pictures and colors of the screen for apps (the Screenshot portal): who agrees, with a real mouse; sandboxed apps."""
+    vm = run.vm
+    install_portal(run, "Shooter", "Boxed")
+    client = "/src/target/debug/examples/screenshot_client"
+    pictures = "python3 /src/tests/e2e/pictures.py"
+    # What flatpak does for the portal to know its apps: a file in the sandbox, and another one saying who runs in it.
+    run.write("/tmp/flatpak-info", "[Application]\nname=org.ri3.Boxed\n[Instance]\ninstance-id=4711")
+    run.write("/tmp/boxed", f"""mkdir -p $XDG_RUNTIME_DIR/.flatpak/4711
+        exec bwrap --unshare-user --unshare-pid --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 \\
+            --symlink usr/bin /bin --ro-bind /etc /etc --proc /proc --dev /dev --bind /run /run --bind /tmp /tmp \\
+            --ro-bind /src /src --ro-bind /tmp/flatpak-info /.flatpak-info --info-fd 9 \\
+            {client} "$@" 9>$XDG_RUNTIME_DIR/.flatpak/4711/bwrapinfo.json""")
+    run.start("output Virtual-1 scale 1.5\ninput type:pointer accel_profile flat\nfocus_follows_mouse no\n"
+              'for_window [class="xdg-desktop-portal-gtk"] floating enable\n')
+    run.color_window("red", "aa0000")
+
+    def ask(command):
+        run.sh("rm -f /tmp/answer /tmp/shot.png")
+        run.msg(f"'exec {command} >/tmp/answer 2>&1'")
+
+    def answer():
+        return run.sh("cut -d\" \" -f1-2 /tmp/answer 2>/dev/null | sed 's/ file.*//'")
+
+    def dialog():
+        return run.msg("-t get_tree | grep -c xdg-desktop-portal-gtk") != "0"
+
+    def question():
+        return run.msg("-t screenshot | jq -r .question.wanted")
+
+    def picture(*args):
+        return run.sh(" ".join([pictures, "/tmp/shot.png", *map(str, args)]) + " 2>/dev/null")
+
+    def to(x, y):
+        """Moves the pointer to a place, from the corner the screen ends at."""
+        vm.move(-4000, -4000)
+        vm.move(x, y)
+
+    ask(f"{client} --app org.ri3.Shooter shot --copy /tmp/shot.png")
+    run.eventually("an app asks for a picture, the portal asks the user", dialog, timeout=15)
+    time.sleep(0.7)
+    vm.shot(0, f"{OUT}/screenshots-dialog.png")
+    vm.key("tab")
+    vm.key("ret")
+    run.eventually("agreed", answer, "uri")
+    run.check("the whole screen", picture() == "1280x800", picture())
+    run.check("without the dialog", picture(640, 400) == "aa0000", picture(640, 400))
+
+    ask(f"sh /tmp/boxed shot --copy /tmp/shot.png")
+    run.eventually("so it does for a sandboxed app", dialog)
+    time.sleep(0.7)
+    vm.key("ret")
+    run.eventually("which the user refuses", answer, "refused 2")
+    run.check("it gets no picture", picture() == "no picture", picture())
+    ask(f"sh /tmp/boxed shot --copy /tmp/shot.png")
+    run.eventually("not at the next try either", answer, "refused 2")
+    run.check("without being asked again", not dialog())
+
+    ask(f"sh /tmp/boxed shot --interactive --copy /tmp/shot.png")
+    run.eventually("it may let the user choose", question, "picture")
+    to(100, 60)
+    vm.button("left", True)
+    vm.move(150, 70)
+    vm.move(50, 30)
+    time.sleep(0.2)
+    vm.shot(0, f"{OUT}/screenshots-area.png")
+    vm.button("left", False)
+    run.eventually("an area dragged with the mouse", answer, "uri")
+    run.check("at the monitor's resolution", (picture(), picture(5, 5), picture(295, 145)) == ("300x150", "aa0000", "aa0000"),
+              (picture(), picture(5, 5), picture(295, 145)))
+    address = run.sh("cat /tmp/answer")
+    run.check("read through the documents of the sandbox", "/run/user/1000/doc/" in address or "/run/flatpak/doc/" in address, address)
+
+    ask(f"sh /tmp/boxed color")
+    run.eventually("a color", question, "color")
+    to(300, 200)
+    time.sleep(0.2)
+    vm.shot(0, f"{OUT}/screenshots-color.png")
+    vm.click()
+    run.eventually("by a click", answer, "color aa0000")
+
+    run.color_window("green", "00aa00")  # On the right half.
+    run.msg("'workspace 2'")
+    run.msg("'exec env GTK_USE_PORTAL=1 python3 /src/tests/e2e/gtk-color.py >/tmp/answer 2>/dev/null'")
+    run.eventually("GTK's color chooser, as in Firefox, asks", question, "color", timeout=15)
+    run.msg("'workspace 1'")
+    to(600, 200)
+    vm.click()
+    run.eventually("and gets the color", lambda: run.sh("tail -n1 /tmp/answer"), "picked 00aa00")
+    run.msg("'workspace 3'")
+    run.msg("'exec chromium --user-data-dir=/tmp/chromium --no-first-run file:///src/tests/e2e/eyedropper.html 2>/dev/null'")
+    run.eventually("Chromium", lambda: any("eyedropper" in title for title in run.windows()), timeout=20)
+    time.sleep(1.5)
+    vm.key("spc")
+    run.eventually("its EyeDropper asks", question, "color", timeout=8)
+    run.msg("'workspace 1'")
+    to(600, 200)
+    vm.click()
+    run.eventually("and gets the color", lambda: any("picked #00aa00" in title for title in run.windows()))
+    run.stop()
+
+
 def display_manager(run):
     """LightDM: logging in through its session wrapper, locking, logging out."""
     vm, config, log = run.vm, "/home/dev/.config/ri3", "/home/dev/.xsession-errors"
@@ -1164,7 +1275,7 @@ END""", root=True)
 
 SCENARIOS = [desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch, lock, scanout, fullscreen,
              second_gpu, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain, restart_away,
-             restart_never, app_shortcuts, display_manager, start_errors]
+             restart_never, app_shortcuts, screenshots, display_manager, start_errors]
 
 
 def main():

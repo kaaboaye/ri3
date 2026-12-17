@@ -1,13 +1,13 @@
-//! The share picker: when an app asks to share the screen, ri3 dims the screen, outlines every output,
-//! workspace, group and window that can be shared with a hint key, and lists all of them (also those on hidden
-//! workspaces). Typing a hint or clicking a badge or a list row shares it, arrows and Enter work too, Escape
-//! cancels.
+//! The picker for screen casts and screenshots: ri3 dims the screen, outlines every output, workspace, group and window
+//! that can be chosen with a hint key, and lists all of them (also those on hidden workspaces). Typing a hint or
+//! clicking a badge or a list row chooses it, arrows and Enter work too, Escape cancels. For a screenshot one can also
+//! drag over an area.
 
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
 use smithay::input::keyboard::Keysym;
-use smithay::utils::{Logical, Point};
+use smithay::utils::{Logical, Point, Rectangle};
 
 use ri3_tree::{ConId, Rect};
 
@@ -17,7 +17,7 @@ use crate::prompt::draw::{Canvas, DIM, GREY, PANEL, SELECTED_ROW, WHITE, hit};
 
 fn kind_color(kind: CandidateKind) -> [f32; 4] {
     match kind {
-        CandidateKind::Output => [0.298, 0.471, 0.6, 1.0],
+        CandidateKind::Screen | CandidateKind::Output => [0.298, 0.471, 0.6, 1.0],
         CandidateKind::Workspace => [0.561, 0.702, 0.224, 1.0],
         CandidateKind::Group => [0.898, 0.647, 0.039, 1.0],
         CandidateKind::Window => [0.180, 0.620, 0.957, 1.0],
@@ -36,17 +36,46 @@ pub struct Picker {
     /// Clickable areas of each output's last frame, front to back (absolute logical coordinates), and the
     /// candidate each chooses.
     targets: HashMap<String, Vec<(Rect, usize)>>,
+    /// An area may be chosen too.
+    areas: bool,
+    /// Where dragging over an area started, and where the pointer is.
+    drag: Option<(Point<f64, Logical>, Point<f64, Logical>)>,
 }
+
+/// A press that moves less (logical pixels) is a click.
+const SMALLEST_AREA: f64 = 3.0;
 
 impl Picker {
     /// `selected` is highlighted first.
     pub fn new(title: String, candidates: Vec<Candidate>, selected: usize, list_output: String) -> Picker {
-        Picker { candidates, typed: String::new(), selected, list_output, title, targets: HashMap::new() }
+        Picker {
+            candidates,
+            typed: String::new(),
+            selected,
+            list_output,
+            title,
+            targets: HashMap::new(),
+            areas: false,
+            drag: None,
+        }
+    }
+
+    /// Lets the user drag over an area too.
+    pub fn with_areas(self) -> Picker {
+        Picker { areas: true, ..self }
+    }
+
+    pub fn takes_areas(&self) -> bool {
+        self.areas
     }
 
     /// A key press.
     pub fn key(&mut self, sym: Keysym) -> Action {
         match sym {
+            Keysym::Escape if self.drag.is_some() => {
+                self.drag = None;
+                Action::Redraw
+            }
             Keysym::Escape => Action::Cancel,
             Keysym::Return | Keysym::KP_Enter => Action::Choose(self.selected),
             Keysym::Up | Keysym::Left => {
@@ -82,8 +111,80 @@ impl Picker {
     }
 
     /// A click at an absolute logical position.
-    pub fn click(&self, at: Point<f64, Logical>) -> Action {
-        self.targets.values().find_map(|targets| hit(targets, at)).map_or(Action::None, Action::Choose)
+    pub fn click(&mut self, at: Point<f64, Logical>) -> Action {
+        match self.targets.values().find_map(|targets| hit(targets, at)) {
+            Some(i) => Action::Choose(i),
+            None => {
+                self.drag = self.areas.then_some((at, at));
+                Action::None
+            }
+        }
+    }
+
+    pub fn motion(&mut self, at: Point<f64, Logical>) -> Action {
+        let Some((_, end)) = &mut self.drag else { return Action::None };
+        *end = at;
+        Action::Redraw
+    }
+
+    /// The button was released.
+    pub fn release(&mut self, at: Point<f64, Logical>) -> Action {
+        self.motion(at);
+        match self.area() {
+            Some(area) => Action::Area(area),
+            None => {
+                self.drag = None;
+                Action::Redraw
+            }
+        }
+    }
+
+    /// The area dragged over, once it is more than a click.
+    fn area(&self) -> Option<Rectangle<f64, Logical>> {
+        let (a, b) = self.drag?;
+        let corner = (a.x.min(b.x), a.y.min(b.y));
+        let size = ((a.x - b.x).abs(), (a.y - b.y).abs());
+        (size.0 >= SMALLEST_AREA && size.1 >= SMALLEST_AREA).then(|| Rectangle::new(corner.into(), size.into()))
+    }
+
+    /// The screen while dragging: everything but the area is dim.
+    fn draw_area(canvas: &mut Canvas, area: Rectangle<f64, Logical>) {
+        let screen = canvas.output;
+        let end = |start: f64, length: f64| (start + length).ceil() as i32;
+        let (left, top) = (area.loc.x.floor() as i32, area.loc.y.floor() as i32);
+        let (right, bottom) = (end(area.loc.x, area.size.w), end(area.loc.y, area.size.h));
+        let (screen_right, screen_bottom) = (screen.x + screen.width, screen.y + screen.height);
+        let x = |x: i32| x.clamp(screen.x, screen_right);
+        let y = |y: i32| y.clamp(screen.y, screen_bottom);
+        let between = |x1: i32, y1: i32, x2: i32, y2: i32| Rect::new(x(x1), y(y1), x(x2) - x(x1), y(y2) - y(y1));
+
+        let pixels = |length: f64| (length * canvas.origin.scale).round() as i32;
+        let label = format!("{} × {}", pixels(area.size.w), pixels(area.size.h));
+        let (width, height) = (canvas.text_width(&label) + 16, canvas.line_height() + 6);
+        let below = if bottom + height + 8 <= screen_bottom { bottom + 6 } else { top - height - 6 };
+        if x(left) == left && left < screen_right {
+            canvas.text(&label, WHITE, Rect::new(left + 8, below, width - 8, height));
+            canvas.fill(Rect::new(left, below, width, height), PANEL);
+        }
+        canvas.behind();
+        // The border is outside, so that all of the area can be seen.
+        for edge in [
+            between(left - 1, top - 1, right + 1, top),
+            between(left - 1, bottom, right + 1, bottom + 1),
+            between(left - 1, top, left, bottom),
+            between(right, top, right + 1, bottom),
+        ] {
+            canvas.fill(edge, WHITE);
+        }
+        canvas.behind();
+        for dim in [
+            between(screen.x, screen.y, screen_right, top),
+            between(screen.x, bottom, screen_right, screen_bottom),
+            between(screen.x, top, left, bottom),
+            between(right, top, screen_right, bottom),
+        ] {
+            canvas.fill(dim, DIM);
+        }
     }
 
     /// The choice an IPC request names by `hint`, `con_id` or `output`.
@@ -91,13 +192,16 @@ impl Picker {
         self.candidates.iter().position(|c| {
             request["hint"].as_str().is_some_and(|h| c.hint == h)
                 || request["con_id"].as_u64().is_some_and(|id| c.target == Target::Con(ConId(id)))
-                || request["output"].as_str().is_some_and(|o| c.target == Target::Output(o.to_string()))
+                || request["output"].as_str().is_some_and(|o| match &c.target {
+                    Target::Screen => o == "*",
+                    Target::Output(name) => name == o,
+                    Target::Con(_) => false,
+                })
         })
     }
 
-    pub fn to_json(&self, session: &str) -> Value {
+    pub fn to_json(&self) -> Value {
         json!({
-            "session": session,
             "selected": self.selected,
             "candidates": self.candidates.iter().map(Candidate::to_json).collect::<Vec<_>>(),
         })
@@ -105,6 +209,9 @@ impl Picker {
 
     /// What the picker shows on an output.
     pub fn draw(&mut self, canvas: &mut Canvas) {
+        if let Some(area) = self.area() {
+            return Picker::draw_area(canvas, area);
+        }
         let output_rect = canvas.output;
         let mut targets: Vec<(Rect, usize)> = Vec::new();
 
@@ -227,6 +334,24 @@ mod tests {
         assert_eq!(p.selected, 2, "wraps around");
         p.key(Keysym::Down);
         assert_eq!(p.key(Keysym::Return), Action::Choose(0));
+    }
+
+    #[test]
+    fn an_area_can_be_dragged() {
+        let mut p = picker(2).with_areas();
+        assert_eq!(p.click((100.0, 100.0).into()), Action::None);
+        assert_eq!(p.motion((101.0, 100.0).into()), Action::Redraw);
+        assert_eq!(p.release((101.0, 100.0).into()), Action::Redraw, "just a click");
+        assert_eq!(p.motion((50.0, 20.0).into()), Action::None, "the button is up");
+        p.click((100.0, 100.0).into());
+        let area = Rectangle::new((50.0, 20.5).into(), (50.0, 79.5).into());
+        assert_eq!(p.release((50.0, 20.5).into()), Action::Area(area), "in any direction");
+        p.click((100.0, 100.0).into());
+        assert_eq!(p.key(Keysym::Escape), Action::Redraw, "starts over");
+        assert_eq!(p.key(Keysym::Escape), Action::Cancel);
+        let mut p = picker(2);
+        p.click((100.0, 100.0).into());
+        assert_eq!(p.release((200.0, 200.0).into()), Action::Redraw, "not for screen casts");
     }
 
     #[test]

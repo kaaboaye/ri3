@@ -10,14 +10,15 @@
 //! with `--dmabuf` it takes frames in GPU buffers, like Chromium, and reads them back with the GPU;
 //! `quit` closes the session. Exits with 1 if the portal refused.
 
+#[path = "common/portal.rs"]
+mod portal;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::os::fd::{BorrowedFd, OwnedFd};
-use std::pin::Pin;
 use std::rc::Rc;
 
-use futures_core::Stream;
 use pipewire as pw;
 use pw::spa;
 use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
@@ -32,11 +33,9 @@ use spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
-const DEST: &str = "org.freedesktop.portal.Desktop";
-const PATH: &str = "/org/freedesktop/portal/desktop";
-const IFACE: &str = "org.freedesktop.portal.ScreenCast";
+use portal::{DEST, PATH, Vardict, request};
 
-type Vardict = HashMap<String, OwnedVariant>;
+const IFACE: &str = "org.freedesktop.portal.ScreenCast";
 
 fn variant<'a>(v: impl Into<Variant<'a>>) -> OwnedVariant {
     OwnedVariant::try_from(v.into()).unwrap()
@@ -69,25 +68,11 @@ fn parse_args() -> Options {
     o
 }
 
-async fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
-    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
-}
-
-/// Calls a portal method that answers through a Request object's `Response` signal.
-async fn request(conn: &Connection, method: &str, token: &str, body: impl serde::Serialize + zbus::DynamicType) -> zbus::Result<(u32, Vardict)> {
-    let sender = conn.unique_name().unwrap().trim_start_matches(':').replace('.', "_");
-    let path = format!("{PATH}/request/{sender}/{token}");
-    let proxy = zbus::Proxy::new(conn, DEST, path.as_str(), "org.freedesktop.portal.Request").await?;
-    let mut responses = proxy.receive_signal("Response").await?;
-    let _: OwnedObjectPath = conn.call_method(Some(DEST), PATH, Some(IFACE), method, &body).await?.body().deserialize()?;
-    let message = next(&mut responses).await.ok_or_else(|| zbus::Error::Failure("no response".into()))?;
-    message.body().deserialize()
-}
-
 async fn start_portal(o: &Options) -> zbus::Result<(Connection, OwnedObjectPath, u32, OwnedFd, String)> {
     let conn = Connection::session().await?;
     let (code, results) = request(
         &conn,
+        IFACE,
         "CreateSession",
         "create",
         (HashMap::from([("handle_token", variant("create")), ("session_handle_token", variant("session"))]),),
@@ -111,13 +96,13 @@ async fn start_portal(o: &Options) -> zbus::Result<(Connection, OwnedObjectPath,
     if let Some(token) = &o.restore_token {
         select.insert("restore_token", variant(token.as_str()));
     }
-    let (code, _) = request(&conn, "SelectSources", "select", (&session, select)).await?;
+    let (code, _) = request(&conn, IFACE, "SelectSources", "select", (&session, select)).await?;
     if code != 0 {
         return Err(zbus::Error::Failure(format!("SelectSources answered {code}")));
     }
 
     let (code, results) =
-        request(&conn, "Start", "start", (&session, "", HashMap::from([("handle_token", variant("start"))]))).await?;
+        request(&conn, IFACE, "Start", "start", (&session, "", HashMap::from([("handle_token", variant("start"))]))).await?;
     if code != 0 {
         return Err(zbus::Error::Failure(format!("Start answered {code}")));
     }

@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 /// What a cast shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
+    /// All outputs together. For screenshots only.
+    Screen,
     /// An output by name, as the user sees it.
     Output(String),
     /// A window or a container (group), followed live wherever it goes.
@@ -15,6 +17,7 @@ pub enum Target {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Screen,
     Output,
     Workspace,
     Group,
@@ -24,6 +27,7 @@ pub enum Kind {
 impl Kind {
     pub fn name(self) -> &'static str {
         match self {
+            Kind::Screen => "screen",
             Kind::Output => "output",
             Kind::Workspace => "workspace",
             Kind::Group => "group",
@@ -52,8 +56,23 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// All outputs together.
+    pub fn screen(outputs: &[&str]) -> Candidate {
+        Candidate {
+            target: Target::Screen,
+            kind: Kind::Screen,
+            hint: String::new(),
+            label: "all monitors".into(),
+            detail: outputs.join(" + "),
+            depth: 0,
+            output: None,
+            on_screen: None,
+        }
+    }
+
     pub fn to_json(&self) -> Value {
         let (con, output) = match &self.target {
+            Target::Screen => (None, Some("*".to_string())),
             Target::Output(name) => (None, Some(name.clone())),
             Target::Con(con) => (Some(con.0), self.output.clone()),
         };
@@ -161,16 +180,22 @@ pub fn candidates(tree: &Tree, outputs: &[OutputInfo], types: u32) -> Vec<Candid
             }
         }
     }
-    let n = out.len();
-    for (candidate, hint) in out.iter_mut().zip(hints(n)) {
+    assign_hints(&mut out);
+    out
+}
+
+/// Gives every choice the keys that choose it.
+pub fn assign_hints(candidates: &mut [Candidate]) {
+    let hints = hints(candidates.len());
+    for (candidate, hint) in candidates.iter_mut().zip(hints) {
         candidate.hint = hint;
     }
-    out
 }
 
 /// What `restore_data` remembers of a choice, to share the same thing again next time without asking.
 pub fn restore_data(tree: &Tree, target: &Target, instance: &str) -> String {
     let value = match target {
+        Target::Screen => json!({}),
         Target::Output(name) => json!({ "kind": "output", "output": name }),
         Target::Con(con) => {
             let c = tree.get(*con);

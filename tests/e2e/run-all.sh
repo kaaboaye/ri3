@@ -85,12 +85,13 @@ RI3_PROGRAM=/tmp/ri3-upgrade/ri3 RI3_E2E_PROGRAM=ri3-session run upgrade 1280x72
 # On the GPU, where there is one (any scenario runs there with RI3_E2E_BACKEND=headless-gpu).
 [ -e /dev/dri/renderD128 ] && RI3_E2E_BACKEND=headless-gpu RI3_LAYOUT_TIMEOUT_MS=2000 run fences 1280x720 test.config
 # What goes through the desktop portal needs that, a session bus and PipeWire around ri3.
-portal() { # name [config]
+portal() { # name [config [outputs]]
     names="$names $1"
-    timeout 180 tests/e2e/with-portal.sh debug 1280x720 "/src/tests/e2e/$1.sh" "${2:-}" >"$out/$1" 2>&1 </dev/null &
+    timeout 180 tests/e2e/with-portal.sh debug "${3:-1280x720}" "/src/tests/e2e/$1.sh" "${2:-}" >"$out/$1" 2>&1 </dev/null &
 }
 : >target/e2e/app-shortcuts-extra.config # included by app-shortcuts.config
 portal screencast
+portal screenshot screenshot.config 1920x1080,1280x720
 export RI3_E2E_PROGRAM=ri3-session
 portal app-shortcuts app-shortcuts.config
 portal app-shortcuts-chromium

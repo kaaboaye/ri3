@@ -25,7 +25,8 @@ use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::backend::renderer::element::RenderElement;
-use smithay::utils::{Buffer, Physical, Rectangle, Size, Transform};
+use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
+use smithay::utils::{Buffer, Physical, Point, Rectangle, Size, Transform};
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 
 use crate::closing::ClosingWindow;
@@ -60,16 +61,28 @@ impl Backend {
         changed
     }
 
-    /// Renders `output` offscreen and returns its pixels.
+    /// Renders `output` offscreen and returns its pixels: the picture as the user sees it, whatever the output's
+    /// rotation.
     pub fn screenshot(&mut self, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
-        struct Job<'a, 'b>(&'a mut Scene<'b>, &'a Output);
+        let mode = output.current_mode().ok_or("output has no mode")?;
+        self.screenshot_of(scene, output, Rectangle::from_size(output.current_transform().transform_size(mode.size)))
+    }
+
+    /// Like [`Backend::screenshot`], but only some of its pixels.
+    pub fn screenshot_of(
+        &mut self,
+        scene: &mut Scene,
+        output: &Output,
+        region: Rectangle<i32, Physical>,
+    ) -> Result<Screenshot, String> {
+        struct Job<'a, 'b>(&'a mut Scene<'b>, &'a Output, Rectangle<i32, Physical>);
         impl RendererJob for Job<'_, '_> {
             type Output = Result<Screenshot, String>;
             fn run<R: AnyRenderer<T>, T: 'static>(self, renderer: &mut R) -> Self::Output {
-                capture(renderer, self.0, self.1)
+                capture(renderer, self.0, self.1, self.2)
             }
         }
-        self.with_renderer(Job(scene, output))?
+        self.with_renderer(Job(scene, output, region))?
     }
 
     pub fn outputs(&self) -> Vec<Output> {
@@ -251,6 +264,7 @@ impl Screenshot {
     pub fn to_png(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
+        encoder.set_compression(png::Compression::Fast);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().expect("PNG header");
@@ -260,13 +274,18 @@ impl Screenshot {
     }
 }
 
-/// Draws `output` into a fresh offscreen buffer and reads it back: the picture as the user sees it, whatever
-/// the output's rotation.
-fn capture<R: AnyRenderer<T>, T>(renderer: &mut R, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
-    let mode = output.current_mode().ok_or("output has no mode")?;
-    let physical = output.current_transform().transform_size(mode.size);
-    let elements = scene.output_elements(renderer, output);
-    render_to_image(renderer, &elements, physical, output.current_scale().fractional_scale())
+/// Draws a region of `output` into a fresh offscreen buffer and reads it back.
+fn capture<R: AnyRenderer<T>, T>(
+    renderer: &mut R,
+    scene: &mut Scene,
+    output: &Output,
+    region: Rectangle<i32, Physical>,
+) -> Result<Screenshot, String> {
+    let moved = Point::from((-region.loc.x, -region.loc.y));
+    let elements = scene.output_elements(renderer, output).into_iter();
+    let elements: Vec<_> =
+        elements.map(|e| RelocateRenderElement::from_element(e, moved, Relocate::Relative)).collect();
+    render_to_image(renderer, &elements, region.size, output.current_scale().fractional_scale())
 }
 
 /// Renders `elements` into a fresh offscreen buffer of `size` and reads it back as RGBA.

@@ -39,7 +39,8 @@ use smithay::utils::{Clock, Logical, Monotonic, Point, Rectangle};
 
 use ri3_tree::{ConId, Owner, Rect};
 
-use self::capture::{CastRender, Geometry, Outcome, Picture, Pointer, Source};
+use self::capture::{CastRender, Outcome, Picture, Pointer};
+pub use self::capture::{Geometry, Source};
 use self::portal::{StartOutcome, StartRequest, StreamInfo};
 use self::stream::{CastStream, Frame, PipeWire, State};
 use self::target::{Kind, OutputInfo, Target};
@@ -119,7 +120,7 @@ impl ScreenCast {
     pub fn groups(&self) -> Vec<ConId> {
         let con = |cast: &Cast| match cast.target {
             Target::Con(con) => Some(con),
-            Target::Output(_) => None,
+            Target::Output(_) | Target::Screen => None,
         };
         self.casts.iter().filter_map(con).collect()
     }
@@ -233,7 +234,7 @@ impl Ri3 {
             .iter()
             .rposition(|c| match c.target {
                 Target::Con(con) => c.kind == Kind::Group && focused.is_some_and(|f| self.tree.has_ancestor(f, con)),
-                Target::Output(_) => false,
+                Target::Output(_) | Target::Screen => false,
             })
             .unwrap_or(0);
         // Apps outside a sandbox often have no id.
@@ -322,6 +323,7 @@ impl Ri3 {
     fn target_label(&self, target: &Target) -> String {
         match target {
             Target::Output(name) => name.clone(),
+            Target::Screen => "all monitors".into(),
             Target::Con(con) => {
                 let Some(c) = self.tree.try_get(*con) else { return String::new() };
                 match &c.window {
@@ -337,15 +339,16 @@ impl Ri3 {
         let cast = self.screencast.casts.iter().find(|c| c.id == id).expect("cast exists");
         let rect = self.cast_source(&cast.target).map(|(_, g)| g.rect).unwrap_or_default();
         let (position, source_type) = match cast.target {
-            Target::Output(_) => (Some((rect.x, rect.y)), portal::SOURCE_MONITOR),
+            Target::Output(_) | Target::Screen => (Some((rect.x, rect.y)), portal::SOURCE_MONITOR),
             Target::Con(_) => (None, portal::SOURCE_WINDOW),
         };
         StreamInfo { node_id: 0, id: id.to_string(), size: (rect.width, rect.height), position, source_type }
     }
 
     /// What `target` shows now and where, or `None` if it is gone or shows nothing.
-    fn cast_source(&self, target: &Target) -> Option<(Source, Geometry)> {
+    pub fn cast_source(&self, target: &Target) -> Option<(Source, Geometry)> {
         match target {
+            Target::Screen => None,
             Target::Output(name) => {
                 let output = self.space.outputs().find(|o| o.name() == *name)?.clone();
                 let geo = self.space.output_geometry(&output)?;
@@ -447,6 +450,7 @@ impl Ri3 {
             .filter(|cast| match &cast.target {
                 Target::Con(con) => !self.tree.exists(*con),
                 Target::Output(name) => !self.space.outputs().any(|o| o.name() == *name),
+                Target::Screen => true,
             })
             .map(|cast| cast.id)
             .collect();
@@ -626,7 +630,7 @@ impl Ri3 {
     /// Whether the pointer is drawn into a cast: asked for, and over what the cast shows on screen.
     fn shows_pointer(&self, cast: &Cast, geometry: &Geometry, at: Point<f64, Logical>) -> bool {
         let on_screen = match cast.target {
-            Target::Output(_) => true,
+            Target::Output(_) | Target::Screen => true,
             Target::Con(con) => self.tree.is_window_visible(con),
         };
         let r = geometry.rect;
@@ -688,7 +692,11 @@ impl Ri3 {
 
     fn screencast_status(&self) -> Value {
         let picker = match self.prompts.open() {
-            Some((Question::Cast(request), View::Picker(picker))) => picker.to_json(&request.session),
+            Some((Question::Cast(request), View::Picker(picker))) => {
+                let mut picker = picker.to_json();
+                picker["session"] = json!(request.session);
+                picker
+            }
             _ => Value::Null,
         };
         let casts: Vec<Value> = self
@@ -699,6 +707,7 @@ impl Ri3 {
                 let shared = c.stream.shared.borrow();
                 let (kind, con, output) = match &c.target {
                     Target::Output(name) => ("output", None, Some(name.clone())),
+                    Target::Screen => ("screen", None, None),
                     Target::Con(con) => ("con", Some(con.0), None),
                 };
                 json!({

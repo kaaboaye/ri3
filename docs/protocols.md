@@ -16,7 +16,6 @@ replaced at login, so a protocol that is new there works from the next login on.
 | what | who has it | why | known to ri3-session |
 | --- | --- | --- | --- |
 | **1. Noticed every day** | | | |
-| Portal `Screenshot`, with `PickColor` | sway, Hyprland | without it screenshot and color tools of apps and Flatpaks fail | - |
 | X11: sticky, `_NET_WM_DESKTOP`, `_NET_CURRENT_DESKTOP`, `_NET_CLOSE_WINDOW` from clients | i3 | i3 answers these | - |
 | **2. Small, smithay has most of it** | | | |
 | `gamma-control` | 6 of 7 | night light (gammastep, wlsunset) | yes |
@@ -46,4 +45,5 @@ Windows: `xdg-shell`, `xdg-decoration` and KDE's, `xdg-activation`, `xdg-foreign
 `keyboard-shortcuts-inhibit`, `xwayland-keyboard-grab`, `idle-notify`, `idle-inhibit`. Clipboard: core, primary
 selection, `data-control` (wlr and ext). Drag and drop: with the app's picture under the pointer, also from and to X11
 apps (XDND). Screens: `xdg-output`, `output-management`, `output-power-management`. Capture: `wlr-screencopy`,
-`ext-image-copy-capture` of outputs. Portals: `ScreenCast`, `GlobalShortcuts`. Control: i3's IPC, complete.
+`ext-image-copy-capture` of outputs. Portals: `ScreenCast`, `Screenshot`
+(version 2: GTK picks colors with no other), `GlobalShortcuts`. Control: i3's IPC, complete.

@@ -83,6 +83,13 @@ fn point(p: Point<f64, Logical>) -> (i32, i32) {
 }
 
 impl Ri3 {
+    /// Changes how the pointer looks, on the screen and in screen casts.
+    pub fn set_cursor_image(&mut self, image: CursorImageStatus) {
+        self.screencast.cursor_image = image.clone();
+        self.backend.set_cursor(image);
+        self.needs_redraw |= self.draws_pointer();
+    }
+
     pub fn mouse_dragging(&self) -> bool {
         self.mouse.drag.is_some()
     }
@@ -170,6 +177,7 @@ impl Ri3 {
         let (x, y) = point(location);
         self.tree.set_pointer_position(&Owner::User, x, y);
         self.focus_follows_mouse_at(location);
+        self.prompt_motion(location);
     }
 
     /// focus_follows_mouse: like X11's EnterNotify, only when the pointer gets onto another container.
@@ -242,6 +250,7 @@ impl Ri3 {
         }
         let i3b = i3_button(button);
         if !pressed {
+            self.prompt_button_released(location);
             let consumed = self.mouse.consumed.iter().position(|&b| b == button).map(|i| self.mouse.consumed.remove(i));
             if let Some(i) = self.mouse.armed.iter().position(|(b, ..)| *b == button) {
                 let (_, binding, con) = self.mouse.armed.remove(i);

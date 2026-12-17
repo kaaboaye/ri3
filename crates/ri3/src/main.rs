@@ -41,6 +41,7 @@ mod render;
 mod restart;
 mod screencast;
 mod screencopy;
+mod screenshot;
 mod shortcuts;
 mod stand_ins;
 mod state;

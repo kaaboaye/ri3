@@ -24,11 +24,12 @@ the code that also drives real monitors (run the scenarios on it after changing 
 `./dev cargo build --workspace --examples`.
 
 What goes through xdg-desktop-portal needs a session bus, PipeWire and the portal around ri3, which `with-portal.sh`
-starts: `screencast.sh` (sharing a window group), `app-shortcuts.sh` (keys apps have everywhere; under `ri3-session`, as it
+starts: `screencast.sh` (sharing a window group), `screenshot.sh` (pictures and colors for apps), `app-shortcuts.sh` (keys apps have everywhere; under `ri3-session`, as it
 restarts ri3), `app-shortcuts-chromium.sh` and `app-shortcuts-electron.sh` (the same with real apps):
 
     ./dev cargo build --workspace --bins --examples
     ./dev tests/e2e/with-portal.sh debug 1280x720 /src/tests/e2e/screencast.sh
+    ./dev tests/e2e/with-portal.sh debug 1920x1080,1280x720 /src/tests/e2e/screenshot.sh screenshot.config
     ./dev env RI3_E2E_PROGRAM=ri3-session tests/e2e/with-portal.sh debug 1280x720 /src/tests/e2e/app-shortcuts.sh app-shortcuts.config
 
 `ipc-clients.sh` (IPC clients that stop, read slowly or ask for more than they read) needs `-c
@@ -61,4 +62,4 @@ image has it.
 
 They use the test clients in `crates/ri3-bar/examples/test_client.rs` (a screen locker that unlocks through the
 protocol, output power, an idle inhibitor, xdg-activation, fullscreen, wlr-screencopy) and `foreign_toplevels.rs` (the
-window list), `png.py` to read screenshots and `layout.py` and `places.py` to print the tree.
+window list), `png.py` and `pictures.py` to read screenshots and `layout.py` and `places.py` to print the tree.

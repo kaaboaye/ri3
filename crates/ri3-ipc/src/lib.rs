@@ -58,6 +58,8 @@ pub enum MessageType {
     Ri3ScreenCast = 0x7269_0010,
     /// ri3 extension: the shortcuts apps have and the question about them (JSON in, JSON out).
     Ri3Shortcuts = 0x7269_0011,
+    /// ri3 extension: answers for apps that want a screenshot or a color (JSON in, JSON out).
+    Ri3Screenshot = 0x7269_0012,
     /// ri3 extension: how long the last changes of the layout took to get on screen (JSON out).
     Ri3Timings = 0x7269_0020,
 }
@@ -82,6 +84,7 @@ impl MessageType {
             0x7269_0001 => Ri3Agent,
             0x7269_0010 => Ri3ScreenCast,
             0x7269_0011 => Ri3Shortcuts,
+            0x7269_0012 => Ri3Screenshot,
             0x7269_0020 => Ri3Timings,
             _ => return None,
         })

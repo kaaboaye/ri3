@@ -1,4 +1,4 @@
-//! Questions on the screen: what to share, which keys an app may have. One at a time, the others wait. While one is open
+//! Questions on the screen: what to share or take a picture of, which keys an app may have. One at a time, the others wait. While one is open
 //! it gets all keys and clicks, and no binding runs. Nothing is asked while the session is locked; locking takes open
 //! questions back.
 
@@ -8,7 +8,8 @@ use std::collections::VecDeque;
 
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
 use smithay::input::keyboard::Keysym;
-use smithay::utils::{Logical, Point};
+use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+use smithay::utils::{Logical, Point, Rectangle};
 
 use ri3_tree::Rect;
 
@@ -16,6 +17,8 @@ use self::draw::{Canvas, Solids};
 use crate::render::{Origin, OutputElements};
 use crate::screencast::portal::{StartOutcome, StartRequest};
 use crate::screencast::{self};
+use crate::screenshot::color::ColorPicker;
+use crate::screenshot::portal::{ColorRequest, Outcome, ShotRequest};
 use crate::app_shortcuts::question::{Asked, KeyList};
 use crate::app_shortcuts::trigger::Trigger;
 use crate::state::Ri3;
@@ -25,6 +28,10 @@ use crate::text::Text;
 pub enum Question {
     /// What to share.
     Cast(StartRequest),
+    /// What to take a picture of.
+    Screenshot(ShotRequest),
+    /// Which color.
+    Color(ColorRequest),
     /// Which keys an app gets.
     Shortcuts(Asked),
 }
@@ -34,6 +41,8 @@ impl Question {
     pub fn handle(&self) -> &str {
         match self {
             Question::Cast(request) => &request.handle,
+            Question::Screenshot(request) => &request.handle,
+            Question::Color(request) => &request.handle,
             Question::Shortcuts(asked) => asked.request.as_ref().map_or("", |r| &r.handle),
         }
     }
@@ -42,6 +51,7 @@ impl Question {
         match self {
             Question::Cast(request) => Some(&request.session),
             Question::Shortcuts(asked) => asked.request.as_ref().map(|r| r.session.as_str()),
+            Question::Screenshot(_) | Question::Color(_) => None,
         }
     }
 
@@ -55,6 +65,7 @@ impl Question {
 /// How a question looks and what it does with keys and clicks.
 pub enum View {
     Picker(screencast::Picker),
+    Color(ColorPicker),
     KeyList(KeyList),
 }
 
@@ -66,6 +77,12 @@ pub enum Action {
     Cancel,
     /// The picker's choice with this number.
     Choose(usize),
+    /// An area of the screen.
+    Area(Rectangle<f64, Logical>),
+    /// The color here.
+    Point(Point<f64, Logical>),
+    /// The pointer goes this many pixels further.
+    Move(i32, i32),
     /// These keys were pressed for the shortcut being changed.
     Keys(Trigger),
     /// The app gets the shortcuts as listed.
@@ -109,6 +126,13 @@ impl Prompts {
         }
     }
 
+    pub fn color_picker(&mut self) -> Option<&mut ColorPicker> {
+        match &mut self.open {
+            Some((_, View::Color(picker))) => Some(picker),
+            _ => None,
+        }
+    }
+
     /// The elements of the open question on an output, front to back.
     pub fn elements<R>(
         &mut self,
@@ -127,6 +151,7 @@ impl Prompts {
         let mut canvas = Canvas::new(output, rect, origin, font, text, &mut self.solids);
         match view {
             View::Picker(picker) => picker.draw(&mut canvas),
+            View::Color(picker) => picker.draw(&mut canvas),
             View::KeyList(list) => list.draw(&mut canvas),
         }
         canvas.elements(renderer)
@@ -148,6 +173,12 @@ impl Ri3 {
         {
             let view = match &question {
                 Question::Cast(request) => self.cast_picker(request).map(View::Picker),
+                Question::Screenshot(request) => Some(View::Picker(self.screenshot_picker(request))),
+                Question::Color(request) => {
+                    let at = self.seat.get_pointer().unwrap().current_location();
+                    let app = if request.app_id.is_empty() { "an app" } else { &request.app_id };
+                    Some(View::Color(ColorPicker::new(app, at)))
+                }
                 Question::Shortcuts(asked) => Some(View::KeyList(self.shortcuts_list(asked))),
             };
             let Some(view) = view else {
@@ -163,7 +194,19 @@ impl Ri3 {
     /// A question appeared or went away: the keyboard and pointer go to it or back to the windows.
     fn prompt_changed(&mut self) {
         self.update_keyboard_focus();
+        let aims = match &self.prompts.open {
+            Some((_, View::Picker(picker))) => picker.takes_areas(),
+            Some((_, View::Color(_))) => true,
+            _ => false,
+        };
         self.refresh_pointer_focus();
+        if self.prompts.is_open() {
+            let icon = if aims { CursorIcon::Crosshair } else { CursorIcon::Default };
+            self.set_cursor_image(CursorImageStatus::Named(icon));
+        }
+        if self.prompts.color_picker().is_some() {
+            self.update_glass();
+        }
         self.needs_redraw = true;
     }
 
@@ -171,6 +214,8 @@ impl Ri3 {
     fn refuse(&mut self, question: Question) {
         match question {
             Question::Cast(request) => drop(request.reply.send(StartOutcome::Cancelled)),
+            Question::Screenshot(request) => drop(request.reply.send(Outcome::Cancelled)),
+            Question::Color(request) => drop(request.reply.send(Outcome::Cancelled)),
             Question::Shortcuts(asked) => self.refuse_shortcuts(asked, false),
         }
     }
@@ -205,14 +250,22 @@ impl Ri3 {
                 return;
             }
             Action::Keys(trigger) => return self.change_listed_keys(trigger),
-            Action::Cancel | Action::Choose(_) | Action::Allow | Action::Never => {}
+            Action::Move(dx, dy) => return self.nudge_pointer(dx, dy),
+            Action::Cancel | Action::Choose(_) | Action::Area(_) | Action::Point(_) | Action::Allow | Action::Never => {}
         }
         let Some((question, view)) = self.prompts.open.take() else { return };
+        // The window under the pointer changes it as it likes.
+        self.set_cursor_image(CursorImageStatus::default_named());
         self.prompt_changed();
         match (question, view, action) {
             (Question::Cast(request), View::Picker(picker), Action::Choose(i)) => {
                 self.begin_cast(request, picker.candidates[i].target.clone());
             }
+            (Question::Screenshot(request), View::Picker(picker), Action::Choose(i)) => {
+                self.take_screenshot(request, &picker.candidates[i].target);
+            }
+            (Question::Screenshot(request), _, Action::Area(area)) => self.take_screenshot_of_area(request, area),
+            (Question::Color(request), _, Action::Point(at)) => self.answer_color(request, at),
             (Question::Shortcuts(asked), View::KeyList(list), Action::Allow) => self.allow_shortcuts(asked, list),
             (Question::Shortcuts(asked), _, Action::Never) => self.refuse_shortcuts(asked, true),
             (question, ..) => self.refuse(question),
@@ -224,6 +277,7 @@ impl Ri3 {
     pub fn prompt_key(&mut self, key: Key) {
         let action = match &mut self.prompts.open {
             Some((_, View::Picker(picker))) => picker.key(key.sym),
+            Some((_, View::Color(picker))) => picker.key(key.sym),
             Some((_, View::KeyList(list))) => list.key(key),
             None => Action::None,
         };
@@ -241,9 +295,29 @@ impl Ri3 {
     pub fn prompt_click(&mut self, at: Point<f64, Logical>) {
         let action = match &mut self.prompts.open {
             Some((_, View::Picker(picker))) => picker.click(at),
+            Some((_, View::Color(_))) => Action::Point(at),
             Some((_, View::KeyList(list))) => list.click(at),
             None => Action::None,
         };
         self.prompt_action(action);
+    }
+
+    /// The pointer moved, with or without a button, while a question may be open.
+    pub fn prompt_motion(&mut self, at: Point<f64, Logical>) {
+        match &mut self.prompts.open {
+            Some((_, View::Picker(picker))) => {
+                let action = picker.motion(at);
+                self.prompt_action(action);
+            }
+            Some((_, View::Color(_))) => self.update_glass(),
+            _ => {}
+        }
+    }
+
+    pub fn prompt_button_released(&mut self, at: Point<f64, Logical>) {
+        if let Some((_, View::Picker(picker))) = &mut self.prompts.open {
+            let action = picker.release(at);
+            self.prompt_action(action);
+        }
     }
 }

@@ -9,40 +9,27 @@
 //! instead of binding anything, `--configure` asks for the window to change the keys. Runs until its standard input
 //! ends. Exits with 1 if the portal refused, saying `refused CODE`.
 
+#[path = "common/portal.rs"]
+mod portal;
+
 use std::collections::HashMap;
 use std::io::Read;
 use std::pin::Pin;
 use std::task::Poll;
 
 use futures_core::Stream;
-use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
+use zbus::{Connection, OwnedObjectPath, Variant};
 
-const DEST: &str = "org.freedesktop.portal.Desktop";
-const PATH: &str = "/org/freedesktop/portal/desktop";
+use portal::{DEST, PATH, Vardict, register, request};
+
 const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
 
-type Vardict = HashMap<String, OwnedVariant>;
 type ShortcutList = Vec<(String, Vardict)>;
 
 fn say(line: String) {
     use std::io::Write;
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{line}").and_then(|()| out.flush());
-}
-
-async fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
-    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
-}
-
-/// Calls a portal method that answers through a Request object's `Response` signal.
-async fn request(conn: &Connection, method: &str, token: &str, body: impl serde::Serialize + zbus::DynamicType) -> zbus::Result<(u32, Vardict)> {
-    let sender = conn.unique_name().unwrap().trim_start_matches(':').replace('.', "_");
-    let path = format!("{PATH}/request/{sender}/{token}");
-    let proxy = zbus::Proxy::new(conn, DEST, path.as_str(), "org.freedesktop.portal.Request").await?;
-    let mut responses = proxy.receive_signal("Response").await?;
-    let _: OwnedObjectPath = conn.call_method(Some(DEST), PATH, Some(SHORTCUTS), method, &body).await?.body().deserialize()?;
-    let message = next(&mut responses).await.ok_or_else(|| zbus::Error::Failure("no response".into()))?;
-    message.body().deserialize()
 }
 
 fn text(properties: &Vardict, name: &str) -> String {
@@ -60,13 +47,12 @@ async fn run() -> zbus::Result<i32> {
     let option = |name: &str| options.iter().any(|o| o == name);
 
     let conn = Connection::session().await?;
-    let registry = Some("org.freedesktop.host.portal.Registry");
-    conn.call_method(Some(DEST), PATH, registry, "Register", &(&app_id, HashMap::<&str, Variant>::new())).await?;
+    register(&conn, &app_id).await?;
 
     let portal = zbus::Proxy::new(&conn, DEST, PATH, SHORTCUTS).await?;
     let mut signals = portal.receive_all_signals().await?;
     let session = HashMap::from([("handle_token", Variant::from("create")), ("session_handle_token", Variant::from("shortcuts"))]);
-    let (code, results) = request(&conn, "CreateSession", "create", (session,)).await?;
+    let (code, results) = request(&conn, SHORTCUTS, "CreateSession", "create", (session,)).await?;
     if code != 0 {
         say(format!("refused {code}"));
         return Ok(1);
@@ -77,7 +63,7 @@ async fn run() -> zbus::Result<i32> {
 
     let token = HashMap::from([("handle_token", Variant::from("bind"))]);
     let (code, results) = if option("--list") {
-        request(&conn, "ListShortcuts", "bind", (&session, token)).await?
+        request(&conn, SHORTCUTS, "ListShortcuts", "bind", (&session, token)).await?
     } else {
         let wanted: Vec<(&str, HashMap<&str, Variant>)> = shortcuts
             .iter()
@@ -89,7 +75,7 @@ async fn run() -> zbus::Result<i32> {
                 (id, description.into_iter().chain(keys).collect())
             })
             .collect();
-        request(&conn, "BindShortcuts", "bind", (&session, wanted, "", token)).await?
+        request(&conn, SHORTCUTS, "BindShortcuts", "bind", (&session, wanted, "", token)).await?
     };
     if code != 0 {
         say(format!("refused {code}"));

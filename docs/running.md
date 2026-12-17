@@ -346,8 +346,8 @@ org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems` lists what has regi
 ## Desktop portals
 
 Apps ask for some things through xdg-desktop-portal, sandboxed ones for everything. ri3 itself does what needs the
-compositor: [sharing the screen](#screen-sharing) and [keys that work everywhere](#shortcuts-of-apps). GTK's portal does
-the rest (file chooser, settings, …).
+compositor: [sharing the screen](#screen-sharing), [screenshots](#screenshots-for-apps) and
+[keys that work everywhere](#shortcuts-of-apps). GTK's portal does the rest (file chooser, settings, …).
 
 Setup, once, and again when one of these files changed (PipeWire, WirePlumber, `xdg-desktop-portal` and
 `xdg-desktop-portal-gtk` have to be installed):
@@ -386,6 +386,28 @@ costs little CPU. Apps that cannot do that get them through shared memory.
 `ri3-msg -t screencast` prints running casts and the open picker. `ri3-msg -t screencast '{"action":"pick","hint":"c"}'`
 (or `"con_id":12`, `"output":"DP-1"`) chooses, `{"action":"cancel"}` closes the picker, `{"action":"stop","cast":1}`
 ends a cast.
+
+## Screenshots for apps
+
+Apps and Flatpaks take screenshots and pick colors through the Screenshot portal. (`grim` and the like do not need it, see
+[above](#screenshots-recording-and-the-clipboard).)
+
+- An app that wants the whole screen at once: the portal asks once whether it may, and remembers the answer.
+  `flatpak permission-reset APP_ID` takes it back; `flatpak permissions screenshot` lists who may.
+- An app that lets you choose: the same picker as for sharing, with all monitors together as the first choice. Dragging
+  over the screen takes an area.
+- A color: a magnifying glass follows the pointer. Click or press Enter; arrows move by one pixel.
+
+Nothing of this is in the picture. Pictures have the pixels of the monitor, whatever its scale; one over several monitors
+has those of the sharpest, and the others are enlarged to match. Behind the lock screen no app gets anything. The files are
+in `$XDG_RUNTIME_DIR/ri3/screenshots`, in memory and readable by you only; ri3 keeps the last ten.
+
+GTK 3 and 4 programs (Firefox among them) show the button that picks a color from the screen if they run as a Flatpak, or
+with `GTK_USE_PORTAL=1` in their environment.
+
+`ri3-msg -t screenshot` prints what an app asks for, and answers for tests and scripts, like `-t screencast`:
+`{"action":"pick","output":"DP-1"}` (`"*"` for all monitors), `"con_id":12`, `"area":[X,Y,WIDTH,HEIGHT]` or, for a color,
+`"point":[X,Y]`; `{"action":"cancel"}`.
 
 ## Shortcuts of apps
 

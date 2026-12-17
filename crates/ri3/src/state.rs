@@ -103,6 +103,7 @@ pub struct Ri3 {
     /// The portals ri3 offers to apps on the session bus.
     pub portal: Option<crate::portal::Portal>,
     pub screencast: crate::screencast::ScreenCast,
+    pub screenshots: crate::screenshot::Screenshots,
     /// Shortcuts of apps that work everywhere.
     pub app_shortcuts: crate::app_shortcuts::AppShortcuts,
     /// Questions on the screen.
@@ -281,6 +282,7 @@ impl Ri3 {
             nagbars: Default::default(),
             portal: None,
             screencast: Default::default(),
+            screenshots: Default::default(),
             app_shortcuts: Default::default(),
             prompts: Default::default(),
             compositor_state,
@@ -366,6 +368,7 @@ impl Ri3 {
         self.update_shortcuts();
         self.update_surfaces_above();
         if self.needs_redraw {
+            self.update_glass();
             self.damage_casts();
             match &mut self.backend {
                 Backend::Udev(_) => {}
@@ -473,6 +476,7 @@ impl Ri3 {
         pointer.frame(self);
         self.tree.set_pointer_position(&Owner::User, x, y);
         self.needs_redraw |= self.draws_pointer();
+        self.prompt_motion(location);
     }
 
     /// Starts `command` through `sh -c` in the session environment (with our Xwayland as `DISPLAY`).

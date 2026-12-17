@@ -87,6 +87,10 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    pub fn picture(&mut self, picture: TextBuffer, at: Rect) {
+        self.layer().texts.push((picture, at));
+    }
+
     pub fn fill(&mut self, r: Rect, color: [f32; 4]) {
         if r.width <= 0 || r.height <= 0 {
             return;

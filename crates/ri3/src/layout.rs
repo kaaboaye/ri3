@@ -80,6 +80,11 @@ impl Default for Layouts {
 }
 
 impl Layouts {
+    /// No layout waits for its windows.
+    pub fn is_settled(&self) -> bool {
+        !self.transactions.is_in_flight()
+    }
+
     /// The layout on screen.
     pub fn current(&self) -> Rc<Snapshot> {
         self.transactions.current().clone()
