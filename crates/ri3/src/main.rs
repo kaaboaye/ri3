@@ -214,7 +214,17 @@ fn main() -> ExitCode {
     let _ = smithay::reexports::rustix::thread::set_name(c"ri3");
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     let colors = std::io::stderr().is_terminal();
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(colors).init();
+    // Never waits for whoever reads the log, see `ri3_keeper::log`.
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(ri3_keeper::log::stderr).with_ansi(colors).init();
+    std::panic::set_hook(Box::new(|panic| {
+        let thread = std::thread::current();
+        let mut text = format!("thread '{}' {panic}\n", thread.name().unwrap_or("?"));
+        let backtrace = std::backtrace::Backtrace::capture();
+        if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+            text += &format!("{backtrace}\n");
+        }
+        ri3_keeper::log::stderr().line(text.as_bytes());
+    }));
 
     let options = parse_options();
     if options.check_config {

@@ -8,6 +8,7 @@
 
 pub mod connection;
 pub mod control;
+pub mod log;
 pub mod object;
 pub mod protocols;
 pub mod relay;

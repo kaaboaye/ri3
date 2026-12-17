@@ -40,7 +40,7 @@ struct Session {
 }
 
 pub fn log(text: &str) {
-    eprintln!("ri3-session: {text}");
+    ri3_keeper::log::stderr().line(format!("ri3-session: {text}\n").as_bytes());
 }
 
 fn main() -> ExitCode {

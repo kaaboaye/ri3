@@ -2,7 +2,7 @@
 //! failed its exit status and what it said. ri3 never waits; `ri3-agent` asks again for a moment.
 
 use std::collections::{HashSet, VecDeque};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -50,7 +50,7 @@ fn follow(mut child: Child, mut output: std::io::PipeReader) -> Arc<Mutex<State>
     std::thread::spawn(move || {
         let mut buffer = [0; 4096];
         while let Ok(n @ 1..) = output.read(&mut buffer) {
-            let _ = std::io::stderr().write_all(&buffer[..n]);
+            ri3_keeper::log::stderr().line(&buffer[..n]);
             let mut state = reader.lock().unwrap();
             state.output.extend(&buffer[..n]);
             let excess = state.output.len().saturating_sub(OUTPUT);
