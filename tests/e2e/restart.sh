@@ -62,6 +62,9 @@ $M 'workspace 6' >/dev/null
 xterm -T x11 -e sh -c "$count$work/xcounter; sleep 0.1; done" &
 XTERM=$!
 sleep 1.5
+A=/src/target/debug/ri3-agent
+$A session start keep >/dev/null; sleep 1.5
+$A --session keep launch "foot -T inside sh -c 'cat >$work/agent'" >/dev/null; sleep 1
 $M 'workspace 4' >/dev/null; sleep 0.3; shot 1
 $M 'workspace 1; mode resize' >/dev/null
 weston-simple-shm >/dev/null 2>&1 &
@@ -82,11 +85,15 @@ goes_on "apps went on" "$work/counter"
 goes_on "X11 apps went on" "$work/xcounter"
 changes "X11 apps still draw" 6
 
+check "agent sessions are known" "$($A session list | grep -o '"name":"[^"]*"')" '"name":"keep"'
+$A --session keep type hello >/dev/null; $A --session keep key Return >/dev/null; sleep 0.3
+check "and their agents can go on" "$(cat "$work/agent")" hello
+
 # Windows react: a new size, a closed window, a new one.
 $M 'mode default; [title="^floating$"] kill; workspace 1' >/dev/null
 open new "sleep 100" 208080
-check "windows open and close" "$(tree | grep -oE ' (counter|two|three|hidden|floating|x11|new) ' | tr -d '\n')" \
-    " counter  two  three  new  hidden  x11 "
+check "windows open and close" "$(tree | grep -oE ' (counter|two|three|hidden|floating|x11|new|ri3 agent: keep) ' | tr -d '\n')" \
+    " counter  two  three  new  hidden  x11  ri3 agent: keep "
 
 # A crash.
 tree >"$E/restart-tree-3"
@@ -99,6 +106,9 @@ check "the same tree after a crash" "$(diff "$E/restart-tree-3" "$E/restart-tree
 changes "X11 apps still draw after a crash" 6
 $M 'kill' >/dev/null; sleep 0.5
 check "and can be closed" "$(kill -0 $XTERM 2>/dev/null || echo closed)" closed
+
+$A session stop keep >/dev/null; sleep 0.5
+check "sessions can be stopped" "$(tree | grep -c 'ri3 agent')" 0
 
 echo "== $fails failures"
 rm -rf "$work"
