@@ -167,19 +167,9 @@ impl WaylandDndGrabHandler for Ri3 {
 impl OutputHandler for Ri3 {}
 
 impl FractionalScaleHandler for Ri3 {
-    /// The scale of the output the surface's window is on (the first output until it is managed).
+    /// The scale of the output the surface is on (the focused one until it is shown somewhere).
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        let mut root = surface.clone();
-        while let Some(parent) = get_parent(&root) {
-            root = parent;
-        }
-        let output = self
-            .windows
-            .find_by_surface(&root)
-            .and_then(|w| crate::windows::Windows::id_of(&w))
-            .and_then(|id| self.tree.find_window(id))
-            .and_then(|con| self.output_of_con(con))
-            .or_else(|| self.space.outputs().next().cloned());
+        let output = self.output_of_surface(&surface).or_else(|| self.focused_output());
         if let Some(output) = output {
             let scale = output.current_scale().fractional_scale();
             smithay::wayland::compositor::with_states(&surface, |states| {

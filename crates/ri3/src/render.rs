@@ -263,7 +263,7 @@ impl Scene<'_> {
         }
 
         // X11 menus and tooltips above all windows.
-        let unmanaged = crate::xwayland::unmanaged_elements(self.windows, renderer, shown.rect);
+        let unmanaged = crate::xwayland::unmanaged_elements(self.windows, renderer, shown.rect, origin);
         elements.extend(unmanaged.into_iter().map(OutputElements::Surface));
 
         for item in &shown.items {

@@ -6,6 +6,14 @@ outputs() { $M -t get_outputs | python3 -c "import json,sys; [print(' ', o['name
 foot -T one sh -c 'echo drawn at scale 1.5; sleep 60' & sleep 1
 echo "from the config:"; outputs
 /src/target/debug/ri3-agent user-screenshot -o /src/target/e2e/outputs.png >/dev/null
+# Layer surfaces at the edge of a scaled output: their position has to be scaled too.
+E=/src/target/e2e
+P="python3 /src/tests/e2e/png.py"
+/src/target/debug/ri3-nagbar -e bottom -m hello & NAGBAR=$!
+sleep 0.7
+grim -o HEADLESS-1 $E/outputs-nagbar.png
+[ "$($P $E/outputs-nagbar.png 4 1074)" = 900000 ] && echo "ok: a bar at the bottom at scale 1.5" || echo "FAIL: no bar at the bottom"
+kill $NAGBAR
 if command -v wlr-randr >/dev/null; then
     wlr-randr --output HEADLESS-2 --scale 2 --transform normal --pos 0,720; echo "wlr-randr exit $?"
     echo "after wlr-randr:"; outputs
@@ -16,8 +24,6 @@ else
 fi
 
 # A monitor that is plugged in while the session is locked: black, then the locker's surface; never the desktop.
-E=/src/target/e2e
-P="python3 /src/tests/e2e/png.py"
 rm -f /tmp/ri3-unlock-outputs
 wlr-randr --output HEADLESS-2 --off
 /src/target/debug/examples/test_client lock /tmp/ri3-unlock-outputs >/dev/null &

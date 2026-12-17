@@ -3,13 +3,16 @@
 
 use ri3_config::config::{OutputConfig, OutputScale, OutputTransform, Placement, arrange_outputs, logical_size};
 use ri3_tree::{Owner, Rect};
+use smithay::desktop::{WindowSurfaceType, find_popup_root_surface, layer_map_for_output};
 use smithay::output::{Output, Scale};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Transform;
-use smithay::wayland::compositor::send_surface_state;
+use smithay::wayland::compositor::{SurfaceData, get_parent, send_surface_state};
 use smithay::wayland::fractional_scale::with_fractional_scale;
 
 use crate::backend::Backend;
 use crate::state::Ri3;
+use crate::windows::Windows;
 
 /// How sway names a monitor in `output "…"` lines and `get_outputs`: `make model serial`.
 pub fn identifier(output: &Output) -> String {
@@ -102,20 +105,47 @@ impl Ri3 {
         self.confirm_lock();
     }
 
-    /// Tells every window the scale of the output it is on, for `wp-fractional-scale-v1` (and the integer
-    /// `wl_surface.preferred_buffer_scale`), so clients draw at the right resolution.
+    /// Tells every window and layer surface the scale of the output it is on, for `wp-fractional-scale-v1` (and the
+    /// integer `wl_surface.preferred_buffer_scale`), so clients draw at the right resolution.
     pub fn update_surface_scales(&self) {
+        let tell = |output: &Output, surface: &WlSurface, states: &SurfaceData| {
+            let scale = output.current_scale();
+            with_fractional_scale(states, |fs| fs.set_preferred_scale(scale.fractional_scale()));
+            send_surface_state(surface, states, scale.integer_scale(), output.current_transform());
+        };
+        for output in self.space.outputs() {
+            for layer in layer_map_for_output(output).layers() {
+                layer.with_surfaces(|surface, states| tell(output, surface, states));
+            }
+        }
         for con in self.tree.all_windows() {
             let c = self.tree.get(con);
             let Some(window) = c.window.as_ref().and_then(|w| w.id).and_then(|id| self.windows.get(id)) else { continue };
             let Some(output) = self.output_of_con(con) else { continue };
-            let (fractional, integer, transform) =
-                (output.current_scale().fractional_scale(), output.current_scale().integer_scale(), output.current_transform());
-            window.with_surfaces(|surface, states| {
-                with_fractional_scale(states, |fs| fs.set_preferred_scale(fractional));
-                send_surface_state(surface, states, integer, transform);
-            });
+            window.with_surfaces(|surface, states| tell(&output, surface, states));
         }
+    }
+
+    /// The output a surface is on: that of its window, its layer surface or the one its popup belongs to.
+    pub fn output_of_surface(&self, surface: &WlSurface) -> Option<Output> {
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if let Some(popup) = self.popups.find_popup(&root)
+            && let Ok(parent) = find_popup_root_surface(&popup)
+        {
+            root = parent;
+        }
+        let layer_output = || {
+            self.space.outputs().find(|o| layer_map_for_output(o).layer_for_surface(&root, WindowSurfaceType::TOPLEVEL).is_some())
+        };
+        self.windows
+            .find_by_surface(&root)
+            .and_then(|w| Windows::id_of(&w))
+            .and_then(|id| self.tree.find_window(id))
+            .and_then(|con| self.output_of_con(con))
+            .or_else(|| layer_output().cloned())
     }
 
     /// The smithay output showing a tree container's workspace.
