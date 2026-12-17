@@ -15,6 +15,7 @@ use crate::render::Scene;
 /// Background behind all windows.
 pub const CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
+#[allow(clippy::large_enum_variant, reason = "there is one backend per process")]
 pub enum Backend {
     Headless(headless::Headless),
     Nested(nested::Nested),
