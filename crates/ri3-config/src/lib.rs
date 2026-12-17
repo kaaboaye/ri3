@@ -8,6 +8,7 @@
 pub mod command;
 pub mod config;
 pub mod criteria;
+pub mod output_name;
 pub mod parser;
 pub mod preprocess;
 pub mod spec;

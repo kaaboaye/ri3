@@ -47,7 +47,7 @@ fn examples() -> Vec<(&'static str, Command)> {
         ("focus next", C::FocusDirection { direction: FocusDirection::Next }),
         ("focus parent", C::FocusLevel { level: FocusLevel::Parent }),
         ("focus child", C::FocusLevel { level: FocusLevel::Child }),
-        ("focus output HDMI-1 DP-1", C::FocusOutput { outputs: vec!["HDMI-1".into(), "DP-1".into()] }),
+        ("focus output HDMI-A-1 DP-1", C::FocusOutput { outputs: vec!["HDMI-A-1".into(), "DP-1".into()] }),
         ("focus prev sibling", C::FocusSibling { direction: SiblingDirection::Prev }),
         ("focus mode_toggle", C::FocusWindowMode { mode: FocusWindowMode::ModeToggle }),
         ("fullscreen", C::Fullscreen { action: ToggleAction::Toggle, global: false }),
@@ -79,8 +79,8 @@ fn examples() -> Vec<(&'static str, Command)> {
         ("move window to mark target", C::MoveConToMark { mark: "target".into() }),
         ("move container to output left", C::MoveConToOutput { outputs: vec!["left".into()], workspace: false }),
         (
-            "move workspace to output DP-1 HDMI-1",
-            C::MoveConToOutput { outputs: vec!["DP-1".into(), "HDMI-1".into()], workspace: true },
+            "move workspace to output DP-1 HDMI-A-1",
+            C::MoveConToOutput { outputs: vec!["DP-1".into(), "HDMI-A-1".into()], workspace: true },
         ),
         ("move to workspace next_on_output", C::MoveConToWorkspace { workspace: RelativeWorkspace::NextOnOutput }),
         ("move workspace current", C::MoveConToWorkspace { workspace: RelativeWorkspace::Current }),
@@ -258,6 +258,14 @@ fn output_power_extension() {
     assert_eq!(
         ops("output HDMI-A-1 power toggle"),
         [Command::OutputPower { output: "HDMI-A-1".into(), power: ToggleAction::Toggle }]
+    );
+    assert_eq!(
+        ops("focus output DisplayPort-0, move workspace to output HDMI-1 right, output DisplayPort-2 power off"),
+        [
+            Command::FocusOutput { outputs: vec!["DP-1".into()] },
+            Command::MoveConToOutput { outputs: vec!["HDMI-A-1".into(), "right".into()], workspace: true },
+            Command::OutputPower { output: "DP-3".into(), power: ToggleAction::Disable },
+        ]
     );
     assert!(CommandList::parse("output * power sideways").error.is_some());
     assert!(CommandList::parse("output * mode 1920x1080").error.is_some(), "only power is a runtime command");

@@ -524,11 +524,10 @@ impl Tree {
 
         // Move workspaces assigned to this output over from other outputs.
         for ws in self.workspaces() {
-            let ws_name = self.get(ws).name().to_string();
             let current_output = self.output_of(ws).unwrap();
             if current_output != output
                 && self.get(current_output).owner == owner
-                && self.settings.assigned_output(&ws_name, self.get(ws).num).is_some_and(|o| o == name)
+                && self.workspace_output(self.get(ws).name(), self.get(ws).num, &owner) == Some(output)
             {
                 self.move_workspace_to_output(ws, output);
             }
@@ -593,20 +592,20 @@ impl Tree {
     /// The name for a new workspace on `output`: its assigned workspace if one is free, else the lowest free
     /// number (i3's `create_workspace_on_output`).
     pub(crate) fn free_workspace_name_for(&self, output: ConId) -> String {
-        let output_name = self.get(output).name().to_string();
-        for (ws_name, outputs) in &self.settings.workspace_outputs {
-            if outputs.first().is_some_and(|o| *o == output_name) && self.workspace_by_name(ws_name).is_none() {
+        let owner = &self.get(output).owner;
+        for (ws_name, _) in &self.settings.workspace_outputs {
+            if self.workspace_output(ws_name, -1, owner) == Some(output) && self.workspace_by_name(ws_name).is_none() {
                 return ws_name.clone();
             }
         }
         // Agent outputs number their workspaces from 11 so they never shadow the user's 1-10.
-        let start = if self.get(output).owner == Owner::User { 1 } else { 11 };
+        let start = if owner == &Owner::User { 1 } else { 11 };
         (start..)
             .map(|n| n.to_string())
             .find(|n| {
                 self.workspace_by_name(n).is_none()
                     && self.workspace_by_number(n.parse().unwrap()).is_none()
-                    && self.settings.assigned_output(n, n.parse().unwrap()).is_none_or(|o| o == output_name)
+                    && self.workspace_output(n, n.parse().unwrap(), owner).is_none_or(|o| o == output)
             })
             .unwrap()
     }
@@ -681,10 +680,7 @@ impl Tree {
         }
         let num = workspace_number(name);
         let output = self
-            .settings
-            .assigned_output(name, num)
-            .and_then(|o| self.output_by_name(o))
-            .filter(|&o| &self.get(o).owner == owner)
+            .workspace_output(name, num, owner)
             .or_else(|| self.focused_output(owner))
             .expect("no output to create a workspace on");
         self.create_workspace(name, output)

@@ -2,6 +2,7 @@ use ri3_ipc::EventType;
 
 use super::Fixture;
 use crate::settings::Settings;
+use crate::{Owner, Rect};
 
 fn with_workspaces(names: &[&str]) -> Fixture {
     let mut f = Fixture::new();
@@ -165,4 +166,32 @@ fn move_workspace_to_output() {
     // Now OUT-2 needs a new workspace, and the empty workspace 3 is closed.
     assert_eq!(f.workspace_names(), ["1", "2"]);
     assert_eq!(f.ws_name(), "1");
+}
+
+#[test]
+fn workspace_assigned_to_the_first_output_that_exists() {
+    let settings = Settings {
+        workspace_outputs: vec![
+            ("1".into(), vec!["OUT-3".into(), "OUT-2".into()]),
+            ("5: mail".into(), vec!["OUT-9".into()]),
+            ("5".into(), vec!["OUT-2".into()]),
+        ],
+        ..Settings::default()
+    };
+    let mut f = Fixture::with_settings(settings);
+    let output_of = |f: &Fixture, ws: &str| {
+        let ws = f.tree.workspace_by_name(ws).unwrap();
+        f.tree.get(f.tree.output_of(ws).unwrap()).name().to_string()
+    };
+    // Neither output of workspace 1 is there.
+    f.ok("workspace 1");
+    assert_eq!(output_of(&f, "1"), "OUT-1");
+    f.open("a");
+    f.tree.add_output("OUT-2", Rect::new(1000, 0, 1000, 600), Owner::User);
+    assert_eq!(output_of(&f, "1"), "OUT-2");
+    f.tree.add_output("OUT-3", Rect::new(2000, 0, 1000, 600), Owner::User);
+    assert_eq!(output_of(&f, "1"), "OUT-3");
+    // An assignment by name that leads nowhere leaves the one by number.
+    f.ok("workspace 5: mail");
+    assert_eq!(output_of(&f, "5: mail"), "OUT-2");
 }

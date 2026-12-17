@@ -12,6 +12,7 @@ use super::{
     WorkspaceConfig, WorkspaceLayout, include, input, output,
 };
 use crate::criteria::Criteria;
+use crate::output_name::kernel_name;
 use crate::parser::{Call, ConfigEvent, parse_config_located};
 use crate::preprocess::{Variables, preprocess};
 use crate::util::{boolstr, clamp_i32, long_arg, str_arg, ws_name_to_number};
@@ -129,7 +130,7 @@ impl Loader {
             "cfg_assign" | "cfg_assign_output" => {
                 let Some(criteria) = self.checked_criteria("assign", true, problems) else { return };
                 let target = if call.func == "cfg_assign_output" {
-                    AssignTarget::Output(text(0))
+                    AssignTarget::Output(kernel_name(&text(0)))
                 } else if long_arg(call, 1) != 0 {
                     let name = text(0);
                     let Some(number) = ws_name_to_number(&name) else {
@@ -163,7 +164,7 @@ impl Loader {
                     }
                 }
             }
-            "cfg_workspace" => self.workspace_output(str_arg(call, 0), text(1), problems),
+            "cfg_workspace" => self.workspace_output(str_arg(call, 0), kernel_name(&text(1)), problems),
             "cfg_smart_borders" => {
                 if str_arg(call, 0) == Some("no_gaps") {
                     config.hide_edge_borders = HideEdgeBorders::SmartNoGaps;

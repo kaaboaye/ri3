@@ -12,6 +12,7 @@ mod tests;
 
 use crate::config::{BarHiddenState, BarMode, BorderStyle, GapsKind};
 use crate::criteria::Criteria;
+use crate::output_name::kernel_name;
 use crate::parser::{Call, CommandError, parse_command};
 use crate::util::{atoi, boolstr, clamp_i32, long_arg, parse_long, str_arg, ws_name_to_number};
 
@@ -60,7 +61,7 @@ impl CommandList {
                     }
                 }
                 "cmd_move_con_to_output" | "cmd_focus_output" if str_arg(call, 0).is_some() => {
-                    outputs.push(str_arg(call, 0).unwrap_or_default().to_string());
+                    outputs.push(kernel_name(str_arg(call, 0).unwrap_or_default()));
                 }
                 func => match Command::from_call(call, &mut outputs) {
                     Some(command) => group.ops.push(command),
@@ -560,7 +561,7 @@ impl Command {
             },
             "cmd_nop" => Command::Nop { comment: optional(0) },
             "cmd_open" => Command::Open,
-            "cmd_output_power" => Command::OutputPower { output: text(0), power: toggle_action(1) },
+            "cmd_output_power" => Command::OutputPower { output: kernel_name(&text(0)), power: toggle_action(1) },
             "cmd_reload" => Command::Reload,
             "cmd_rename_workspace" => Command::RenameWorkspace { old_name: optional(0), new_name: text(1) },
             "cmd_resize" => Command::Resize {

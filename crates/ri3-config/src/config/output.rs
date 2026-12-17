@@ -4,6 +4,7 @@
 //! without a position go.
 
 use super::{Config, Problem};
+use crate::output_name::kernel_name;
 use crate::parser::Call;
 use crate::util::{clamp_i32, long_arg, str_arg};
 
@@ -274,7 +275,7 @@ pub fn arrange_outputs(outputs: &[Placement]) -> Vec<(i32, i32)> {
 pub(super) fn apply(config: &mut Config, current: &mut Option<usize>, call: &Call, problems: &mut Vec<Problem>) {
     let text = |i: usize| str_arg(call, i).unwrap_or_default().to_string();
     if call.func == "cfg_output" {
-        let name = text(0);
+        let name = kernel_name(&text(0));
         let index = config.outputs.iter().position(|o| o.name == name).unwrap_or_else(|| {
             config.outputs.push(OutputConfig::new(name));
             config.outputs.len() - 1

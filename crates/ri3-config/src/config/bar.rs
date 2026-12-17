@@ -2,6 +2,7 @@
 //! `i3/src/config_directives.c` and `struct Barconfig`.
 
 use super::{Color, Modifiers, Problem};
+use crate::output_name::kernel_name;
 use crate::parser::Call;
 use crate::util::{atoi, boolstr, long_arg, str_arg, strip_prefix_ignore_case};
 
@@ -179,7 +180,7 @@ impl BarConfig {
                     if str_arg(call, 0) == Some("hide") { BarHiddenState::Hide } else { BarHiddenState::Show }
             }
             "cfg_bar_id" => self.id = text(0),
-            "cfg_bar_output" => self.outputs.push(text(0)),
+            "cfg_bar_output" => self.outputs.push(kernel_name(&text(0))),
             "cfg_bar_verbose" => self.verbose = boolstr(&text(0)),
             "cfg_bar_height" => self.height = unsigned(number(0)),
             "cfg_bar_padding_one" => {
@@ -214,7 +215,7 @@ impl BarConfig {
             "cfg_bar_i3bar_command" => self.i3bar_command = Some(text(0)),
             "cfg_bar_color" => self.set_color_class(call, problems),
             "cfg_bar_socket_path" => self.socket_path = Some(text(0)),
-            "cfg_bar_tray_output" => self.tray_outputs.push(text(0)),
+            "cfg_bar_tray_output" => self.tray_outputs.push(kernel_name(&text(0))),
             "cfg_bar_tray_padding" => self.tray_padding = unsigned(number(0)),
             "cfg_bar_color_single" => {
                 let color = Some(Color::from_config(&text(1), problems));

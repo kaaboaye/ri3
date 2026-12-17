@@ -159,10 +159,33 @@ workspace 1 output VGA-1 VGA-2
 ",
     );
     let config = &result.config;
-    assert_eq!(config.workspaces[0].outputs, ["DP-1", "HDMI-1"]);
+    assert_eq!(config.workspaces[0].outputs, ["DP-1", "HDMI-A-1"]);
     assert_eq!(config.workspaces[1].name, "2: web");
     assert_eq!(config.workspaces[1].outputs, ["eDP-1"]);
     assert_eq!(error_messages(&result), [(Some(3), "duplicate output assignment for workspace \"1\"".into())]);
+}
+
+/// Every place that names outputs takes the names X11 drivers give them.
+#[test]
+fn x11_output_names() {
+    let config = clean(
+        "workspace 1 output DisplayPort-0 HDMI-1
+assign [class=x] output HDMI-A-0
+output DisplayPort-2 scale 1.5
+output DP-3 position 0 0
+bar {
+    output DisplayPort-0
+    tray_output eDP
+}
+",
+    );
+    assert_eq!(config.workspaces[0].outputs, ["DP-1", "HDMI-A-1"]);
+    assert_eq!(config.assign[0].target, AssignTarget::Output("HDMI-A-1".into()));
+    assert_eq!(config.outputs.len(), 1);
+    assert_eq!(config.output_config("DP-3", ""), config.outputs[0]);
+    assert!(config.outputs[0].scale.is_some() && config.outputs[0].position.is_some());
+    assert_eq!(config.bars[0].outputs, ["DP-1"]);
+    assert_eq!(config.bars[0].tray_outputs, ["eDP-1"]);
 }
 
 #[test]
@@ -185,7 +208,7 @@ no_focus [window_role=\"pop-up\"]
         [
             &AssignTarget::Workspace("3: chat".into()),
             &AssignTarget::WorkspaceNumber { number: 4, name: "4".into() },
-            &AssignTarget::Output("HDMI-1".into()),
+            &AssignTarget::Output("HDMI-A-1".into()),
         ]
     );
     assert_eq!(config.no_focus.len(), 1);
@@ -364,7 +387,7 @@ bar {
     assert_eq!(bar.position, BarPosition::Top);
     assert_eq!((bar.mode, bar.hidden_state), (BarMode::Hide, BarHiddenState::Show));
     assert_eq!(bar.modifier, Modifiers::NONE);
-    assert_eq!(bar.outputs, ["HDMI-1", "DP-1"]);
+    assert_eq!(bar.outputs, ["HDMI-A-1", "DP-1"]);
     assert_eq!(bar.tray_outputs, ["primary"]);
     assert_eq!(bar.tray_padding, 4);
     assert_eq!(bar.separator_symbol.as_deref(), Some(" | "));
