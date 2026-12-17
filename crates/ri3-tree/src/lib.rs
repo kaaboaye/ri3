@@ -11,6 +11,7 @@ pub mod event;
 mod floating;
 pub mod manage;
 mod matcher;
+pub mod mouse;
 mod outputs;
 pub mod rect;
 pub mod render;

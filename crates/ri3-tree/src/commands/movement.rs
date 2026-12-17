@@ -52,7 +52,7 @@ impl Tree {
 
     /// i3's `tree_move`: moves a tiling container one step in `direction` (floating windows move by pixels
     /// instead).
-    fn tree_move(&mut self, con: ConId, direction: Direction, owner: &Owner) {
+    pub(crate) fn tree_move(&mut self, con: ConId, direction: Direction, owner: &Owner) {
         let c = self.get(con);
         if matches!(c.kind, ConKind::Workspace | ConKind::FloatingCon) || c.fullscreen == FullscreenMode::Global {
             return;
@@ -184,7 +184,7 @@ impl Tree {
     /// The container at the edge of `con`'s subtree facing a move in `direction` (i3's
     /// `con_descend_direction`): the last child when moving left/up, the first when moving right/down, the
     /// focused child across the split's orientation.
-    fn descend_direction(&self, con: ConId, direction: Direction) -> ConId {
+    pub(crate) fn descend_direction(&self, con: ConId, direction: Direction) -> ConId {
         let c = self.get(con);
         let orientation = c.layout.navigation_orientation();
         if orientation == Orientation::None {
