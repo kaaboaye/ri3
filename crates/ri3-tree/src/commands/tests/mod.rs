@@ -8,6 +8,7 @@
 mod criteria;
 mod focus;
 mod gaps;
+mod groups;
 mod isolation;
 mod layout;
 mod manage;

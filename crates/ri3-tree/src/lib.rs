@@ -9,6 +9,7 @@ pub mod con;
 pub mod dump;
 pub mod event;
 mod floating;
+mod groups;
 pub mod manage;
 mod matcher;
 mod outputs;
