@@ -223,8 +223,40 @@ sessions are separate displays: nothing in them can capture your screen or read 
     bindsym Print exec grim - | wl-copy -t image/png
     bindsym $mod+Shift+s exec region=$(slurp) && grim -g "$region" - | wl-copy -t image/png
 
-`wtype` and other programs that type (dictation, on-screen keyboards) work through `zwp_virtual_keyboard_v1`, though
-not in agent sessions.
+## Input methods, dictation and programs that type
+
+fcitx5 works by itself once it runs (`exec --no-startup-id fcitx5`): it connects as an input method
+(`input-method-v2`) and apps tell it about their text fields (`text-input-v3`). Do not set `GTK_IM_MODULE` or
+`QT_IM_MODULE` for Wayland apps. Its candidates show at the text cursor in foot, GTK and Chromium; older Chromium and
+Electron versions need `--enable-wayland-ime`. ibus should work the same way but has not been tried, and X11 apps need
+their own way (XIM), as on any X server. ri3's key bindings come before an input method, and behind the lock screen it
+gets neither keys nor text fields.
+
+A program that inserts text, like a dictation tool, has two ways:
+
+| | input method (`zwp_input_method_v2`) | virtual keyboard (`zwp_virtual_keyboard_v1`, what `wtype` uses) |
+| --- | --- | --- |
+| how | commits text, up to 4000 bytes at once, any characters | presses keys of a keymap it brings along |
+| where | in text fields of apps that know `text-input-v3`: foot, GTK, Chromium; Qt has not been tried | in every window, also X11 ones (there the first characters of an unusual keymap can come out wrong) |
+| besides | shows text that is not final yet (preedit), sees what is around the cursor, knows password fields | key combinations, Enter, pasting with Ctrl+V |
+| limits | only one can be connected: while fcitx5 runs, others are told `unavailable` | key bindings see its keys; the user's keyboard layout changes while it types |
+
+So try the first way and fall back to the second:
+
+1. Get a `zwp_input_method_v2` for the seat. `unavailable`: there is another one, use the virtual keyboard.
+2. Wait for `activate` and `done`, half a second at most. Nothing comes if the focused window has no text field, is an
+   X11 window or an agent session: use the virtual keyboard.
+3. `commit_string`, then `commit` with the number of `done` events so far. Text for a field the user has left meanwhile
+   is dropped.
+4. Disconnect once the text is in, so that other input methods can connect. While connected, `set_preedit_string` shows
+   what may still change.
+
+[`input_method_client.rs`](../crates/ri3-bar/examples/input_method_client.rs) does that in `type TEXT`. Two things to
+know: foot drops text that arrives at the very moment it reports a moving cursor (under output that moves the cursor a
+thousand times a second, 4 to 9 of 200 insertions were lost), and Chromium reports a field that has the focus as a page
+opens only once it is clicked or its window gets the focus again.
+
+Agent sessions have neither of the two: what happens in them goes through the agent's actions.
 
 ## Launchers, window switchers and taskbars
 

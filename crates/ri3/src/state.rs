@@ -134,6 +134,8 @@ pub struct Ri3 {
     pub input: crate::input_config::InputState,
     /// Mouse bindings, drags and focus-follows-mouse.
     pub mouse: crate::mouse::Mouse,
+    pub text_fields: crate::text_input::TextFields,
+    pub input_method: crate::input_method::InputMethod,
     /// What apps drag and drop.
     pub drag: crate::drag::Drag,
 }
@@ -169,6 +171,8 @@ impl Ri3 {
         let output_power = crate::output_power::OutputPower::new(&dh);
         if options.agent.is_none() {
             crate::virtual_keyboard::create_global(&dh);
+            crate::text_input::create_global(&dh);
+            crate::input_method::create_global(&dh);
         }
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
@@ -284,6 +288,8 @@ impl Ri3 {
             output_power,
             input: Default::default(),
             mouse: Default::default(),
+            text_fields: Default::default(),
+            input_method: Default::default(),
             drag: Default::default(),
         })
     }
@@ -336,6 +342,8 @@ impl Ri3 {
         self.popups.cleanup();
         self.finish_popup_grab();
         self.update_drag();
+        self.update_input_method();
+        self.update_surfaces_above();
         if self.needs_redraw {
             self.damage_casts();
             match &mut self.backend {
@@ -364,7 +372,7 @@ impl Ri3 {
                 config: &self.config.config,
                 lock: &self.lock,
                 overlays: &self.overlays,
-                drag_icon: self.drag.icon_at(pointer),
+                above: crate::above::surfaces(&self.drag, &self.input_method, pointer),
                 picker: self.screencast.picker.as_mut(),
             },
             &mut self.backend,
@@ -451,6 +459,9 @@ impl Ri3 {
         }
         if self.screencast.picker.is_some() {
             return None;
+        }
+        if let Some(hit) = self.input_method.popup_under(pos) {
+            return Some(hit);
         }
         if let Some(hit) = self.layer_surface_under(pos, true) {
             return Some(hit);

@@ -7,7 +7,7 @@ use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, Event, InputBackend, InputEvent, InputTime, KeyState, KeyboardKeyEvent,
     PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
-use smithay::input::keyboard::{FilterResult, Keycode, Keysym, xkb};
+use smithay::input::keyboard::{FilterResult, KeyboardSource, Keycode, Keysym, xkb};
 use smithay::input::pointer::AxisFrame;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 
@@ -85,7 +85,7 @@ impl Ri3 {
         let locked = self.lock.locked;
         let dragging = self.mouse_dragging();
         let mut cancel_drop = false;
-        let action = keyboard.input::<Option<KeyAction>, _>(self, keycode, key_state, serial, time, |state, mods, handle| {
+        let handled = keyboard.input_intercept(KeyboardSource::MAIN, self, keycode, key_state, |state, mods, handle| {
             let raw_syms = handle.raw_syms();
             if owns_seat && !release {
                 let sym = handle.modified_sym().raw();
@@ -132,20 +132,31 @@ impl Ri3 {
                 FilterResult::Forward
             }
         });
+        let action = match handled {
+            Some((FilterResult::Intercept(action), _)) => action,
+            Some((FilterResult::Forward, mods_changed)) => {
+                // An input method must not see the password.
+                if locked || !self.input_method_takes_key(keycode, key_state, time, mods_changed) {
+                    keyboard.input_forward(self, keycode, key_state, serial, time, mods_changed);
+                }
+                None
+            }
+            None => None,
+        };
         self.update_bar_modifiers();
         if cancel_drop {
             self.cancel_drag();
         }
         match action {
-            Some(Some(KeyAction::Binding(binding))) => self.run_binding(&binding, None),
-            Some(Some(KeyAction::SwitchVt(vt))) => self.backend.change_vt(vt),
-            Some(Some(KeyAction::Quit)) => {
+            Some(KeyAction::Binding(binding)) => self.run_binding(&binding, None),
+            Some(KeyAction::SwitchVt(vt)) => self.backend.change_vt(vt),
+            Some(KeyAction::Quit) => {
                 tracing::info!("Ctrl+Alt+BackSpace pressed, exiting");
                 self.loop_signal.stop();
             }
-            Some(Some(KeyAction::CancelDrag)) => self.cancel_mouse_drag(),
-            Some(Some(KeyAction::Picker(key))) => self.picker_key(key),
-            _ => {}
+            Some(KeyAction::CancelDrag) => self.cancel_mouse_drag(),
+            Some(KeyAction::Picker(key)) => self.picker_key(key),
+            None => {}
         }
     }
 

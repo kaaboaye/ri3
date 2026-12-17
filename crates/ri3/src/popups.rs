@@ -102,7 +102,7 @@ impl Ri3 {
     }
 
     /// The output of the window or layer surface `root`, and where its popups' coordinates start.
-    fn popup_root(&self, root: &WlSurface) -> Option<(Output, Point<i32, Logical>)> {
+    pub fn popup_root(&self, root: &WlSurface) -> Option<(Output, Point<i32, Logical>)> {
         if let Some(window) = self.space.elements().find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == root)) {
             let output = self.space.outputs_for_element(window).into_iter().next()?;
             return Some((output, self.space.element_geometry(window)?.loc));

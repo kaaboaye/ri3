@@ -6,6 +6,9 @@ End-to-end scenarios: shell scripts that run inside a headless ri3 session, so `
     ./dev tests/e2e/one.sh commands [BACKEND]         one of them
     ./dev env RI3_E2E_BACKEND=headless-gpu tests/e2e/run-all.sh    drawn by the GPU
 
+`input-method.sh`, `restart-input.sh` and, with the real fcitx5, `fcitx.sh` are about input methods; their clients are
+`crates/ri3-bar/examples/input_method_client.rs` and `text_field_client.rs`, and `entry_gtk.py`.
+
 `drag.sh` (drag and drop between Wayland and X11 apps) needs two outputs; its clients are
 `crates/ri3-bar/examples/drag_client.rs` and, for GTK on either protocol, `drag_gtk.py`.
 

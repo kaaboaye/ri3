@@ -221,7 +221,7 @@ impl Ri3 {
         for layer in layer_map_for_output(output).layers() {
             layer.take_presentation_feedback(&mut feedback, primary, |s, _| flags(s, elements));
         }
-        self.take_drag_icon_feedback(&mut feedback, output, |s| flags(s, elements));
+        self.take_feedback_above(&mut feedback, output, |s| flags(s, elements));
         if let Some(lock) = self.lock_surface(output) {
             smithay::desktop::utils::take_presentation_feedback_surface_tree(
                 lock.wl_surface(),

@@ -77,6 +77,8 @@ pub enum Detail {
     Focus(Option<(Rc<Object>, u32)>),
     /// `wl_data_device`: something is being dragged over the client.
     DraggedOver(bool),
+    TextInput(TextInput),
+    InputMethod(InputMethod),
     /// `zwp_linux_buffer_params_v1`: the arguments of `create`, until the buffer arrives.
     Params(Option<Vec<Value>>),
     /// `wp_linux_drm_syncobj_surface_v1`: the acquire and release point requests of the last contents.
@@ -103,6 +105,25 @@ pub struct Surface {
     pub parent: Weak<Object>,
 }
 
+/// `zwp_text_input_v3`. The compositor names the number of commits it has seen, which the client compares with its own.
+#[derive(Default)]
+pub struct TextInput {
+    /// The surface the client was told has the text field.
+    pub surface: Option<Rc<Object>>,
+    pub commits: u32,
+    /// How many of them the previous compositors got.
+    pub before: u32,
+}
+
+/// `zwp_input_method_v2`. Here it is the client that names the number of `done` events.
+#[derive(Default)]
+pub struct InputMethod {
+    pub active: bool,
+    pub done: u32,
+    /// How many of them did not come from this compositor.
+    pub before: u32,
+}
+
 /// An object that gives a surface its size with `configure` events the client has to acknowledge.
 #[derive(Default)]
 pub struct Shell {
@@ -124,6 +145,8 @@ impl Object {
             "wl_buffer" => Detail::Buffer { busy: false },
             "wl_pointer" | "wl_keyboard" | "wl_touch" => Detail::Focus(None),
             "wl_data_device" => Detail::DraggedOver(false),
+            "zwp_text_input_v3" => Detail::TextInput(TextInput::default()),
+            "zwp_input_method_v2" => Detail::InputMethod(InputMethod::default()),
             "zwp_linux_buffer_params_v1" => Detail::Params(None),
             "wp_linux_drm_syncobj_surface_v1" => Detail::Sync(Vec::new()),
             "wp_linux_drm_syncobj_timeline_v1" => Detail::Timeline(0),

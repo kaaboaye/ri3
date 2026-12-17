@@ -7,25 +7,18 @@
 //! their own drags, Escape included, but a Wayland app they are over has to hear of it from ri3.
 
 use std::any::Any;
-use std::time::Duration;
 
-use smithay::desktop::utils::{
-    OutputPresentationFeedback, bbox_from_surface_tree, send_frames_surface_tree, take_presentation_feedback_surface_tree,
-    with_surfaces_surface_tree,
-};
+use smithay::desktop::utils::with_surfaces_surface_tree;
 use smithay::input::Seat;
 use smithay::input::SeatHandler;
 use smithay::input::dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source};
 use smithay::input::pointer::{Focus, GrabStartData};
-use smithay::output::Output;
-use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::{wl_data_source::WlDataSource, wl_surface::WlSurface};
 use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
 use smithay::wayland::compositor::{SurfaceAttributes, with_states};
 use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
 
-use crate::outputs::tell_scale;
 use crate::state::Ri3;
 
 /// The drag in progress.
@@ -136,8 +129,7 @@ impl Ri3 {
         self.needs_redraw = true;
     }
 
-    /// Runs after every dispatch: notices that the app gave up the drag, and tells the picture's app which outputs it
-    /// is on and their scale.
+    /// Runs after every dispatch: notices that the app gave up the drag.
     pub fn update_drag(&mut self) {
         let given_up = match &self.drag.origin {
             Some(Origin::Source(source)) => !source.is_alive(),
@@ -146,23 +138,6 @@ impl Ri3 {
         };
         if given_up {
             self.cancel_drag();
-        }
-        let pointer = self.seat.get_pointer().unwrap().current_location();
-        let Some((surface, at)) = self.drag.icon_at(pointer) else { return };
-        let area = bbox_from_surface_tree(surface, at.to_i32_round());
-        let under_pointer = self.space.output_under(pointer).next();
-        for output in self.space.outputs() {
-            let is_on = self.space.output_geometry(output).is_some_and(|g| g.overlaps(area));
-            with_surfaces_surface_tree(surface, |surface, states| {
-                if is_on {
-                    output.enter(surface);
-                } else {
-                    output.leave(surface);
-                }
-                if under_pointer == Some(output) {
-                    tell_scale(output, surface, states);
-                }
-            });
         }
     }
 
@@ -173,29 +148,5 @@ impl Ri3 {
             states.cached_state.get::<SurfaceAttributes>().current().buffer_delta.take()
         });
         icon.offset += moved.unwrap_or_default();
-    }
-
-    /// Lets the app draw the picture's next frame, at the pace of the output the pointer is on.
-    pub fn send_drag_icon_frame(&self, output: &Output, time: Duration) {
-        if let Some(surface) = self.drag_icon_on(output) {
-            send_frames_surface_tree(surface, output, time, Some(Duration::ZERO), |_, _| Some(output.clone()));
-        }
-    }
-
-    pub fn take_drag_icon_feedback(
-        &self,
-        feedback: &mut OutputPresentationFeedback,
-        output: &Output,
-        flags: impl Fn(&WlSurface) -> Kind,
-    ) {
-        if let Some(surface) = self.drag_icon_on(output) {
-            take_presentation_feedback_surface_tree(surface, feedback, |_, _| Some(output.clone()), |s, _| flags(s));
-        }
-    }
-
-    fn drag_icon_on(&self, output: &Output) -> Option<&WlSurface> {
-        let pointer = self.seat.get_pointer()?.current_location();
-        let (surface, _) = self.drag.icon_at(pointer)?;
-        self.space.output_under(pointer).any(|o| o == output).then_some(surface)
     }
 }

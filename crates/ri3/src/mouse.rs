@@ -192,7 +192,7 @@ impl Ri3 {
     /// Whether `location` is on something outside the tree that takes the pointer itself: a layer surface in
     /// front of the windows, an X11 menu, or a popup.
     fn over_unmanaged(&self, location: Point<f64, Logical>) -> bool {
-        if self.layer_surface_under(location, true).is_some() {
+        if self.input_method.popup_under(location).is_some() || self.layer_surface_under(location, true).is_some() {
             return true;
         }
         if self.space.element_under(location).is_some_and(|(w, _)| self.windows.unmanaged.contains(w)) {
@@ -265,7 +265,7 @@ impl Ri3 {
             self.forward_button(button, state, time);
             return self.pointer_let_go(location);
         }
-        if (pressed && self.layer_click(location)) || self.over_unmanaged(location) {
+        if self.input_method.popup_under(location).is_some() || (pressed && self.layer_click(location)) || self.over_unmanaged(location) {
             return self.forward_button(button, state, time);
         }
         let (x, y) = point(location);

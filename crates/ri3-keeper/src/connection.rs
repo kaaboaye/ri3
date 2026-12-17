@@ -225,7 +225,7 @@ impl Connection {
 
     /// A request to an object that makes no other.
     fn change(&mut self, desc: &'static MessageDesc, request: Request) {
-        let Request { target, opcode, args } = request;
+        let Request { target, opcode, mut args } = request;
         let forward = match (target.interface.name, desc.name) {
             ("wl_surface", "attach") => {
                 if let Some(Value::Object(buffer)) = args.first() {
@@ -267,6 +267,19 @@ impl Connection {
                 self.stand_ins.retain(|(device, ..)| !Rc::ptr_eq(device, &target));
                 if let Some(Value::Object(Some(source))) = args.first() {
                     self.selections.push((target.clone(), source.clone()));
+                }
+                true
+            }
+            ("zwp_text_input_v3", "commit") => {
+                if let Detail::TextInput(text_input) = &mut *target.detail.borrow_mut() {
+                    text_input.commits += 1;
+                }
+                true
+            }
+            ("zwp_input_method_v2", "commit") => {
+                if let (Detail::InputMethod(input_method), Some(serial)) = (&*target.detail.borrow(), args.first_mut()) {
+                    let count = number(serial).unwrap_or_default().wrapping_sub(input_method.before);
+                    *serial = Value::Plain(Arg::Number(count));
                 }
                 true
             }
@@ -417,6 +430,27 @@ impl Connection {
                 *target.detail.borrow_mut() = Detail::Focus(None);
             }
             ("wl_data_device", event @ ("enter" | "leave")) => *target.detail.borrow_mut() = Detail::DraggedOver(event == "enter"),
+            ("zwp_text_input_v3", "enter" | "leave" | "done") => {
+                if let Detail::TextInput(text_input) = &mut *target.detail.borrow_mut() {
+                    match (desc.name, args.first_mut()) {
+                        ("enter", Some(Arg::Object(id))) => text_input.surface = self.server.get(*id).cloned(),
+                        ("done", Some(Arg::Number(commits))) => *commits = commits.wrapping_add(text_input.before),
+                        _ => text_input.surface = None,
+                    }
+                }
+            }
+            ("zwp_input_method_v2", event) => {
+                // There was another one first. It stays useless, also if that one does not come back.
+                target.lost.set(target.lost.get() || event == "unavailable");
+                if let Detail::InputMethod(input_method) = &mut *target.detail.borrow_mut() {
+                    match event {
+                        "activate" => input_method.active = true,
+                        "deactivate" => input_method.active = false,
+                        "done" => input_method.done += 1,
+                        _ => {}
+                    }
+                }
+            }
             (_, "cancelled") => self.forget_source(&target),
             ("wl_data_source", "dnd_finished") => self.drag = None,
             ("ext_idle_notification_v1", event) => *target.detail.borrow_mut() = Detail::Idle(event == "idled"),
@@ -623,6 +657,19 @@ impl Connection {
         }
         let focus = match &mut *object.detail.borrow_mut() {
             Detail::Focus(focus) => focus.take(),
+            Detail::TextInput(text_input) => {
+                text_input.before = text_input.commits;
+                text_input.surface.take().map(|surface| (surface, 0))
+            }
+            Detail::InputMethod(input_method) => {
+                let active = std::mem::take(&mut input_method.active);
+                input_method.done += u32::from(active);
+                input_method.before = input_method.done;
+                if !active {
+                    return;
+                }
+                None
+            }
             Detail::Idle(active @ true) | Detail::DraggedOver(active @ true) => {
                 *active = false;
                 None
@@ -639,6 +686,14 @@ impl Connection {
             }
             ("ext_idle_notification_v1", _) => self.event(object, "resumed", &[]),
             ("wl_data_device", _) => self.event(object, "leave", &[]),
+            ("zwp_input_method_v2", _) => {
+                self.event(object, "deactivate", &[]);
+                self.event(object, "done", &[]);
+            }
+            ("zwp_text_input_v3", Some((surface, _))) if surface.client_id.get() != 0 => {
+                self.event(object, "leave", &[Arg::Object(surface.client_id.get())]);
+            }
+            ("zwp_text_input_v3", _) => {}
             ("wl_touch", Some(_)) => self.event(object, "cancel", &[]),
             // A client that destroyed the surface itself does not expect to hear of it again.
             (_, Some((surface, serial))) if surface.client_id.get() != 0 => {

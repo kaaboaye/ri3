@@ -344,6 +344,30 @@ def drag(run):
     vm.monitors[1].plug(0, 0)
 
 
+def input_method(run):
+    """An input method that holds the keyboard, with keys of a real one."""
+    vm = run.vm
+    run.start("exec foot -T text sh -c 'cat >/tmp/typed'\nbindsym Mod4+x exec touch /tmp/bound\n")
+    run.eventually("a terminal", lambda: "text" in run.windows())
+    run.sh("rm -f /tmp/bound /tmp/im; mkfifo /tmp/im; cd /src; export XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1;"
+           "(target/debug/examples/input_method_client serve </tmp/im >/tmp/im.log 2>&1 &); (sleep 60 >/tmp/im &); echo grab >/tmp/im")
+    run.eventually("it is told of the text field", lambda: "activate" in run.sh("cat /tmp/im.log"))
+    time.sleep(0.3)
+    for key in "axb\n":  # Not too fast: foot drops text that crosses the news of its moving cursor.
+        vm.type(key)
+        time.sleep(0.1)
+    run.eventually("it makes 漢 of x", lambda: run.sh("cat /tmp/typed"), "a漢b")
+    vm.key("mod-x")
+    run.eventually("bindings come first", lambda: run.sh("ls /tmp/bound 2>/dev/null"), "/tmp/bound")
+    vm.type("AB\n")
+    run.eventually("modifiers are passed on", lambda: run.sh("tail -n 1 /tmp/typed"), "AB")
+    run.sh("pkill -9 input_method_cl")
+    time.sleep(0.3)
+    vm.type("xyz\n")
+    run.eventually("the keyboard is back when it dies", lambda: run.sh("tail -n 1 /tmp/typed"), "xyz")
+    run.stop()
+
+
 def hotplug(run):
     """Plugging monitors in and out."""
     vm = run.vm
@@ -936,7 +960,7 @@ END""", root=True)
     run.stop()
 
 
-SCENARIOS = [desktop, monitors, drag, hotplug, power, vt_switch, lock, scanout, fullscreen, second_gpu, crash, restart,
+SCENARIOS = [desktop, monitors, drag, input_method, hotplug, power, vt_switch, lock, scanout, fullscreen, second_gpu, crash, restart,
              restart_input, restart_plain, restart_away, restart_never, display_manager, start_errors]
 
 

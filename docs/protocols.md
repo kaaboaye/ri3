@@ -16,7 +16,6 @@ replaced at login, so a protocol that is new there works from the next login on.
 | what | who has it | why | known to ri3-session |
 | --- | --- | --- | --- |
 | **1. Noticed every day** | | | |
-| `text-input-v3`, `input-method-v2` | 7 of 7 | asked for by 6 of the programs. Emoji and IME input; dictation can insert text in any language without a keyboard layout | yes |
 | Portal `GlobalShortcuts` | Hyprland | keys an app gets everywhere, press and release: push-to-talk | - |
 | Portal `Screenshot`, with `PickColor` | sway, Hyprland | without it screenshot and color tools of apps and Flatpaks fail | - |
 | `keyboard-shortcuts-inhibit`, `xwayland-keyboard-grab` | 4 of 7 | remote desktops and virtual machines get Mod+… themselves | the first |
@@ -45,7 +44,7 @@ text-input, `background-effect` (i3 has no blur).
 Windows: `xdg-shell`, `xdg-decoration` and KDE's, `xdg-activation`, `xdg-foreign`, `xdg-toplevel-icon`, `layer-shell`,
 `session-lock`, `wlr-foreign-toplevel-management`, `ext-foreign-toplevel-list`, Xwayland. Pictures: `linux-dmabuf`,
 `linux-drm-syncobj`, `viewporter`, `fractional-scale`, `presentation-time`, `single-pixel-buffer`. Input: `cursor-shape`,
-`relative-pointer`, `pointer-constraints`, `virtual-keyboard`, `idle-notify`, `idle-inhibit`. Clipboard: core, primary
+`relative-pointer`, `pointer-constraints`, `virtual-keyboard`, `text-input-v3`, `input-method-v2`, `idle-notify`, `idle-inhibit`. Clipboard: core, primary
 selection, `data-control` (wlr and ext). Drag and drop: with the app's picture under the pointer, also from and to X11
 apps (XDND). Screens: `xdg-output`, `output-management`, `output-power-management`. Capture:
 `wlr-screencopy`, `ext-image-copy-capture` of outputs, the ScreenCast portal. Control: i3's IPC, complete.

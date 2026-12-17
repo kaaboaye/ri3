@@ -24,6 +24,8 @@ const GLOBALS: [(u32, &str, u32); 6] = [
 
 struct World {
     connection: Connection,
+    /// Globals beyond [`GLOBALS`], which a new compositor has too.
+    more: Vec<(u32, &'static str, u32)>,
     /// What lives at which id on the compositor.
     objects: HashMap<u32, &'static Interface>,
 }
@@ -64,7 +66,7 @@ impl World {
     /// A client with a registry at id 2 that bound the globals at ids 3 to 8.
     fn new() -> World {
         let mut world =
-            World { connection: Connection::new(), objects: HashMap::from([(1, WlDisplay::interface())]) };
+            World { connection: Connection::new(), more: Vec::new(), objects: HashMap::from([(1, WlDisplay::interface())]) };
         world.request(1, "get_registry", &[new(2)]);
         world.server();
         world.announce(&GLOBALS);
@@ -81,6 +83,16 @@ impl World {
         for (name, interface, version) in globals {
             self.event(registry, "global", &[n(*name), s(interface), n(*version)]);
         }
+    }
+
+    /// The client binds one more global as `id`.
+    fn bind(&mut self, id: u32, interface: &'static str) {
+        let name = 20 + id;
+        self.more.push((name, interface, 1));
+        self.announce(&[(name, interface, 1)]);
+        self.request(2, "bind", &[n(name), s(interface), n(1), new(id)]);
+        self.server();
+        self.client();
     }
 
     /// The client says something.
@@ -170,7 +182,7 @@ impl World {
         self.connection.restart();
         assert_eq!(self.server(), ["wl_display@1.get_registry(new @2)", "wl_display@1.sync(new @3)"]);
         // It numbers its globals differently.
-        let globals: Vec<_> = GLOBALS.iter().map(|(name, interface, version)| (name + 100, *interface, *version)).collect();
+        let globals: Vec<_> = GLOBALS.iter().chain(&self.more).map(|(name, interface, version)| (name + 100, *interface, *version)).collect();
         self.announce(&globals);
         self.synchronized(3);
         self.server()
@@ -430,6 +442,77 @@ fn a_drag_ends() {
     assert_eq!(heard, ["wl_data_source@15.cancelled()", "wl_data_device@14.leave()"], "both as the source and as the target");
     w.restart();
     assert!(!w.client().iter().any(|l| l.starts_with("wl_data")), "only once");
+}
+
+#[test]
+fn text_fields_start_over() {
+    let mut w = World::new();
+    w.window();
+    w.bind(14, "zwp_text_input_manager_v3");
+    w.request(14, "get_text_input", &[new(15), o(6)]);
+    w.server();
+    w.event(15, "enter", &[o(9)]);
+    for _ in 0..3 {
+        w.request(15, "enable", &[]);
+        w.request(15, "commit", &[]);
+    }
+    w.server();
+    w.event(15, "done", &[n(3)]);
+    w.client();
+    let asked = w.restart();
+    assert!(!asked.iter().any(|l| l.contains("enable")), "{asked:#?}");
+    w.configure(1);
+    assert!(w.client().contains(&"zwp_text_input_v3@15.leave(@9)".into()));
+    // The new compositor counts from the start, the client goes on.
+    let (field, surface) = (w.on_server(15), w.on_server(9));
+    w.event(field, "enter", &[o(surface)]);
+    w.request(15, "enable", &[]);
+    w.request(15, "commit", &[]);
+    w.event(field, "done", &[n(1)]);
+    assert_eq!(w.client(), ["zwp_text_input_v3@15.enter(@9)", "zwp_text_input_v3@15.done(4)"]);
+}
+
+#[test]
+fn an_input_method_starts_over() {
+    let mut w = World::new();
+    w.bind(9, "zwp_input_method_manager_v2");
+    w.bind(10, "zwp_virtual_keyboard_manager_v1");
+    w.request(9, "get_input_method", &[o(6), new(11)]);
+    w.request(10, "create_virtual_keyboard", &[o(6), new(12)]);
+    w.request(11, "grab_keyboard", &[new(13)]);
+    w.request(12, "keymap", &[n(1), fd(), n(100)]);
+    w.request(12, "key", &[n(0), n(30), n(1)]);
+    w.server();
+    w.event(11, "activate", &[]);
+    w.event(11, "done", &[]);
+    w.client();
+    let asked = w.restart();
+    assert!(asked.iter().any(|l| l.contains("grab_keyboard")), "{asked:#?}");
+    assert!(asked.iter().any(|l| l.contains("keymap(1, fd, 100)")), "or its next key would be an error: {asked:#?}");
+    assert!(!asked.iter().any(|l| l.contains(".key(")), "{asked:#?}");
+    assert_eq!(w.client(), ["zwp_input_method_v2@11.deactivate()", "zwp_input_method_v2@11.done()"]);
+    // That makes two for the client and none for the new compositor.
+    let input_method = w.on_server(11);
+    w.event(input_method, "activate", &[]);
+    w.event(input_method, "done", &[]);
+    w.request(11, "commit_string", &[s("text")]);
+    w.request(11, "commit", &[n(3)]);
+    let last = w.server().pop().unwrap();
+    assert!(last.ends_with(".commit(1)"), "{last}");
+}
+
+#[test]
+fn a_second_input_method_stays_useless() {
+    let mut w = World::new();
+    w.bind(9, "zwp_input_method_manager_v2");
+    w.request(9, "get_input_method", &[o(6), new(10)]);
+    w.server();
+    w.event(10, "unavailable", &[]);
+    assert_eq!(w.client(), ["zwp_input_method_v2@10.unavailable()"]);
+    let asked = w.restart();
+    assert!(!asked.iter().any(|l| l.contains("get_input_method")), "{asked:#?}");
+    w.request(10, "destroy", &[]);
+    assert_eq!(w.server(), [""; 0]);
 }
 
 #[test]

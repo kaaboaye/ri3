@@ -136,7 +136,8 @@ Nothing has to be set for apps to run on Wayland and draw sharply on a scaled mo
 `ri3-msg -t get_tree` shows which windows run on X11: theirs have a number as `window`.
 
 Characters typed with AltGr and compose sequences (`xkb_options compose:menu`) work in all of them. Input methods for
-languages that need them (fcitx5, ibus) do not work yet.
+languages that need them work through Wayland: start `fcitx5` and leave `GTK_IM_MODULE` and `QT_IM_MODULE` unset (see
+[input methods](running.md#input-methods-dictation-and-programs-that-type)).
 
 If you have an `~/.config/xdg-desktop-portal/portals.conf`, ri3's own `ri3-portals.conf` (see
 [screen sharing](running.md#screen-sharing)) takes its place: copy lines like

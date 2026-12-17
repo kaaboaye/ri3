@@ -10,7 +10,7 @@
 //! is in control.
 
 use smithay::backend::input::{Event, InputEvent, KeyboardKeyEvent};
-use smithay::input::keyboard::KeymapFile;
+use smithay::input::keyboard::{KeymapFile, SerializedMods};
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::wayland::virtual_keyboard::{
     VirtualKeyboardBackend, VirtualKeyboardDevice, VirtualKeyboardHandler, VirtualKeyboardManagerState,
@@ -35,6 +35,9 @@ pub fn create_global(dh: &DisplayHandle) {
 impl VirtualKeyboardHandler for Ri3 {
     fn process_virtual_keyboard_event(&mut self, event: InputEvent<VirtualKeyboardBackend>) {
         match event {
+            InputEvent::Keyboard { event } if self.is_input_methods_keyboard(&event.device()) => {
+                self.key_from_input_method(&event.device(), event.key_code(), event.state(), Event::time(&event));
+            }
             InputEvent::Keyboard { event } => {
                 self.use_virtual_keyboard(&event.device());
                 self.handle_key(event.key_code(), event.state(), Event::time(&event));
@@ -46,6 +49,14 @@ impl VirtualKeyboardHandler for Ri3 {
                 mods_locked,
                 group,
             }) => {
+                if self.is_input_methods_keyboard(&device) {
+                    return self.modifiers_from_input_method(SerializedMods {
+                        depressed: mods_depressed,
+                        latched: mods_latched,
+                        locked: mods_locked,
+                        layout_effective: group,
+                    });
+                }
                 self.use_virtual_keyboard(&device);
                 let keyboard = self.seat.get_keyboard().unwrap();
                 keyboard.with_xkb_state(self, |mut xkb| {
@@ -69,7 +80,7 @@ impl Ri3 {
         self.input.real_keymap.as_ref().is_some_and(|real| &real.device == device)
     }
 
-    fn use_virtual_keyboard(&mut self, device: &VirtualKeyboardDevice) {
+    pub fn use_virtual_keyboard(&mut self, device: &VirtualKeyboardDevice) {
         if self.is_virtual_keyboard_used(device) {
             return;
         }

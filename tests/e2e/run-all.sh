@@ -45,6 +45,11 @@ run input 1280x720 input.config $(agent input)
 run window-list 1280x720 test.config
 command -v rofi >/dev/null && run rofi 1280x720 test.config $(agent rofi)
 command -v wtype >/dev/null && run typing 1280x720 test.config
+run input-method 1280x720 input-method.config
+# fcitx5 is started over the session bus.
+wrapper="dbus-run-session --"
+command -v fcitx5 >/dev/null && run fcitx 1280x720 input-method.config
+wrapper=""
 # Locking before a suspend and by loginctl goes through logind.
 wrapper=tests/e2e/with-logind.sh
 python3 -c 'import dbusmock' && run move 1280x720 move.config $(agent move)
@@ -65,6 +70,7 @@ run fullscreen 1280x720,1920x1080 fullscreen.config $(agent fullscreen)
 # Under ri3-session, which keeps the apps while ri3 restarts.
 RI3_E2E_PROGRAM=ri3-session run fullscreen-video 1280x720,1920x1080 fullscreen.config $(agent fullscreen-video)
 RI3_E2E_PROGRAM=ri3-session run restart 1280x720 test.config
+RI3_E2E_PROGRAM=ri3-session run restart-input 1280x720 input-method.config
 mkdir -p /tmp/ri3-upgrade && cp target/debug/ri3 target/debug/ri3-nagbar /tmp/ri3-upgrade/
 RI3_PROGRAM=/tmp/ri3-upgrade/ri3 RI3_E2E_PROGRAM=ri3-session run upgrade 1280x720 test.config
 # On the GPU, where there is one (any scenario runs there with RI3_E2E_BACKEND=headless-gpu).

@@ -1,5 +1,6 @@
 //! ri3: an i3-compatible tiling Wayland compositor.
 
+mod above;
 mod agent;
 mod backend;
 mod bars;
@@ -18,6 +19,7 @@ mod handlers;
 mod handover;
 mod input;
 mod input_config;
+mod input_method;
 mod icons;
 mod ipc;
 mod layer_shell;
@@ -39,6 +41,7 @@ mod screencopy;
 mod stand_ins;
 mod state;
 mod text;
+mod text_input;
 mod virtual_keyboard;
 mod windows;
 mod xwayland;

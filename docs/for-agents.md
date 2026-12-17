@@ -46,6 +46,8 @@ focus, clipboard and windows. The user sees it as one window on its own workspac
 | screenshot of the user's screen | `grim FILE.png`, `grim -o DP-1 FILE.png`, `grim -g "X,Y WxH" FILE.png`, region picked by the user: `slurp` | `maim`, `scrot`, `import`: black pictures |
 | clipboard | `wl-copy`, `wl-paste` (`-l` lists the types); `xclip` and `xsel` work too | |
 | type or press keys in the user's windows | `wtype TEXT`, `wtype -M ctrl v -m ctrl` | `xdotool`: X11 apps only |
+| insert text from a program of your own (dictation, an emoji picker) | see [below](#programs-that-insert-text) | `XTEST`, XIM |
+| input method for Chinese, Japanese, Korean … | `fcitx5`, without `GTK_IM_MODULE` and `QT_IM_MODULE` | |
 | monitors: mode, scale, position | `output` lines in the config; `wlr-randr` for a try | `xrandr`, `autorandr` |
 | monitors on/off | `ri3-msg 'output * power off'` (`on`) | `xset dpms` |
 | keyboard layout, mouse, touchpad | `input` lines in the config | `setxkbmap`, `xmodmap`, `xinput`, `xset r` |
@@ -66,6 +68,19 @@ Windows with their place, for `focus`, `grim -g` and so on (coordinates are the 
         "\(.id)\t\(.app_id // .window_properties.class)\t\(.rect.x),\(.rect.y) \(.rect.width)x\(.rect.height)\t\(.name)"'
 
 `window` is a number for X11 windows and null for Wayland ones, which have an `app_id` instead.
+
+## Programs that insert text
+
+Two Wayland protocols do that. `wtype` speaks the second one; a program you write should try the first one before:
+
+- `zwp_input_method_v2`: commits whole strings in any script into the focused text field (foot, GTK, Chromium …), can
+  show text that is not final yet, and learns what is around the cursor. Connect, wait up to half a second for
+  `activate` and `done`, send `commit_string` (at most 4000 bytes) and `commit` with the number of `done` events so far,
+  disconnect. `unavailable` means another input method is running (fcitx5). No `activate` means there is no text field.
+- `zwp_virtual_keyboard_v1`: presses keys, with a keymap of its own for characters the user's layout lacks. Works in
+  every window and also for Enter and key combinations, but ri3's key bindings see those keys.
+
+Neither exists in an agent session; use `ri3-agent type` there.
 
 ## Commands
 

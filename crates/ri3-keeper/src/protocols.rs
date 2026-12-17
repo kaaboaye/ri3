@@ -160,6 +160,8 @@ pub fn keep(interface: &str, request: &'static str) -> Keep {
         ("zwlr_layer_surface_v1", "get_popup") => Keep::Nothing,
         ("xdg_activation_v1", "activate") | ("xdg_activation_token_v1", "commit") => Keep::Nothing,
         ("xdg_system_bell_v1", _) | ("wp_fifo_v1", _) | ("wp_commit_timer_v1", _) => Keep::Nothing,
+        // Without its keymap the keyboard's next key is an error that ends the client.
+        ("zwp_virtual_keyboard_v1", "keymap") => Keep::Last("keymap"),
         // Text input starts over when the surface gets the focus again.
         ("zwp_text_input_v3" | "zwp_input_method_v2" | "zwp_virtual_keyboard_v1", _) => Keep::Nothing,
         ("zwlr_virtual_pointer_v1", _) => Keep::Nothing,
@@ -260,8 +262,13 @@ mod tests {
         }
         assert!(seen.contains(&"ext_data_control_offer_v1") && seen.contains(&"wl_data_offer"));
         kept.sort();
-        // Memory, which nobody waits for: a buffer's planes and color tables.
-        assert_eq!(kept, [("zwlr_gamma_control_v1", "set_gamma"), ("zwp_linux_buffer_params_v1", "add")]);
+        // Memory, which nobody waits for: a buffer's planes, color tables and keymaps.
+        let memory = [
+            ("zwlr_gamma_control_v1", "set_gamma"),
+            ("zwp_linux_buffer_params_v1", "add"),
+            ("zwp_virtual_keyboard_v1", "keymap"),
+        ];
+        assert_eq!(kept, memory);
     }
 
     #[test]

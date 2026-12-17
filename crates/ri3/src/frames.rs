@@ -90,7 +90,7 @@ impl Ri3 {
         for layer in layer_map_for_output(output).layers() {
             layer.send_frame(output, elapsed, now, |_, _| Some(output.clone()));
         }
-        self.send_drag_icon_frame(output, elapsed);
+        self.send_frames_above(output, elapsed);
     }
 
     /// Whether `output` shows nothing of ri3: its monitor is off, or another VT is active.
