@@ -10,6 +10,11 @@
 //! and stacked containers), cropped to their content, without titlebars, tabs or borders, so viewers see the
 //! apps, not ri3's decorations nor the titles of the other tabs. It keeps rendering while the container is on a
 //! hidden workspace, and changes size when the container does.
+//!
+//! Casts cost nothing while nothing changes: like outputs, they are looked at only after something in the
+//! compositor changed ([`Ri3::damage_casts`]), at most at their frame rate, repaint only the damaged part of
+//! their picture and send a frame only if there was any. Hidden windows a cast shows get their frame callbacks
+//! at the cast's rate, so what they draw next brings the next frame.
 
 mod capture;
 mod picker;
@@ -25,17 +30,18 @@ use futures_channel::oneshot;
 use serde_json::{Value, json};
 use smithay::backend::input::{ButtonState, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, PointerButtonEvent};
 use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture};
+use smithay::desktop::Window;
 use smithay::input::keyboard::{FilterResult, Keysym};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::reexports::calloop::channel::{Channel, Event as ChannelEvent};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, Mode, PostAction, RegistrationToken};
-use smithay::utils::SERIAL_COUNTER;
+use smithay::utils::{Clock, Logical, Monotonic, Point, Rectangle, SERIAL_COUNTER};
 
 use ri3_tree::Rect;
 
-use self::capture::{CastRender, Geometry, OffscreenFrame, Pointer, Source};
+use self::capture::{CastRender, Geometry, OffscreenPicture, Outcome, Pointer, Source};
 use self::picker::Action;
 use self::portal::{Portal, SourceOptions, StartOutcome, StreamInfo, ToCompositor};
 use self::stream::{CastStream, PipeWire, State};
@@ -45,8 +51,6 @@ use crate::backend::cursor::CursorTheme;
 use crate::render::Scene;
 use crate::state::Ri3;
 
-/// How often casts look for changes; each cast sends at most its negotiated frame rate.
-const TICK: Duration = Duration::from_millis(1000 / stream::MAX_FPS as u64);
 /// How long a new stream may take to show up in PipeWire.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -66,10 +70,18 @@ struct Cast {
     /// The pointer is drawn into the frames.
     cursor: bool,
     stream: CastStream,
-    offscreen: Option<OffscreenFrame>,
+    picture: Option<OffscreenPicture>,
+    /// Where it was last; still used when it shows nothing for a moment (an empty workspace).
+    geometry: Geometry,
     swap_fallback: bool,
-    seq: u64,
-    last_frame: Option<Instant>,
+    /// Something changed since the last look.
+    dirty: bool,
+    /// When the cast was last drawn.
+    last_look: Option<Instant>,
+    /// Looks in a row that found no free buffer (a consumer that stopped reading): retry less and less often.
+    stalled: u32,
+    /// Frames sent.
+    frames: u64,
     /// `Start`'s answer, sent once the stream has a PipeWire node.
     reply: Option<(oneshot::Sender<StartOutcome>, StreamInfo, u32, Option<String>)>,
     started: Instant,
@@ -87,7 +99,8 @@ pub struct ScreenCast {
     waiting: VecDeque<StartRequest>,
     /// The request the open picker answers.
     picking: Option<StartRequest>,
-    timer: Option<RegistrationToken>,
+    /// The next time casts are drawn, if anything is due.
+    frame_timer: Option<(RegistrationToken, Instant)>,
     /// The pointer image clients asked for, for casts with an embedded cursor.
     pub cursor_image: CursorImageStatus,
     cursor_theme: Option<CursorTheme>,
@@ -105,7 +118,7 @@ impl Default for ScreenCast {
             picker: None,
             waiting: VecDeque::new(),
             picking: None,
-            timer: None,
+            frame_timer: None,
             cursor_image: CursorImageStatus::default_named(),
             cursor_theme: None,
             instance: String::new(),
@@ -116,31 +129,52 @@ impl Default for ScreenCast {
 /// Renders the casts that are due with whatever renderer the backend has.
 struct CastJob<'a, 'b> {
     scene: Scene<'a>,
-    pointer: Pointer<'b>,
+    /// Only if a cast shows it.
+    pointer: Option<Pointer<'b>>,
     casts: Vec<CastRender<'b>>,
     pts: i64,
 }
 
 impl RendererJob for CastJob<'_, '_> {
-    type Output = Vec<bool>;
+    type Output = Vec<Outcome>;
 
-    fn run<R, T>(mut self, renderer: &mut R) -> Vec<bool>
+    fn run<R, T>(mut self, renderer: &mut R) -> Vec<Outcome>
     where
         R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
         R::TextureId: Send + Clone + Texture + 'static,
         T: 'static,
     {
-        let mut sent = Vec::new();
+        let mut outcomes = Vec::new();
         for cast in self.casts {
-            match capture::render_frame::<R, T>(renderer, &mut self.scene, &mut self.pointer, cast, self.pts) {
-                Ok(s) => sent.push(s),
-                Err(err) => {
-                    tracing::warn!(%err, "screen cast frame failed");
-                    sent.push(false);
-                }
-            }
+            let outcome =
+                capture::render_frame::<R, T>(renderer, &mut self.scene, self.pointer.as_mut(), cast, self.pts);
+            outcomes.push(outcome.unwrap_or_else(|err| {
+                tracing::warn!(%err, "screen cast frame failed");
+                Outcome::Retry
+            }));
         }
-        sent
+        outcomes
+    }
+}
+
+impl Cast {
+    fn interval(&self) -> Duration {
+        let fps = self.stream.shared.borrow().format.map_or(stream::MAX_FPS, |f| f.max_fps);
+        Duration::from_secs(1) / fps.max(1)
+    }
+
+    /// When to look at this cast next: never while nobody watches or nothing changed.
+    fn due(&self, now: Instant) -> Option<Instant> {
+        if !self.stream.is_streaming() {
+            return None;
+        }
+        let wait = self.interval() * (1 << self.stalled.min(5));
+        let earliest = self.last_look.map_or(now, |t| t + wait);
+        let shared = self.stream.shared.borrow();
+        if self.dirty || shared.needs_frame {
+            return Some(earliest);
+        }
+        shared.repeats.first().map(|&at| at.max(earliest))
     }
 }
 
@@ -334,7 +368,7 @@ impl Ri3 {
             let pipewire = PipeWire::connect()?;
             let token = self
                 .loop_handle
-                .insert_source(Generic::new(pipewire.fd(), Interest::READ, Mode::Level), |_, _, state| {
+                .insert_source(Generic::new(pipewire.fd().map_err(|e| e.to_string())?, Interest::READ, Mode::Level), |_, _, state| {
                     state.dispatch_pipewire();
                     Ok(PostAction::Continue)
                 })
@@ -357,26 +391,24 @@ impl Ri3 {
             target,
             cursor: request.options.cursor_mode & portal::CURSOR_EMBEDDED != 0,
             stream,
-            offscreen: None,
+            picture: None,
+            geometry,
             swap_fallback: false,
-            seq: 0,
-            last_frame: None,
+            dirty: true,
+            last_look: None,
+            stalled: 0,
+            frames: 0,
             reply: None,
             started: Instant::now(),
             label,
             app_id: request.app_id.clone(),
         });
-        if self.screencast.timer.is_none() {
-            let token = self.loop_handle.insert_source(Timer::from_duration(TICK), |_, _, state| {
-                if state.screencast.casts.is_empty() {
-                    state.screencast.timer = None;
-                    return TimeoutAction::Drop;
-                }
-                state.cast_tick();
-                TimeoutAction::ToDuration(TICK)
-            });
-            self.screencast.timer = token.ok();
-        }
+        // Gives up on a stream PipeWire never sets up.
+        let timeout = Timer::from_duration(START_TIMEOUT);
+        let _ = self.loop_handle.insert_source(timeout, |_, _, state| {
+            state.check_casts();
+            TimeoutAction::Drop
+        });
         Ok(id)
     }
 
@@ -384,7 +416,7 @@ impl Ri3 {
         match target {
             Target::Output(name) => name.clone(),
             Target::Con(con) => {
-                let c = self.tree.get(*con);
+                let Some(c) = self.tree.try_get(*con) else { return String::new() };
                 match &c.window {
                     Some(w) => w.class.clone().unwrap_or_default(),
                     None if c.kind == ri3_tree::ConKind::Workspace => format!("workspace {}", c.name()),
@@ -444,6 +476,7 @@ impl Ri3 {
             pipewire.dispatch();
         }
         self.check_casts();
+        self.schedule_casts();
     }
 
     /// Answers `Start` for streams that got their node, and ends casts whose stream or target is gone.
@@ -464,7 +497,7 @@ impl Ri3 {
             }
             if let State::Gone(why) = &state {
                 ended.push((cast.id, why.clone()));
-            } else if cast.reply.is_some() && cast.started.elapsed() > START_TIMEOUT {
+            } else if cast.reply.is_some() && cast.started.elapsed() >= START_TIMEOUT {
                 ended.push((cast.id, "PipeWire did not set up the stream".into()));
             }
         }
@@ -487,114 +520,171 @@ impl Ri3 {
         {
             portal.session_closed(&cast.session);
         }
+        // Nothing to keep between casts: the PipeWire connection, its thread and cursor images go.
+        drop(cast.stream);
+        if self.screencast.casts.is_empty() {
+            if let Some((pipewire, token)) = self.screencast.pipewire.take() {
+                self.loop_handle.remove(token);
+                drop(pipewire);
+            }
+            if let Some((token, _)) = self.screencast.frame_timer.take() {
+                self.loop_handle.remove(token);
+            }
+            self.screencast.cursor_theme = None;
+        }
     }
 
-    /// Sends a frame for every cast that is due and whose picture changed; keeps hidden windows that are being
-    /// cast drawing at the cast's pace.
-    fn cast_tick(&mut self) {
-        self.check_casts();
-        let now = Instant::now();
-        let mut due = Vec::new();
-        let mut gone = Vec::new();
-        for (i, cast) in self.screencast.casts.iter().enumerate() {
-            let Some(format) = cast.stream.shared.borrow().format else { continue };
-            let interval = Duration::from_secs(1) / format.max_fps.max(1);
-            if cast.last_frame.is_some_and(|t| now.duration_since(t) < interval) {
-                continue;
-            }
-            match self.cast_source(&cast.target) {
-                Some((source, geometry)) => due.push((i, source, geometry)),
-                None if matches!(cast.target, Target::Con(c) if !self.tree.exists(c))
-                    || matches!(&cast.target, Target::Output(n) if !self.space.outputs().any(|o| o.name() == *n)) =>
-                {
-                    gone.push(cast.id)
-                }
-                None => {}
-            }
+    /// Something on screen or in a window changed (called whenever outputs need a redraw): casts have to be
+    /// looked at, and those whose target is gone end.
+    pub fn damage_casts(&mut self) {
+        if self.screencast.casts.is_empty() {
+            return;
         }
+        let gone: Vec<u64> = self
+            .screencast
+            .casts
+            .iter()
+            .filter(|cast| match &cast.target {
+                Target::Con(con) => !self.tree.exists(*con),
+                Target::Output(name) => !self.space.outputs().any(|o| o.name() == *name),
+            })
+            .map(|cast| cast.id)
+            .collect();
         for id in gone {
             self.end_cast(id, Some("what it showed is gone"));
+        }
+        for cast in &mut self.screencast.casts {
+            cast.dirty = true;
+        }
+        self.schedule_casts();
+    }
+
+    /// Arranges for casts to be drawn when the first of them is due. No timer runs while none is.
+    fn schedule_casts(&mut self) {
+        let now = Instant::now();
+        let Some(next) = self.screencast.casts.iter().filter_map(|c| c.due(now)).min() else { return };
+        if let Some((token, at)) = self.screencast.frame_timer.take() {
+            if at <= next {
+                self.screencast.frame_timer = Some((token, at));
+                return;
+            }
+            self.loop_handle.remove(token);
+        }
+        let timer = Timer::from_duration(next.saturating_duration_since(now));
+        let token = self.loop_handle.insert_source(timer, |_, _, state| {
+            state.screencast.frame_timer = None;
+            state.render_casts();
+            state.schedule_casts();
+            TimeoutAction::Drop
+        });
+        self.screencast.frame_timer = token.ok().map(|token| (token, next));
+    }
+
+    /// Draws every cast that is due, sends what changed, and lets the hidden windows among them draw again.
+    fn render_casts(&mut self) {
+        let now = Instant::now();
+        // A little early is on time, so timers that fire just before the deadline do not skip a frame.
+        let soon = now + Duration::from_millis(1);
+        let mut due: Vec<(usize, Source, Geometry)> = Vec::new();
+        for (i, cast) in self.screencast.casts.iter().enumerate() {
+            if cast.due(now).is_some_and(|at| at <= soon) {
+                let (source, geometry) =
+                    self.cast_source(&cast.target).unwrap_or((Source::Windows(Vec::new()), cast.geometry));
+                due.push((i, source, geometry));
+            }
         }
         if due.is_empty() {
             return;
         }
-
-        // Windows that are not on screen still draw for the cast.
-        let elapsed = self.start_time.elapsed();
-        if let Some(output) = self.space.outputs().next().cloned() {
-            for (_, source, _) in &due {
-                if let Source::Windows(windows) = source {
-                    for (window, _) in windows {
-                        if self.space.element_location(window).is_none() {
-                            window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| None);
-                        }
-                    }
-                }
-            }
-        }
-
-        let pointer_location = self.seat.get_pointer().map(|p| p.current_location()).unwrap_or_default();
-        let pointer_rect_visible: Vec<bool> = due
+        let hidden: Vec<Window> = due
             .iter()
-            .map(|(i, _, geometry)| {
-                let cast = &self.screencast.casts[*i];
-                let on_screen = match cast.target {
-                    Target::Output(_) => true,
-                    Target::Con(con) => self.tree.is_window_visible(con),
-                };
-                let r = geometry.rect;
-                let (x, y) = (pointer_location.x, pointer_location.y);
-                cast.cursor
-                    && on_screen
-                    && x >= r.x as f64
-                    && y >= r.y as f64
-                    && x < (r.x + r.width) as f64
-                    && y < (r.y + r.height) as f64
+            .filter_map(|(_, source, _)| match source {
+                Source::Windows(windows) => Some(windows),
+                Source::Output(_) => None,
             })
+            .flatten()
+            .map(|(window, _)| window)
+            .filter(|window| self.space.element_location(window).is_none())
+            .cloned()
             .collect();
-        let pts = elapsed.as_nanos() as i64;
+        let location = self.seat.get_pointer().map(|p| p.current_location()).unwrap_or_default();
+        let with_cursor: Vec<bool> =
+            due.iter().map(|(i, _, geometry)| self.shows_pointer(&self.screencast.casts[*i], geometry, location)).collect();
+        let pts = Duration::from(Clock::<Monotonic>::new().now()).as_nanos() as i64;
 
         let Ri3 { tree, windows, decorations, colors, text, config, backend, screencast, .. } = self;
         let ScreenCast { casts, cursor_image, cursor_theme, .. } = screencast;
-        let theme = cursor_theme.get_or_insert_with(CursorTheme::load);
+        let pointer = with_cursor.contains(&true).then(|| Pointer {
+            location,
+            status: cursor_image,
+            theme: cursor_theme.get_or_insert_with(CursorTheme::load),
+        });
         let indices: Vec<usize> = due.iter().map(|(i, ..)| *i).collect();
+        let mut due = due.into_iter().zip(with_cursor).peekable();
         let mut renders = Vec::new();
-        let mut due = due.into_iter().zip(pointer_rect_visible).collect::<Vec<_>>();
         for (i, cast) in casts.iter_mut().enumerate() {
-            let Some(pos) = due.iter().position(|((j, ..), _)| *j == i) else { continue };
-            let ((_, source, geometry), cursor) = due.swap_remove(pos);
-            // Ask consumers for the new size when it changed.
+            let Some(((_, source, geometry), cursor)) = due.next_if(|((j, ..), _)| *j == i) else { continue };
+            cast.dirty = false;
+            cast.last_look = Some(now);
+            {
+                let mut shared = cast.stream.shared.borrow_mut();
+                if shared.repeats.iter().any(|&at| at <= soon) {
+                    shared.repeats.retain(|&at| at > soon);
+                    shared.needs_frame = true;
+                }
+            }
+            cast.geometry = geometry;
             cast.stream.offer_size(geometry.size.0 as u32, geometry.size.1 as u32);
             renders.push(CastRender {
                 stream: &cast.stream,
-                offscreen: &mut cast.offscreen,
+                picture: &mut cast.picture,
                 swap_fallback: &mut cast.swap_fallback,
                 source,
                 geometry,
                 cursor,
-                seq: cast.seq,
+                seq: cast.frames,
             });
         }
-        let job = CastJob {
-            scene: Scene { tree, windows, decorations, colors, text, font: config.config.font.as_deref(), picker: None },
-            pointer: Pointer { location: pointer_location, status: cursor_image, theme },
-            casts: renders,
-            pts,
-        };
-        let sent = match backend.with_renderer(job) {
-            Ok(sent) => sent,
+        let scene = Scene { tree, windows, decorations, colors, text, font: config.config.font.as_deref(), picker: None };
+        let outcomes = match backend.with_renderer(CastJob { scene, pointer, casts: renders, pts }) {
+            Ok(outcomes) => outcomes,
             Err(err) => {
                 tracing::warn!(%err, "screen cast: no renderer");
-                return;
+                vec![Outcome::Retry; indices.len()]
             }
         };
-        for (i, sent) in indices.into_iter().zip(sent) {
-            if sent {
-                let cast = &mut self.screencast.casts[i];
-                cast.seq += 1;
-                cast.last_frame = Some(now);
+        for (i, outcome) in indices.into_iter().zip(outcomes) {
+            let cast = &mut self.screencast.casts[i];
+            match outcome {
+                Outcome::Unchanged => cast.stalled = 0,
+                Outcome::Sent => {
+                    cast.stalled = 0;
+                    cast.frames += 1;
+                }
+                Outcome::Retry => {
+                    cast.stalled += 1;
+                    cast.dirty = true;
+                }
             }
         }
+
+        // Frame callbacks at the cast's rate instead of the 1 Hz of other hidden windows.
+        if let Some(output) = self.space.outputs().next().cloned() {
+            let elapsed = self.start_time.elapsed();
+            for window in hidden {
+                window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| None);
+            }
+        }
+    }
+
+    /// Whether the pointer is drawn into a cast: asked for, and over what the cast shows on screen.
+    fn shows_pointer(&self, cast: &Cast, geometry: &Geometry, at: Point<f64, Logical>) -> bool {
+        let on_screen = match cast.target {
+            Target::Output(_) => true,
+            Target::Con(con) => self.tree.is_window_visible(con),
+        };
+        let r = geometry.rect;
+        cast.cursor && on_screen && Rectangle::new((r.x, r.y).into(), (r.width, r.height).into()).to_f64().contains(at)
     }
 
     /// `ri3-msg -t screencast [JSON]`: the state of screen casting, and the picker's choice for tests and
@@ -678,11 +768,11 @@ impl Ri3 {
                     "session": c.session,
                     "app_id": c.app_id,
                     "target": { "kind": kind, "con_id": con, "output": output },
-                    "label": c.label,
+                    "label": self.target_label(&c.target),
                     "node_id": shared.node_id,
                     "state": format!("{:?}", shared.state),
                     "size": shared.format.map(|f| [f.width, f.height]),
-                    "frames": c.seq,
+                    "frames": c.frames,
                     "cursor": c.cursor,
                 })
             })

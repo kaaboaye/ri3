@@ -6,7 +6,7 @@
 # xdg-desktop-portal with ri3's portal files, builds the developer's layout (a tabbed group on the left, a
 # window on the right), asks the *frontend* portal for a screen cast with the test client, picks the group
 # through `ri3-msg -t screencast`, and checks the frames while the group changes: tab switch, a window moved
-# in, its workspace hidden, the group resized. Then an output cast with persist_mode, restored without asking.
+# in and out, its workspace hidden, the group resized. Then an output cast with persist_mode, restored without asking.
 # Frames land in target/e2e/screencast-*.png.
 set -u
 
@@ -74,16 +74,38 @@ open_foot() { # class background command…
     wait_for "[ -n \"\$(con_of_class $class)\" ]" 100 || fail "window $class did not open"
 }
 
-snap() { # name → waits for the next frame, prints "WxH top-color"
+snap() { # name → saves the latest frame; sets size, color (the most common one) and frames
+    n=$(grep -c "^snap $1 " "$work/client.out")
     echo "snap $1" >&3
-    if ! wait_for "grep -q '^snap $1 ' $work/client.out" 100; then
-        echo "none none"
-        return
-    fi
-    line=$(grep "^snap $1 " "$work/client.out")
+    wait_for "[ \$(grep -c '^snap $1 ' $work/client.out) -gt $n ]" 50 || { size=none color=none frames=0; return; }
+    line=$(grep "^snap $1 " "$work/client.out" | tail -n1)
     size=$(echo "$line" | cut -d' ' -f3)
-    top=$(echo "$line" | sed -n 's/.* top=\([0-9a-f]*\):.*/\1/p')
-    echo "$size $top"
+    color=$(echo "$line" | sed -n 's/.* top=\([0-9a-f]*\):.*/\1/p')
+    frames=$(echo "$line" | sed -n 's/.* frames=\([0-9]*\) .*/\1/p')
+}
+
+expect() { # name size color message: waits until the stream shows that
+    for _ in $(seq 30); do
+        snap "$1"
+        [ "$size" = "$2" ] && [ "$color" = "$3" ] && { pass "$4 ($size, $frames frames so far)"; return; }
+        sleep 0.1
+    done
+    fail "$4: got $size $color, expected $2 $3"
+}
+
+frames_during() { # seconds → how many frames arrive meanwhile
+    snap count; before=$frames
+    sleep "$1"
+    snap count
+    frames=$((frames - before))
+}
+
+ri3_pid=$(pgrep -o -x ri3)
+cpu_during() { # seconds → CPU use of ri3, % of one core
+    a=$(awk '{print $14 + $15}' "/proc/$ri3_pid/stat")
+    sleep "$1"
+    b=$(awk '{print $14 + $15}' "/proc/$ri3_pid/stat")
+    awk -v d=$((b - a)) -v s="$1" -v hz="$(getconf CLK_TCK)" 'BEGIN { printf "%.1f", d * 100 / (s * hz) }'
 }
 
 # xdg-desktop-portal with ri3's portal definition and config (as docs/running.md installs them).
@@ -108,7 +130,7 @@ open_foot green 22aa22
 $msg -q 'focus parent'
 open_foot grey 777777
 red=$(con_of_class red)
-group=$($msg -t get_tree | jq -r --argjson id "$red" '.. | objects | select(.nodes? | any(.id == $id)) | .id')
+group=$($msg -t get_tree | jq -r --argjson id "$red" '.. | objects | select((.nodes // []) | any(.id == $id)) | .id')
 echo "group: $($msg -t get_tree | jq -r ".. | objects | select(.id == $group) | .layout") container $group"
 
 # An app asks for a window or a screen; the picker opens and the test picks the group.
@@ -123,39 +145,45 @@ wait_for "grep -q '^started' $work/client.out" 100 || { fail "the cast did not s
 grep '^started' "$work/client.out"
 $msg -t screencast | jq -c '.casts[] | {id, label, state, size}'
 
-set -- $(snap initial)
-size0=$1
-[ "$2" = 22aa22 ] && pass "the group shows its selected tab (green) at $1" || fail "initial frame: $*"
+snap initial
+size0=$size
+expect initial "$size0" 22aa22 "the group shows its selected tab (green)"
+[ "$size0" = none ] && fail "no frame at all"
+
+# Nothing changes: no frames, no work (once the first picture was repeated for consumers that start slowly).
+sleep 1.2
+frames_during 2
+[ "$frames" -eq 0 ] && pass "a static group sends no frames" || fail "$frames frames in 2 s from a static group"
+echo "cpu casting a static group: $(cpu_during 3)%"
 
 $msg -q '[class="red"] focus'
-set -- $(snap tab)
-[ "$2" = cc2222 ] && [ "$1" = "$size0" ] && pass "switching tabs switches the stream (red)" || fail "after the tab switch: $*"
+expect tab "$size0" cc2222 "switching tabs switches the stream (red)"
 
-# A third terminal, always printing, is moved into the group from the right side.
+# A third terminal, printing ten times a second, is moved into the group from the right side.
 $msg -q '[class="grey"] focus'
 open_foot blue 2222cc sh -c 'while :; do date +%T.%N; sleep 0.1; done'
 $msg -q "[con_id=$group] mark share"
 $msg -q '[class="blue"] move container to mark share'
-set -- $(snap moved)
-[ "$2" = 2222cc ] && [ "$1" = "$size0" ] && pass "a window moved into the group shows up (blue)" || fail "after moving a window in: $*"
+$msg -q '[class="blue"] focus'
+expect moved "$size0" 2222cc "a window moved into the group shows up (blue)"
 echo "group now: $($msg -t screencast | jq -r '.casts[0].label')"
 
-# The group's workspace goes away: the stream keeps following it.
+# The group's workspace goes away: the stream keeps following it, at full rate.
 $msg -q 'workspace 2'
-set -- $(snap hidden)
-[ "$2" = 2222cc ] && [ "$1" = "$size0" ] && pass "frames keep coming while the workspace is hidden" || fail "hidden: $*"
-set -- $(snap hidden2)
-[ "$2" = 2222cc ] && pass "…and keep updating (ticking terminal)" || fail "hidden, second frame: $*"
+expect hidden "$size0" 2222cc "frames keep coming while the workspace is hidden"
+frames_during 2
+[ "$frames" -ge 12 ] && pass "a hidden window updates at the cast's rate ($frames frames in 2 s)" \
+    || fail "only $frames frames in 2 s from a hidden window drawing 10 times a second"
+echo "cpu casting a terminal updating at 10 Hz: $(cpu_during 3)%"
+
+# Windows taken out of the hidden group disappear from the stream.
+$msg -q '[class="blue"] move container to workspace 4'
+expect out "$size0" cc2222 "a window moved out of the group is gone (red again)"
 
 # The group gets the whole (hidden) workspace: the stream is renegotiated to the new size.
 $msg -q '[class="grey"] move container to workspace 3'
-sleep 0.5
-set -- $(snap resized)
-if [ "$1" != "$size0" ] && [ "$2" = 2222cc ]; then
-    pass "the stream follows the group's size ($size0 → $1)"
-else
-    fail "after resizing: $* (was $size0)"
-fi
+wide=1276x${size0#*x}
+expect resized "$wide" cc2222 "the stream follows the group's size ($size0 → $wide)"
 
 echo quit >&3
 exec 3>&-
@@ -173,8 +201,7 @@ hint=$($msg -t screencast | jq -r '.picker.candidates[] | select(.kind == "outpu
 $msg -t screencast "{\"action\":\"pick\",\"hint\":\"$hint\"}" >/dev/null
 wait_for "grep -q '^started' $work/client.out" 100 || { fail "the output cast did not start"; finish; }
 token=$(sed -n 's/.*restore_token=\([^ ]*\).*/\1/p' "$work/client.out")
-set -- $(snap output)
-[ "$1" = 1280x720 ] && pass "output cast at 1280x720" || fail "output frame: $*"
+expect output 1280x720 cc2222 "an output cast shows the workspace (red)"
 echo quit >&3
 exec 3>&-
 wait_for "grep -q '^closed' $work/client.out" 50

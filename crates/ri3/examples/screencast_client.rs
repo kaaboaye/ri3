@@ -5,9 +5,9 @@
 //!     screencast_client [--types N] [--cursor-mode N] [--persist-mode N] [--restore-token T] [--out DIR]
 //!
 //! Prints `started node=ID size=WxH restore_token=T` once the portal answered, then reads commands on stdin:
-//! `snap NAME` saves the next frame received after the command to `DIR/screencast-NAME.png` and prints
-//! `snap NAME WxH frames=N top=RRGGBB:FRACTION ...`; `quit` closes the session. Exits with 1 if the portal
-//! refused or the session was closed.
+//! `snap NAME` saves the latest frame (the first one, if none came yet) to `DIR/screencast-NAME.png` and prints
+//! `snap NAME WxH frames=N top=RRGGBB:FRACTION second=…`, where `frames` counts all frames received so far;
+//! `quit` closes the session. Exits with 1 if the portal refused.
 
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -124,23 +124,30 @@ async fn start_portal(o: &Options) -> zbus::Result<(Connection, OwnedObjectPath,
     Ok((conn, session, node, fd.into(), token))
 }
 
-/// The latest frame as RGBA, and snapshot requests waiting for a newer one.
+/// The latest frame (tightly packed, in `format`), and snapshots asked for before the first one came.
 #[derive(Default)]
 struct Frames {
     format: Option<(VideoFormat, u32, u32)>,
     count: u64,
-    /// Snapshot name and the frame count when it was asked for.
-    pending: Vec<(String, u64)>,
+    latest: Option<(VideoFormat, u32, u32, Vec<u8>)>,
+    pending: Vec<String>,
     out: String,
 }
 
-fn save(frames: &Frames, name: &str, rgba: &[u8], width: u32, height: u32) {
+fn save(frames: &Frames, name: &str) {
+    let Some((format, width, height, pixels)) = &frames.latest else { return };
+    let (width, height) = (*width, *height);
+    let blue_first = matches!(*format, VideoFormat::BGRx | VideoFormat::BGRA);
+    let rgba: Vec<u8> = pixels
+        .chunks_exact(4)
+        .flat_map(|p| if blue_first { [p[2], p[1], p[0], 255] } else { [p[0], p[1], p[2], 255] })
+        .collect();
     let path = format!("{}/screencast-{name}.png", frames.out);
     let file = std::fs::File::create(&path).expect("create PNG");
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
-    encoder.write_header().unwrap().write_image_data(rgba).unwrap();
+    encoder.write_header().unwrap().write_image_data(&rgba).unwrap();
     // The two most common colors and their share of the picture.
     let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
     for p in rgba.chunks_exact(4) {
@@ -250,27 +257,15 @@ fn main() {
                     return;
                 }
                 frames.count += 1;
-                let count = frames.count;
-                let due: Vec<String> =
-                    frames.pending.iter().filter(|(_, at)| count > *at).map(|(n, _)| n.clone()).collect();
-                if due.is_empty() {
-                    return;
+                let row = width as usize * 4;
+                let mut pixels = frames.latest.take().map(|(.., p)| p).unwrap_or_default();
+                pixels.clear();
+                for y in 0..height as usize {
+                    pixels.extend_from_slice(&bytes[offset + y * stride..][..row]);
                 }
-                frames.pending.retain(|(_, at)| count <= *at);
-                let blue_first = matches!(format, VideoFormat::BGRx | VideoFormat::BGRA);
-                let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-                for row in 0..height as usize {
-                    let start = offset + row * stride;
-                    for p in bytes[start..start + width as usize * 4].chunks_exact(4) {
-                        if blue_first {
-                            rgba.extend_from_slice(&[p[2], p[1], p[0], 255]);
-                        } else {
-                            rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
-                        }
-                    }
-                }
-                for name in due {
-                    save(&frames, &name, &rgba, width, height);
+                frames.latest = Some((format, width, height, pixels));
+                for name in std::mem::take(&mut frames.pending) {
+                    save(&frames, &name);
                 }
             }
         })
@@ -307,8 +302,11 @@ fn main() {
             match (words.next(), words.next()) {
                 (Some("snap"), Some(name)) => {
                     let mut frames = frames.lock().unwrap();
-                    let at = frames.count;
-                    frames.pending.push((name.to_string(), at));
+                    if frames.latest.is_some() {
+                        save(&frames, name);
+                    } else {
+                        frames.pending.push(name.to_string());
+                    }
                 }
                 (Some("quit"), _) => mainloop.quit(),
                 _ => eprintln!("consumer: unknown command {line:?}"),

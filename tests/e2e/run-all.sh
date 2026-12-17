@@ -3,7 +3,7 @@
 # Usage (from the repository root): ./dev tests/e2e/run-all.sh
 set -u
 cd /src
-cargo build -q --workspace --examples || exit 1
+cargo build -q --workspace --bins --examples || exit 1
 mkdir -p target/e2e
 run() { # name outputs config
     echo "===== $1"

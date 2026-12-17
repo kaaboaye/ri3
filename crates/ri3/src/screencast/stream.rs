@@ -4,9 +4,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::Cursor;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pipewire as pw;
 use pw::spa;
@@ -21,6 +21,11 @@ use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTy
 
 /// Frame rate offered to consumers when they do not ask for less.
 pub const MAX_FPS: u32 = 60;
+
+/// Our side of a stream starts a moment before the consumer's, and a frame sent in between is lost. With nothing
+/// changing on screen there would be no other, so the first picture is sent again this long after a start.
+const REPEAT_AFTER_START: [Duration; 3] =
+    [Duration::from_millis(50), Duration::from_millis(250), Duration::from_millis(1000)];
 
 /// Byte layouts a stream can carry, as named by PipeWire (`BGRx` is B, G, R, x in memory).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +91,8 @@ pub struct Shared {
     pub format: Option<Negotiated>,
     /// The next frame must be sent even without damage: a consumer started, or buffers were replaced.
     pub needs_frame: bool,
+    /// When to send the picture again although nothing changed, soonest first (see [`REPEAT_AFTER_START`]).
+    pub repeats: Vec<Instant>,
     buffers: Vec<MappedBuffer>,
 }
 
@@ -95,6 +102,8 @@ struct MappedBuffer {
     _fd: OwnedFd,
     ptr: *mut std::ffi::c_void,
     size: usize,
+    /// The picture it holds (see [`Frame::holds`]).
+    holds: Option<u64>,
 }
 
 impl Drop for MappedBuffer {
@@ -115,16 +124,6 @@ pub struct PipeWire {
     main_loop: pw::main_loop::MainLoopRc,
     /// The daemon went away or refused us.
     pub failed: Rc<Cell<bool>>,
-}
-
-/// The PipeWire loop's file descriptor, for calloop. PipeWire owns it.
-pub struct LoopFd(RawFd);
-
-impl AsFd for LoopFd {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        // Safety: the fd lives as long as the main loop, which outlives the event source (see `ScreenCast`).
-        unsafe { BorrowedFd::borrow_raw(self.0) }
-    }
 }
 
 impl PipeWire {
@@ -149,8 +148,10 @@ impl PipeWire {
         Ok(PipeWire { _listener: listener, core, _context: context, main_loop, failed })
     }
 
-    pub fn fd(&self) -> LoopFd {
-        LoopFd(self.main_loop.loop_().fd().as_raw_fd())
+    /// Readable when [`PipeWire::dispatch`] has work. A duplicate, so the event loop can let go of it after the
+    /// connection is gone.
+    pub fn fd(&self) -> std::io::Result<OwnedFd> {
+        self.main_loop.loop_().fd().try_clone_to_owned()
     }
 
     /// Runs PipeWire's pending work (stream events, messages from the daemon) without blocking.
@@ -174,6 +175,7 @@ impl PipeWire {
             node_id: None,
             format: None,
             needs_frame: true,
+            repeats: Vec::new(),
             buffers: Vec::new(),
         }));
         let listener = stream
@@ -189,6 +191,7 @@ impl PipeWire {
                     shared.state = match new {
                         pw::stream::StreamState::Streaming => {
                             shared.needs_frame = true;
+                            shared.repeats = REPEAT_AFTER_START.iter().map(|&after| Instant::now() + after).collect();
                             State::Streaming
                         }
                         pw::stream::StreamState::Paused => State::Paused,
@@ -240,6 +243,8 @@ pub struct CastStream {
 pub struct Frame {
     raw: *mut pw::sys::pw_buffer,
     pub format: Negotiated,
+    /// The number of the picture this buffer was last filled with: only what changed since needs copying.
+    pub holds: Option<u64>,
 }
 
 impl Frame {
@@ -256,6 +261,11 @@ impl Frame {
 }
 
 impl CastStream {
+    /// A consumer is receiving frames: only then is there anything to draw.
+    pub fn is_streaming(&self) -> bool {
+        self.shared.borrow().state == State::Streaming
+    }
+
     pub fn node_id(&self) -> Option<u32> {
         self.shared.borrow().node_id
     }
@@ -301,11 +311,30 @@ impl CastStream {
             unsafe { self.stream.queue_raw_buffer(raw) };
             return None;
         }
-        Some(Frame { raw, format })
+        let holds = self.shared.borrow().buffers.iter().find(|b| b.raw == raw).and_then(|b| b.holds);
+        Some(Frame { raw, format, holds })
     }
 
-    /// Sends a filled frame. `seq` numbers frames, `pts` is a monotonic time in nanoseconds.
-    pub fn queue(&self, frame: Frame, seq: u64, pts: i64) {
+    /// Returns a buffer that could not be filled. It is marked corrupted, so consumers skip it.
+    pub fn give_back(&self, frame: Frame) {
+        if let Some(buffer) = self.shared.borrow_mut().buffers.iter_mut().find(|b| b.raw == frame.raw) {
+            buffer.holds = None;
+        }
+        // Safety: `frame` holds a buffer dequeued from this stream.
+        unsafe {
+            let chunk = &mut *(*(*(*frame.raw).buffer).datas).chunk;
+            chunk.size = 0;
+            chunk.flags = spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
+            self.stream.queue_raw_buffer(frame.raw);
+        }
+    }
+
+    /// Sends a frame filled with picture number `picture`. `seq` numbers frames, `pts` is the monotonic time in
+    /// nanoseconds.
+    pub fn queue(&self, frame: Frame, picture: u64, seq: u64, pts: i64) {
+        if let Some(buffer) = self.shared.borrow_mut().buffers.iter_mut().find(|b| b.raw == frame.raw) {
+            buffer.holds = Some(picture);
+        }
         // Safety: `frame` holds a buffer dequeued from this stream; its spa_buffer, data and metas are valid.
         unsafe {
             let spa_buffer = (*frame.raw).buffer;
@@ -500,7 +529,7 @@ fn add_buffer(shared: &Rc<RefCell<Shared>>, buffer: *mut pw::sys::pw_buffer) {
     data.mapoffset = 0;
     data.maxsize = size as u32;
     data.data = ptr;
-    shared.buffers.push(MappedBuffer { raw: buffer, _fd: fd, ptr, size });
+    shared.buffers.push(MappedBuffer { raw: buffer, _fd: fd, ptr, size, holds: None });
     shared.needs_frame = true;
 }
 

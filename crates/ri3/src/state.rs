@@ -261,6 +261,7 @@ impl Ri3 {
         self.space.refresh();
         self.popups.cleanup();
         if self.needs_redraw {
+            self.damage_casts();
             match &mut self.backend {
                 Backend::Udev(_) => self.udev_render_pending(),
                 Backend::Winit(b) => b.request_redraw(),
