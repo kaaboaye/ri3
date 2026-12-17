@@ -3,12 +3,12 @@
 FROM archlinux:latest
 
 RUN pacman -Syu --noconfirm --needed \
-        base-devel git rust mold clang pkgconf \
+        base-devel git rust mold pkgconf \
         wayland wayland-protocols libxkbcommon libxkbcommon-x11 libinput seatd \
         systemd-libs libdrm mesa libglvnd pixman \
         libx11 libxcursor libxrandr libxi libxcb xcb-util-wm \
-        xorg-xwayland \
-        cairo pango fontconfig ttf-dejavu noto-fonts \
+        xorg-xwayland xorg-server-xvfb \
+        cairo pango fontconfig ttf-dejavu \
         dbus pipewire wireplumber xdg-desktop-portal xdg-desktop-portal-gtk \
         foot weston xterm gtk3 gtk3-demos chromium i3status \
         jq python wayland-utils \
