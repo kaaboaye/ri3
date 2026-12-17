@@ -15,6 +15,7 @@ RUN pacman -Syu --noconfirm --needed \
         jq python wayland-utils wlr-randr \
         swaylock swayidle grim slurp wl-clipboard \
         gstreamer gst-plugins-base gst-plugins-good gst-plugin-pipewire \
+        network-manager-applet \
     && pacman -Scc --noconfirm
 
 ARG UID=1000

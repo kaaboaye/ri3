@@ -23,6 +23,11 @@ impl Rgba {
     pub fn opaque(self) -> Rgba {
         Rgba(self.0, self.1, self.2, 1.0)
     }
+
+    /// Red, green and blue as bytes.
+    pub fn bytes(self) -> [u8; 3] {
+        [self.0, self.1, self.2].map(|channel| (channel * 255.0).round() as u8)
+    }
 }
 
 /// Text, background and border of a workspace button or the binding mode indicator.
@@ -104,6 +109,17 @@ impl Colors {
                 background: fallback(&c.binding_mode_bg, urgent_ws.background),
                 border: fallback(&c.binding_mode_border, urgent_ws.border),
             },
+        }
+    }
+}
+
+impl Colors {
+    /// The bar's background, text and separator color, on the output with focus or another one.
+    pub fn bar(&self, focused: bool) -> (Rgba, Rgba, Rgba) {
+        if focused {
+            (self.focus_bar_bg, self.focus_bar_fg, self.focus_sep_fg)
+        } else {
+            (self.bar_bg, self.bar_fg, self.sep_fg)
         }
     }
 }

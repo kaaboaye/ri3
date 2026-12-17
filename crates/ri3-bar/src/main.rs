@@ -2,17 +2,22 @@
 //!
 //! Started by ri3 (or anything i3-compatible with layer shell) as `ri3-bar --bar_id=<id> --socket=<path>`, it reads
 //! its `bar {}` block over IPC, shows workspace buttons, the binding mode and the `status_command`'s output on
-//! each configured output, and turns clicks into IPC commands or click events for the status command. It
-//! takes i3bar's command line, so `i3bar_command` setups keep working. No tray: StatusNotifierItem hosts are
-//! separate programs on Wayland.
+//! each configured output, and turns clicks into IPC commands or click events for the status command. The tray
+//! shows StatusNotifierItem icons, what tray icons are on Wayland. It takes i3bar's command line, so
+//! `i3bar_command` setups keep working.
 
 mod app;
 mod config;
 mod draw;
 mod ipc;
 mod layout;
+mod menu;
+mod menu_draw;
+mod popup;
 mod protocol;
 mod status;
+mod tray;
+mod tray_icons;
 mod wayland;
 
 use std::path::PathBuf;

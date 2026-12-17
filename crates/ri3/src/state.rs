@@ -55,6 +55,8 @@ pub struct Ri3 {
 
     pub space: Space<Window>,
     pub popups: PopupManager,
+    /// The open menu that holds the keyboard and the pointer.
+    pub popup_grab: crate::popups::OpenMenu,
     pub backend: Backend,
     pub tree: Tree,
     pub windows: Windows,
@@ -104,11 +106,11 @@ pub struct Ri3 {
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
-    #[expect(dead_code, reason = "owns the protocol global")]
+    #[allow(dead_code, reason = "owns the protocol global")]
     pub xdg_decoration_state: XdgDecorationState,
     pub layer_shell: crate::layer_shell::LayerShell,
     pub shm_state: ShmState,
-    #[expect(dead_code, reason = "owns the protocol global")]
+    #[allow(dead_code, reason = "owns the protocol global")]
     pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<Ri3>,
     pub data_device_state: DataDeviceState,
@@ -117,9 +119,9 @@ pub struct Ri3 {
     pub xwayland: crate::xwayland::XwaylandState,
     /// linux-dmabuf; the backend creates the global when its renderer can import dmabufs.
     pub dmabuf_state: DmabufState,
-    #[expect(dead_code, reason = "owns the protocol global")]
+    #[allow(dead_code, reason = "owns the protocol global")]
     pub viewporter_state: ViewporterState,
-    #[expect(dead_code, reason = "owns the protocol global")]
+    #[allow(dead_code, reason = "owns the protocol global")]
     pub fractional_scale_state: FractionalScaleManagerState,
     pub output_management: crate::output_management::OutputManagementState,
     /// Session lock, idle notification and idle inhibition.
@@ -234,6 +236,7 @@ impl Ri3 {
             ipc_socket,
             space,
             popups: PopupManager::default(),
+            popup_grab: Default::default(),
             backend,
             tree,
             windows: Windows::default(),
@@ -330,6 +333,7 @@ impl Ri3 {
         self.update_idle_inhibit();
         self.space.refresh();
         self.popups.cleanup();
+        self.finish_popup_grab();
         if self.needs_redraw {
             self.damage_casts();
             match &mut self.backend {

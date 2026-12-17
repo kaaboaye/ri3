@@ -28,11 +28,16 @@ the portal around ri3, which `with-portal.sh` starts:
     ./dev sh -c 'target/debug/ri3 --backend headless --headless-outputs 1920x1080,1280x720 \
         -c /src/tests/e2e/outputs.config --exec /src/tests/e2e/outputs.sh'
 
-Scenarios that inject keys or pointer events (`lock.sh`, `idle.sh`, `input.sh`, `mouse.sh`) run ri3 as an agent
-session, whose socket accepts `ri3-agent`'s input actions; real devices and agent input share one input path:
+Scenarios that inject keys or pointer events (`lock.sh`, `idle.sh`, `input.sh`, `mouse.sh`, `menus.sh`, `tray.sh`)
+run ri3 as an agent session, whose socket accepts `ri3-agent`'s input actions; real devices and agent input share
+one input path:
 
     ./dev sh -c 'target/debug/ri3 --backend headless --headless-outputs 1280x720 -c /src/tests/e2e/mouse.config \
         --agent mouse --ipc-socket $XDG_RUNTIME_DIR/ri3/agent-mouse.sock --exec /src/tests/e2e/mouse.sh'
+
+`tray.sh` (tray icons and their menus) also needs a private session bus, which `dbus-run-session` in front of
+`target/debug/ri3` gives it. Its items are `crates/ri3-bar/examples/tray_item.rs`, plus the real nm-applet where the
+image has it.
 
 They use the test clients in `crates/ri3-bar/examples/test_client.rs` (a screen locker that unlocks through the
 protocol, output power, an idle inhibitor, xdg-activation, wlr-screencopy), `png.py` to read screenshots and

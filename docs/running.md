@@ -199,6 +199,28 @@ displays: nothing in them can capture your screen or read your clipboard.
     # maim | xclip -selection clipboard -t image/png, and maim -s for a region
     bindsym Print exec grim - | wl-copy
     bindsym $mod+Shift+s exec grim -g "$(slurp)" - | wl-copy
+
+## Tray
+
+The bar shows the icons of programs that speak StatusNotifierItem, the D-Bus protocol that replaced X11 tray icons
+(KDE, Qt, Electron and libappindicator programs use it). `tray_output` and `tray_padding` work as in i3: without
+them the tray is on the bar's first output, `tray_output none` turns it off. A left click activates the program (or
+opens its menu, if that is all it has), a right click opens the menu, middle clicks and scrolling go to the
+program. Icons come from the GTK icon theme (`gtk-icon-theme-name` in `~/.config/gtk-3.0/settings.ini`).
+
+The bar also provides the registry programs look for (`org.kde.StatusNotifierWatcher`), so nothing else has to run.
+Programs can start before or after it. X11 tray icons (what `i3bar` shows) do not work: there is no XEmbed tray.
+
+| program | on ri3 |
+| --- | --- |
+| nm-applet | `exec nm-applet --indicator`; without `--indicator` it only tries an X11 icon |
+| blueman-applet | `exec blueman-applet`, nothing to set up |
+| pasystray | only if built with libappindicator (its `configure` enables that when the library is there). Arch's and Manjaro's package is not, and crashes as a Wayland client. Rebuild the package with `libappindicator-gtk3` installed, or bind the volume keys to `wpctl`/`pactl` and use `pavucontrol` |
+
+An icon that does not appear: `busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher
+org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems` lists what has registered. Programs may hide their icon
+(status `Passive`), as nm-applet does without NetworkManager and blueman without a Bluetooth adapter.
+
 ## Screen sharing
 
 ri3 is its own xdg-desktop-portal backend for screen casts, so Chromium, Firefox, OBS and others can share a
