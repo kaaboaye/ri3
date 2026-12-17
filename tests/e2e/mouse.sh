@@ -22,10 +22,11 @@ $A middle_click 1066 8 >/dev/null; step "middle click on tab C (bindsym button2 
 $M 'layout splith' >/dev/null; sleep 0.3
 $A left_click_drag 640 360 840 360 >/dev/null; step "drag the border between A and B 200 px right" --rects
 $A right_click 1000 360 --mod ctrl >/dev/null; step "ctrl+right click in B (--whole-window binding)"
-$M '[title="B"] resize set 400 300, move position 700 200' >/dev/null
+# foot only takes whole character cells, and the container follows it: 400x297 is one of those sizes.
+$M '[title="B"] resize set 400 297, move position 700 200' >/dev/null; sleep 0.3
 $A left_mouse_down 900 300 --mod super >/dev/null; $A mouse_move 950 350 >/dev/null; $A mouse_move 1000 400 >/dev/null
 $A left_mouse_up >/dev/null; step "super+drag floating B by 100,100" --rects
-$A left_mouse_down 1198 598 >/dev/null; $A mouse_move 1220 620 >/dev/null; $A mouse_move 1248 648 >/dev/null
+$A left_mouse_down 1198 595 >/dev/null; $A mouse_move 1220 620 >/dev/null; $A mouse_move 1248 645 >/dev/null
 $A left_mouse_up >/dev/null
 step "drag the bottom right corner of B's border by 50,50" --rects
 

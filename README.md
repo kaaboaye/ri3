@@ -35,7 +35,7 @@
     - I can hop into a session by switching to its workspace. While it has my keyboard focus I am in control:
       agent actions fail with `user_in_control` until I leave, e.g. after I solved a captcha or MFA for it.
     - Apps that keep one instance per user (Chromium) run as a separate instance inside the session, with
-      their own profile.
+      their own profile, kept per session name so logins survive.
     - Consent is given once per agent session, not per action.
 
 ### Computer Use API
@@ -66,7 +66,8 @@ Cargo workspace. Heavy dependencies stay in one crate so the rest compiles in se
 | --- | --- | --- |
 | `ri3-config` | i3 config and command parser, driven by i3's own parser specs | none |
 | `ri3-ipc` | i3 IPC wire format and message types, shared by server and clients | serde |
-| `ri3-tree` | layout tree and command semantics: containers, workspaces, focus, layouts, marks, scratchpad | none |
+| `ri3-tree` | layout tree and command semantics, layout snapshots, transactions | none |
+| `ri3-icons` | application icons from desktop files and icon themes, for titlebars | resvg |
 | `ri3` | the compositor: backends, rendering, input, Xwayland, IPC server, agent sessions | smithay |
 | `ri3-msg` | `i3-msg` compatible client | none |
 | `ri3-agent` | Computer Use CLI and MCP server | none |
@@ -75,6 +76,11 @@ Cargo workspace. Heavy dependencies stay in one crate so the rest compiles in se
 The compositor has four backends: `udev` (real hardware: DRM/KMS, libinput, a logind/seatd session; see
 [docs/running.md](docs/running.md)), `headless` (tests), `winit` (a window in another session, for development)
 and `nested` (agent sessions: a CPU-rendered window in the parent ri3).
+
+How a change gets on screen: a command or a new window changes the tree at once. The resulting layout becomes an
+immutable snapshot, its windows are asked for their new sizes, and the snapshot replaces the one on screen in a
+single frame once all of them have drawn themselves (at most 200 ms later), so there are no half-resized frames.
+Rendering reads the snapshot, not the tree. A frame is only drawn when something changed.
 
 ## Local development setup
 
