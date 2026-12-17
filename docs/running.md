@@ -221,9 +221,9 @@ If no picker appears, check that ri3 logged `screen cast portal on the session b
 Everything that needs the GPU's display side or real input devices has only been compiled, not run: the
 container cannot take over the GPU while the X session owns it. What was tested in the container: the `output`
 parser and the mode/placement rules (unit tests), rendering at scale 1.5 and with rotated outputs on headless
-outputs, wlr-output-management with `wlr-randr`, GLES offscreen rendering for screenshots on the real render
-node, reading screen-cast regions back from it, and the error path when no seat is available. Expect the first run
-on hardware to find problems; the log is the most useful thing to bring back.
+outputs, wlr-output-management with `wlr-randr`, all scenarios drawn by the real GPU through its render node
+(`--backend headless-gpu`: GPU clients, explicit sync, screen sharing), and the error path when no seat is
+available. Only scanout, vblank and hotplug have never run. Expect the first run on hardware to find problems; the log is the most useful thing to bring back.
 
 Input settings, DPMS and per-keyboard layouts are only compiled for real devices; in the container they were tested
 with the headless backend (layouts, lock, idle, output power, screencopy, clipboard, mouse handling through injected

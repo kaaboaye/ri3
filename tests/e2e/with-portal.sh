@@ -36,7 +36,7 @@ pipewire=$!
 for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.1; done
 wireplumber >target/e2e/portal-wireplumber.log 2>&1 &
 wireplumber=$!
-NO_COLOR=1 timeout 170 "$BIN/ri3" --backend headless --headless-outputs "$2" -c /src/tests/e2e/test.config \
+NO_COLOR=1 timeout 170 "$BIN/ri3" --backend "${RI3_E2E_BACKEND:-headless}" --headless-outputs "$2" -c /src/tests/e2e/test.config \
     --exec "/src/tests/e2e/with-portal.sh inside $3" 2>&1 </dev/null |
     tee target/e2e/portal-ri3.log | grep --line-buffered -v " INFO \| WARN \| DEBUG "
 kill "$wireplumber" "$pipewire"

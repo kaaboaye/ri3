@@ -1,6 +1,7 @@
 //! Display backends: where outputs come from and how they are drawn.
 
 pub mod cursor;
+pub mod gpu;
 pub mod headless;
 pub mod nested;
 pub mod udev;
@@ -22,6 +23,7 @@ use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportN
 
 use crate::closing::ClosingWindow;
 use crate::render::Scene;
+use crate::state::Ri3;
 
 /// Background behind all windows.
 pub const CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -48,12 +50,19 @@ impl Backend {
 
     /// Renders `output` offscreen and returns its pixels.
     pub fn screenshot(&mut self, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
-        match self {
-            Backend::Headless(b) => capture(&mut b.renderer, scene, output),
-            Backend::Nested(b) => capture(&mut b.renderer, scene, output),
-            Backend::Winit(b) => b.screenshot(scene, output),
-            Backend::Udev(b) => b.screenshot(scene, output),
+        struct Job<'a, 'b>(&'a mut Scene<'b>, &'a Output);
+        impl RendererJob for Job<'_, '_> {
+            type Output = Result<Screenshot, String>;
+            fn run<R, T>(self, renderer: &mut R) -> Self::Output
+            where
+                R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
+                R::TextureId: Send + Clone + Texture + 'static,
+                T: 'static,
+            {
+                capture(renderer, self.0, self.1)
+            }
         }
+        self.with_renderer(Job(scene, output))?
     }
 
     pub fn outputs(&self) -> Vec<Output> {
@@ -116,45 +125,72 @@ impl Backend {
 
     /// Called on surface commits before the buffer is used.
     pub fn early_import(&mut self, surface: &WlSurface) {
-        if let Backend::Udev(b) = self {
-            b.early_import(surface);
+        if let Some(gpus) = self.gpus() {
+            gpus.early_import(surface);
         }
     }
 
     /// The last contents of a window that is closing.
     pub fn contents_of(&mut self, window: &Window) -> Option<ClosingWindow> {
+        struct Job<'a>(&'a Window);
+        impl RendererJob for Job<'_> {
+            type Output = Option<ClosingWindow>;
+            fn run<R, T>(self, renderer: &mut R) -> Self::Output
+            where
+                R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
+                R::TextureId: Send + Clone + Texture + 'static,
+                T: 'static,
+            {
+                ClosingWindow::take(renderer, self.0)
+            }
+        }
+        self.with_renderer(Job(window)).ok()?
+    }
+
+    /// The GPUs, where ri3 drives them itself.
+    pub fn gpus(&mut self) -> Option<&mut gpu::Gpus> {
         match self {
-            Backend::Headless(b) => ClosingWindow::take(&b.renderer, window),
-            Backend::Nested(b) => ClosingWindow::take(&b.renderer, window),
-            Backend::Winit(b) => b.contents_of(window),
-            Backend::Udev(b) => b.contents_of(window),
+            Backend::Headless(b) => b.gpus(),
+            Backend::Udev(b) => Some(&mut b.gpus),
+            Backend::Nested(_) | Backend::Winit(_) => None,
         }
     }
 
     fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
         match self {
-            Backend::Udev(b) => b.import_dmabuf(dmabuf),
             Backend::Winit(b) => b.import_dmabuf(dmabuf),
-            Backend::Headless(_) | Backend::Nested(_) => false,
+            _ => self.gpus().is_some_and(|gpus| gpus.import_dmabuf(dmabuf)),
         }
     }
 }
 
-impl DmabufHandler for crate::state::Ri3 {
+impl Ri3 {
+    /// Sets up what needs the compositor state: opens the GPUs and monitors, offers GPU buffers to clients.
+    pub fn start_backend(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        match &self.backend {
+            Backend::Udev(_) => self.start_udev(),
+            Backend::Headless(b) => Ok(self.offer_gpu_buffers(b.gpu_device())?),
+            // Both did it when they were created.
+            Backend::Nested(_) | Backend::Winit(_) => Ok(()),
+        }
+    }
+}
+
+impl DmabufHandler for Ri3 {
     fn dmabuf_state(&mut self) -> &mut DmabufState {
         &mut self.dmabuf_state
     }
 
     fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
         if self.backend.import_dmabuf(&dmabuf) {
-            let _ = notifier.successful::<crate::state::Ri3>();
+            let _ = notifier.successful::<Ri3>();
         } else {
             notifier.failed();
         }
     }
 }
 
-/// Work that needs the renderer screenshots use (screen casts), whatever its type: a generic closure.
+/// Work that needs the backend's renderer, whatever its type: a generic closure.
 pub trait RendererJob {
     type Output;
     fn run<R, T>(self, renderer: &mut R) -> Self::Output
@@ -165,15 +201,15 @@ pub trait RendererJob {
 }
 
 impl Backend {
-    /// Runs `job` with the backend's renderer: pixman for headless and nested, GLES otherwise.
+    /// Runs `job` with the renderer that also draws the outputs, so they share the textures of windows.
     pub fn with_renderer<J: RendererJob>(&mut self, job: J) -> Result<J::Output, String> {
         use smithay::backend::renderer::gles::GlesTexture;
         use smithay::reexports::pixman::Image;
         match self {
-            Backend::Headless(b) => Ok(job.run::<_, Image<'static, 'static>>(&mut b.renderer)),
+            Backend::Headless(b) => b.with_renderer(job),
             Backend::Nested(b) => Ok(job.run::<_, Image<'static, 'static>>(&mut b.renderer)),
             Backend::Winit(b) => Ok(job.run::<_, GlesTexture>(b.renderer())),
-            Backend::Udev(b) => b.with_renderer(job),
+            Backend::Udev(b) => b.gpus.with_renderer(job),
         }
     }
 }
@@ -198,9 +234,9 @@ impl Screenshot {
     }
 }
 
-/// Draws `output` into a fresh offscreen buffer of any renderer and reads it back. `transform` is applied
-/// while drawing; `Transform::Normal` gives the picture as the user sees it, whatever the output's rotation.
-pub fn capture<R, T>(renderer: &mut R, scene: &mut Scene, output: &Output) -> Result<Screenshot, String>
+/// Draws `output` into a fresh offscreen buffer and reads it back: the picture as the user sees it, whatever
+/// the output's rotation.
+fn capture<R, T>(renderer: &mut R, scene: &mut Scene, output: &Output) -> Result<Screenshot, String>
 where
     R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
     R::TextureId: Send + Clone + Texture + 'static,

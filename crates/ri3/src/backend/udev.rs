@@ -18,7 +18,6 @@ use std::time::Duration;
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::Modifier;
-use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::SwapBuffersError;
@@ -26,9 +25,8 @@ use smithay::backend::drm::compositor::{FrameFlags, RenderFrameError};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
 use smithay::backend::drm::{
-    DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, DrmSurface, NodeType,
+    DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType,
 };
-use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
 use smithay::backend::input::InputEvent;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
@@ -37,14 +35,10 @@ use smithay::backend::renderer::element::surface::{WaylandSurfaceRenderElement, 
 use smithay::backend::renderer::damage::Error as DamageError;
 use smithay::backend::renderer::element::utils::select_dmabuf_feedback;
 use smithay::backend::renderer::element::{Kind, RenderElementStates, render_elements};
-use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
-use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
-use smithay::backend::renderer::multigpu::{GpuManager, MultiRenderer};
-use smithay::backend::renderer::{ImportAll, ImportDma, ImportMem, ImportMemWl, Renderer, Texture};
+use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu};
-use smithay::desktop::Window;
 use smithay::desktop::utils::send_frames_surface_tree;
 use smithay::input::keyboard::LedState;
 use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
@@ -55,22 +49,19 @@ use smithay::reexports::drm::Device as _;
 use smithay::reexports::drm::control::{Device as _, ModeFlags, ModeTypeFlags, connector, crtc};
 use smithay::reexports::input::{self as libinput, DeviceCapability, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
-use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::utils::{DeviceFd, IsAlive, Logical, Point, Rectangle, Size};
 use smithay::wayland::compositor::with_states;
-use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
-use smithay::wayland::drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd};
 use smithay_drm_extras::display_info;
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 
 use ri3_config::config::{AvailableMode, OutputConfig, select_mode};
 
 use super::cursor::CursorTheme;
-use super::{Backend, CLEAR_COLOR, Screenshot};
-use crate::closing::ClosingWindow;
+use super::gpu::{BufferHints, GpuRenderer, Gpus};
+use super::{Backend, CLEAR_COLOR};
 use crate::render::{OutputElements, Scene};
 use crate::state::Ri3;
 
@@ -81,8 +72,6 @@ const COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Abgr8888];
 type GbmDrmOutputManager =
     DrmOutputManager<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
 type GbmDrmOutput = DrmOutput<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
-type GpuBackend = GbmGlesBackend<GlesRenderer, DrmDeviceFd>;
-type UdevRenderer<'a> = MultiRenderer<'a, 'a, GpuBackend, GpuBackend>;
 
 render_elements! {
     pub UdevElements<R> where R: ImportAll + ImportMem;
@@ -94,9 +83,7 @@ render_elements! {
 pub struct Udev {
     dh: DisplayHandle,
     loop_handle: LoopHandle<'static, Ri3>,
-    /// Render node of the GPU that renders everything; other GPUs' monitors get copies.
-    primary_gpu: DrmNode,
-    gpus: GpuManager<GpuBackend>,
+    pub gpus: Gpus,
     devices: HashMap<DrmNode, Device>,
     /// GPUs present at startup, opened by [`Ri3::start_udev`].
     initial_devices: Vec<(u64, PathBuf)>,
@@ -168,14 +155,6 @@ enum RenderOutcome {
     NoDamage,
 }
 
-/// Which buffers clients should allocate for a monitor (sent through linux-dmabuf).
-struct BufferHints {
-    /// Anything the GPU can draw from.
-    render: DmabufFeedback,
-    /// Preferably what the monitor can scan out directly, so a fullscreen window needs no copy at all.
-    scanout: DmabufFeedback,
-}
-
 type BoxError = Box<dyn std::error::Error>;
 
 impl Udev {
@@ -192,8 +171,7 @@ impl Udev {
         let primary_gpu = find_primary_gpu(&seat)?;
         tracing::info!(%seat, gpu = %primary_gpu, "starting on real hardware");
 
-        let gpus = GpuManager::new(GbmGlesBackend::with_context_priority(ContextPriority::High))
-            .map_err(|err| format!("could not set up GPU rendering: {err}"))?;
+        let gpus = Gpus::new(primary_gpu)?;
         let udev = UdevBackend::new(&seat).map_err(|err| format!("could not talk to udev: {err}"))?;
         let initial_devices = udev.device_list().map(|(id, path)| (id, path.to_path_buf())).collect();
 
@@ -210,7 +188,6 @@ impl Udev {
             loop_handle: loop_handle.clone(),
             session,
             libinput,
-            primary_gpu,
             gpus,
             devices: HashMap::new(),
             initial_devices,
@@ -249,43 +226,10 @@ impl Udev {
         }
     }
 
-    /// Imports a client's dmabuf on the primary GPU to check it can be used.
-    pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
-        let imported = self.gpus.single_renderer(&self.primary_gpu).is_ok_and(|mut r| r.import_dmabuf(dmabuf, None).is_ok());
-        if imported && dmabuf.node().is_none() {
-            dmabuf.set_node(self.primary_gpu);
-        }
-        imported
-    }
-
-    /// Lets the GPUs prepare a client buffer before it is drawn (needed when another GPU drives the monitor).
-    pub fn early_import(&mut self, surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) {
-        if let Err(err) = self.gpus.early_import(self.primary_gpu, surface) {
-            tracing::debug!(?err, "early buffer import failed");
-        }
-    }
-
-    /// Runs `job` with the primary GPU's renderer (screen casts).
-    pub fn with_renderer<J: super::RendererJob>(&mut self, job: J) -> Result<J::Output, String> {
-        let mut renderer = self.gpus.single_renderer(&self.primary_gpu).map_err(|err| err.to_string())?;
-        Ok(job.run::<_, GlesTexture>(renderer.as_mut()))
-    }
-
-    /// Renders `output` offscreen on the primary GPU.
-    pub fn screenshot(&mut self, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
-        let mut renderer = self.gpus.single_renderer(&self.primary_gpu).map_err(|err| err.to_string())?;
-        super::capture::<_, GlesTexture>(renderer.as_mut(), scene, output)
-    }
-
-    pub fn contents_of(&mut self, window: &Window) -> Option<ClosingWindow> {
-        let renderer = self.gpus.single_renderer(&self.primary_gpu).ok()?;
-        ClosingWindow::take(&renderer, window)
-    }
-
     /// Turns the monitor behind `output` on with the configured mode, or off. Returns whether it is on.
     pub fn apply_output_config(&mut self, output: &Output, config: &OutputConfig) -> bool {
         let Some(id) = output.user_data().get::<OutputId>().copied() else { return false };
-        let primary_gpu = self.primary_gpu;
+        let primary_gpu = self.gpus.primary;
         let Some(device) = self.devices.get_mut(&id.node) else { return false };
         let Some(conn) = device.connectors.get_mut(&id.crtc) else { return false };
         let name = output.name();
@@ -317,14 +261,14 @@ impl Udev {
         let drm_mode = conn.info.modes()[indices[index]];
         let wl_mode = WlMode::from(drm_mode);
         let render_node = device.render_node.unwrap_or(primary_gpu);
-        let mut renderer = match self.gpus.single_renderer(&render_node) {
+        let mut renderer = match self.gpus.renderer(render_node) {
             Ok(renderer) => renderer,
             Err(err) => {
                 tracing::error!(output = %name, %err, "no renderer for this monitor");
                 return false;
             }
         };
-        let elements = DrmOutputRenderElements::<UdevRenderer<'_>, UdevElements<UdevRenderer<'_>>>::default();
+        let elements = DrmOutputRenderElements::<GpuRenderer<'_>, UdevElements<GpuRenderer<'_>>>::default();
 
         match conn.surface.as_mut() {
             Some(surface) => {
@@ -357,7 +301,7 @@ impl Udev {
                 if nvidia {
                     planes.overlay.clear();
                 }
-                let result = device.drm.lock().initialize_output::<_, UdevElements<UdevRenderer<'_>>>(
+                let result = device.drm.lock().initialize_output::<_, UdevElements<GpuRenderer<'_>>>(
                     id.crtc,
                     drm_mode,
                     &[conn.info.handle()],
@@ -371,7 +315,7 @@ impl Udev {
                         tracing::info!(output = %name, mode = ?drm_mode, "enabled");
                         drop(renderer);
                         conn.hints = surface
-                            .with_compositor(|c| buffer_hints(&mut self.gpus, primary_gpu, render_node, id.node, c.surface()))
+                            .with_compositor(|c| self.gpus.buffer_hints(render_node, id.node, c.surface()))
                             .inspect_err(|err| tracing::warn!(output = %name, err, "no direct scanout"))
                             .ok();
                         conn.surface = Some(surface);
@@ -427,9 +371,9 @@ impl Udev {
         if !self.session.is_active() {
             return RenderOutcome::Skipped;
         }
-        let Udev { devices, gpus, primary_gpu, cursor_status, cursor_theme, .. } = self;
+        let Udev { devices, gpus, cursor_status, cursor_theme, .. } = self;
         let Some(device) = devices.get_mut(&id.node) else { return RenderOutcome::Skipped };
-        let render_node = device.render_node.unwrap_or(*primary_gpu);
+        let render_node = device.render_node.unwrap_or(gpus.primary);
         let Some(conn) = device.connectors.get_mut(&id.crtc) else { return RenderOutcome::Skipped };
         let Some(surface) = conn.surface.as_mut() else { return RenderOutcome::Skipped };
         if conn.powered_off {
@@ -441,12 +385,7 @@ impl Udev {
         }
         conn.redraw = false;
 
-        let renderer = if render_node == *primary_gpu {
-            gpus.single_renderer(&render_node)
-        } else {
-            gpus.renderer(primary_gpu, &render_node, surface.format())
-        };
-        let mut renderer = match renderer {
+        let mut renderer = match gpus.renderer_for(render_node, surface.format()) {
             Ok(renderer) => renderer,
             Err(err) => {
                 tracing::error!(output = %conn.output.name(), %err, "no renderer");
@@ -502,41 +441,6 @@ impl Udev {
         }
         outcome
     }
-}
-
-/// The buffer hints for a monitor driven by `surface`.
-fn buffer_hints(
-    gpus: &mut GpuManager<GpuBackend>,
-    primary_gpu: DrmNode,
-    render_node: DrmNode,
-    display_node: DrmNode,
-    surface: &DrmSurface,
-) -> Result<BufferHints, String> {
-    let mut formats_of = |node| gpus.single_renderer(node).map(|r| r.dmabuf_formats()).map_err(|err| err.to_string());
-    let primary_formats = formats_of(&primary_gpu)?;
-    let render_formats = formats_of(&render_node)?;
-    // Only what ri3 can also draw from: a window is not always alone on the monitor.
-    let drawable: FormatSet = primary_formats.iter().chain(render_formats.iter()).copied().collect();
-    let planes = surface.planes().clone();
-    let scanout_formats: FormatSet = surface
-        .plane_info()
-        .formats
-        .iter()
-        .copied()
-        .chain(planes.overlay.into_iter().flat_map(|plane| plane.formats))
-        .filter(|format| drawable.contains(format))
-        .collect();
-    let display = surface.device_fd().dev_id().map_err(|err| err.to_string())?;
-
-    let builder = DmabufFeedbackBuilder::new(primary_gpu.dev_id(), primary_formats);
-    let render = builder.clone().add_preference_tranche(render_node.dev_id(), TrancheFlags::Sampling, render_formats.clone(), 3..=6);
-    let scanout = builder
-        .add_preference_tranche(display, TrancheFlags::Scanout, scanout_formats, 4..=6)
-        .add_preference_tranche(display_node.dev_id(), TrancheFlags::Sampling, render_formats, 4..=6);
-    Ok(BufferHints {
-        render: render.build().map_err(|err| err.to_string())?,
-        scanout: scanout.build().map_err(|err| err.to_string())?,
-    })
 }
 
 /// Withdraws a `wl_output` global now and destroys it a bit later, so clients binding it at this moment are not
@@ -647,7 +551,7 @@ impl Ri3 {
     /// session gives the VT back) when no GPU or no monitor works.
     pub fn start_udev(&mut self) -> Result<(), BoxError> {
         let Backend::Udev(udev) = &mut self.backend else { return Ok(()) };
-        let primary_gpu = udev.primary_gpu;
+        let primary_gpu = udev.gpus.primary;
         let primary_node = primary_gpu.node_with_type(NodeType::Primary).and_then(Result::ok);
         let is_primary = |id: u64| id == primary_gpu.dev_id() || primary_node.is_some_and(|n| n.dev_id() == id);
         // The primary GPU first, so display-only devices can use it for rendering.
@@ -662,23 +566,10 @@ impl Ri3 {
             }
         }
 
-        let Backend::Udev(udev) = &mut self.backend else { return Ok(()) };
-        let renderer = udev
-            .gpus
-            .single_renderer(&primary_gpu)
-            .map_err(|err| format!("the primary GPU {primary_gpu} cannot render: {err}"))?;
-        self.shm_state.update_formats(renderer.shm_formats());
-        let feedback = DmabufFeedbackBuilder::new(primary_gpu.dev_id(), renderer.dmabuf_formats())
-            .build()
-            .map_err(|err| format!("could not set up linux-dmabuf: {err}"))?;
-        drop(renderer);
-        self.dmabuf_state.create_global_with_default_feedback::<Ri3>(&self.display_handle, &feedback);
-
-        // Explicit sync, through the display device of the GPU that renders.
+        let Backend::Udev(udev) = &self.backend else { return Ok(()) };
         let device = udev.devices.iter().find(|(node, _)| is_primary(node.dev_id()));
-        if let Some(fd) = device.map(|(_, d)| d.drm.device().device_fd()).filter(|fd| supports_syncobj_eventfd(fd)) {
-            self.fences.syncobj = Some(DrmSyncobjState::new::<Ri3>(&self.display_handle, fd.clone()));
-        }
+        let device = device.map(|(_, d)| d.drm.device().device_fd().clone());
+        self.offer_gpu_buffers(device)?;
 
         self.configure_outputs();
         let Backend::Udev(udev) = &self.backend else { return Ok(()) };
@@ -707,7 +598,7 @@ impl Ri3 {
                 return Err("only software rendering is available".into());
             }
             let render_node = egl_device.try_get_render_node().ok().flatten().unwrap_or(node);
-            udev.gpus.as_mut().add_node(render_node, gbm.clone()).map_err(|err| format!("GLES: {err}"))?;
+            udev.gpus.add(render_node, gbm.clone())?;
             Ok(render_node)
         })()
         .inspect_err(|err| tracing::warn!(%node, %err, "this GPU cannot render; its monitors are drawn by the primary GPU"))
@@ -718,14 +609,14 @@ impl Ri3 {
             None => udev
                 .devices
                 .values()
-                .find(|d| d.render_node == Some(udev.primary_gpu))
+                .find(|d| d.render_node == Some(udev.gpus.primary))
                 .map(|d| d.drm.allocator().clone())
                 .ok_or("it cannot render and the primary GPU is missing")?,
         };
         let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node.into());
         let render_formats = {
             let mut renderer =
-                udev.gpus.single_renderer(&render_node.unwrap_or(udev.primary_gpu)).map_err(|err| err.to_string())?;
+                udev.gpus.renderer(render_node.unwrap_or(udev.gpus.primary))?;
             renderer
                 .as_mut()
                 .egl_context()
@@ -892,7 +783,7 @@ impl Ri3 {
         let Backend::Udev(udev) = &mut self.backend else { return };
         if let Some(device) = udev.devices.remove(&node) {
             if let Some(render_node) = device.render_node {
-                udev.gpus.as_mut().remove_node(&render_node);
+                udev.gpus.remove(render_node);
             }
             self.loop_handle.remove(device.token);
             tracing::info!(%node, "GPU removed");

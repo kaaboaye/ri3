@@ -167,10 +167,11 @@ impl Ri3 {
 
         let mut space = Space::default();
         let backend = match options.backend {
-            BackendKind::Headless => Backend::Headless(crate::backend::headless::Headless::new(
+            BackendKind::Headless | BackendKind::HeadlessGpu => Backend::Headless(crate::backend::headless::Headless::new(
                 &dh,
                 &mut space,
                 &options.headless_outputs,
+                options.backend == BackendKind::HeadlessGpu,
             )?),
             BackendKind::Winit => {
                 Backend::Winit(Box::new(crate::backend::winit::init(&dh, &loop_handle, &mut space, &mut dmabuf_state)?))

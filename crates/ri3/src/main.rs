@@ -55,6 +55,8 @@ pub struct Options {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
     Headless,
+    /// Headless, drawn by a GPU's render node.
+    HeadlessGpu,
     Nested,
     Winit,
     /// Real hardware: DRM/KMS, libinput, a libseat session.
@@ -63,7 +65,7 @@ pub enum BackendKind {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ri3 [--backend udev|headless|nested|winit] [--headless-outputs WxH[,WxH…]] [-c CONFIG] [--exec COMMAND]\n\
+        "usage: ri3 [--backend udev|headless|headless-gpu|nested|winit] [--headless-outputs WxH[,WxH…]] [-c CONFIG] [--exec COMMAND]\n\
          \x20          [--agent NAME] [--ipc-socket PATH] [--no-xwayland]"
     );
     std::process::exit(2);
@@ -122,6 +124,7 @@ fn parse_options() -> Options {
                 backend_given = true;
                 options.backend = match args.next().as_deref() {
                     Some("headless") => BackendKind::Headless,
+                    Some("headless-gpu") => BackendKind::HeadlessGpu,
                     Some("nested") => BackendKind::Nested,
                     Some("winit") => BackendKind::Winit,
                     Some("udev") => BackendKind::Udev,
@@ -172,7 +175,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let xwayland = options.xwayland;
     let mut state = Ri3::new(&mut event_loop, display, options)?;
     state.apply_input_config();
-    state.start_udev()?;
+    state.start_backend()?;
     state.configure_outputs();
     if xwayland {
         state.start_xwayland();

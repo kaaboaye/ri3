@@ -17,8 +17,10 @@ wait_for() { for _ in $(seq 100); do windows | grep -qE "$1" && return; sleep 0.
 DIR=$(mktemp -d)
 echo "quarterly numbers" >"$DIR/report.txt"
 cat >"$DIR/page.html" <<'HTML'
-<title>ready</title><body style="margin:0"><input type=file style="position:absolute;left:0;top:0;width:600px;height:200px;font-size:40px"
+<title>loading</title><body style="margin:0"><input type=file style="position:absolute;left:0;top:0;width:600px;height:200px;font-size:40px"
 onchange="this.files[0].text().then(t => document.title = 'got ' + this.files[0].name + ': ' + t.trim())">
+<script>// Chromium drops clicks that come before the page was drawn.
+onload = () => requestAnimationFrame(() => setTimeout(() => document.title = 'ready', 300))</script>
 HTML
 
 foot -T user-window sh -c 'exec sleep 120' &

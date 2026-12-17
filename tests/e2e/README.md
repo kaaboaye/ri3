@@ -1,15 +1,18 @@
-End-to-end scripts. Each runs inside a headless ri3 session (so `I3SOCK`, `WAYLAND_DISPLAY` and `DISPLAY` point
-at it):
+End-to-end scenarios: shell scripts that run inside a headless ri3 session, so `I3SOCK`, `WAYLAND_DISPLAY` and
+`DISPLAY` point at it.
 
-    ./dev cargo build
-    ./dev sh -c 'target/debug/ri3 --backend headless --headless-outputs 1280x720 \
-        -c /src/tests/e2e/test.config --exec /src/tests/e2e/commands.sh'
+    ./dev tests/check.sh                              unit tests, clippy and all scenarios (about a minute)
+    ./dev tests/e2e/run-all.sh                        all scenarios side by side, with a summary
+    ./dev tests/e2e/one.sh commands [BACKEND]         one of them
+    ./dev env RI3_E2E_BACKEND=headless-gpu tests/e2e/run-all.sh    drawn by the GPU
 
-`./dev tests/e2e/run-all.sh` runs all of them side by side (under a minute) and ends with a summary. Scripts check
-themselves (`ok`/`FAIL` lines) or print what happened, which is compared with `expected/NAME`; after an intended
-change, copy the new output from `target/e2e/out/NAME`.
+Scripts check themselves (`ok`/`FAIL` lines) or print what happened, which is compared with `expected/NAME`; after
+an intended change, copy the new output from `target/e2e/out/NAME`. Screenshots and logs land in `target/e2e/`.
 
-Screenshots and logs land in `target/e2e/`.
+There are three ways to draw without a monitor: `headless` uses the CPU, `headless-gpu` a GPU's render node through
+the code that also drives real monitors (run the scenarios on it after changing anything about rendering), and
+`one.sh NAME winit` a window on a virtual X server. `fences.sh` needs the GPU: its client
+(`crates/ri3/examples/gpu_client.rs`) hands over buffers that are not finished.
 
 `bar.sh` needs `-c /src/tests/e2e/bar.config` and the layer-shell test client from
 `./dev cargo build --workspace --examples`.
@@ -33,4 +36,4 @@ session, whose socket accepts `ri3-agent`'s input actions; real devices and agen
 
 They use the test clients in `crates/ri3-bar/examples/test_client.rs` (a screen locker that unlocks through the
 protocol, output power, an idle inhibitor, xdg-activation, wlr-screencopy), `png.py` to read screenshots and
-`layout.py` to print the tree. `./dev tests/e2e/run-all.sh` runs everything.
+`layout.py` to print the tree.

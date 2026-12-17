@@ -13,8 +13,7 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::utils::{Rectangle, Transform};
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufState};
 
-use super::{CLEAR_COLOR, Screenshot};
-use crate::closing::ClosingWindow;
+use super::CLEAR_COLOR;
 use crate::render::Scene;
 use crate::state::Ri3;
 
@@ -74,10 +73,6 @@ impl WinitBackend {
         &self.output
     }
 
-    pub fn contents_of(&mut self, window: &Window) -> Option<ClosingWindow> {
-        ClosingWindow::take(self.backend.renderer(), window)
-    }
-
     pub fn request_redraw(&self) {
         self.backend.window().request_redraw();
     }
@@ -93,10 +88,6 @@ impl WinitBackend {
             }
         }
         let _ = self.backend.submit(Some(&[Rectangle::from_size(size)]));
-    }
-
-    pub fn screenshot(&mut self, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
-        super::capture::<_, smithay::backend::renderer::gles::GlesTexture>(self.backend.renderer(), scene, output)
     }
 
     pub fn renderer(&mut self) -> &mut GlesRenderer {
