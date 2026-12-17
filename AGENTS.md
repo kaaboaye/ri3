@@ -10,7 +10,8 @@ Read README.md first: it holds the product decisions and the crate layout.
   rendering also `./dev env RI3_E2E_BACKEND=headless-gpu tests/e2e/run-all.sh`, after changing the `udev` backend or
   `ri3-keeper` also `tests/vm/run.sh`.
 - The developer may be working inside ri3. `./update` builds a release, replaces the programs in `dist/` and makes the
-  running ri3 switch to them without closing any app. Only do that when asked, and only with committed, checked code.
+  running ri3 switch to them without closing any app. Do that after every fix that is on `main` and passed the checks,
+  without asking (the developer wants fixes live at once), but only from the main checkout and only with such code.
 - Fields added to what ri3 saves for its successor (`Con` in `ri3-tree`, `Saved` in `restart.rs`) need a default: the
   old version wrote the file the new one reads.
 - Never point a test or a nested ri3 at the host's real session (its Wayland socket or `:0`) except through
