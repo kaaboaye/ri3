@@ -12,9 +12,9 @@ Coming from i3? [Moving from i3](moving-from-i3.md) has what to change and an ex
 1. **Build** in the dev container: `./dev cargo build` gives `target/debug/ri3` (our crates unoptimized, the heavy
    dependencies optimized; fine for trying). `./dev cargo build --release` gives a smoother `target/release/ri3`.
 2. **Host libraries.** The binary is built in the Arch container and runs on the host, so the host needs the
-   same shared libraries. Check with `ldd target/debug/ri3 | grep 'not found'`. On this machine everything is there
-   except `libseat.so.1`, which comes with the `seatd` package (`sudo pacman -S seatd`). Installing it is enough:
-   libseat talks to systemd-logind, the seatd service does not need to run. X11 programs need `xorg-xwayland`, and
+   same shared libraries. Check with `ldd target/debug/ri3 | grep 'not found'`. The one that is
+   usually missing is `libseat.so.1`, from the `seatd` package (`sudo pacman -S seatd`). Installing it is enough: libseat
+   talks to systemd-logind, the seatd service does not need to run. X11 programs need `xorg-xwayland`, and
    `foot`, `swaylock` and `swayidle` are good to have (see below).
 3. **A way out.** Ctrl+Alt+BackSpace always quits ri3 on real hardware. i3's default exit binding
    (`$mod+Shift+e`, which asks first) works too, and `ri3-msg exit`.
