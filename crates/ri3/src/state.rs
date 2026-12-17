@@ -17,6 +17,7 @@ use smithay::utils::{Logical, Point};
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
@@ -76,7 +77,9 @@ pub struct Ri3 {
     pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<Ri3>,
     pub data_device_state: DataDeviceState,
+    pub primary_selection_state: PrimarySelectionState,
     pub seat: Seat<Ri3>,
+    pub xwayland: crate::xwayland::XwaylandState,
 }
 
 impl Ri3 {
@@ -94,6 +97,8 @@ impl Ri3 {
         let shm_state = ShmState::new::<Ri3>(&dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Ri3>(&dh);
         let data_device_state = DataDeviceState::new::<Ri3>(&dh);
+        let primary_selection_state = PrimarySelectionState::new::<Ri3>(&dh);
+        let xwayland = crate::xwayland::XwaylandState::new(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(Default::default(), 600, 25)?;
@@ -179,7 +184,9 @@ impl Ri3 {
             output_manager_state,
             seat_state,
             data_device_state,
+            primary_selection_state,
             seat,
+            xwayland,
         })
     }
 
@@ -299,6 +306,9 @@ impl Ri3 {
 
     fn kill_window(&mut self, id: ri3_tree::WindowId, mode: ri3_config::command::KillMode) {
         let Some(window) = self.windows.get(id).cloned() else { return };
+        if let Some(x11) = window.x11_surface() {
+            return self.kill_x11(x11, mode);
+        }
         let Some(toplevel) = window.toplevel() else { return };
         match mode {
             ri3_config::command::KillMode::Window => toplevel.send_close(),
@@ -321,7 +331,7 @@ impl Ri3 {
         self.tree.set_pointer_position(&Owner::User, x, y);
     }
 
-    /// Starts `command` through `sh -c` in the session environment.
+    /// Starts `command` through `sh -c` in the session environment (with our Xwayland as `DISPLAY`).
     pub fn spawn(&self, command: &str) {
         let mut cmd = std::process::Command::new("/bin/sh");
         cmd.arg("-c")
@@ -330,8 +340,11 @@ impl Ri3 {
             .env("XDG_SESSION_TYPE", "wayland")
             .env("XDG_CURRENT_DESKTOP", "ri3")
             .env(ri3_ipc::SOCKET_ENV, &self.ipc_socket)
-            .env(ri3_ipc::RI3_SOCKET_ENV, &self.ipc_socket)
-            .env_remove("DISPLAY");
+            .env(ri3_ipc::RI3_SOCKET_ENV, &self.ipc_socket);
+        match self.xwayland.display {
+            Some(display) => cmd.env("DISPLAY", format!(":{display}")),
+            None => cmd.env_remove("DISPLAY"),
+        };
         match cmd.spawn() {
             // Reap it in the background so it never lingers as a zombie.
             Ok(mut child) => drop(std::thread::spawn(move || child.wait())),

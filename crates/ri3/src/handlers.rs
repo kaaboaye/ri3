@@ -1,5 +1,7 @@
 //! Wayland protocol handlers.
 
+use std::os::fd::OwnedFd;
+
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::desktop::{PopupKind, PopupManager, Window, find_popup_root_surface, get_popup_toplevel_coords};
 use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
@@ -16,16 +18,20 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
-use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::data_device::{
     DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
 };
+use smithay::wayland::selection::primary_selection::{PrimarySelectionHandler, PrimarySelectionState, set_primary_focus};
+use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
+use smithay::xwayland::XWaylandClientData;
 
+use crate::focus::KeyboardFocusTarget;
 use crate::state::{ClientState, Ri3};
 
 impl CompositorHandler for Ri3 {
@@ -34,6 +40,9 @@ impl CompositorHandler for Ri3 {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        if let Some(xwayland) = client.get_data::<XWaylandClientData>() {
+            return &xwayland.compositor_state;
+        }
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
@@ -65,7 +74,7 @@ impl ShmHandler for Ri3 {
 }
 
 impl SeatHandler for Ri3 {
-    type KeyboardFocus = WlSurface;
+    type KeyboardFocus = KeyboardFocusTarget;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
 
@@ -73,14 +82,30 @@ impl SeatHandler for Ri3 {
         &mut self.seat_state
     }
 
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
-        let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
-        set_data_device_focus(&self.display_handle, seat, client);
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocusTarget>) {
+        let client = focused.and_then(|f| f.wl_surface()).and_then(|s| self.display_handle.get_client(s.id()).ok());
+        set_data_device_focus(&self.display_handle, seat, client.clone());
+        set_primary_focus(&self.display_handle, seat, client);
     }
 }
 
 impl SelectionHandler for Ri3 {
     type SelectionUserData = ();
+
+    fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        self.x11_offer_selection(ty, source.map(|s| s.mime_types()));
+    }
+
+    /// Only selections set by X11 clients are server-side (see `XwmHandler::new_selection`).
+    fn send_selection(&mut self, ty: SelectionTarget, mime: String, fd: OwnedFd, _seat: Seat<Self>, _: &()) {
+        self.x11_send_selection(ty, mime, fd);
+    }
+}
+
+impl PrimarySelectionHandler for Ri3 {
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.primary_selection_state
+    }
 }
 
 impl DataDeviceHandler for Ri3 {
@@ -191,7 +216,7 @@ impl XdgDecorationHandler for Ri3 {
 impl Ri3 {
     fn unconstrain_popup(&self, popup: &PopupSurface) {
         let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else { return };
-        let Some(window) = self.space.elements().find(|w| w.toplevel().unwrap().wl_surface() == &root) else {
+        let Some(window) = self.space.elements().find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root)) else {
             return;
         };
         let Some(output) = self.space.outputs_for_element(window).into_iter().next() else { return };

@@ -272,6 +272,10 @@ impl Scene<'_> {
         let Some(ws) = tree.visible_workspace(out_con) else { return Vec::new() };
         let mut elements: Vec<OutputElements<R>> = Vec::new();
 
+        // X11 menus and tooltips above everything.
+        let unmanaged = crate::xwayland::unmanaged_elements(self.windows, renderer, tree.get(out_con).rect);
+        elements.extend(unmanaged.into_iter().map(OutputElements::Surface));
+
         // Floating windows on top, last in the list is topmost.
         let fullscreen = tree.fullscreen_covering(ws);
         for &f in tree.get(ws).floating_nodes.iter().rev() {
