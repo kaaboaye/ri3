@@ -4,6 +4,7 @@
 //! rectangles, focus rules), but the tree tracks focus per owner so agent sessions and the user never
 //! move each other's focus.
 
+pub mod commands;
 pub mod con;
 pub mod dump;
 pub mod event;
@@ -13,6 +14,7 @@ pub mod render;
 pub mod settings;
 pub mod tree;
 
+pub use commands::{CommandOutcome, Effect};
 pub use con::{ConId, ConKind, Layout, Owner, WindowId, WindowInfo};
 pub use event::IpcEvent;
 pub use rect::Rect;

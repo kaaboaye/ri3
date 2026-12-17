@@ -7,5 +7,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ri3-config = { path = "../ri3-config" }
 ri3-ipc = { path = "../ri3-ipc" }
 serde_json = "1"

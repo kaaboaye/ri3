@@ -1245,6 +1245,7 @@ dependencies = [
 name = "ri3-tree"
 version = "0.1.0"
 dependencies = [
+ "ri3-config",
  "ri3-ipc",
  "serde_json",
 ]
