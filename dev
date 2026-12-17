@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Run a command inside the ri3 dev container, e.g. `./dev cargo test`.
+#   ./dev build-image        rebuild the image
+#   RI3_NESTED=1 ./dev ...   also expose the host X display, to show a nested ri3 window
+set -euo pipefail
+cd "$(dirname "$0")"
+
+image=ri3-dev
+if [[ "${1:-}" == "build-image" ]]; then
+    exec docker build -t "${image}" docker/dev
+fi
+docker image inspect "${image}" >/dev/null 2>&1 || docker build -t "${image}" docker/dev
+
+args=(
+    --rm -i --init
+    -v "${PWD}:/src" -w /src
+    -v ri3-cargo-registry:/home/dev/.cargo/registry
+    -v ri3-cargo-git:/home/dev/.cargo/git
+    -e CARGO_TERM_COLOR=always
+    -e RUST_LOG
+    -e RUST_BACKTRACE
+)
+[[ -t 0 ]] && args+=(-t)
+[[ -e /dev/dri/renderD128 ]] && args+=(--device /dev/dri/renderD128)
+if [[ -n "${RI3_NESTED:-}" ]]; then
+    args+=(-e DISPLAY -v /tmp/.X11-unix:/tmp/.X11-unix:ro -v "${HOME}/.Xauthority:/home/dev/.Xauthority:ro")
+fi
+
+exec docker run "${args[@]}" "${image}" "$@"

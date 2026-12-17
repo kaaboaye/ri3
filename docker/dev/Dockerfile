@@ -1,0 +1,27 @@
+# ri3 development image: toolchain, compositor build deps and test clients.
+# Build and run it through ./dev at the repository root.
+FROM archlinux:latest
+
+RUN pacman -Syu --noconfirm --needed \
+        base-devel git rust mold clang pkgconf \
+        wayland wayland-protocols libxkbcommon libxkbcommon-x11 libinput seatd \
+        systemd-libs libdrm mesa libglvnd pixman \
+        libx11 libxcursor libxrandr libxi libxcb xcb-util-wm \
+        xorg-xwayland \
+        cairo pango fontconfig ttf-dejavu noto-fonts \
+        dbus pipewire wireplumber xdg-desktop-portal xdg-desktop-portal-gtk \
+        foot weston xterm gtk3 gtk3-demos chromium i3status \
+        jq python wayland-utils \
+    && pacman -Scc --noconfirm
+
+ARG UID=1000
+ARG GID=1000
+RUN groupadd -g ${GID} dev && useradd -m -u ${UID} -g ${GID} dev \
+    && mkdir -p /home/dev/.cargo/registry /home/dev/.cargo/git /run/user/${UID} \
+    && chown -R dev:dev /home/dev/.cargo /run/user/${UID} && chmod 700 /run/user/${UID}
+
+USER dev
+ENV CARGO_HOME=/home/dev/.cargo \
+    XDG_RUNTIME_DIR=/run/user/1000 \
+    RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+WORKDIR /src

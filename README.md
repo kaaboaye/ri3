@@ -1,12 +1,81 @@
-# ri3 is an i3 rewrite to rust with extra features
+# ri3 is an i3 rewrite in Rust, as a Wayland compositor, with extra features
 
 ## Decisions
 
 1.  The basic UX is the same as in i3. It is to be as easy to migrate from i3 as possible.
-2.  When sharing a screen in Chromium for a Google Meet or something similar I can also select window groups instead of only window or an entire screen.
-3.  ri3 exposes CLI Computer Use API for AI Agents allowing them to work in dedicated workspaces without interrupting the user. Multiple Agents can also work in parallel. Workspaces are numbered just like in i3 but can also be named by the agents so they are easy to recognize and hop into. Remember to properly isolate them so a popup window in one of them stays within that workspace without interrupting the other users.
+    - The compatibility target is the *interface* of i3 4.25: config file syntax and semantics, the command
+      language (`i3-msg`, `bindsym … exec`, `for_window`), the IPC protocol (i3ipc libraries, `i3-msg`
+      equivalents) and the i3bar protocol (`status_command`, e.g. i3status). How ri3 works inside does not
+      follow i3.
+    - An existing `~/.config/i3/config` must load unchanged. ri3-only features are new directives.
+    - X11-only helpers started from the config (`xrandr`, `i3lock`, `xset`, `xss-lock`, …) need their Wayland
+      counterparts. ri3 implements the protocols those need (layer-shell, session-lock, idle-notify,
+      output-management, screencopy, …) and has an `output` directive for monitor layout and scaling.
+2.  ri3 is a Wayland compositor, not an X11 window manager. Long term X11 is in maintenance mode, and points 3
+    and 4 need the display server itself to own rendering and input routing. X11 apps run through Xwayland.
+3.  Sharing window groups. When sharing a screen in Chromium for a Google Meet or something similar I can also
+    select a window group instead of only a window or an entire screen.
+    - A group is any container in the tree, typically a tabbed or split container holding several windows.
+    - The stream follows the container live: windows moved in or out during a call appear or disappear,
+      switching tabs switches what is shown, and the stream keeps rendering when the container is not visible.
+    - Implemented as an xdg-desktop-portal ScreenCast backend that offers outputs, windows and groups, streaming
+      through PipeWire.
+4.  Computer Use for AI agents. Several agents can work in parallel with the user in the same session, like
+    several people sharing one computer. Example: an agent opens a website in a normal Chromium and uploads
+    files through the native file chooser while I keep working.
+    - Each agent gets workspaces that are numbered just like in i3 but can also be named by the agent, so they
+      are easy to recognize and hop into.
+    - Each agent has its own seat: keyboard focus, pointer and clipboard. Agent input never moves my focus or
+      my cursor.
+    - Each agent has its own Wayland socket. Every client started through it belongs to the agent: its windows,
+      popups and dialogs open only in the agent's workspaces and never take my focus. Apps that keep a single
+      instance per user (Chromium) therefore run as a separate instance with their own profile.
+    - Each agent has its own D-Bus session bus, so portals (file chooser) and notifications stay inside its
+      session. Agent audio goes to a silent sink by default.
+    - Agent workspaces render offscreen, so screenshots work while they are hidden and while my screen is locked.
+    - I can hop into an agent workspace to watch it. When I use the keyboard or mouse there I take over: agent
+      actions fail with a "user in control" error until I leave, e.g. to solve a captcha or MFA for it.
+    - Consent is given once per agent session, not per action.
+
+### Computer Use API
+
+- One protocol: JSON messages on the ri3 IPC socket, each scoped to an agent session (workspaces + seat). All
+  logic (scaling, batching, waiting) lives in the compositor.
+- One binary with two front ends, both thin translators of that protocol:
+  - `ri3-agent <action> …` is a CLI. It works in every harness through the shell; screenshots are written to a
+    PNG file the harness then reads. Secrets can be piped (`ri3-agent type --stdin`) so they never enter the
+    model's context.
+  - `ri3-agent mcp` is a stdio MCP server that returns screenshots inline. It starts instantly and connects to
+    the socket lazily. Claude Code's and Codex's built-in computer use does not run on Linux, so this fills that gap.
+- Actions mirror Anthropic's computer-use toolset (it also covers OpenAI's and Gemini's sets): `screenshot`,
+  `zoom`, `left_click`/`right_click`/`middle_click`/`double_click`/`triple_click` (with modifiers),
+  `left_click_drag`, `mouse_move`, `left_mouse_down`/`left_mouse_up`, `cursor_position`, `scroll`, `type`, `key`,
+  `hold_key`, `wait`. Coordinates are pixels of the session's screenshot, which has a fixed size (1280×720 by
+  default). A batch of actions runs in order and stops at the first error.
+- ri3-specific: `session start|stop|list`, `workspace` (create and name), `launch` (start an app inside the
+  session), `windows` (the session's windows with app id, title, geometry, focus).
+- Later: an accessibility tree with element refs (AT-SPI), wait-until-idle, per-seat clipboard access.
+
+## Architecture
+
+Cargo workspace. Heavy dependencies stay in one crate so the rest compiles in seconds:
+
+| crate | what | heavy deps |
+| --- | --- | --- |
+| `ri3-config` | i3 config and command parser, driven by i3's own parser specs | none |
+| `ri3-ipc` | i3 IPC wire format and message types, shared by server and clients | serde |
+| `ri3-tree` | layout tree and command semantics: containers, workspaces, focus, layouts, marks, scratchpad | none |
+| `ri3` | the compositor: backends, rendering, input, Xwayland, IPC server, agent sessions | smithay |
+| `ri3-msg` | `i3-msg` compatible client | none |
+| `ri3-agent` | Computer Use CLI and MCP server | none |
 
 ## Local development setup
 
-1. During development use docker for end to end testing to avoid polluting the host system. You can forward xorg from docker etc.
-2. For reference feel free to clone i3 git@github.com:i3/i3.git into the ./i3 dir which is .gitignored
+1. Everything is built and tested inside the `ri3-dev` Docker image (`docker/dev/Dockerfile`) so the host stays
+   clean. `./dev <command>` runs a command in it, e.g. `./dev cargo test`.
+2. `./dev` can run ri3 headless (end-to-end tests drive it through `ri3-msg` and `ri3-agent`, screenshots
+   included) or, with `RI3_NESTED=1`, as a window on the host X display to look at it.
+3. For reference, i3 is cloned into `./i3` and smithay (with its example compositor `anvil`) into
+   `./refs/smithay`. Both are gitignored.
+4. Licensing: ri3 is MIT. i3 (BSD-3-Clause), sway, wlroots and smithay (MIT) are permissive; code ported from
+   them keeps its copyright notice. niri and cosmic-comp are GPL-3.0: read them for ideas, never copy code.
