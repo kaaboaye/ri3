@@ -9,6 +9,8 @@ urgent. Finished things move to the end and are deleted after a while.
 
 ## Now
 
+Goal of the three latency agents: no action slower than on i3, every operation, first change and finished picture.
+
 | what | where | notes |
 | --- | --- | --- |
 | Small protocols of group 2 and the X11 requests i3 answers (sticky, `_NET_WM_DESKTOP`, EWMH lists for wmctrl/xdotool, fullscreen X11 windows on their monitor) | subagent "małe protokoły" | |

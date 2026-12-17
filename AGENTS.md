@@ -16,7 +16,8 @@ work (subagents leave it to whoever merges their branch).
   without asking (the developer wants fixes live at once), but only from the main checkout and only with such code.
 - `./health` looks at the ri3 running on this desktop for ten seconds (CPU, wakeups, memory, how long layout changes take,
   new warnings in its log) and changes nothing. A scheduled agent runs it every hour and reports here what is new. Run it
-  after an `./update` too. The goal is to need no more than i3 and to be at least as quick.
+  after an `./update` too. The goal: no action slower than on i3 (every operation of `tests/perf/latency.py`, first change and finished
+  picture, and from a key press to the monitor), and no more resources than i3 needs.
 - Fields added to what ri3 saves for its successor (`Con` in `ri3-tree`, `Saved` in `restart.rs`) need a default: the
   old version wrote the file the new one reads.
 - Never point a test or a nested ri3 at the host's real session (its Wayland socket or `:0`) except through
