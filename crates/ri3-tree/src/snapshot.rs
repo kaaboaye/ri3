@@ -4,6 +4,7 @@
 //! [`crate::transaction`]), and two equal snapshots mean there is nothing to repaint.
 
 use crate::con::{BorderStyle, ConId, ConKind, FullscreenMode, Layout, Owner, WindowId};
+use crate::groups::Group;
 use crate::rect::Rect;
 use crate::tree::Tree;
 
@@ -12,6 +13,8 @@ pub struct Snapshot {
     /// Every window, on screen or not.
     pub windows: Vec<Placement>,
     pub outputs: Vec<OutputLayout>,
+    /// Containers shown elsewhere too (in screen casts), whether or not they are on an output.
+    pub groups: Vec<Group>,
 }
 
 /// Size and state of one window.
@@ -93,16 +96,26 @@ impl Snapshot {
     pub fn placement(&self, window: WindowId) -> Option<&Placement> {
         self.windows.iter().find(|w| w.window == window)
     }
+
+    pub fn group(&self, con: ConId) -> Option<&Group> {
+        self.groups.iter().find(|g| g.con == con)
+    }
+
+    /// Whether somebody sees the window: on an output or in a group.
+    pub fn is_seen(&self, placement: &Placement) -> bool {
+        placement.visible || self.groups.iter().flat_map(|g| &g.windows).any(|(w, _)| *w == placement.window)
+    }
 }
 
 impl Tree {
-    /// The current layout as computed by the last [`Tree::render`].
-    pub fn snapshot(&self) -> Snapshot {
+    /// The current layout as computed by the last [`Tree::render`], with what the containers `groups` show.
+    pub fn snapshot(&self, groups: &[ConId]) -> Snapshot {
         let outputs = self.outputs();
         let global = self.fullscreen_con(self.root, FullscreenMode::Global);
         Snapshot {
             windows: self.all_windows().into_iter().filter_map(|con| self.placement_of(con)).collect(),
             outputs: outputs.iter().map(|&o| self.output_layout(o, &outputs, global)).collect(),
+            groups: groups.iter().filter(|&&con| self.exists(con)).filter_map(|&con| self.group(con)).collect(),
         }
     }
 
@@ -120,7 +133,7 @@ impl Tree {
         })
     }
 
-    fn content_rect(&self, con: ConId) -> Rect {
+    pub(crate) fn content_rect(&self, con: ConId) -> Rect {
         let c = self.get(con);
         Rect::new(c.rect.x + c.window_rect.x, c.rect.y + c.window_rect.y, c.window_rect.width, c.window_rect.height)
     }
@@ -294,7 +307,7 @@ mod tests {
 
     fn snapshot(tree: &mut Tree) -> Snapshot {
         tree.render(&[]);
-        tree.snapshot()
+        tree.snapshot(&[])
     }
 
     fn run(tree: &mut Tree, command: &str) {

@@ -101,6 +101,7 @@ impl SessionLockHandler for Ri3 {
         self.lock.locked = true;
         self.lock.pending = Some((confirmation, Vec::new()));
         self.cancel_mouse_drag();
+        self.cancel_share_requests();
         self.lock_input();
         self.arm_hidden_frames();
         self.needs_redraw = true;

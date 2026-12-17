@@ -66,10 +66,8 @@ Copy `contrib/ri3.desktop` to `/usr/share/wayland-sessions/` and make `ri3` avai
 ## Session environment
 
 Programs started by ri3 (`exec`, bindings, `ri3-msg exec`) get `WAYLAND_DISPLAY`, `I3SOCK`,
-`XDG_SESSION_TYPE=wayland` and `XDG_CURRENT_DESKTOP=ri3`; `DISPLAY` is removed. Programs started by D-Bus or
-systemd (portals, notification daemons) do not see these unless the config exports them:
-
-    exec dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP I3SOCK
+`XDG_SESSION_TYPE=wayland`, `XDG_CURRENT_DESKTOP=ri3` and Xwayland's `DISPLAY`. On real hardware ri3 also hands them
+to D-Bus and systemd, for programs those start later (portals, notification daemons).
 
 Other knobs, read when ri3 starts:
 
@@ -185,6 +183,38 @@ displays: nothing in them can capture your screen or read your clipboard.
     # maim | xclip -selection clipboard -t image/png, and maim -s for a region
     bindsym Print exec grim - | wl-copy
     bindsym $mod+Shift+s exec grim -g "$(slurp)" - | wl-copy
+## Screen sharing
+
+ri3 is its own xdg-desktop-portal backend for screen casts, so Chromium, Firefox, OBS and others can share a
+monitor, a window or a *group*: any container, such as one tabbed half of the screen, or a whole workspace.
+
+Setup, once (PipeWire, WirePlumber, `xdg-desktop-portal` and `xdg-desktop-portal-gtk` have to be installed):
+
+    sudo install -m644 contrib/ri3.portal /usr/share/xdg-desktop-portal/portals/ri3.portal
+    install -Dm644 contrib/ri3-portals.conf ~/.config/xdg-desktop-portal/ri3-portals.conf
+
+and in `~/.config/ri3/config`, so a portal service left over from another session (i3, for example) notices ri3:
+
+    exec systemctl --user try-restart xdg-desktop-portal
+
+When an app asks to share (in Chromium: the *Window* tab of its dialog offers windows and groups, *Entire screen*
+monitors), ri3 dims the screen, outlines what can be shared and lists it, hidden workspaces included. Groups are
+named like in i3, `T[firefox foot]`. Press the key shown or click; arrows and Enter work too, Escape cancels. The
+group around the focused window is preselected.
+
+A shared group is followed live. The stream shows the windows the container shows, without tabs, titlebars and
+borders (so nobody reads the titles of your other tabs): switching tabs switches the picture, windows moved in or
+out appear or disappear, and it keeps going on a hidden workspace. To add a window to a tabbed group, focus it and
+`move left`/`right` into the group, or mark the group once and use `move container to mark share`. Closing the
+group's last window ends the stream. While the screen is locked, viewers keep seeing the last picture, and nothing
+new can be shared.
+
+`ri3-msg -t screencast` prints running casts and the open picker. `ri3-msg -t screencast '{"action":"pick","hint":"c"}'`
+(or `"con_id":12`, `"output":"DP-1"`) chooses, `{"action":"cancel"}` closes the picker, `{"action":"stop","cast":1}`
+ends a cast.
+
+If no picker appears, check that ri3 logged `screen cast portal on the session bus`, and what
+`journalctl --user -u xdg-desktop-portal -b` says.
 
 ## Not tested yet
 
@@ -192,8 +222,8 @@ Everything that needs the GPU's display side or real input devices has only been
 container cannot take over the GPU while the X session owns it. What was tested in the container: the `output`
 parser and the mode/placement rules (unit tests), rendering at scale 1.5 and with rotated outputs on headless
 outputs, wlr-output-management with `wlr-randr`, GLES offscreen rendering for screenshots on the real render
-node, and the error path when no seat is available. Expect the first run on hardware to find problems; the log
-is the most useful thing to bring back.
+node, reading screen-cast regions back from it, and the error path when no seat is available. Expect the first run
+on hardware to find problems; the log is the most useful thing to bring back.
 
 Input settings, DPMS and per-keyboard layouts are only compiled for real devices; in the container they were tested
 with the headless backend (layouts, lock, idle, output power, screencopy, clipboard, mouse handling through injected

@@ -154,6 +154,30 @@ impl DmabufHandler for crate::state::Ri3 {
     }
 }
 
+/// Work that needs the renderer screenshots use (screen casts), whatever its type: a generic closure.
+pub trait RendererJob {
+    type Output;
+    fn run<R, T>(self, renderer: &mut R) -> Self::Output
+    where
+        R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
+        R::TextureId: Send + Clone + Texture + 'static,
+        T: 'static;
+}
+
+impl Backend {
+    /// Runs `job` with the backend's renderer: pixman for headless and nested, GLES otherwise.
+    pub fn with_renderer<J: RendererJob>(&mut self, job: J) -> Result<J::Output, String> {
+        use smithay::backend::renderer::gles::GlesTexture;
+        use smithay::reexports::pixman::Image;
+        match self {
+            Backend::Headless(b) => Ok(job.run::<_, Image<'static, 'static>>(&mut b.renderer)),
+            Backend::Nested(b) => Ok(job.run::<_, Image<'static, 'static>>(&mut b.renderer)),
+            Backend::Winit(b) => Ok(job.run::<_, GlesTexture>(b.renderer())),
+            Backend::Udev(b) => b.with_renderer(job),
+        }
+    }
+}
+
 /// An RGBA image, rows top to bottom, tightly packed.
 pub struct Screenshot {
     pub width: u32,

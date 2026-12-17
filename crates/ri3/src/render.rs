@@ -165,6 +165,8 @@ pub struct Scene<'a> {
     pub lock: &'a crate::lock::Lock,
     /// Drag indicators, above everything.
     pub overlays: &'a [(Rect, [f32; 4])],
+    /// The screen-cast picker, above everything while it is open.
+    pub picker: Option<&'a mut crate::screencast::Picker>,
 }
 
 /// Horizontal space at both ends of a titlebar, like in i3.
@@ -241,6 +243,10 @@ impl Scene<'_> {
         let Some(shown) = layout.output(&output.name()) else { return Vec::new() };
         let origin = Origin { x: shown.rect.x, y: shown.rect.y, scale: output.current_scale().fractional_scale() };
         let mut elements: Vec<OutputElements<R>> = Vec::new();
+        if let Some(picker) = self.picker.as_deref_mut() {
+            let font = self.config.font.as_deref();
+            elements.extend(picker.elements(renderer, output, shown.rect, origin, self.text, font));
+        }
 
         // Drag indicators in front of everything, like i3's override-redirect indicator windows.
         let mut decos = Vec::new();
@@ -324,7 +330,7 @@ fn push_window<R>(
 }
 
 /// Moves finished decorations over to `elements`.
-fn push_decos<R>(renderer: &mut R, decos: &mut Vec<Deco>, elements: &mut Vec<OutputElements<R>>)
+pub fn push_decos<R>(renderer: &mut R, decos: &mut Vec<Deco>, elements: &mut Vec<OutputElements<R>>)
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + Texture + 'static,

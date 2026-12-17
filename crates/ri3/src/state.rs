@@ -94,6 +94,8 @@ pub struct Ri3 {
     pub sessions: crate::agent::Sessions,
     /// Bar processes started for the config's `bar {}` blocks.
     pub bars: crate::bars::Bars,
+    /// Screen casts, the share picker and the portal backend.
+    pub screencast: crate::screencast::ScreenCast,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -238,6 +240,7 @@ impl Ri3 {
             user_in_control: false,
             sessions: Default::default(),
             bars: Default::default(),
+            screencast: Default::default(),
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
@@ -300,6 +303,7 @@ impl Ri3 {
         self.space.refresh();
         self.popups.cleanup();
         if self.needs_redraw {
+            self.damage_casts();
             match &mut self.backend {
                 Backend::Udev(_) => self.udev_render_pending(),
                 Backend::Winit(b) => b.request_redraw(),
@@ -324,6 +328,7 @@ impl Ri3 {
                 config: &self.config.config,
                 lock: &self.lock,
                 overlays: &self.overlays,
+                picker: self.screencast.picker.as_mut(),
             },
             &mut self.backend,
         )
@@ -569,6 +574,9 @@ impl Ri3 {
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
         if let Some(hit) = self.lock_surface_under(pos) {
             return hit;
+        }
+        if self.screencast.picker.is_some() {
+            return None;
         }
         if let Some(hit) = self.layer_surface_under(pos, true) {
             return Some(hit);

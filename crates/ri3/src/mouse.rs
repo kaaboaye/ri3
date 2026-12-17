@@ -146,10 +146,15 @@ impl Ri3 {
         self.pointer_moved(location, time);
     }
 
+    /// Whether moving the pointer changes a picture ri3 draws: the screen itself or a screen cast.
+    pub fn draws_pointer(&self) -> bool {
+        self.backend.draws_pointer() || self.screencast.shows_cursor()
+    }
+
     fn pointer_moved(&mut self, location: Point<f64, Logical>, time: InputTime) {
         let pointer = self.seat.get_pointer().unwrap();
         let serial = SERIAL_COUNTER.next_serial();
-        self.needs_redraw |= self.backend.draws_pointer();
+        self.needs_redraw |= self.draws_pointer();
         if self.mouse.drag.is_some() {
             // Clients do not see the pointer during a drag (i3 grabs it).
             pointer.motion(self, None, &MotionEvent { location, serial, time });
@@ -178,7 +183,7 @@ impl Ri3 {
         if grabbed || !self.config.config.focus_follows_mouse || self.lock.locked || self.over_unmanaged(location) {
             return;
         }
-        if self.tree.focus_follows_mouse(x, y) {
+        if self.screencast.picker.is_none() && self.tree.focus_follows_mouse(x, y) {
             self.apply_layout();
         }
     }
@@ -236,6 +241,10 @@ impl Ri3 {
             if consumed.is_some() {
                 return;
             }
+        }
+        if self.screencast.picker.is_some() {
+            self.mouse.consumed.push(button);
+            return self.picker_click(location);
         }
         // A client holds the pointer (another button is down in it, or a drag and drop): it gets the event, as
         // X11 gives it to the client with the implicit grab rather than to i3.
@@ -343,7 +352,7 @@ impl Ri3 {
     pub fn pointer_axis(&mut self, frame: AxisFrame) {
         self.user_activity(true);
         let pointer = self.seat.get_pointer().unwrap();
-        if self.mouse.drag.is_some() {
+        if self.mouse.drag.is_some() || (self.screencast.picker.is_some() && !self.lock.locked) {
             return;
         }
         let location = pointer.current_location();

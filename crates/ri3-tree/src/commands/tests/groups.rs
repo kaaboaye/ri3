@@ -8,6 +8,12 @@ fn window_named(f: &Fixture, name: &str) -> ConId {
     f.tree.all_windows().into_iter().find(|&c| f.name(c) == name).unwrap_or_else(|| panic!("no window {name}"))
 }
 
+/// The names of the windows a group shows, front to back.
+fn shown(f: &Fixture, group: ConId) -> Vec<String> {
+    let name = |id| f.name(f.tree.find_window(id).unwrap()).to_string();
+    f.tree.group(group).unwrap().windows.iter().map(|(id, _)| name(*id)).collect()
+}
+
 /// The developer's screen: one workspace, two tabbed halves (Chrome, Slack, a terminal | SMS, VS Code, mail).
 fn two_tabbed_halves(f: &mut Fixture) -> (ConId, ConId) {
     f.build("T[c s t*] T[m v e]");
@@ -41,14 +47,11 @@ fn groups_are_workspaces_and_containers_with_windows() {
 fn a_tabbed_group_shows_its_selected_tab() {
     let mut f = Fixture::new();
     let (left, right) = two_tabbed_halves(&mut f);
-    let shown = f.tree.group_shown_windows(left);
-    assert_eq!(shown.len(), 1);
-    assert_eq!(f.name(shown[0]), "t");
+    assert_eq!(shown(&f, left), ["t"]);
     // The right half's selected tab is its last opened window, though the user's focus is elsewhere.
-    let shown = f.tree.group_shown_windows(right);
-    assert_eq!(f.name(shown[0]), "e");
+    assert_eq!(shown(&f, right), ["e"]);
     // The workspace shows one window per half.
-    assert_eq!(f.tree.group_shown_windows(f.ws()).len(), 2);
+    assert_eq!(shown(&f, f.ws()), ["t", "e"]);
 }
 
 #[test]
@@ -57,13 +60,13 @@ fn content_rect_is_the_selected_window_without_decorations() {
     let (left, _) = two_tabbed_halves(&mut f);
     let d = f.tree.settings.deco_height;
     // The left half is 500×600; tabs take the top, 2px borders the sides and the bottom.
-    assert_eq!(f.tree.group_content_rect(left), Some(Rect::new(2, d, 496, 600 - d - 2)));
+    assert_eq!(f.tree.group(left).unwrap().rect, Rect::new(2, d, 496, 600 - d - 2));
     // Switching tabs keeps the size.
     let slack = window_named(&f, "s");
     f.tree.focus(slack, &Owner::User);
     f.tree.render(&[]);
-    assert_eq!(f.name(f.tree.group_shown_windows(left)[0]), "s");
-    assert_eq!(f.tree.group_content_rect(left), Some(Rect::new(2, d, 496, 600 - d - 2)));
+    assert_eq!(shown(&f, left), ["s"]);
+    assert_eq!(f.tree.group(left).unwrap().rect, Rect::new(2, d, 496, 600 - d - 2));
 }
 
 #[test]
@@ -77,7 +80,7 @@ fn hidden_workspaces_are_laid_out_but_unmapped() {
     assert!(!f.tree.get(left).mapped);
     assert!(!f.tree.is_window_visible(term));
     let d = f.tree.settings.deco_height;
-    assert_eq!(f.tree.group_content_rect(left), Some(Rect::new(2, d, 496, 600 - d - 2)));
+    assert_eq!(f.tree.group(left).unwrap().rect, Rect::new(2, d, 496, 600 - d - 2));
 
     // A window moved into the hidden group is laid out there right away.
     let other = window_named(&f, "o");

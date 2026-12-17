@@ -42,6 +42,9 @@ run input 1280x720 input.config $(agent input)
 run keymap 1280x720 input.config
 run mouse 1280x720 mouse.config $(agent mouse)
 RI3_LAYOUT_TIMEOUT_MS=2000 run transactions 1280x720 test.config
+# Screen sharing needs a portal, PipeWire and a session bus around ri3.
+names="$names screencast"
+timeout 180 tests/e2e/with-portal.sh debug 1280x720 /src/tests/e2e/screencast.sh >"$out/screencast" 2>&1 </dev/null &
 wait
 
 for name in $names; do

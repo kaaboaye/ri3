@@ -85,7 +85,7 @@ impl Ri3 {
         // Before the configures, so clients draw their new size at the right resolution.
         self.update_surface_scales();
 
-        let layout = self.tree.snapshot();
+        let layout = self.tree.snapshot(&self.screencast.groups());
         if layout != **self.layouts.transactions.latest() {
             self.layouts.transactions.queue(Rc::new(layout));
             self.start_layouts();
@@ -247,7 +247,7 @@ impl Ri3 {
         self.needs_redraw = true;
     }
 
-    /// Tells every window its size and state. Returns the visible ones that have to draw a new size first, with
+    /// Tells every window its size and state. Returns the ones somebody sees that have to draw a new size first, with
     /// the serial of the configure that asks for it.
     fn configure_windows(&self, layout: &Snapshot) -> Vec<(WindowId, u32)> {
         let mut resized = Vec::new();
@@ -258,7 +258,7 @@ impl Ri3 {
             } else if let Some(toplevel) = window.toplevel() {
                 let serial = configure_toplevel(toplevel, p);
                 if let Some(serial) = serial
-                    && p.visible
+                    && layout.is_seen(p)
                     && !(self.windows.has_content(p.window) && has_drawn(window, toplevel, p))
                 {
                     resized.push((p.window, serial.into()));

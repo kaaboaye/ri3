@@ -24,6 +24,8 @@ enum KeyAction {
     Quit,
     /// A key pressed during a mouse drag cancels it (like i3) and goes nowhere else.
     CancelDrag,
+    /// A key for the open share picker.
+    Picker(Keysym),
 }
 
 impl Ri3 {
@@ -94,6 +96,10 @@ impl Ri3 {
             if locked {
                 return FilterResult::Forward;
             }
+            if state.screencast.picker.is_some() {
+                let key = (!release).then(|| KeyAction::Picker(handle.modified_sym()));
+                return FilterResult::Intercept(key);
+            }
             if dragging {
                 // Modifiers may change (e.g. the swap modifier), other keys cancel the drag.
                 let is_modifier = raw_syms.iter().any(|s| is_modifier_keysym(*s));
@@ -126,6 +132,7 @@ impl Ri3 {
                 self.loop_signal.stop();
             }
             Some(Some(KeyAction::CancelDrag)) => self.cancel_mouse_drag(),
+            Some(Some(KeyAction::Picker(key))) => self.picker_key(key),
             _ => {}
         }
     }

@@ -22,6 +22,7 @@ mod output_power;
 mod outputs;
 mod protocols;
 mod render;
+mod screencast;
 mod screencopy;
 mod state;
 mod text;
@@ -181,6 +182,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.apply_layout();
     state.run_startup_execs(true);
     state.start_bars();
+    state.start_screencast();
     if let Some(command) = &options.startup_command {
         state.spawn(command);
     }

@@ -1,9 +1,19 @@
 //! Containers as screen-cast sources ("groups"): which containers can be shared, what a shared container
 //! shows and how it is described. The compositor renders what these functions select.
 
-use crate::con::{ConId, ConKind, Layout, Owner};
+use crate::con::{ConId, ConKind, Layout, Owner, WindowId};
 use crate::rect::Rect;
 use crate::tree::Tree;
+
+/// What a captured container shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub con: ConId,
+    /// The bounding box of the windows, in absolute coordinates.
+    pub rect: Rect,
+    /// The windows front to back, with their content areas in absolute coordinates.
+    pub windows: Vec<(WindowId, Rect)>,
+}
 
 impl Tree {
     /// i3's summary of a container's layout, as its titlebar shows it: `T[firefox foot]`,
@@ -46,11 +56,27 @@ impl Tree {
         out
     }
 
-    /// The windows a captured container shows, front to back: for a workspace its floating windows (topmost
-    /// first), then the tiling windows that are the selected tab of every tabbed or stacked container between
-    /// them and `group`. A window shows itself. This does not depend on whether `group` is visible, so a
-    /// container on a hidden workspace or in a background tab is captured as it would look.
-    pub fn group_shown_windows(&self, group: ConId) -> Vec<ConId> {
+    /// What a captured container shows: the content of its windows, without borders and titlebars. For a
+    /// workspace that is its floating windows (topmost first), then the tiling windows that are the selected tab
+    /// of every tabbed or stacked container between them and `con`. A window shows itself. This does not depend
+    /// on whether `con` is visible, so a container on a hidden workspace or in a background tab is captured as
+    /// it would look. `None` when there is no window with a size.
+    pub fn group(&self, con: ConId) -> Option<Group> {
+        let windows: Vec<(WindowId, Rect)> = self
+            .group_shown_windows(con)
+            .into_iter()
+            .filter_map(|c| Some((self.get(c).window.as_ref()?.id?, self.content_rect(c))))
+            .filter(|(_, r)| r.width > 0 && r.height > 0)
+            .collect();
+        let rect = windows.iter().map(|(_, r)| *r).reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            let (right, bottom) = ((a.x + a.width).max(b.x + b.width), (a.y + a.height).max(b.y + b.height));
+            Rect::new(x, y, right - x, bottom - y)
+        })?;
+        Some(Group { con, rect, windows })
+    }
+
+    fn group_shown_windows(&self, group: ConId) -> Vec<ConId> {
         let c = self.get(group);
         if c.window.is_some() {
             return vec![group];
@@ -74,26 +100,5 @@ impl Tree {
             }
         }
         out
-    }
-
-    /// The area a captured container covers, in absolute coordinates: the bounding box of the content (the
-    /// window rectangles, without borders and titlebars) of the windows it shows. `None` when it shows no
-    /// window with a size.
-    pub fn group_content_rect(&self, group: ConId) -> Option<Rect> {
-        let mut bounds: Option<(i32, i32, i32, i32)> = None;
-        for con in self.group_shown_windows(group) {
-            let c = self.get(con);
-            let w = c.window_rect;
-            if w.width <= 0 || w.height <= 0 {
-                continue;
-            }
-            let (x0, y0) = (c.rect.x + w.x, c.rect.y + w.y);
-            let (x1, y1) = (x0 + w.width, y0 + w.height);
-            bounds = Some(match bounds {
-                None => (x0, y0, x1, y1),
-                Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
-            });
-        }
-        bounds.map(|(x0, y0, x1, y1)| Rect::new(x0, y0, x1 - x0, y1 - y0))
     }
 }
