@@ -14,6 +14,7 @@
 //!
 //! Agent sessions are separate ri3 processes with their own globals, so nothing here reaches across sessions.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use smithay::backend::renderer::element::RenderElementStates;
@@ -35,6 +36,7 @@ use smithay::wayland::pointer_constraints::{
 use smithay::wayland::presentation::{PresentationState, Refresh};
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::{ext_data_control, wlr_data_control};
+use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState};
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::xdg_activation::{
@@ -121,10 +123,26 @@ impl KdeDecorationHandler for Ri3 {
         &self.protocols.kde_decoration
     }
 
-    /// Like `xdg-decoration`: ri3 draws titlebars and borders itself, whatever the client asks for.
-    fn request_mode(&mut self, _surface: &WlSurface, decoration: &OrgKdeKwinServerDecoration, _mode: WEnum<KdeMode>) {
-        decoration.mode(KdeMode::Server);
+    fn new_decoration(&mut self, surface: &WlSurface, _decoration: &OrgKdeKwinServerDecoration) {
+        last_decoration_request(surface, None);
     }
+
+    /// Like `xdg-decoration`: ri3 draws titlebars and borders itself, whatever the client asks for. It says so once for
+    /// each thing a client asks: Thunderbird repeats its request after every answer, forever.
+    fn request_mode(&mut self, surface: &WlSurface, decoration: &OrgKdeKwinServerDecoration, mode: WEnum<KdeMode>) {
+        if last_decoration_request(surface, Some(mode)) != Some(mode) {
+            decoration.mode(KdeMode::Server);
+        }
+    }
+}
+
+/// Remembers what a client asked for last for `surface`. Returns what that was before.
+fn last_decoration_request(surface: &WlSurface, mode: Option<WEnum<KdeMode>>) -> Option<WEnum<KdeMode>> {
+    #[derive(Default)]
+    struct LastRequest(Mutex<Option<WEnum<KdeMode>>>);
+    with_states(surface, |states| {
+        std::mem::replace(&mut *states.data_map.get_or_insert_threadsafe(LastRequest::default).0.lock().unwrap(), mode)
+    })
 }
 
 impl XdgActivationHandler for Ri3 {

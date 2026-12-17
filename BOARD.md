@@ -71,6 +71,8 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-17 ri3 and ri3-session used 60% of a core together while Thunderbird was open: it repeats a request after every
+  answer, and ri3 always answered. `tests/e2e/stubborn.sh`.
 - 2026-12-17 A restart keeps the picture on the monitors; the next ri3 gets ready while the old one runs. Complete from the
   next login on, because `ri3-session` holds the seat now.
 - 2026-12-17 Clicks and menus were 10 px off in windows with a margin for their shadow, such as Chromium's.
