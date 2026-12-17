@@ -265,17 +265,14 @@ impl Ri3 {
             NestedEvent::Key { keycode, pressed } => {
                 let state = if pressed { KeyState::Pressed } else { KeyState::Released };
                 // Wayland sends evdev codes; xkb keycodes are offset by 8.
-                self.notify_activity();
                 self.handle_key((keycode + 8).into(), state, time);
             }
             NestedEvent::KeyboardFocus(focused) => self.user_in_control = focused,
             NestedEvent::PointerMotion(x, y) => {
-                self.notify_activity();
                 self.pointer_motion_to((x, y).into(), time);
             }
             NestedEvent::PointerButton { button, pressed } => {
                 let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
-                self.notify_activity();
                 self.pointer_button(button, state, time);
             }
             NestedEvent::PointerAxis { horizontal, vertical } => {
@@ -286,7 +283,6 @@ impl Ri3 {
                 if vertical != 0.0 {
                     frame = frame.value(smithay::backend::input::Axis::Vertical, vertical);
                 }
-                self.notify_activity();
                 self.pointer_axis(frame);
             }
         }

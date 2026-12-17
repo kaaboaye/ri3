@@ -260,10 +260,15 @@ impl Ri3 {
         }
     }
 
-    /// User input happened: idle timers start over.
-    pub fn notify_activity(&mut self) {
+    /// The user did something: idle timers start over, and monitors that are all off turn on again like X's DPMS
+    /// does. Releases do not `wake` them, so a key binding that turns the monitors off is not undone by letting go
+    /// of its keys.
+    pub fn user_activity(&mut self, wake: bool) {
         let seat: Seat<Ri3> = self.seat.clone();
         self.lock.idle.notify_activity(&seat);
+        if wake {
+            self.wake_outputs();
+        }
     }
 }
 

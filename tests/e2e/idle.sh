@@ -28,4 +28,8 @@ sleep 2
 echo "inhibitor on a hidden workspace: $(tr '\n' ' ' < $E/idle-events.txt)"
 kill $INHIBIT $IDLE
 echo "wlopm-style client: $($T power off | tr '\n' ' ')/ $($T power on | tr '\n' ' ')"
+$M 'output * power off' >/dev/null
+echo "turned off by a command: $($T power get)"
+$A key a >/dev/null
+echo "any input turns dark monitors on, like X: $($T power get)"
 /src/target/debug/ri3-msg exit >/dev/null

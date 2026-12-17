@@ -115,6 +115,7 @@ impl Ri3 {
         delta_unaccel: Point<f64, Logical>,
         time: InputTime,
     ) {
+        self.user_activity(true);
         let pointer = self.seat.get_pointer().unwrap();
         let current = pointer.current_location();
         let target = self.clamp_to_outputs(current, current + delta);
@@ -141,6 +142,7 @@ impl Ri3 {
 
     /// Moves the pointer to an absolute position (tablets in absolute mode, the nested window, agents).
     pub fn pointer_motion_to(&mut self, location: Point<f64, Logical>, time: InputTime) {
+        self.user_activity(true);
         self.pointer_moved(location, time);
     }
 
@@ -209,6 +211,7 @@ impl Ri3 {
     /// A button press or release, routed like i3's `handle_button_press`.
     pub fn pointer_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
         let pressed = state == ButtonState::Pressed;
+        self.user_activity(pressed);
         if let Some(drag) = &self.mouse.drag {
             if !pressed && drag.button == button {
                 self.finish_mouse_drag();
@@ -338,6 +341,7 @@ impl Ri3 {
     /// Scrolling: on tabs it switches tabs, wheel bindings (buttons 4-7) run where i3 would see them, and
     /// otherwise the client under the pointer scrolls.
     pub fn pointer_axis(&mut self, frame: AxisFrame) {
+        self.user_activity(true);
         let pointer = self.seat.get_pointer().unwrap();
         if self.mouse.drag.is_some() {
             return;

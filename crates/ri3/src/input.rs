@@ -28,18 +28,6 @@ enum KeyAction {
 
 impl Ri3 {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
-        if matches!(
-            event,
-            InputEvent::Keyboard { .. }
-                | InputEvent::PointerMotion { .. }
-                | InputEvent::PointerMotionAbsolute { .. }
-                | InputEvent::PointerButton { .. }
-                | InputEvent::PointerAxis { .. }
-                | InputEvent::TouchDown { .. }
-                | InputEvent::TabletToolTip { .. }
-        ) {
-            self.notify_activity();
-        }
         match event {
             InputEvent::Keyboard { event, .. } => self.handle_key(event.key_code(), event.state(), Event::time(&event)),
             InputEvent::PointerMotion { event, .. } => {
@@ -75,6 +63,8 @@ impl Ri3 {
                 }
                 self.pointer_axis(frame);
             }
+            // Not handled yet, but the user is there.
+            InputEvent::TouchDown { .. } | InputEvent::TabletToolTip { .. } => self.user_activity(true),
             _ => {}
         }
     }
@@ -84,6 +74,7 @@ impl Ri3 {
     pub fn handle_key(&mut self, keycode: Keycode, key_state: KeyState, time: InputTime) {
         let serial = SERIAL_COUNTER.next_serial();
         let release = key_state == KeyState::Released;
+        self.user_activity(!release);
         let keyboard = self.seat.get_keyboard().unwrap();
         let owns_seat = matches!(self.backend, Backend::Udev(_));
         let locked = self.lock.locked;

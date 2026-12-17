@@ -15,8 +15,8 @@ use crate::state::Ri3;
 
 #[derive(Default)]
 pub struct OutputPower {
-    /// Names of the outputs that are turned off.
-    off: Vec<String>,
+    /// The outputs that are turned off. A monitor that is plugged in again is a new output, and on.
+    off: Vec<Output>,
     /// Every client object, to tell all of them when an output's mode changes.
     objects: Vec<(ZwlrOutputPowerV1, WeakOutput)>,
 }
@@ -28,7 +28,7 @@ impl OutputPower {
     }
 
     pub fn is_off(&self, output: &Output) -> bool {
-        self.off.contains(&output.name())
+        self.off.contains(output)
     }
 }
 
@@ -39,15 +39,14 @@ fn mode(on: bool) -> Mode {
 impl Ri3 {
     /// Turns `output` on or off and tells every client watching it.
     pub fn set_output_power(&mut self, output: &Output, on: bool) {
-        let name = output.name();
         if self.output_power.is_off(output) == !on {
             return;
         }
-        tracing::info!(output = %name, on, "output power");
+        tracing::info!(output = %output.name(), on, "output power");
         if on {
-            self.output_power.off.retain(|n| *n != name);
+            self.output_power.off.retain(|o| o != output);
         } else {
-            self.output_power.off.push(name);
+            self.output_power.off.push(output.clone());
         }
         self.backend.set_output_power(output, on);
         self.output_power.objects.retain(|(o, _)| o.is_alive());
@@ -60,6 +59,16 @@ impl Ri3 {
         self.confirm_lock();
         self.arm_hidden_frames();
         self.needs_redraw = true;
+    }
+
+    /// Turns every monitor on if all are off. With one still on the user may be working there on purpose.
+    pub fn wake_outputs(&mut self) {
+        if self.output_power.off.is_empty() || !self.space.outputs().all(|o| self.output_power.is_off(o)) {
+            return;
+        }
+        for output in self.output_power.off.clone() {
+            self.set_output_power(&output, true);
+        }
     }
 
     /// `output <name|*> power on|off|toggle`.
@@ -87,7 +96,7 @@ impl Ri3 {
     /// Forgets outputs that went away: their power objects fail, as the protocol asks.
     pub fn output_power_outputs_changed(&mut self) {
         let outputs = self.backend.outputs();
-        self.output_power.off.retain(|name| outputs.iter().any(|o| o.name() == *name));
+        self.output_power.off.retain(|o| outputs.contains(o));
         self.output_power.objects.retain(|(object, weak)| match weak.upgrade() {
             Some(o) if outputs.contains(&o) => true,
             _ => {

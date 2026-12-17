@@ -5,6 +5,7 @@ set -u
 cd /src
 cargo build -q --workspace --bins --examples || exit 1
 mkdir -p target/e2e
+: >target/e2e/input-extra.config # included by input.config
 run() { # name outputs config [ri3 options…]
     name=$1 outputs=$2 config=$3
     shift 3
@@ -25,7 +26,8 @@ run bar 1280x720 bar.config
 run outputs 1920x1080,1280x720 outputs.config
 run lock 1280x720 test.config $(agent lock)
 run idle 1280x720 test.config $(agent idle)
-run screencopy 1280x720 test.config
+run screencopy 1280x720 test.config $(agent screencopy)
 run clipboard 1280x720 test.config
 run input 1280x720 input.config $(agent input)
+run keymap 1280x720 input.config
 run mouse 1280x720 mouse.config $(agent mouse)
