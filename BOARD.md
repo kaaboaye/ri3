@@ -12,7 +12,6 @@ urgent. Finished things move to the end and are deleted after a while.
 | what | where | notes |
 | --- | --- | --- |
 | Small protocols of group 2 and the X11 requests i3 answers (sticky, `_NET_WM_DESKTOP`, EWMH lists for wmctrl/xdotool, fullscreen X11 windows on their monitor) | subagent "małe protokoły" | |
-| A stopped Xwayland freezes ri3; ri3-session does not notice a hung ri3 | bug hunter, next | watchdog in ri3, ping from ri3-session (that part from the next login) |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 Each branch has its own worktree and subagent thread. When one is done: review, rebase onto `main`, all checks, `./update`,
@@ -43,6 +42,8 @@ tell the developer what to try, remove the worktree.
 - `Failed to render texture …, import for wrong devices` in the log now and then: a window's contents were not drawn for a
   frame. Found by `./health` on 2026-12-17.
 - `vt_switch` failed once at its first step (Mod+Return opened no terminal), not seen again in 40 runs.
+- The udev backend waits for the GPU itself where the kernel cannot (`element.sync.wait()` in `backend/udev.rs`); seat
+  access through libseat is synchronous, in ri3-session and in the udev backend.
 - Slower than i3 still: the first reaction (5 to 10 ms, i3 1 ms), opening a GTK terminal (54 ms, i3 22 ms), the finished
   picture after a change of focus, tab or workspace (17 ms, i3 2 to 5 ms).
 - After a restart three windows (Chromium, Thunderbird, xfce4-terminal) were taken for new ones and lost their places,
@@ -72,6 +73,9 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-17 A stuck Xwayland no longer stops ri3 (it is ended, X11 apps lose their windows, a message says so);
+  ri3-session replaces a ri3 that stops answering for 15 s (from the next login on); logging never blocks; no double bar
+  after a crash right at the start.
 - 2026-12-17 MCP and `ri3-agent`: `batch` (a list of actions in one call, ends with a screenshot), error codes,
   `session_status` and `wait_for_control`, `type` with `from_command` (e.g. `op read`) so secrets never reach the model,
   emoji in Chromium through text-input.
