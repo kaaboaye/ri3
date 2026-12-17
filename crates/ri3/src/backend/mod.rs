@@ -113,6 +113,22 @@ impl Backend {
         }
     }
 
+    /// How many entries each gamma ramp of the output has. Only real monitors have them.
+    pub fn gamma_size(&self, output: &Output) -> Option<u32> {
+        match self {
+            Backend::Udev(b) => Some(b.gamma_size(output)),
+            _ => None,
+        }
+    }
+
+    /// Gives the output these gamma ramps (red, green, blue), or linear ones. Returns whether it has them now.
+    pub fn set_gamma(&mut self, output: &Output, ramps: Option<&[u16]>) -> bool {
+        match self {
+            Backend::Udev(b) => b.set_gamma(output, ramps),
+            _ => ramps.is_none(),
+        }
+    }
+
     /// Switches to another virtual terminal (only when ri3 owns the seat).
     pub fn change_vt(&mut self, vt: i32) {
         if let Backend::Udev(b) = self {

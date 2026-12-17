@@ -48,6 +48,11 @@ fn origin(client: &Client) -> Origin {
     client.get_data::<ClientState>().map(|c| c.origin.clone()).unwrap_or_default()
 }
 
+/// Whether the client may use what reaches beyond its own windows: the screen, the monitors, other windows.
+pub fn is_trusted(client: &Client) -> bool {
+    origin(client) == Origin::User
+}
+
 /// Whether the client may make input as if it were the user: a virtual keyboard or pointer.
 pub fn may_make_input(client: &Client) -> bool {
     origin(client) == Origin::User

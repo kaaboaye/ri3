@@ -116,6 +116,7 @@ impl Ri3 {
         self.output_management_changed();
         self.output_power_outputs_changed();
         self.screencopy_outputs_changed();
+        self.gamma_outputs_changed();
         self.confirm_lock();
     }
 

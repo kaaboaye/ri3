@@ -650,9 +650,8 @@ def tearing(run):
     run.stop()
 
 
-def second_gpu(run):
-    """A GPU that can only display (the kernel's vkms): monitors drawn by the first GPU, a cursor plane, hotplug."""
-    vm = run.vm
+def add_vkms(run):
+    """A GPU that can only display (the kernel's vkms), with one monitor. Returns its configuration directory."""
     gpu = "/sys/kernel/config/vkms/gpu"
     run.sh(f"""set -e; modprobe vkms create_default_dev=0; mkdir {gpu}; cd {gpu}
         mkdir planes/primary planes/cursor crtcs/crtc encoders/encoder connectors/connector
@@ -661,6 +660,13 @@ def second_gpu(run):
         ln -s $PWD/crtcs/crtc encoders/encoder/possible_crtcs/
         ln -s $PWD/encoders/encoder connectors/connector/possible_encoders/
         echo 1 >enabled""", root=True)
+    return gpu
+
+
+def second_gpu(run):
+    """A GPU that can only display (the kernel's vkms): monitors drawn by the first GPU, a cursor plane, hotplug."""
+    vm = run.vm
+    gpu = add_vkms(run)
     run.start(env="RUST_LOG=info,smithay::backend::drm::surface::atomic=debug")
     run.eventually("its monitor is used", lambda: list(run.outputs()), ["Virtual-1", "Virtual-3"])
 
@@ -691,6 +697,80 @@ def second_gpu(run):
     run.eventually("a new GPU is used at once", lambda: len(run.outputs()), 2)
     run.stop()
     run.sh(f"echo 0 >{gpu}/enabled", root=True)
+
+
+def gamma(run):
+    """Night light: a program's gamma ramps on a monitor (vkms has ramps, virtio-gpu not), gone with the program, back
+    after another console had the monitors, after a hotplug and after a restart."""
+    vm = run.vm
+    gpu = add_vkms(run)
+    run.start(env="", program="ri3-session")
+    run.eventually("two monitors", lambda: list(run.outputs()), ["Virtual-1", "Virtual-3"])
+    # The card made from the configuration directory (the "gpu" in its path).
+    card = run.sh("for c in /sys/class/drm/card[0-9]; do readlink -f $c | grep -q /gpu/ && echo /dev/dri/${c##*/}; done")
+    ramps = lambda: next(iter(json.loads(run.sh(f"python3 tests/vm/gamma.py {card}", root=True)).values()))
+    client = "target/debug/examples/protocols_client"
+    said = lambda file: run.sh(f"cat {file} 2>/dev/null").split("\n")
+    run.check("the monitor starts with linear ramps", ramps() == "linear", ramps())
+
+    run.msg(f"exec '{client} gamma Virtual-1 warm >/tmp/gamma-virtio'")
+    run.eventually("a monitor without ramps cannot have them", lambda: said("/tmp/gamma-virtio"), ["failed"])
+    run.msg(f"exec '{client} gamma Virtual-3 warm >/tmp/gamma-warm'")
+    run.eventually("a program sets them", lambda: said("/tmp/gamma-warm")[-1], "set")
+    run.eventually("and they are on the monitor", ramps, [65535, 52428, 39321])
+    run.msg(f"exec '{client} gamma Virtual-3 linear >/tmp/gamma-second'")
+    run.eventually("one program at a time", lambda: said("/tmp/gamma-second"), ["failed"])
+    run.sh("pkill -f 'protocols_client gamma Virtual-3 warm'")
+    run.eventually("the ramps go with the program", ramps, "linear")
+
+    # wlsunset at night: the sun set two hours ago.
+    now = time.localtime()
+    hhmm = lambda hours: time.strftime("%H:%M", time.localtime(time.mktime(now) + hours * 3600))
+    run.msg(f"exec 'wlsunset -t 4000 -T 6500 -s {hhmm(-2)} -S {hhmm(2)} -d 60'")
+    warm = lambda: isinstance(ramps(), list) and ramps()[2] < ramps()[0]
+    run.eventually("wlsunset makes the monitor warmer", warm, timeout=8)
+    night = ramps()
+    vm.key("ctrl-alt-f2")
+    run.eventually("another console", run.active_vt, "tty2")
+    vm.key("ctrl-alt-f1")
+    run.eventually("back from the console, still warm", ramps, night)
+    run.sh(f"echo 2 >{gpu}/connectors/connector/status", root=True)
+    run.eventually("the monitor is unplugged", lambda: list(run.outputs()), ["Virtual-1"])
+    run.sh(f"echo 1 >{gpu}/connectors/connector/status", root=True)
+    run.eventually("and plugged in", lambda: list(run.outputs()), ["Virtual-1", "Virtual-3"])
+    run.eventually("warm again", ramps, night, timeout=8)
+    # Looks at the ramps all through a restart.
+    desktops, seen = run.log().count("desktop is back"), []
+    run.msg("restart")
+    deadline = time.monotonic() + 8
+    while run.log().count("desktop is back") <= desktops and time.monotonic() < deadline:
+        seen.append(ramps())
+    seen += [ramps() for _ in range(5)]
+    run.check("a restart keeps them, at all times", len(seen) > 5 and all(r == night for r in seen),
+              f"{len(seen)} looks: {[r for r in seen if r != night][:3]}")
+    run.sh("pkill -x wlsunset")
+    run.eventually("and they go with wlsunset", ramps, "linear")
+    run.stop()
+    run.sh(f"echo 0 >{gpu}/enabled", root=True)
+
+
+def gestures(run):
+    """Swipes, pinches and holds on a touchpad reach the window under the pointer."""
+    run.start()
+    client = "target/debug/examples/protocols_client"
+    run.msg(f"exec '{client} gestures touchpad >/tmp/gestures'")
+    run.wait(lambda: "touchpad" in run.windows())
+    # Into the window, wherever the pointer was: a virtual pointer goes where it is told, unlike accelerated motion.
+    run.msg(f"exec '{client} vpointer abs 500 400'")
+    said = lambda: run.sh("cat /tmp/gestures")
+    run.eventually("the pointer is in the window", lambda: "enter" in said())
+    run.sh("python3 tests/vm/touchpad.py swipe 3", root=True)
+    run.eventually("a swipe with three fingers", lambda: "swipe begin 3" in said() and "swipe end" in said())
+    run.sh("python3 tests/vm/touchpad.py pinch", root=True)
+    run.eventually("a pinch", lambda: "pinch begin 2" in said() and "pinch end" in said())
+    run.sh("python3 tests/vm/touchpad.py hold 2", root=True)
+    run.eventually("a hold", lambda: "hold begin 2" in said())
+    run.stop()
 
 
 def crash(run):
@@ -1333,9 +1413,10 @@ END""", root=True)
     run.stop()
 
 
-SCENARIOS = [xwayland_stuck, hung, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch, lock,
-             scanout, fullscreen, tearing, second_gpu, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain,
-             restart_away, restart_never, app_shortcuts, screenshots, display_manager, start_errors]
+SCENARIOS = [xwayland_stuck, hung, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch,
+             lock, scanout, fullscreen, tearing, second_gpu, gamma, gestures, crash, restart, restart_apps,
+             restart_apps_old, restart_input, restart_plain, restart_away, restart_never, app_shortcuts, screenshots,
+             display_manager, start_errors]
 
 
 def main():

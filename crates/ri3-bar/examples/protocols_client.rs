@@ -13,6 +13,9 @@
 //!                                                  `swipe begin N`, `swipe update DX DY`, `swipe end`, `pinch …`, `hold …`
 //!     protocols_client timed TITLE MS              a window whose second picture is for MS milliseconds later
 //!                                                  (`commit-timing`); prints `shown after N ms` when it is drawn
+//!     protocols_client gamma OUTPUT warm|linear|bad   takes the gamma control of an output (`wlr-gamma-control`),
+//!                                                  prints `size N` and sets a warm, linear or wrongly sized table
+//!                                                  (`set`), or prints `failed`; stays until killed
 //!     protocols_client fixes                       makes a registry and destroys it through `wl_fixes`, prints `fixed`
 //!     protocols_client vpointer ACTION…            a virtual pointer (`wlr-virtual-pointer`) does each of: `abs X Y`
 //!                                                  (on the whole layout), `abs-on OUTPUT X Y`, `rel DX DY`, `click`,
@@ -54,6 +57,10 @@ use wayland_protocols::wp::pointer_gestures::zv1::client::{
 use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 use wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
 use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
+use wayland_protocols_wlr::gamma_control::v1::client::{
+    zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1,
+    zwlr_gamma_control_v1::{self, ZwlrGammaControlV1},
+};
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 
 fn say(line: &str) {
@@ -195,6 +202,13 @@ fn main() {
             let timer = manager.get_timer(window.wl_surface(), &qh, Noop);
             app.timer = Some((timer, Duration::from_millis(arg(2).parse().unwrap_or_else(|_| usage()))));
             app.show(window);
+        }
+        Some("gamma") => {
+            let name = arg(1);
+            let named = |o: &wl_output::WlOutput| app.outputs.info(o).is_some_and(|i| i.name.as_deref() == Some(&name));
+            let output = app.outputs.outputs().find(named).expect("an output with that name");
+            let manager: ZwlrGammaControlManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("zwlr_gamma_control_manager_v1");
+            manager.get_gamma_control(&output, &qh, GammaTable(arg(2)));
         }
         Some("fixes") => {
             let fixes: WlFixes = globals.bind(&qh, 1..=1, Noop).expect("wl_fixes");
@@ -342,6 +356,38 @@ impl PointerHandler for App {
                     }
                 }
             }
+        }
+    }
+}
+
+/// What to set as the gamma table: `warm`, `linear` or `bad`.
+struct GammaTable(String);
+
+impl Dispatch2<ZwlrGammaControlV1, App> for GammaTable {
+    fn event(&self, app: &mut App, control: &ZwlrGammaControlV1, event: zwlr_gamma_control_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+        match event {
+            zwlr_gamma_control_v1::Event::GammaSize { size } => {
+                say(&format!("size {size}"));
+                let ramp = |scale: f64| (0..size).map(move |i| ((i as f64 / (size - 1).max(1) as f64) * 65535.0 * scale) as u16);
+                let mut table: Vec<u16> = match self.0.as_str() {
+                    "warm" => ramp(1.0).chain(ramp(0.8)).chain(ramp(0.6)).collect(),
+                    _ => ramp(1.0).chain(ramp(1.0)).chain(ramp(1.0)).collect(),
+                };
+                if self.0 == "bad" {
+                    table.pop();
+                }
+                let fd = rustix::fs::memfd_create("gamma", rustix::fs::MemfdFlags::CLOEXEC).expect("memfd");
+                let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_ne_bytes()).collect();
+                rustix::io::write(&fd, &bytes).expect("write");
+                rustix::fs::seek(&fd, rustix::fs::SeekFrom::Start(0)).expect("seek");
+                control.set_gamma(std::os::fd::AsFd::as_fd(&fd));
+                say("set");
+            }
+            zwlr_gamma_control_v1::Event::Failed => {
+                say("failed");
+                app.exit = true;
+            }
+            _ => {}
         }
     }
 }

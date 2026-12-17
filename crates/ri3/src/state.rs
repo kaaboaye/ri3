@@ -142,6 +142,8 @@ pub struct Ri3 {
     pub protocols: crate::protocols::Protocols,
     /// When clients' next pictures may come (fifo, commit-timing).
     pub pacing: crate::pacing::Pacing,
+    /// Night light: programs' gamma ramps for the monitors.
+    pub gamma: crate::gamma::GammaControls,
     /// The window list for launchers and taskbars.
     pub foreign_toplevels: crate::foreign_toplevel::ForeignToplevels,
     /// Screen capture for clients (grim, wf-recorder).
@@ -200,6 +202,7 @@ impl Ri3 {
         if options.agent.is_none() {
             crate::virtual_keyboard::create_global(&dh);
             crate::virtual_pointer::create_global(&dh);
+            crate::gamma::create_global(&dh);
             crate::input_method::create_global(&dh);
         }
         crate::text_input::create_global(&dh);
@@ -325,6 +328,7 @@ impl Ri3 {
             lock,
             protocols,
             pacing,
+            gamma: Default::default(),
             foreign_toplevels,
             screencopy,
             output_power,

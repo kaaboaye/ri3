@@ -14,6 +14,7 @@ mod environment;
 mod ewmh;
 mod fences;
 mod focus;
+mod gamma;
 mod foreign_toplevel;
 mod frames;
 mod guide;
@@ -269,6 +270,10 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.wait_for_session(&mut event_loop)?;
     state.start_backend()?;
     state.configure_outputs();
+    // After a restart once the programs are back, see `crate::gamma`.
+    if state.handover.is_none() {
+        state.reset_unclaimed_gamma();
+    }
     if xwayland {
         state.watchdog = watchdog::Watchdog::start();
         if let Some(watchdog) = &state.watchdog {

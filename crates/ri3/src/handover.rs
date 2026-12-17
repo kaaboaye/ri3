@@ -146,6 +146,8 @@ impl Ri3 {
         let Some(handover) = self.handover.take() else { return };
         // Bars have their real sizes now.
         self.apply_layout();
+        self.gamma_resumed();
+        self.reset_unclaimed_gamma();
         if matches!(&self.backend, Backend::Udev(udev) if udev.keeps_a_picture()) {
             self.show_first_picture();
             tracing::info!(after = ?handover.started.elapsed(), "the desktop is back on the monitors");

@@ -501,6 +501,54 @@ impl Udev {
         false
     }
 
+    /// How many entries each of the monitor's gamma ramps has; 0 if it has none.
+    pub fn gamma_size(&self, output: &Output) -> u32 {
+        let Some(id) = output.user_data().get::<OutputId>().copied() else { return 0 };
+        let Some(device) = self.devices.get(&id.node) else { return 0 };
+        device.drm.device().get_crtc(id.crtc).map_or(0, |info| info.gamma_length())
+    }
+
+    /// Puts gamma ramps on the monitor (red, green, blue one after another), or linear ones. Linear ones only if it
+    /// does not have those: every change is a commit to the display controller, which may wait for the next vblank.
+    pub fn set_gamma(&mut self, output: &Output, ramps: Option<&[u16]>) -> bool {
+        let Some(id) = output.user_data().get::<OutputId>().copied() else { return false };
+        let Some(device) = self.devices.get(&id.node) else { return false };
+        let drm = device.drm.device();
+        let size = drm.get_crtc(id.crtc).map_or(0, |info| info.gamma_length()) as usize;
+        if size == 0 {
+            return false;
+        }
+        let linear: Vec<u16>;
+        let ramps = match ramps {
+            Some(ramps) if ramps.len() == size * 3 => ramps,
+            Some(_) => return false,
+            None => {
+                let linear_ramp = (0..size).map(|i| (i * 0xffff / (size - 1).max(1)) as u16);
+                linear = linear_ramp.clone().chain(linear_ramp.clone()).chain(linear_ramp).collect();
+                let mut current = vec![0u16; size * 3];
+                let (r, rest) = current.split_at_mut(size);
+                let (g, b) = rest.split_at_mut(size);
+                let read = drm.get_gamma(id.crtc, r, g, b).is_ok();
+                // Also the kernel's own linear ramps, which are a little darker at the top (`i << 8`).
+                if read && current.iter().zip(&linear).all(|(a, b)| a.abs_diff(*b) <= 256) {
+                    return true;
+                }
+                &linear
+            }
+        };
+        let (r, rest) = ramps.split_at(size);
+        let (g, b) = rest.split_at(size);
+        match drm.set_gamma(id.crtc, r, g, b) {
+            Ok(()) => true,
+            // Another VT has the monitors, or the previous ri3 still does: they get the ramps when they are ri3's.
+            Err(_) if !self.session.is_active() || !is_master(drm) => true,
+            Err(err) => {
+                tracing::warn!(output = %output.name(), %err, "could not set the gamma ramps");
+                false
+            }
+        }
+    }
+
     /// Whether any monitor is lit, or turned off on purpose.
     pub fn any_works(&self) -> bool {
         let mut connectors = self.devices.values().flat_map(|d| d.connectors.values());
@@ -1291,6 +1339,9 @@ impl Ri3 {
                     self.device_changed(node);
                 }
                 self.configure_outputs();
+                // The other one may have had its own gamma ramps on them.
+                self.gamma_resumed();
+                self.reset_unclaimed_gamma();
                 // The user came back; do not show them black monitors.
                 self.user_activity(true);
                 self.needs_redraw = true;

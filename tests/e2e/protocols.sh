@@ -113,6 +113,8 @@ eventually "the window put the pointer at 10,20" "motion 10 20" sh -c "grep -A1 
 $M '[app_id="protocols_client"] kill' >/dev/null
 
 check "wl_fixes" "$($P fixes)" fixed
+# Real monitors only; tests/vm has those (gamma).
+check "no gamma ramps without a monitor" "$(timeout 5 $P gamma HEADLESS-1 warm)" failed
 $P gestures touchpad >"$DIR/gestures" 2>&1 &
 wait_for touchpad
 check "touchpad gestures are offered" "$(node touchpad 1) $(cat "$DIR/gestures" | grep -c 'Error')" "1 0"
