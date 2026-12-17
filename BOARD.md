@@ -29,6 +29,7 @@ tell the developer what to try, remove the worktree.
 - Do windows feel as quick as on i3, once the latency work is live?
 - Try on the real hardware: suspend and wake up (blocked while agents work, the app running them asks for that), the second
   monitor, sharing a window group in a call.
+- May smithay bugs be reported upstream, and a fork with fixes be kept under the developer's GitHub account? See "Later".
 - One line about ri3 in the global instructions of the developer's agents? (asked, no answer yet)
 - pasystray shows no icon: the distribution builds it without libappindicator. Build it with, or live without?
 
@@ -55,7 +56,11 @@ tell the developer what to try, remove the worktree.
 - Programs started after the first login complain that they cannot reach the accessibility bus: it still belongs to the X
   session before.
 - X11 apps are blurry on scaled monitors. Icons of X11 windows from `_NET_WM_ICON`. Tooltips of tray icons.
-- smithay can deadlock when an X11 window is unmapped; ri3 works around it. Reporting it upstream needs the developer's OK.
+- smithay bugs, both waiting for the developer's OK to report them upstream (and maybe to keep a fork of smithay with the
+  fixes until they are merged): it can deadlock when an X11 window is unmapped (ri3 works around it); and pasting 64 kB or
+  more from a Wayland app into an X11 GTK 3 app gets nothing, because its XWM waits for PropertyNotify from a requestor
+  window it never selected PROPERTY_CHANGE on (GTK 3 asks from an InputOnly window). One line in
+  `src/xwayland/xwm/selection.rs`; not fixed on smithay's master of 2026-12-17. Reported by ttser's agent.
 - Chromium cuts emoji typed by key to 16 bits; text-input (see above) may be the way around it.
 - Custom modes, adaptive sync, the pointer in screenshots, dmabuf screencopy.
 
@@ -73,7 +78,7 @@ tell the developer what to try, remove the worktree.
 - 2026-12-17 Text could not be selected (and so not copied) in GTK 3 apps such as xfce4-terminal with `primary_selection
   disabled`: ri3 took the selection away. Now apps just do not get the protocol, like in sway. Windows of one size float
   also when they tell their size with their first picture (GTK 4; ttser's correction window). Reported by ttser's agent,
-  with its patch. Not yet: pasting 64 kB or more from Wayland into X11 GTK 3 apps stops (smithay's XWM, INCR).
+  with its patch.
 - 2026-12-17 Portals GlobalShortcuts (keys that work everywhere, press and release: push-to-talk; the user agrees on the
   screen or with `bindsym KEY global APP SHORTCUT`), Screenshot and PickColor. Arch's Chromium needs a desktop file named
   `org.chromium.Chromium.desktop` for them, see docs/running.md.
