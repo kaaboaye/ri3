@@ -17,29 +17,30 @@ pub fn identifier(output: &Output) -> String {
     format!("{} {} {}", p.make, p.model, p.serial_number)
 }
 
+/// The config's clockwise transforms in the protocol's counter-clockwise terms.
 pub fn transform(t: OutputTransform) -> Transform {
     match t {
         OutputTransform::Normal => Transform::Normal,
-        OutputTransform::Rotate90 => Transform::_90,
+        OutputTransform::Rotate90 => Transform::_270,
         OutputTransform::Rotate180 => Transform::_180,
-        OutputTransform::Rotate270 => Transform::_270,
+        OutputTransform::Rotate270 => Transform::_90,
         OutputTransform::Flipped => Transform::Flipped,
-        OutputTransform::Flipped90 => Transform::Flipped90,
+        OutputTransform::Flipped90 => Transform::Flipped270,
         OutputTransform::Flipped180 => Transform::Flipped180,
-        OutputTransform::Flipped270 => Transform::Flipped270,
+        OutputTransform::Flipped270 => Transform::Flipped90,
     }
 }
 
 pub fn config_transform(t: Transform) -> OutputTransform {
     match t {
         Transform::Normal => OutputTransform::Normal,
-        Transform::_90 => OutputTransform::Rotate90,
+        Transform::_90 => OutputTransform::Rotate270,
         Transform::_180 => OutputTransform::Rotate180,
-        Transform::_270 => OutputTransform::Rotate270,
+        Transform::_270 => OutputTransform::Rotate90,
         Transform::Flipped => OutputTransform::Flipped,
-        Transform::Flipped90 => OutputTransform::Flipped90,
+        Transform::Flipped90 => OutputTransform::Flipped270,
         Transform::Flipped180 => OutputTransform::Flipped180,
-        Transform::Flipped270 => OutputTransform::Flipped270,
+        Transform::Flipped270 => OutputTransform::Flipped90,
     }
 }
 
