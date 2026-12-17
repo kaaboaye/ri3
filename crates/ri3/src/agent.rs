@@ -84,12 +84,17 @@ pub fn display_name(supervisor: i32) -> String {
     format!("wayland-{supervisor}")
 }
 
+/// What ri3 keeps between logins: `$XDG_STATE_HOME/ri3`.
+pub fn state_dir() -> PathBuf {
+    let state = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = || std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state"));
+    state.or_else(home).unwrap_or_else(std::env::temp_dir).join("ri3")
+}
+
 /// Where a session keeps what should outlive it, like browser profiles:
 /// `$XDG_STATE_HOME/ri3/sessions/NAME`.
 pub fn session_state_dir(name: &str) -> PathBuf {
-    let state = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = || std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state"));
-    state.or_else(home).unwrap_or_else(std::env::temp_dir).join("ri3/sessions").join(name)
+    state_dir().join("sessions").join(name)
 }
 
 fn point(v: &Value) -> Option<(f64, f64)> {

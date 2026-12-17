@@ -6,7 +6,7 @@ use smithay::input::keyboard::{Keysym, ModifiersState, xkb};
 use crate::state::Ri3;
 
 /// The i3 modifier mask of the current keyboard state. CapsLock and NumLock (Mod2) never count.
-fn current_modifiers(mods: &ModifiersState) -> u32 {
+pub fn current_modifiers(mods: &ModifiersState) -> u32 {
     let mut m = 0;
     if mods.shift {
         m |= Modifiers::SHIFT.bits();
@@ -27,11 +27,11 @@ fn current_modifiers(mods: &ModifiersState) -> u32 {
 }
 
 /// A binding's modifiers without the ones i3 ignores when matching (NumLock, layout groups).
-fn binding_modifiers(m: Modifiers) -> u32 {
+pub fn binding_modifiers(m: Modifiers) -> u32 {
     m.bits() & !(Modifiers::MOD2.bits() | 0xf_0000)
 }
 
-fn keysym_of(name: &str) -> Keysym {
+pub fn keysym_of(name: &str) -> Keysym {
     let sym = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS);
     if sym.raw() == 0 { xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE) } else { sym }
 }
@@ -111,10 +111,12 @@ impl Ri3 {
             }
         });
         self.broadcast(ri3_ipc::EventType::Binding, &payload);
+        self.app_shortcuts.binding_runs(binding);
         let results = match con {
             Some(con) => self.run_user_command(&format!("[con_id={}] {}", con.0, binding.command)),
             None => self.run_user_command(&binding.command),
         };
+        self.app_shortcuts.binding_ran();
         if let Some(error) = results.iter().find(|r| r.parse_error) {
             self.show_command_error(&binding.command, error);
         }

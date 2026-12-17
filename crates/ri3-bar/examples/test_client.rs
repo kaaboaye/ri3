@@ -5,6 +5,8 @@
 //!                                    `locked` and every key (`key <text>`); once UNLOCK_FILE exists, unlock
 //!                                    through the protocol, print `unlocked` and exit
 //!     test_client power on|off|get   set (or show) every output's power mode, print `power <output> on|off`
+//!     test_client keys TITLE         a window that prints what its keyboard does: `focus` with the keys held then,
+//!                                    `key <keysym>`, `up <keysym>` and `leave`
 //!     test_client inhibit TITLE      a window with an idle inhibitor, until killed
 //!     test_client shortcuts TITLE    a window that wants all keys (keyboard-shortcuts-inhibit), prints `active`,
 //!                                    `inactive` and every key
@@ -63,8 +65,13 @@ fn say(line: &str) {
     let _ = out.flush();
 }
 
+/// `Scroll_Lock`, `a`.
+fn key_name(key: Keysym) -> String {
+    key.name().unwrap_or("?").trim_start_matches("XK_").to_string()
+}
+
 fn usage() -> ! {
-    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | inhibit TITLE | shortcuts TITLE | activate TITLE | fullscreen TITLE | wlr-shot N");
+    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | keys TITLE | inhibit TITLE | shortcuts TITLE | activate TITLE | fullscreen TITLE | wlr-shot N");
     std::process::exit(2);
 }
 
@@ -84,6 +91,7 @@ struct App {
     lock_surfaces: Vec<SessionLockSurface>,
     // window
     window: Option<Window>,
+    says_keys: bool,
     activation: Option<ActivationState>,
     says_sizes: bool,
     // power
@@ -125,6 +133,7 @@ fn main() {
         lock: None,
         lock_surfaces: Vec::new(),
         window: None,
+        says_keys: false,
         activation: None,
         says_sizes: false,
         power: Vec::new(),
@@ -144,6 +153,10 @@ fn main() {
             let frames = n.parse().unwrap_or_else(|_| usage());
             app.shot = Some(Shot { manager, output, frames_left: frames, format: None, buffer: None, started: std::time::Instant::now(), first: true });
             app.next_shot(&qh);
+        }
+        (Some("keys"), Some(title)) => {
+            app.says_keys = true;
+            app.start_window(&globals, &qh, title);
         }
         (Some("inhibit"), Some(title)) => {
             app.start_window(&globals, &qh, title);
@@ -454,16 +467,30 @@ impl KeyboardHandler for App {
         _: &wl_surface::WlSurface,
         _: u32,
         _: &[u32],
-        _: &[Keysym],
+        held: &[Keysym],
     ) {
-        say("focus");
+        match self.says_keys {
+            true => say(&held.iter().fold("focus".to_string(), |line, key| format!("{line} {}", key_name(*key)))),
+            false => say("focus"),
+        }
     }
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        if self.says_keys {
+            say("leave");
+        }
+    }
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        say(&format!("key {}", event.utf8.unwrap_or_else(|| format!("{:?}", event.keysym))));
+        match self.says_keys {
+            true => say(&format!("key {}", key_name(event.keysym))),
+            false => say(&format!("key {}", event.utf8.unwrap_or_else(|| format!("{:?}", event.keysym)))),
+        }
     }
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        if self.says_keys {
+            say(&format!("up {}", key_name(event.keysym)));
+        }
+    }
     fn update_modifiers(
         &mut self,
         _: &Connection,

@@ -19,7 +19,7 @@
     - A group is any container in the tree, typically a tabbed or split container holding several windows.
     - The stream follows the container live: windows moved in or out during a call appear or disappear,
       switching tabs switches what is shown, and the stream keeps rendering when the container is not visible.
-    - Implemented as an xdg-desktop-portal ScreenCast backend that offers outputs, windows and groups, streaming
+    - Implemented as an xdg-desktop-portal ScreenCast backend (one of the portals ri3 serves) that offers outputs, windows and groups, streaming
       through PipeWire.
 4.  Computer Use for AI agents. Several agents can work in parallel with the user in the same session, like
     several people sharing one computer. Example: an agent opens a website in a normal Chromium and uploads

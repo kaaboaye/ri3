@@ -109,7 +109,8 @@ impl SessionLockHandler for Ri3 {
         // Should ri3 crash, the next one must not show the desktop.
         self.save();
         self.cancel_mouse_drag();
-        self.cancel_share_requests();
+        self.release_shortcuts();
+        self.suspend_questions();
         self.lock_input();
         self.arm_hidden_frames();
         self.needs_redraw = true;
@@ -127,6 +128,7 @@ impl SessionLockHandler for Ri3 {
         self.apply_layout();
         self.refresh_pointer_focus();
         self.needs_redraw = true;
+        self.ask_next();
     }
 
     fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {

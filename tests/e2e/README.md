@@ -23,11 +23,13 @@ the code that also drives real monitors (run the scenarios on it after changing 
 `bar.sh` needs `-c /src/tests/e2e/bar.config` and the layer-shell test client from
 `./dev cargo build --workspace --examples`.
 
-`screencast.sh` (sharing a window group through xdg-desktop-portal and PipeWire) needs a session bus, PipeWire and
-the portal around ri3, which `with-portal.sh` starts:
+What goes through xdg-desktop-portal needs a session bus, PipeWire and the portal around ri3, which `with-portal.sh`
+starts: `screencast.sh` (sharing a window group), `app-shortcuts.sh` (keys apps have everywhere; under `ri3-session`, as it
+restarts ri3), `app-shortcuts-chromium.sh` and `app-shortcuts-electron.sh` (the same with real apps):
 
     ./dev cargo build --workspace --bins --examples
     ./dev tests/e2e/with-portal.sh debug 1280x720 /src/tests/e2e/screencast.sh
+    ./dev env RI3_E2E_PROGRAM=ri3-session tests/e2e/with-portal.sh debug 1280x720 /src/tests/e2e/app-shortcuts.sh app-shortcuts.config
 
 `ipc-clients.sh` (IPC clients that stop, read slowly or ask for more than they read) needs `-c
 /src/tests/e2e/ipc-clients.config`, where ri3 loses patience sooner.

@@ -84,9 +84,17 @@ mkdir -p /tmp/ri3-upgrade && cp target/debug/ri3 target/debug/ri3-nagbar /tmp/ri
 RI3_PROGRAM=/tmp/ri3-upgrade/ri3 RI3_E2E_PROGRAM=ri3-session run upgrade 1280x720 test.config
 # On the GPU, where there is one (any scenario runs there with RI3_E2E_BACKEND=headless-gpu).
 [ -e /dev/dri/renderD128 ] && RI3_E2E_BACKEND=headless-gpu RI3_LAYOUT_TIMEOUT_MS=2000 run fences 1280x720 test.config
-# Screen sharing needs a portal, PipeWire and a session bus around ri3.
-names="$names screencast"
-timeout 180 tests/e2e/with-portal.sh debug 1280x720 /src/tests/e2e/screencast.sh >"$out/screencast" 2>&1 </dev/null &
+# What goes through the desktop portal needs that, a session bus and PipeWire around ri3.
+portal() { # name [config]
+    names="$names $1"
+    timeout 180 tests/e2e/with-portal.sh debug 1280x720 "/src/tests/e2e/$1.sh" "${2:-}" >"$out/$1" 2>&1 </dev/null &
+}
+: >target/e2e/app-shortcuts-extra.config # included by app-shortcuts.config
+portal screencast
+export RI3_E2E_PROGRAM=ri3-session
+portal app-shortcuts app-shortcuts.config
+portal app-shortcuts-chromium
+command -v electron >/dev/null && portal app-shortcuts-electron
 wait
 
 for name in $names; do

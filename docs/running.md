@@ -343,19 +343,30 @@ An icon that does not appear: `busctl --user get-property org.kde.StatusNotifier
 org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems` lists what has registered. Programs may hide their icon
 (status `Passive`), as nm-applet does without NetworkManager and blueman without a Bluetooth adapter.
 
-## Screen sharing
+## Desktop portals
 
-ri3 is its own xdg-desktop-portal backend for screen casts, so Chromium, Firefox, OBS and others can share a
-monitor, a window or a *group*: any container, such as one tabbed half of the screen, or a whole workspace.
+Apps ask for some things through xdg-desktop-portal, sandboxed ones for everything. ri3 itself does what needs the
+compositor: [sharing the screen](#screen-sharing) and [keys that work everywhere](#shortcuts-of-apps). GTK's portal does
+the rest (file chooser, settings, …).
 
-Setup, once (PipeWire, WirePlumber, `xdg-desktop-portal` and `xdg-desktop-portal-gtk` have to be installed):
+Setup, once, and again when one of these files changed (PipeWire, WirePlumber, `xdg-desktop-portal` and
+`xdg-desktop-portal-gtk` have to be installed):
 
     sudo install -m644 contrib/ri3.portal /usr/share/xdg-desktop-portal/portals/ri3.portal
     install -Dm644 contrib/ri3-portals.conf ~/.config/xdg-desktop-portal/ri3-portals.conf
+    systemctl --user try-restart xdg-desktop-portal
 
 and in `~/.config/ri3/config`, so a portal service left over from another session (i3, for example) notices ri3:
 
     exec systemctl --user try-restart xdg-desktop-portal
+
+If an app gets no answer, check that ri3 logged `desktop portals on the session bus`, and what
+`journalctl --user -u xdg-desktop-portal -b` says.
+
+## Screen sharing
+
+Chromium, Firefox, OBS and others can share a monitor, a window or a *group*: any container, such as one tabbed half of
+the screen, or a whole workspace.
 
 When an app asks to share (in Chromium: the *Window* tab of its dialog offers windows and groups, *Entire screen*
 monitors), ri3 dims the screen, outlines what can be shared and lists it, hidden workspaces included. Groups are
@@ -376,8 +387,57 @@ costs little CPU. Apps that cannot do that get them through shared memory.
 (or `"con_id":12`, `"output":"DP-1"`) chooses, `{"action":"cancel"}` closes the picker, `{"action":"stop","cast":1}`
 ends a cast.
 
-If no picker appears, check that ri3 logged `screen cast portal on the session bus`, and what
-`journalctl --user -u xdg-desktop-portal -b` says.
+## Shortcuts of apps
+
+Apps can have keys that work in every window: push-to-talk, dictation, media keys. They register them with the
+GlobalShortcuts portal and hear of the press and of the release. Two ways to give them keys:
+
+- The app proposes some and ri3 asks once. The list on the screen shows what each shortcut does: Enter allows them, Space
+  changes the keys of the selected one, Delete takes them away, Escape is no, N is never. ri3 remembers it in
+  `~/.local/state/ri3/shortcuts.json`.
+- A line in the config, for which nothing is asked. Any key will do, also one without modifiers, or a mouse button:
+
+      # global APP_ID SHORTCUT_ID
+      bindsym Scroll_Lock global org.example.Dictation push-to-talk
+      bindsym --whole-window button8 global org.example.Dictation push-to-talk
+
+The app's key is held as long as yours is, whatever happens to focus, workspace, binding mode or config meanwhile. Windows
+do not see it. Locking the screen, switching to another VT and restarting ri3 let go of it. Your own bindings win over keys
+an app proposed (keys in the config work in their binding mode only, agreed ones in all). Remote desktops and virtual
+machines that get all keys get these too, except for lines with `bindsym --inhibited`. Behind the lock screen there are
+no shortcuts, and no questions. While the app does not run, the key is an ordinary one. A restart of ri3 goes unnoticed by
+the app.
+
+    ri3-msg -t shortcuts                   # which apps have what, and the ids for the config
+    ri3-msg -t shortcuts '{"action":"configure","app_id":"org.example.Dictation"}'      # the list on the screen
+    ri3-msg -t shortcuts '{"action":"bind","app_id":"org.example.Dictation","shortcut":"push-to-talk","trigger":"CTRL+F9"}'
+    ri3-msg -t shortcuts '{"action":"forget","app_id":"org.example.Dictation"}'         # revoke; it has to ask again
+
+Chromium's extensions (commands set to *Global* in `chrome://extensions/shortcuts`) and Electron apps (`globalShortcut`)
+work like this by themselves. They only use the press.
+
+xdg-desktop-portal gives shortcuts only to apps it can name. A Flatpak has a name. Any other program tells its own (the
+first D-Bus call below), and a file `NAME.desktop` has to exist in `/usr/share/applications` or
+`~/.local/share/applications`. Arch's Chromium calls itself `org.chromium.Chromium` but comes with `chromium.desktop`, so
+its extensions need one more file:
+
+    printf '[Desktop Entry]\nType=Application\nName=Chromium\nExec=chromium\nNoDisplay=true\n' \
+        >~/.local/share/applications/org.chromium.Chromium.desktop
+
+A program of your own does this on the session bus, with `org.freedesktop.portal.Desktop` at
+`/org/freedesktop/portal/desktop` (`crates/ri3/examples/shortcuts_client.rs` is complete):
+
+    org.freedesktop.host.portal.Registry.Register("org.example.Dictation", {})
+    org.freedesktop.portal.GlobalShortcuts.CreateSession({handle_token: "a", session_handle_token: "b"})
+        → Response signal of the request: {session_handle: S}
+    org.freedesktop.portal.GlobalShortcuts.BindShortcuts(S, [("push-to-talk",
+        {description: "Talk while held", preferred_trigger: "Scroll_Lock"})], "", {handle_token: "c"})
+        → Response once the user agreed, at once if they did before: 0 and {shortcuts: …}, or 1 for no
+    signal Activated(S, "push-to-talk", milliseconds, {activation_token: …})
+    signal Deactivated(S, "push-to-talk", milliseconds, {})
+
+If the session's `Closed` signal comes (ri3 exits) or `org.freedesktop.portal.Desktop` gets a new owner (the portal service
+was restarted), start over.
 
 ## When something feels slow
 

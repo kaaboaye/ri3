@@ -32,6 +32,7 @@ use crate::backend::Backend;
 use crate::bars::SavedBar;
 use crate::environment::SharedEnv;
 use crate::handover::{Handover, SavedArea};
+use crate::app_shortcuts::SavedShortcuts;
 use crate::state::{ClientState, Ri3};
 use crate::windows::Windows;
 
@@ -106,6 +107,8 @@ struct Saved {
     /// See [`Keeper::lost_output`].
     #[serde(default)]
     lost_output: bool,
+    #[serde(default)]
+    app_shortcuts: SavedShortcuts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +276,7 @@ impl Ri3 {
         self.inherit_bars(saved.bars);
         self.output_power.stay_off(saved.off);
         self.handover = Some(Handover::new(saved.areas, saved.key_locks));
+        self.app_shortcuts.adopt(saved.app_shortcuts);
         true
     }
 
@@ -385,6 +389,7 @@ impl Ri3 {
             keep_picture: self.lock.allows_picture(),
             off: self.output_power.names_off(),
             key_locks: self.seat.get_keyboard().map(|k| k.modifier_state()).map(|m| (m.num_lock, m.caps_lock)),
+            app_shortcuts: self.app_shortcuts.save(),
         };
         let text = serde_json::to_string(&saved).expect("plain data");
         if let Err(err) = state::write(&keeper.state, &text) {
@@ -446,11 +451,13 @@ impl Ri3 {
         self.seat.get_keyboard().is_some_and(|k| !k.pressed_keys().is_empty())
             || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
             || self.mouse_dragging()
+            || self.app_shortcuts.is_held()
     }
 
     /// Saves everything and ends.
     fn leave(&mut self) {
         tracing::info!("making room for the next ri3");
+        self.release_shortcuts();
         self.save();
         self.broadcast(ri3_ipc::EventType::Shutdown, &serde_json::json!({ "change": "restart" }));
         self.end_casts("ri3 restarts");

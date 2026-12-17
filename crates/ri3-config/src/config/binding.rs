@@ -5,6 +5,7 @@ use std::fmt;
 use std::ops::BitOr;
 
 use super::Problem;
+use crate::command::{Command, CommandList};
 use crate::util::{parse_long, strip_prefix_ignore_case};
 
 /// The name of the mode top-level bindings belong to.
@@ -204,6 +205,20 @@ impl Binding {
         })
     }
 
+    /// The app shortcuts this binding presses with the `global` command, as app id and shortcut id.
+    pub fn app_shortcuts(&self) -> Vec<(String, String)> {
+        // Parsing every binding of a config just to look is not worth it.
+        if !self.command.to_ascii_lowercase().contains("global") {
+            return Vec::new();
+        }
+        let ops = CommandList::parse(&self.command).groups.into_iter().flat_map(|group| group.ops);
+        ops.filter_map(|op| match op {
+            Command::Global { app_id, shortcut } => Some((app_id, shortcut)),
+            _ => None,
+        })
+        .collect()
+    }
+
     /// `binding_same_key`: whether both bindings trigger on the same input (keysyms compare case-insensitively).
     pub(super) fn same_key(&self, other: &Binding) -> bool {
         let same_input = match (&self.input, &other.input) {
@@ -284,6 +299,19 @@ mod tests {
         let b = b.unwrap();
         assert_eq!(b.input, BindingInput::Button(3));
         assert!(b.whole_window && !b.border && !b.exclude_titlebar);
+    }
+
+    #[test]
+    fn app_shortcuts_of_a_binding() {
+        let shortcuts = |command| {
+            let (b, _) = bind([Some("bindsym"), None, Some("Scroll_Lock"), None, None, None, None, Some(command)]);
+            b.unwrap().app_shortcuts()
+        };
+        let talk = ("org.example.Dictation".to_string(), "talk".to_string());
+        assert_eq!(shortcuts("global org.example.Dictation talk"), std::slice::from_ref(&talk));
+        assert_eq!(shortcuts("global org.example.Dictation \"talk\"; nop"), [talk]);
+        assert_eq!(shortcuts("exec echo global a b"), []);
+        assert_eq!(shortcuts("fullscreen toggle global"), []);
     }
 
     #[test]

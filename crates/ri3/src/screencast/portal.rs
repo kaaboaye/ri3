@@ -1,22 +1,13 @@
-//! The xdg-desktop-portal ScreenCast backend: `org.freedesktop.impl.portal.ScreenCast` on the session bus under
-//! `org.freedesktop.impl.portal.desktop.ri3`. xdg-desktop-portal forwards apps' requests here (see
-//! `contrib/ri3.portal` and `contrib/ri3-portals.conf`).
-//!
-//! The D-Bus side runs on a thread of its own and only translates: `Start` goes to the compositor, which
+//! The ScreenCast interface of ri3's portal backend (see [`crate::portal`]): `Start` goes to the compositor, which
 //! asks the user (or restores an earlier choice), starts the PipeWire streams and answers with their nodes.
 
 use std::collections::HashMap;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use futures_channel::{mpsc, oneshot};
-use futures_core::Stream;
-use smithay::reexports::calloop::channel::Sender;
-use zbus::object_server::SignalEmitter;
+use futures_channel::oneshot;
 use zbus::{ObjectServer, OwnedObjectPath, OwnedVariant, Variant, interface};
 
-pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.ri3";
-const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
+use crate::portal::{CANCELLED, FAILED, Response, SUCCESS, Sessions, ToCompositor, Vardict, variant};
 
 /// Source types (`AvailableSourceTypes`): monitors and windows. Groups are offered as windows.
 pub const SOURCE_MONITOR: u32 = 1;
@@ -60,95 +51,26 @@ pub enum StartOutcome {
     Failed(String),
 }
 
-/// Requests from the portal thread to the compositor.
-pub enum ToCompositor {
-    Start { session: String, app_id: String, options: SourceOptions, reply: oneshot::Sender<StartOutcome> },
-    /// The app (or xdg-desktop-portal) gave up waiting for `Start`.
-    CancelStart { session: String },
-    CloseSession { session: String },
+/// A `Start` call waiting for the user's choice.
+pub struct StartRequest {
+    /// The request object, by which the app can cancel it.
+    pub handle: String,
+    pub session: String,
+    pub app_id: String,
+    pub options: SourceOptions,
+    pub reply: oneshot::Sender<StartOutcome>,
 }
 
-/// Messages to the portal thread.
-pub enum ToPortal {
-    /// The compositor ended the session's casts (the window closed, the stream broke…): tell the app.
-    SessionClosed(String),
-    /// Unexport a session object.
-    RemoveSession(String),
-}
-
-/// The compositor's end of the portal thread.
-pub struct Portal {
-    tx: mpsc::UnboundedSender<ToPortal>,
-}
-
-impl Portal {
-    /// Starts serving the portal on the session bus. Without a session bus (tests, a bare console) the thread
-    /// logs why and ends; screen casting is then simply unavailable.
-    pub fn spawn(to_compositor: Sender<ToCompositor>) -> Portal {
-        let (tx, rx) = mpsc::unbounded();
-        let own = tx.clone();
-        let spawned = std::thread::Builder::new().name("ri3-portal".into()).spawn(move || {
-            if let Err(err) = zbus::block_on(run(to_compositor, own, rx)) {
-                tracing::info!(%err, "screen cast portal not available");
-            }
-        });
-        if let Err(err) = spawned {
-            tracing::warn!(%err, "cannot start the screen cast portal thread");
-        }
-        Portal { tx }
-    }
-
-    pub fn session_closed(&self, session: &str) {
-        let _ = self.tx.unbounded_send(ToPortal::SessionClosed(session.to_string()));
-    }
-}
-
-async fn next<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> Option<T> {
-    std::future::poll_fn(|cx| Pin::new(&mut *rx).poll_next(cx)).await
-}
-
-async fn run(
-    to_compositor: Sender<ToCompositor>,
-    to_self: mpsc::UnboundedSender<ToPortal>,
-    mut rx: mpsc::UnboundedReceiver<ToPortal>,
-) -> zbus::Result<()> {
-    let sessions: Sessions = Arc::default();
-    let screencast = ScreenCastPortal { to_compositor, to_self, sessions: sessions.clone() };
-    let connection =
-        zbus::connection::Builder::session().name(BUS_NAME).serve_at(OBJECT_PATH, screencast).build().await?;
-    tracing::info!(name = BUS_NAME, "screen cast portal on the session bus");
-    let server = connection.object_server();
-    while let Some(message) = next(&mut rx).await {
-        match message {
-            ToPortal::SessionClosed(path) => {
-                if let Ok(iface) = server.interface::<_, PortalSession>(path.as_str()).await {
-                    let _ = PortalSession::closed(iface.signal_emitter()).await;
-                }
-                let _ = server.remove::<PortalSession, _>(path.as_str()).await;
-                sessions.lock().unwrap().remove(&path);
-            }
-            ToPortal::RemoveSession(path) => {
-                let _ = server.remove::<PortalSession, _>(path.as_str()).await;
-                sessions.lock().unwrap().remove(&path);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// What each session's `SelectSources` asked for, by session handle.
-type Sessions = Arc<Mutex<HashMap<String, SourceOptions>>>;
-
-type Vardict = HashMap<String, OwnedVariant>;
-
-fn variant<'a>(value: impl Into<Variant<'a>>) -> OwnedVariant {
-    OwnedVariant::try_from(value.into()).expect("plain values convert")
-}
-
-struct ScreenCastPortal {
-    to_compositor: Sender<ToCompositor>,
-    to_self: mpsc::UnboundedSender<ToPortal>,
+pub struct ScreenCastPortal {
     sessions: Sessions,
+    /// What each session's `SelectSources` asked for, by session handle.
+    sources: Mutex<HashMap<String, SourceOptions>>,
+}
+
+impl ScreenCastPortal {
+    pub fn new(sessions: Sessions) -> ScreenCastPortal {
+        ScreenCastPortal { sessions, sources: Mutex::default() }
+    }
 }
 
 #[interface(name = "org.freedesktop.impl.portal.ScreenCast")]
@@ -160,20 +82,16 @@ impl ScreenCastPortal {
         app_id: String,
         _options: Vardict,
         #[zbus(object_server)] server: &ObjectServer,
-    ) -> (u32, Vardict) {
+    ) -> Response {
         let path = session_handle.to_string();
         tracing::info!(session = %path, app = %app_id, "screen cast session");
-        let session = PortalSession {
-            path: path.clone(),
-            to_compositor: self.to_compositor.clone(),
-            to_self: self.to_self.clone(),
-        };
-        if let Err(err) = server.at(session_handle.as_ref(), session).await {
-            tracing::warn!(%err, "cannot export the screen cast session");
-            return (2, Vardict::new());
+        if !self.sessions.add(server, &session_handle).await {
+            return (FAILED, Vardict::new());
         }
-        self.sessions.lock().unwrap().insert(path.clone(), SourceOptions::default());
-        (0, HashMap::from([("session_id".to_string(), variant(path))]))
+        let mut sources = self.sources.lock().unwrap();
+        sources.retain(|session, _| self.sessions.is_open(session));
+        sources.insert(path.clone(), SourceOptions::default());
+        (SUCCESS, HashMap::from([("session_id".to_string(), variant(path))]))
     }
 
     async fn select_sources(
@@ -182,12 +100,12 @@ impl ScreenCastPortal {
         session_handle: OwnedObjectPath,
         _app_id: String,
         options: Vardict,
-    ) -> (u32, Vardict) {
-        let mut sessions = self.sessions.lock().unwrap();
-        let Some(session) = sessions.get_mut(session_handle.as_str()) else { return (2, Vardict::new()) };
+    ) -> Response {
+        let mut sources = self.sources.lock().unwrap();
+        let Some(session) = sources.get_mut(session_handle.as_str()) else { return (FAILED, Vardict::new()) };
         *session = parse_source_options(&options);
         tracing::debug!(?session, "screen cast sources");
-        (0, Vardict::new())
+        (SUCCESS, Vardict::new())
     }
 
     async fn start(
@@ -198,23 +116,14 @@ impl ScreenCastPortal {
         _parent_window: String,
         _options: Vardict,
         #[zbus(object_server)] server: &ObjectServer,
-    ) -> (u32, Vardict) {
+    ) -> Response {
         let session = session_handle.to_string();
-        let Some(options) = self.sessions.lock().unwrap().get(&session).cloned() else {
-            return (2, Vardict::new());
+        let options = self.sources.lock().unwrap().get(&session).cloned();
+        let Some(options) = options.filter(|_| self.sessions.is_open(&session)) else { return (FAILED, Vardict::new()) };
+        let start = |reply| {
+            ToCompositor::Cast(StartRequest { handle: handle.to_string(), session, app_id, options, reply })
         };
-        let (reply, outcome) = oneshot::channel();
-        let request = PortalRequest { session: session.clone(), to_compositor: self.to_compositor.clone() };
-        let exported = server.at(handle.as_ref(), request).await.is_ok();
-        let sent = self.to_compositor.send(ToCompositor::Start { session: session.clone(), app_id, options, reply });
-        let outcome = match sent {
-            Ok(()) => outcome.await.unwrap_or(StartOutcome::Cancelled),
-            Err(_) => StartOutcome::Failed("compositor gone".into()),
-        };
-        if exported {
-            let _ = server.remove::<PortalRequest, _>(handle.as_ref()).await;
-        }
-        match outcome {
+        match self.sessions.ask(server, &handle, start).await.unwrap_or(StartOutcome::Cancelled) {
             StartOutcome::Started { streams, persist_mode, restore } => {
                 let mut results = Vardict::new();
                 let streams: Vec<(u32, HashMap<String, OwnedVariant>)> =
@@ -224,12 +133,12 @@ impl ScreenCastPortal {
                 if let Some(data) = restore.filter(|_| persist_mode != 0) {
                     results.insert("restore_data".into(), variant(("ri3", 1u32, Variant::from(data))));
                 }
-                (0, results)
+                (SUCCESS, results)
             }
-            StartOutcome::Cancelled => (1, Vardict::new()),
+            StartOutcome::Cancelled => (CANCELLED, Vardict::new()),
             StartOutcome::Failed(err) => {
                 tracing::warn!(%err, "screen cast failed to start");
-                (2, Vardict::new())
+                (FAILED, Vardict::new())
             }
         }
     }
@@ -295,43 +204,6 @@ fn restore_payload(value: &OwnedVariant) -> Option<String> {
         data = *inner;
     }
     String::try_from(data).ok()
-}
-
-/// A screen cast session: closing it ends its streams.
-struct PortalSession {
-    path: String,
-    to_compositor: Sender<ToCompositor>,
-    to_self: mpsc::UnboundedSender<ToPortal>,
-}
-
-#[interface(name = "org.freedesktop.impl.portal.Session")]
-impl PortalSession {
-    async fn close(&self) {
-        tracing::info!(session = %self.path, "screen cast session closed by the app");
-        let _ = self.to_compositor.send(ToCompositor::CloseSession { session: self.path.clone() });
-        let _ = self.to_self.unbounded_send(ToPortal::RemoveSession(self.path.clone()));
-    }
-
-    #[zbus(signal)]
-    async fn closed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
-
-    #[zbus(property, name = "version")]
-    fn version(&self) -> u32 {
-        1
-    }
-}
-
-/// The pending `Start` call: closing it cancels the picker.
-struct PortalRequest {
-    session: String,
-    to_compositor: Sender<ToCompositor>,
-}
-
-#[interface(name = "org.freedesktop.impl.portal.Request")]
-impl PortalRequest {
-    async fn close(&self) {
-        let _ = self.to_compositor.send(ToCompositor::CancelStart { session: self.session.clone() });
-    }
 }
 
 #[cfg(test)]

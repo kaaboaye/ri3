@@ -62,6 +62,7 @@ step in. It looks the same to you whatever they do with that window, also while 
 | lock | `swaylock -f`, `loginctl lock-session` if swayidle runs (`i3lock` starts swaylock here) | `xss-lock`, `xautolock` |
 | idle time, video keeps the screen on | `swayidle`; apps inhibit it themselves | `xset s`, `xprintidle` |
 | wallpaper | `swaybg` | `feh --bg-fill`, `nitrogen`, `xsetroot` |
+| keys an app gets in every window | `bindsym KEY global APP_ID SHORTCUT_ID` in the config, or the app asks the user; `ri3-msg -t shortcuts` lists and changes them | grabbing keys: X11 apps only get those typed into X11 apps |
 | menus | `rofi` (2.0 or later), `fuzzel` | `dmenu` runs on X11 |
 | record or share the screen | the desktop portal (Chromium, Firefox, OBS), `wf-recorder` | `ffmpeg -f x11grab`, `simplescreenrecorder` |
 | tray icons | StatusNotifierItem (`nm-applet --indicator`) | X11 tray icons |
@@ -124,6 +125,7 @@ Beyond i3's syntax:
     }
     input type:touchpad tap enabled
     primary_selection disabled          # no middle click paste
+    bindsym Scroll_Lock global org.example.App push-to-talk     # an app's own shortcut, held as long as the key
 
 - Monitors go by the kernel's names (`DP-1`, see `ri3-msg -t get_outputs`); names from `xrandr` on amdgpu and others
   (`DisplayPort-0`) are understood too. `scale` makes things larger. Do not set `Xft.dpi` as well.

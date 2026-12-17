@@ -256,6 +256,10 @@ class Vm:
     def wait_boot(self):
         self.sh("systemctl is-system-running --wait", root=True, timeout=60)
 
+    def press(self, key, down):
+        """Presses a key and keeps it down, or lets go of it."""
+        self.command("input-send-event", events=[{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}])
+
     def key(self, combination):
         """Presses keys together, like `ctrl-alt-f2`."""
         names = {"mod": "meta_l", "super": "meta_l"}

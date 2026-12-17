@@ -75,7 +75,7 @@ frames_during() { # seconds → how many frames arrive meanwhile
     frames=$((frames - before))
 }
 
-ri3_pid=$(pgrep -o -f '^/[^ ]*/ri3 --backend headless.*with-portal.sh inside')
+ri3_pid=$(pgrep -o -f '^/[^ ]*/ri3 --backend headless.*with-portal.sh inside - .*screencast.sh')
 cpu_during() { # seconds → CPU use of ri3, % of one core
     a=$(awk '{print $14 + $15}' "/proc/$ri3_pid/stat")
     sleep "$1"

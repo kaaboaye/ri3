@@ -36,7 +36,7 @@ impl Ri3 {
         let ours = |has_grab: &dyn Fn(Serial) -> bool| has_grab(serial) || has_grab(previous);
         let busy = (keyboard.is_grabbed() && !ours(&|s| keyboard.has_grab(s)))
             || (pointer.is_grabbed() && !ours(&|s| pointer.has_grab(s)));
-        if self.lock.locked || self.mouse_dragging() || self.screencast.picker.is_some() || busy {
+        if self.lock.locked || self.mouse_dragging() || self.prompts.is_open() || busy {
             let _ = PopupManager::dismiss_popup(&root, &kind);
             return;
         }

@@ -321,8 +321,8 @@ impl Ri3 {
     pub fn update_keyboard_focus(&mut self) {
         let target = match self.lock_keyboard_focus() {
             Some(lock_target) => lock_target,
-            // The picker gets all keys.
-            None if self.screencast.picker.is_some() => None,
+            // A question on the screen gets all keys.
+            None if self.prompts.is_open() => None,
             None => self.tree_keyboard_focus(),
         };
         if target == self.windows.keyboard_focus {

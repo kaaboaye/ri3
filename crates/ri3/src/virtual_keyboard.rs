@@ -25,7 +25,7 @@ pub struct SeatKeymap {
     num_lock: bool,
     caps_lock: bool,
     /// The virtual keyboard used since.
-    device: VirtualKeyboardDevice,
+    pub device: VirtualKeyboardDevice,
 }
 
 pub fn create_global(dh: &DisplayHandle) {
@@ -65,10 +65,11 @@ impl VirtualKeyboardHandler for Ri3 {
             }
             // With a new keymap, its next key puts that to use.
             InputEvent::Special(VirtualKeyboardSpecialEvent::KeymapChanged { device })
-            | InputEvent::DeviceRemoved { device }
-                if self.is_virtual_keyboard_used(&device) =>
-            {
-                self.use_real_keyboard();
+            | InputEvent::DeviceRemoved { device } => {
+                self.release_virtual_shortcuts(&device);
+                if self.is_virtual_keyboard_used(&device) {
+                    self.use_real_keyboard();
+                }
             }
             _ => {}
         }
@@ -77,7 +78,7 @@ impl VirtualKeyboardHandler for Ri3 {
 
 impl Ri3 {
     fn is_virtual_keyboard_used(&self, device: &VirtualKeyboardDevice) -> bool {
-        self.input.real_keymap.as_ref().is_some_and(|real| &real.device == device)
+        self.input.virtual_keyboard() == Some(device)
     }
 
     pub fn use_virtual_keyboard(&mut self, device: &VirtualKeyboardDevice) {

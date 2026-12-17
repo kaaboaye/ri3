@@ -14,6 +14,7 @@ use ri3_config::config::{
 };
 use smithay::input::keyboard::XkbConfig;
 use smithay::reexports::input::{self as libinput, DeviceCapability};
+use smithay::wayland::virtual_keyboard::VirtualKeyboardDevice;
 
 use crate::backend::Backend;
 use crate::state::Ri3;
@@ -160,6 +161,13 @@ fn configure_libinput(device: &mut libinput::Device, settings: &InputSettings) {
         if let Some(method) = method.filter(|m| device.config_click_methods().contains(m)) {
             check("click_method", device.config_click_set_method(method));
         }
+    }
+}
+
+impl InputState {
+    /// The virtual keyboard the last key came from, unless that was a real one.
+    pub fn virtual_keyboard(&self) -> Option<&VirtualKeyboardDevice> {
+        self.real_keymap.as_ref().map(|real| &real.device)
     }
 }
 

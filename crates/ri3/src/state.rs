@@ -100,8 +100,13 @@ pub struct Ri3 {
     pub bars: crate::bars::Bars,
     /// Messages about errors on the screen.
     pub nagbars: crate::nagbar::Nagbars,
-    /// Screen casts, the share picker and the portal backend.
+    /// The portals ri3 offers to apps on the session bus.
+    pub portal: Option<crate::portal::Portal>,
     pub screencast: crate::screencast::ScreenCast,
+    /// Shortcuts of apps that work everywhere.
+    pub app_shortcuts: crate::app_shortcuts::AppShortcuts,
+    /// Questions on the screen.
+    pub prompts: crate::prompt::Prompts,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -274,7 +279,10 @@ impl Ri3 {
             sessions: Default::default(),
             bars: Default::default(),
             nagbars: Default::default(),
+            portal: None,
             screencast: Default::default(),
+            app_shortcuts: Default::default(),
+            prompts: Default::default(),
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
@@ -386,7 +394,7 @@ impl Ri3 {
                 lock: &self.lock,
                 overlays: &self.overlays,
                 above: crate::above::surfaces(&self.drag, &self.input_method, pointer),
-                picker: self.screencast.picker.as_mut(),
+                prompts: Some(&mut self.prompts),
             },
             &mut self.backend,
         )
@@ -431,6 +439,9 @@ impl Ri3 {
                 Effect::ShortcutsInhibitor { window, enable } => {
                     self.shortcuts.decide(window, enable);
                     self.save_soon();
+                }
+                Effect::AppShortcut { app_id, shortcut } => {
+                    self.press_shortcut(&app_id, &shortcut, self.app_shortcuts.running());
                 }
             }
         }
@@ -477,7 +488,7 @@ impl Ri3 {
         if let Some(hit) = self.lock_surface_under(pos) {
             return hit;
         }
-        if self.screencast.picker.is_some() {
+        if self.prompts.is_open() {
             return None;
         }
         if let Some(hit) = self.input_method.popup_under(pos) {

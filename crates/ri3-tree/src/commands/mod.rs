@@ -67,6 +67,11 @@ pub enum Effect {
         window: WindowId,
         enable: bool,
     },
+    /// Press a shortcut of an app (`global <app_id> <shortcut_id>`).
+    AppShortcut {
+        app_id: String,
+        shortcut: String,
+    },
 }
 
 /// The outcome of a command string: one IPC result per operation, plus effects.
@@ -194,6 +199,9 @@ impl Tree {
             Command::LayoutToggle { toggle } => self.cmd_layout_toggle(ctx, toggle, out),
             Command::Mark { mark, mode, toggle } => self.cmd_mark(ctx, mark, *mode, *toggle, out),
             Command::Mode { name } => self.effect(Effect::Mode { name: name.clone() }, out),
+            Command::Global { app_id, shortcut } => {
+                self.effect(Effect::AppShortcut { app_id: app_id.clone(), shortcut: shortcut.clone() }, out)
+            }
             Command::MoveConToMark { mark } => self.cmd_move_con_to_mark(ctx, mark, out),
             Command::MoveConToOutput { outputs, workspace } => {
                 self.cmd_move_con_to_output(ctx, outputs, *workspace, out)

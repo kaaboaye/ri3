@@ -976,6 +976,106 @@ def restart_never(run):
     run.eventually("and back", run.active_vt, "tty1")
 
 
+def app_shortcuts(run):
+    """An app's shortcuts (the GlobalShortcuts portal) on a real keyboard and mouse: push-to-talk on a single key."""
+    vm = run.vm
+    run.sh("""cp /src/contrib/ri3.portal /usr/share/xdg-desktop-portal/portals/
+        cp /src/contrib/ri3-portals.conf /usr/share/xdg-desktop-portal/
+        printf '[Desktop Entry]\\nType=Application\\nName=Talk\\nExec=true\\n' >/usr/share/applications/org.ri3.Talk.desktop""", root=True)
+    run.write("/tmp/talk.sh", "sleep 1000 | /src/target/debug/examples/shortcuts_client org.ri3.Talk "
+              "'talk=Talk while held=Scroll_Lock' 'caps=Caps=Caps_Lock' 'button=Button' >/tmp/talk 2>&1")
+    run.start("""bindsym --whole-window button8 global org.ri3.Talk button
+        focus_follows_mouse no""", program="ri3-session")
+    seen = 0
+
+    def heard(wait=0.15):
+        """What the app heard since the last look, without times."""
+        nonlocal seen
+        time.sleep(wait)
+        lines = re.findall(r"^(pressed|released) (\w+) (\d+)", run.sh("cat /tmp/talk"), re.M)
+        new, seen = lines[seen:], len(lines)
+        return [f"{what} {shortcut}" for what, shortcut, _ in new]
+
+    run.msg("'exec /src/target/debug/examples/test_client keys typed >>/tmp/keys'")
+    run.eventually("a window", lambda: len(run.windows()), 1)
+    run.msg("exec sh /tmp/talk.sh")
+    run.eventually("the app asks for keys", lambda: '"org.ri3.Talk"' in run.msg("-t shortcuts | jq .question.app_id"), timeout=15)
+    time.sleep(0.8)
+    vm.shot(0, f"{OUT}/app_shortcuts-question.png")
+    vm.key("ret")
+    run.eventually("Enter allows them", lambda: "ready" in run.sh("cat /tmp/talk"))
+    run.sh("truncate -s 0 /tmp/keys")
+
+    vm.press("scroll_lock", True)
+    run.eventually("pressed", heard, ["pressed talk"])
+    # More different characters than there are keys before ScrollLock: the typing program uses its number too.
+    text = "".join(map(chr, [*range(33, 127)]))
+    run.write("/tmp/text", text)
+    run.sh("WAYLAND_DISPLAY=wayland-1 wtype - </tmp/text")
+    run.check("held while a program types", heard() == [])
+    typed = run.sh("grep -c ^key /tmp/keys")
+    run.check("which loses nothing", typed == str(len(text) + 1), f"{typed} of {len(text) + 1} keys")  # and the line's end
+    run.sh("truncate -s 0 /tmp/keys")
+    vm.press("a", True)
+    vm.press("a", False)
+    vm.press("scroll_lock", False)
+    run.eventually("released", heard, ["released talk"])
+    run.check("the window only gets the other key", run.sh("cat /tmp/keys") == "key a\nup a", run.sh("cat /tmp/keys"))
+
+    for round in (1, 2):
+        vm.press("caps_lock", True)
+        vm.press("caps_lock", False)
+    run.check("CapsLock can be such a key", heard() == ["pressed caps", "released caps"] * 2)
+    run.sh("truncate -s 0 /tmp/keys")
+    vm.key("caps_lock")
+    vm.key("b")
+    run.eventually("and locks nothing then", lambda: run.sh("cat /tmp/keys"), "key b\nup b")
+    heard()
+
+    vm.move(600, 400)  # Off the window's border.
+    vm.button("side", True)
+    run.eventually("a mouse button from the config", heard, ["pressed button"])
+    vm.button("side", False)
+    run.eventually("is held too", heard, ["released button"])
+
+    vm.press("scroll_lock", True)
+    run.eventually("pressed again", heard, ["pressed talk"])
+    vm.key("ctrl-alt-f2")
+    run.eventually("leaving for another console", run.active_vt, "tty2")
+    run.check("releases it", heard() == ["released talk"])
+    vm.press("scroll_lock", False)
+    vm.key("ctrl-alt-f1")
+    run.eventually("back", run.primary_plane_owner, "ri3")
+    vm.press("scroll_lock", True)
+    run.eventually("it works", heard, ["pressed talk"])
+    run.msg(f"exec swaylock -c {LOCK_COLOR} --no-unlock-indicator")
+    run.eventually("locking", lambda: run.shows(LOCK_COLOR, at_least=99))
+    run.check("releases it", heard() == ["released talk"])
+    vm.press("scroll_lock", False)
+    vm.key("scroll_lock")
+    run.check("nothing while locked", heard() == [])
+    vm.key("ret")
+    vm.type("x\n")
+    run.eventually("unlocked", lambda: run.shows(LOCK_COLOR), False)
+
+    for what, end in (("restart", lambda: run.msg("restart")), ("crash", lambda: run.sh("pkill -ABRT -x ri3"))):
+        vm.press("scroll_lock", True)
+        run.eventually(f"{what}: held", heard, ["pressed talk"])
+        time.sleep(0.7)  # A crash forgets what happened in the last half second.
+        # A restart waits for keys, but not for ever.
+        wait_restart(run, end)
+        run.eventually("released", heard, ["released talk"])
+        vm.press("scroll_lock", False)
+        time.sleep(0.5)
+        run.check("the late release is nobody's", heard() == [])
+        vm.key("scroll_lock")
+        run.eventually("the app still has its key", heard, ["pressed talk", "released talk"])
+    run.sh("pkill -x ri3-nagbar")
+    run.check("the key is not in the log", "Scroll_Lock" not in run.log() and "scroll lock" not in run.log().lower())
+    run.stop()
+    run.eventually("the app is told that it is over", lambda: run.sh("tail -n1 /tmp/talk"), "closed")
+
+
 def display_manager(run):
     """LightDM: logging in through its session wrapper, locking, logging out."""
     vm, config, log = run.vm, "/home/dev/.config/ri3", "/home/dev/.xsession-errors"
@@ -1063,8 +1163,8 @@ END""", root=True)
 
 
 SCENARIOS = [desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch, lock, scanout, fullscreen,
-             second_gpu, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain, restart_away, restart_never, display_manager,
-             start_errors]
+             second_gpu, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain, restart_away,
+             restart_never, app_shortcuts, display_manager, start_errors]
 
 
 def main():

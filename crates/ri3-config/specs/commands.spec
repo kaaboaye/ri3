@@ -47,6 +47,7 @@ state INITIAL:
   # ri3 extensions (not in i3) come last, so i3's tokens keep their order in error messages.
   'output' -> OUTPUT
   'shortcuts_inhibitor' -> SHORTCUTS_INHIBITOR
+  'global' -> GLOBAL
 
 state CRITERIA:
   ctype = 'class'       -> CRITERION
@@ -575,3 +576,13 @@ state OUTPUT_POWER:
 state SHORTCUTS_INHIBITOR:
   action = 'enable', 'disable'
       -> call cmd_shortcuts_inhibitor($action)
+
+# ri3 extension (not in i3): press a shortcut an app registered with the GlobalShortcuts portal.
+# global <app_id> <shortcut_id>
+state GLOBAL:
+  app_id = word
+      -> GLOBAL_SHORTCUT
+
+state GLOBAL_SHORTCUT:
+  shortcut = string
+      -> call cmd_global($app_id, $shortcut)

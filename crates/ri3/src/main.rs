@@ -2,6 +2,7 @@
 
 mod above;
 mod agent;
+mod app_shortcuts;
 mod backend;
 mod bars;
 mod bindings;
@@ -32,7 +33,9 @@ mod output_power;
 mod outputs;
 mod pointer_focus;
 mod popups;
+mod portal;
 mod prepare;
+mod prompt;
 mod protocols;
 mod render;
 mod restart;
@@ -257,9 +260,10 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.clean_up_sessions();
 
     state.apply_layout();
+    // Before the config's commands, which may start the portal service: it asks ri3 only once what it can do.
+    state.start_portals();
     state.run_startup_execs(!restored);
     state.start_bars();
-    state.start_screencast();
     state.show_config_errors();
     state.show_notice();
     if let Some(command) = options.startup_command.as_ref().filter(|_| !restored) {
@@ -270,6 +274,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.start_handover();
 
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;
+    state.end_portals();
     state.stop_nagbars();
     if state.restarting {
         state.stop_foreign_bars();

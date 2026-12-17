@@ -1242,6 +1242,7 @@ impl Ri3 {
                         }
                     }
                 }
+                self.release_shortcuts();
                 self.arm_hidden_frames();
                 self.confirm_lock();
             }

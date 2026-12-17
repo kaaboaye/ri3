@@ -12,7 +12,9 @@ use smithay::input::pointer::AxisFrame;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 
 use crate::backend::Backend;
-use crate::bindings::KeyEvent;
+use crate::bindings::{KeyEvent, current_modifiers};
+use crate::prompt::Key;
+use crate::app_shortcuts::trigger::modifier_of;
 use crate::state::Ri3;
 
 /// What a key press does besides reaching the focused client.
@@ -26,8 +28,10 @@ enum KeyAction {
     CancelDrag,
     /// Super+Escape: whether the focused app gets ri3's keys, see [`crate::shortcuts`].
     ToggleShortcuts,
-    /// A key for the open share picker.
-    Picker(Keysym),
+    /// A key for the question on the screen.
+    Prompt(Key),
+    /// The shortcut of an app (app id and shortcut id).
+    Shortcut(String, String),
 }
 
 impl Ri3 {
@@ -82,7 +86,11 @@ impl Ri3 {
         let serial = SERIAL_COUNTER.next_serial();
         let release = key_state == KeyState::Released;
         self.user_activity(!release);
+        if self.shortcut_key(keycode, key_state, time) {
+            return;
+        }
         let keyboard = self.seat.get_keyboard().unwrap();
+        let locks = keyboard.modifier_state();
         let owns_seat = matches!(self.backend, Backend::Udev(_));
         let locked = self.lock.locked;
         let dragging = self.mouse_dragging();
@@ -104,18 +112,15 @@ impl Ri3 {
             if locked {
                 return FilterResult::Forward;
             }
-            if state.screencast.picker.is_some() {
-                let key = (!release).then(|| KeyAction::Picker(handle.modified_sym()));
-                return FilterResult::Intercept(key);
-            }
-            if dragging {
-                // Modifiers may change (e.g. the swap modifier), other keys cancel the drag.
-                let is_modifier = raw_syms.iter().any(|s| is_modifier_keysym(*s));
-                return match (release, is_modifier) {
-                    (_, true) => FilterResult::Forward,
-                    (false, false) => FilterResult::Intercept(Some(KeyAction::CancelDrag)),
-                    (true, false) => FilterResult::Intercept(None),
-                };
+            if state.prompts.is_open() {
+                if release {
+                    // Nobody has the focus, but a key pressed before the question came is up now.
+                    return FilterResult::Forward;
+                }
+                let sym = handle.modified_sym();
+                let plain = raw_syms.first().copied().unwrap_or(sym);
+                let code = handle.raw_code().raw();
+                return FilterResult::Intercept(Some(KeyAction::Prompt(Key { code, sym, plain, modifiers: current_modifiers(mods) })));
             }
             if state.drag.is_active() && !release && raw_syms.contains(&Keysym::Escape) {
                 cancel_drop = true;
@@ -128,12 +133,24 @@ impl Ri3 {
                 modified_sym: handle.modified_sym(),
                 release,
             };
+            let shortcut = |state: &Ri3| state.match_shortcut(&key, mods, inhibited).map(|(app, id)| KeyAction::Shortcut(app, id));
+            if dragging {
+                // Modifiers may change (e.g. the swap modifier), other keys cancel the drag.
+                let is_modifier = raw_syms.iter().any(|s| is_modifier_keysym(*s));
+                return match (release, is_modifier) {
+                    (_, true) => FilterResult::Forward,
+                    (false, false) => FilterResult::Intercept(Some(shortcut(state).unwrap_or(KeyAction::CancelDrag))),
+                    (true, false) => FilterResult::Intercept(None),
+                };
+            }
             if let Some(binding) = state.match_binding(&key, mods, inhibited) {
                 FilterResult::Intercept(Some(KeyAction::Binding(binding)))
             } else if shortcuts.is_some() && !release && is_way_out(&raw_syms, mods) {
                 FilterResult::Intercept(Some(KeyAction::ToggleShortcuts))
             } else if !release && state.has_release_binding(&key, mods, inhibited) {
                 FilterResult::Intercept(None)
+            } else if let Some(action) = shortcut(state) {
+                FilterResult::Intercept(Some(action))
             } else {
                 FilterResult::Forward
             }
@@ -162,8 +179,23 @@ impl Ri3 {
             }
             Some(KeyAction::CancelDrag) => self.cancel_mouse_drag(),
             Some(KeyAction::ToggleShortcuts) => self.toggle_shortcuts(),
-            Some(KeyAction::Picker(key)) => self.picker_key(key),
-            None => {}
+            Some(KeyAction::Prompt(key)) => {
+                if modifier_of(key.plain) == 0 {
+                    // Its release must not reach the window that has the focus afterwards.
+                    self.forget_pressed_key(keycode);
+                }
+                self.prompt_key(key);
+            }
+            Some(KeyAction::Shortcut(app_id, id)) => self.press_shortcut(&app_id, &id, self.app_shortcuts.last_key()),
+            _ if release => self.prompt_key_released(keycode.raw()),
+            _ => {}
+        }
+        if !release && self.app_shortcuts.holds_key(keycode.raw()) {
+            // With CapsLock or NumLock as the key of a shortcut, pressing it locks nothing.
+            let now = self.seat.get_keyboard().unwrap().modifier_state();
+            if (now.num_lock, now.caps_lock) != (locks.num_lock, locks.caps_lock) {
+                self.set_key_locks(Some(locks.num_lock), Some(locks.caps_lock));
+            }
         }
     }
 

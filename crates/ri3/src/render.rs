@@ -172,8 +172,8 @@ pub struct Scene<'a> {
     pub overlays: &'a [(Rect, [f32; 4])],
     /// Surfaces above everything, front to back, with their absolute logical position.
     pub above: Vec<crate::above::Above<'a>>,
-    /// The screen-cast picker, above everything while it is open.
-    pub picker: Option<&'a mut crate::screencast::Picker>,
+    /// The question on the screen, above everything. Not part of screen casts.
+    pub prompts: Option<&'a mut crate::prompt::Prompts>,
 }
 
 /// Horizontal space at both ends of a titlebar, like in i3.
@@ -254,9 +254,9 @@ impl Scene<'_> {
             let at = (*at - Point::from((f64::from(origin.x), f64::from(origin.y)))).to_physical(origin.scale).to_i32_round();
             elements.extend(render_elements_from_surface_tree(renderer, surface, at, origin.scale, 1.0, Kind::Unspecified));
         }
-        if let Some(picker) = self.picker.as_deref_mut() {
+        if let Some(prompts) = self.prompts.as_deref_mut() {
             let font = self.config.font.as_deref();
-            elements.extend(picker.elements(renderer, output, shown.rect, origin, self.text, font));
+            elements.extend(prompts.elements(renderer, output.name(), shown.rect, origin, self.text, font));
         }
 
         // Drag indicators in front of everything, like i3's override-redirect indicator windows.

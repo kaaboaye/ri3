@@ -1,7 +1,7 @@
 //! Screen casting (README decision 3): outputs, single windows and groups of windows (any container of the
 //! tree) streamed through PipeWire, offered to apps through an xdg-desktop-portal ScreenCast backend.
 //!
-//! - [`portal`] answers xdg-desktop-portal on the session bus and forwards `Start` here.
+//! - [`portal`] answers xdg-desktop-portal and forwards `Start` here.
 //! - [`picker`] lets the user choose (an overlay drawn by ri3); `ri3-msg -t screencast` can choose instead.
 //! - [`target`] lists what can be shared and remembers choices for `persist_mode`.
 //! - [`stream`] owns the PipeWire streams, [`capture`] draws each cast offscreen at its own size.
@@ -24,7 +24,6 @@ mod stream;
 pub use stream::GpuMemory;
 pub mod target;
 
-use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -32,9 +31,7 @@ use std::time::{Duration, Instant};
 use futures_channel::oneshot;
 use serde_json::{Value, json};
 use smithay::desktop::Window;
-use smithay::input::keyboard::Keysym;
 use smithay::input::pointer::CursorImageStatus;
-use smithay::reexports::calloop::channel::{Channel, Event as ChannelEvent};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, Mode, PostAction, RegistrationToken};
@@ -43,26 +40,19 @@ use smithay::utils::{Clock, Logical, Monotonic, Point, Rectangle};
 use ri3_tree::{ConId, Owner, Rect};
 
 use self::capture::{CastRender, Geometry, Outcome, Picture, Pointer, Source};
-use self::picker::Action;
-use self::portal::{Portal, SourceOptions, StartOutcome, StreamInfo, ToCompositor};
+use self::portal::{StartOutcome, StartRequest, StreamInfo};
 use self::stream::{CastStream, Frame, PipeWire, State};
 use self::target::{Kind, OutputInfo, Target};
 use crate::backend::{AnyRenderer, RendererJob};
 use crate::backend::cursor::CursorTheme;
-use crate::render::Scene;
 use crate::frames::frame_time;
+use crate::portal::ToPortal;
+use crate::prompt::{Action, Question, View};
+use crate::render::Scene;
 use crate::state::Ri3;
 
 /// How long a new stream may take to show up in PipeWire.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A `Start` call waiting for the user's choice.
-struct StartRequest {
-    session: String,
-    app_id: String,
-    options: SourceOptions,
-    reply: oneshot::Sender<StartOutcome>,
-}
 
 /// A running screen cast: one PipeWire stream.
 struct Cast {
@@ -94,15 +84,9 @@ struct Cast {
 }
 
 pub struct ScreenCast {
-    portal: Option<Portal>,
     pipewire: Option<(PipeWire, RegistrationToken)>,
     casts: Vec<Cast>,
     next_id: u64,
-    pub picker: Option<Picker>,
-    /// Further `Start` calls while the picker is open; they get the picker in turn.
-    waiting: VecDeque<StartRequest>,
-    /// The request the open picker answers.
-    picking: Option<StartRequest>,
     /// The next time casts are drawn, if anything is due.
     frame_timer: Option<(RegistrationToken, Instant)>,
     /// The pointer image clients asked for, for casts with an embedded cursor.
@@ -115,17 +99,17 @@ pub struct ScreenCast {
 impl Default for ScreenCast {
     fn default() -> ScreenCast {
         ScreenCast {
-            portal: None,
             pipewire: None,
             casts: Vec::new(),
             next_id: 0,
-            picker: None,
-            waiting: VecDeque::new(),
-            picking: None,
             frame_timer: None,
             cursor_image: CursorImageStatus::default_named(),
             cursor_theme: None,
-            instance: String::new(),
+            instance: format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+            ),
         }
     }
 }
@@ -197,56 +181,16 @@ impl Cast {
 }
 
 impl Ri3 {
-    /// Offers screen casting on the session bus (the user's session only; agent sessions have no screen to
-    /// share with apps outside).
-    pub fn start_screencast(&mut self) {
-        if self.agent_name.is_some() {
-            return;
-        }
-        self.screencast.instance = format!(
-            "{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-        );
-        let (tx, channel): (_, Channel<ToCompositor>) = smithay::reexports::calloop::channel::channel();
-        let inserted = self.loop_handle.insert_source(channel, |event, _, state| {
-            if let ChannelEvent::Msg(message) = event {
-                state.portal_request(message);
-            }
-        });
-        if let Err(err) = inserted {
-            tracing::warn!(%err, "screen cast: cannot listen to the portal");
-            return;
-        }
-        self.screencast.portal = Some(Portal::spawn(tx));
-    }
-
-    fn portal_request(&mut self, message: ToCompositor) {
-        match message {
-            ToCompositor::Start { session, app_id, options, reply } => {
-                self.screencast_start(StartRequest { session, app_id, options, reply })
-            }
-            ToCompositor::CancelStart { session } => self.cancel_requests(&session),
-            ToCompositor::CloseSession { session } => {
-                self.cancel_requests(&session);
-                let ids: Vec<u64> = self.screencast.casts.iter().filter(|c| c.session == session).map(|c| c.id).collect();
-                for id in ids {
-                    self.end_cast(id, None);
-                }
-            }
-        }
-    }
-
-    /// Drops pending `Start` calls of `session`, closing the picker if it was for it.
-    fn cancel_requests(&mut self, session: &str) {
-        self.screencast.waiting.retain(|r| r.session != session);
-        if self.screencast.picking.as_ref().is_some_and(|r| r.session == session) {
-            self.close_picker(StartOutcome::Cancelled);
+    /// The app closed its session: its casts end.
+    pub fn close_casts(&mut self, session: &str) {
+        let ids: Vec<u64> = self.screencast.casts.iter().filter(|c| c.session == session).map(|c| c.id).collect();
+        for id in ids {
+            self.end_cast(id, None);
         }
     }
 
     /// The outputs as the picker and restore data see them.
-    fn output_infos(&self) -> Vec<OutputInfo> {
+    pub fn output_infos(&self) -> Vec<OutputInfo> {
         self.space
             .outputs()
             .filter_map(|o| {
@@ -262,7 +206,8 @@ impl Ri3 {
             .collect()
     }
 
-    fn screencast_start(&mut self, request: StartRequest) {
+    /// An app wants to share something: ask what, unless it was told before.
+    pub fn screencast_start(&mut self, request: StartRequest) {
         tracing::info!(session = %request.session, app = %request.app_id, options = ?request.options, "screen cast requested");
         if self.lock.locked {
             let _ = request.reply.send(StartOutcome::Failed("the session is locked".into()));
@@ -275,19 +220,12 @@ impl Ri3 {
             tracing::info!(?target, "screen cast restored without asking");
             return self.begin_cast(request, target);
         }
-        if self.screencast.picking.is_some() {
-            self.screencast.waiting.push_back(request);
-        } else {
-            self.open_picker(request);
-        }
+        self.ask(Question::Cast(request));
     }
 
-    fn open_picker(&mut self, request: StartRequest) {
+    /// The picker for `request`, if there is anything to share.
+    pub fn cast_picker(&self, request: &StartRequest) -> Option<Picker> {
         let candidates = target::candidates(&self.tree, &self.output_infos(), request.options.types);
-        if candidates.is_empty() {
-            let _ = request.reply.send(StartOutcome::Failed("nothing to share".into()));
-            return;
-        }
         let list_output = self.focused_output().map(|o| o.name()).unwrap_or_default();
         // Sharing the group one is working in is the common case: highlight the innermost one around the focus.
         let focused = self.tree.focused(&Owner::User);
@@ -298,80 +236,14 @@ impl Ri3 {
                 Target::Output(_) => false,
             })
             .unwrap_or(0);
-        let picker = Picker::new(request.session.clone(), &request.app_id, candidates, selected, list_output);
-        self.screencast.picker = Some(picker);
-        self.screencast.picking = Some(request);
-        self.cancel_mouse_drag();
-        self.picker_changed();
-    }
-
-    /// Closes the picker without a choice, answering its request with `outcome`, and shows the next one.
-    fn close_picker(&mut self, outcome: StartOutcome) {
-        self.screencast.picker = None;
-        if let Some(request) = self.screencast.picking.take() {
-            let _ = request.reply.send(outcome);
-        }
-        self.picker_changed();
-        if let Some(next) = self.screencast.waiting.pop_front() {
-            self.open_picker(next);
-        }
-    }
-
-    fn picker_choose(&mut self, index: usize) {
-        let Some(target) = self.screencast.picker.as_ref().and_then(|p| p.candidates.get(index)).map(|c| c.target.clone())
-        else {
-            return;
-        };
-        self.screencast.picker = None;
-        self.picker_changed();
-        if let Some(request) = self.screencast.picking.take() {
-            self.begin_cast(request, target);
-        }
-        if let Some(next) = self.screencast.waiting.pop_front() {
-            self.open_picker(next);
-        }
-    }
-
-    fn picker_action(&mut self, action: Action) {
-        match action {
-            Action::None => {}
-            Action::Redraw => self.needs_redraw = true,
-            Action::Choose(i) => self.picker_choose(i),
-            Action::Cancel => self.close_picker(StartOutcome::Cancelled),
-        }
-    }
-
-    /// A key press while the picker is open.
-    pub fn picker_key(&mut self, key: Keysym) {
-        let action = self.screencast.picker.as_mut().map_or(Action::None, |p| p.key(key));
-        self.picker_action(action);
-    }
-
-    /// A button press while the picker is open.
-    pub fn picker_click(&mut self, at: Point<f64, Logical>) {
-        let action = self.screencast.picker.as_ref().map_or(Action::None, |p| p.click(at));
-        self.picker_action(action);
-    }
-
-    /// The session gets locked: nobody can choose anything behind the lock screen.
-    pub fn cancel_share_requests(&mut self) {
-        for request in self.screencast.waiting.drain(..) {
-            let _ = request.reply.send(StartOutcome::Cancelled);
-        }
-        if self.screencast.picking.is_some() {
-            self.close_picker(StartOutcome::Cancelled);
-        }
-    }
-
-    /// The picker opened or closed: the keyboard and pointer go to it or back to the windows.
-    fn picker_changed(&mut self) {
-        self.update_keyboard_focus();
-        self.refresh_pointer_focus();
-        self.needs_redraw = true;
+        // Apps outside a sandbox often have no id.
+        let app = if request.app_id.is_empty() { "an app" } else { &request.app_id };
+        let title = format!("Share with {app}: press a key or click. Arrows and Enter work too, Escape cancels.");
+        (!candidates.is_empty()).then(|| Picker::new(title, candidates, selected, list_output))
     }
 
     /// Starts streaming `target` for `request`; `Start` is answered once PipeWire knows the stream.
-    fn begin_cast(&mut self, request: StartRequest, target: Target) {
+    pub fn begin_cast(&mut self, request: StartRequest, target: Target) {
         let id = match self.create_cast(&request, target.clone()) {
             Ok(id) => id,
             Err(err) => {
@@ -545,11 +417,8 @@ impl Ri3 {
         if let Some((reply, ..)) = cast.reply {
             let _ = reply.send(StartOutcome::Failed(reason.unwrap_or("closed").to_string()));
         }
-        if reason.is_some()
-            && !self.screencast.casts.iter().any(|c| c.session == cast.session)
-            && let Some(portal) = &self.screencast.portal
-        {
-            portal.session_closed(&cast.session);
+        if reason.is_some() && !self.screencast.casts.iter().any(|c| c.session == cast.session) {
+            self.tell_portal(ToPortal::SessionClosed(cast.session));
         }
         // Nothing to keep between casts: the PipeWire connection, its thread and cursor images go.
         drop(cast.stream);
@@ -694,7 +563,7 @@ impl Ri3 {
             lock,
             overlays,
             above: crate::above::surfaces(drag, input_method, location),
-            picker: None,
+            prompts: None,
         };
         let outcomes = match backend.with_renderer(CastJob { scene, pointer, casts: renders }) {
             Ok(outcomes) => outcomes,
@@ -785,27 +654,22 @@ impl Ri3 {
                 json!({ "success": true, "candidates": list.iter().map(|c| c.to_json()).collect::<Vec<_>>() })
             }
             "pick" => {
-                let Some(picker) = &self.screencast.picker else {
+                let Some((Question::Cast(_), View::Picker(picker))) = self.prompts.open() else {
                     return json!({ "success": false, "error": "no screen cast is waiting for a choice" });
                 };
-                let found = picker.candidates.iter().position(|c| {
-                    request["hint"].as_str().is_some_and(|h| c.hint == h)
-                        || request["con_id"].as_u64().is_some_and(|id| c.target == Target::Con(ri3_tree::ConId(id)))
-                        || request["output"].as_str().is_some_and(|o| c.target == Target::Output(o.to_string()))
-                });
-                match found {
+                match picker.find(&request) {
                     Some(i) => {
-                        self.picker_choose(i);
+                        self.prompt_action(Action::Choose(i));
                         json!({ "success": true })
                     }
                     None => json!({ "success": false, "error": "no such choice" }),
                 }
             }
             "cancel" => {
-                if self.screencast.picker.is_none() {
+                if !matches!(self.prompts.open(), Some((Question::Cast(_), _))) {
                     return json!({ "success": false, "error": "no picker is open" });
                 }
-                self.close_picker(StartOutcome::Cancelled);
+                self.prompt_action(Action::Cancel);
                 json!({ "success": true })
             }
             "stop" => {
@@ -823,13 +687,10 @@ impl Ri3 {
     }
 
     fn screencast_status(&self) -> Value {
-        let picker = self.screencast.picker.as_ref().map(|p| {
-            json!({
-                "session": p.session,
-                "selected": p.selected,
-                "candidates": p.candidates.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
-            })
-        });
+        let picker = match self.prompts.open() {
+            Some((Question::Cast(request), View::Picker(picker))) => picker.to_json(&request.session),
+            _ => Value::Null,
+        };
         let casts: Vec<Value> = self
             .screencast
             .casts
@@ -857,7 +718,7 @@ impl Ri3 {
             .collect();
         json!({
             "success": true,
-            "portal": self.screencast.portal.is_some(),
+            "portal": self.portal.is_some(),
             "picker": picker,
             "casts": casts,
         })

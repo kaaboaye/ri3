@@ -145,6 +145,10 @@ fn examples() -> Vec<(&'static str, Command)> {
         ("title_window_icon padding 3px", C::TitleWindowIcon { icon: TitleWindowIcon::On { padding: 3 } }),
         ("title_window_icon no", C::TitleWindowIcon { icon: TitleWindowIcon::Off }),
         ("title_window_icon toggle 2", C::TitleWindowIcon { icon: TitleWindowIcon::Toggle { padding: 2 } }),
+        (
+            "global org.example.Dictation push to talk",
+            C::Global { app_id: "org.example.Dictation".into(), shortcut: "push to talk".into() },
+        ),
         ("output * power off", C::OutputPower { output: "*".into(), power: ToggleAction::Disable }),
         ("shortcuts_inhibitor disable", C::ShortcutsInhibitor { enable: false }),
         ("unmark", C::Unmark { mark: None }),
@@ -181,7 +185,7 @@ fn examples_cover_every_function_of_the_spec() {
         .filter(|func| !func.starts_with("cmd_criteria_"))
         .collect();
     assert_eq!(spec.difference(&covered).collect::<Vec<_>>(), Vec::<&&str>::new());
-    assert_eq!(spec.len(), 53);
+    assert_eq!(spec.len(), 54);
 }
 
 #[test]

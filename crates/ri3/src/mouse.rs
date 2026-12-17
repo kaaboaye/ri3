@@ -20,6 +20,7 @@ use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::compositor::get_parent;
 
 use crate::protocols::ActiveConstraint;
+use crate::app_shortcuts::Input;
 use crate::state::Ri3;
 
 /// i3 starts a drag with the threshold only after the pointer moved this far (logical pixels).
@@ -184,7 +185,7 @@ impl Ri3 {
         if grabbed || !self.config.config.focus_follows_mouse || self.lock.locked || self.over_unmanaged(location) {
             return;
         }
-        if self.screencast.picker.is_none() && self.tree.focus_follows_mouse(x, y) {
+        if !self.prompts.is_open() && self.tree.focus_follows_mouse(x, y) {
             self.apply_layout();
         }
     }
@@ -226,6 +227,9 @@ impl Ri3 {
     pub fn pointer_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
         let pressed = state == ButtonState::Pressed;
         self.user_activity(pressed);
+        if !pressed {
+            self.release_shortcut_input(&Input::Button(i3_button(button)), time);
+        }
         if let Some(drag) = &self.mouse.drag {
             if !pressed && drag.button == button {
                 self.finish_mouse_drag();
@@ -251,9 +255,9 @@ impl Ri3 {
                 return;
             }
         }
-        if self.screencast.picker.is_some() {
+        if self.prompts.is_open() {
             self.mouse.consumed.push(button);
-            return self.picker_click(location);
+            return self.prompt_click(location);
         }
         if pressed && self.outside_popup_grab(location) == Some(true) {
             self.mouse.consumed.push(button);
@@ -366,7 +370,7 @@ impl Ri3 {
     pub fn pointer_axis(&mut self, frame: AxisFrame) {
         self.user_activity(true);
         let pointer = self.seat.get_pointer().unwrap();
-        if self.mouse.drag.is_some() || (self.screencast.picker.is_some() && !self.lock.locked) {
+        if self.mouse.drag.is_some() || (self.prompts.is_open() && !self.lock.locked) {
             return;
         }
         let location = pointer.current_location();

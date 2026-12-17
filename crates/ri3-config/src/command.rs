@@ -126,6 +126,9 @@ pub enum Command {
     Fullscreen { action: ToggleAction, global: bool },
     /// `gaps inner|outer|horizontal|vertical|top|right|bottom|left current|all set|plus|minus|toggle <px>`.
     Gaps { kind: GapsKind, scope: GapsScope, mode: GapsMode, pixels: i32 },
+    /// `global <app_id> <shortcut_id>` (ri3 extension): presses a shortcut the app registered with the GlobalShortcuts
+    /// portal. From a key or button binding it stays pressed until that is released.
+    Global { app_id: String, shortcut: String },
     /// `kill [window|client]`: `window` closes the window politely, `client` kills its client connection.
     Kill { mode: KillMode },
     /// `layout default|stacked|stacking|tabbed|splitv|splith`.
@@ -515,6 +518,7 @@ impl Command {
                 },
                 pixels: clamp_i32(atoi(str_arg(call, 3).unwrap_or_default())),
             },
+            "cmd_global" => Command::Global { app_id: text(0), shortcut: text(1) },
             "cmd_kill" => Command::Kill { mode: if is(0, "client") { KillMode::Client } else { KillMode::Window } },
             "cmd_layout" => Command::Layout {
                 layout: match str_arg(call, 0) {
