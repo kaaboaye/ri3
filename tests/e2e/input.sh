@@ -6,7 +6,7 @@ A="/src/target/debug/ri3-agent --session input"
 M=/src/target/debug/ri3-msg
 T=/src/target/debug/examples/test_client
 E=/src/target/e2e
-rm -f $E/input-*
+rm -f $E/input-typed.txt
 foot -T typing sh -c "cat > $E/input-typed.txt" &
 sleep 1.5
 $A key altgr+a >/dev/null; $A key altgr+l >/dev/null; $A key Return >/dev/null

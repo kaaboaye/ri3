@@ -21,6 +21,8 @@ pub struct Placement {
     pub window: WindowId,
     /// The window's content area, without border and titlebar, in absolute coordinates.
     pub rect: Rect,
+    /// The window chooses its own size; `rect` is only a guess until it has drawn something.
+    pub natural_size: bool,
     pub visible: bool,
     pub floating: bool,
     pub fullscreen: bool,
@@ -110,6 +112,7 @@ impl Tree {
             con,
             window: c.window.as_ref()?.id?,
             rect: self.content_rect(con),
+            natural_size: c.natural_size,
             visible: self.is_window_visible(con),
             floating: self.is_floating(con),
             fullscreen: c.fullscreen != FullscreenMode::None,
@@ -411,6 +414,62 @@ mod tests {
         assert_eq!(windows(s.output("B").unwrap()), [2]);
         run(&mut tree, "move position 100 px 100 px");
         assert!(windows(snapshot(&mut tree).output("B").unwrap()).is_empty());
+    }
+
+    /// Content size and centre of a window.
+    fn size_and_centre(s: &Snapshot, window: u64) -> ((i32, i32), (i32, i32)) {
+        let r = s.placement(WindowId(window)).unwrap().rect;
+        ((r.width, r.height), r.center())
+    }
+
+    #[test]
+    fn dialogs_choose_their_size_and_open_over_their_parent() {
+        let mut tree = tree();
+        tree.manage(info(1));
+        let parent = tree.manage(info(2));
+        tree.render(&[]);
+        let dialog = WindowInfo { transient_for: Some(WindowId(2)), window_type: Some("dialog".into()), ..info(3) };
+        let con = tree.manage(dialog);
+        let s = snapshot(&mut tree);
+        assert!(s.placement(WindowId(3)).unwrap().natural_size);
+
+        assert!(tree.window_drew(con, 300, 200));
+        let s = snapshot(&mut tree);
+        assert!(!s.placement(WindowId(3)).unwrap().natural_size);
+        let (size, centre) = size_and_centre(&s, 3);
+        assert_eq!(size, (300, 200));
+        let over = tree.get(parent).rect.center();
+        assert!((centre.0 - over.0).abs() <= 1 && (centre.1 - over.1).abs() <= 10, "{centre:?} over {over:?}");
+
+        assert!(!tree.window_drew(con, 300, 200), "nothing new");
+        let corner = |s: &Snapshot| (s.placement(WindowId(3)).unwrap().rect.x, s.placement(WindowId(3)).unwrap().rect.y);
+        let before = corner(&s);
+        assert!(tree.window_drew(con, 300, 350), "the dialog grew");
+        let s = snapshot(&mut tree);
+        assert_eq!((size_and_centre(&s, 3).0, corner(&s)), ((300, 350), before));
+    }
+
+    #[test]
+    fn a_dialog_larger_than_the_screen_is_made_to_fit() {
+        let mut tree = tree();
+        let con = tree.manage(WindowInfo { window_type: Some("dialog".into()), ..info(1) });
+        tree.render(&[]);
+        tree.window_drew(con, 3000, 2000);
+        tree.render(&[]);
+        let fc = tree.floating_con_of(con).unwrap();
+        assert_eq!(tree.get(fc).rect, Rect::new(0, 0, 1000, 600));
+    }
+
+    #[test]
+    fn tiled_windows_get_a_usable_size_when_made_floating() {
+        let mut tree = tree();
+        let con = tree.manage(info(1));
+        tree.render(&[]);
+        assert!(!tree.window_drew(con, 996, 580), "tiled windows do not change the layout");
+        run(&mut tree, "floating enable");
+        let s = snapshot(&mut tree);
+        assert!(!s.placement(WindowId(1)).unwrap().natural_size);
+        assert_eq!(size_and_centre(&s, 1).0, (500, 450));
     }
 
     #[test]

@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType};
+use smithay::desktop::utils::send_frames_surface_tree;
+use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType, layer_map_for_output};
+use smithay::output::Output;
 use smithay::input::{Seat, SeatState};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -349,48 +351,82 @@ impl Ri3 {
         let (mut scene, backend) = self.scene();
         backend.render(&mut scene);
         self.needs_redraw = false;
-        self.lock_frame_done(None);
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
+            self.lock_frame_done(&output);
             let feedback = self.take_presentation_feedback(&output);
             self.presented(&output, feedback);
-        }
-        self.screencopy_frame_done(None);
-        let elapsed = self.start_time.elapsed();
-        self.send_layer_frames(elapsed);
-        for output in self.space.outputs().cloned().collect::<Vec<_>>() {
-            for window in self.space.elements() {
-                window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
-            }
+            self.screencopy_frame_done(&output);
+            self.send_output_frames(&output);
         }
         self.send_hidden_frames();
     }
 
-    /// Windows that are not on screen (other workspaces, background tabs) get frame callbacks at most once per
-    /// [`HIDDEN_FRAME_INTERVAL`]: often enough that clients waiting for one never hang, rarely enough that
-    /// hidden animations cost (almost) nothing.
-    pub fn send_hidden_frames(&self) {
-        let Some(output) = self.space.outputs().next().cloned() else { return };
+    /// Frame callbacks after `output` drew a frame, for everything visible on it: the lock surface while locked,
+    /// else its windows and layer surfaces.
+    pub fn send_output_frames(&self, output: &Output) {
         let elapsed = self.start_time.elapsed();
-        for window in self.windows.all() {
-            if self.space.element_location(window).is_none() {
-                window.send_frame(&output, elapsed, Some(HIDDEN_FRAME_INTERVAL), |_, _| None);
+        let now = Some(Duration::ZERO);
+        if self.lock.locked {
+            if let Some(lock) = self.lock.surface(output) {
+                send_frames_surface_tree(lock.wl_surface(), output, elapsed, now, |_, _| Some(output.clone()));
+            }
+            return;
+        }
+        for window in self.space.elements() {
+            if self.space.outputs_for_element(window).contains(output) {
+                window.send_frame(output, elapsed, now, |_, _| Some(output.clone()));
+            }
+        }
+        for layer in layer_map_for_output(output).layers() {
+            layer.send_frame(output, elapsed, now, |_, _| Some(output.clone()));
+        }
+    }
+
+    /// Whether `output` shows nothing of ri3: its monitor is off, or another VT is active.
+    pub fn is_blank(&self, output: &Output) -> bool {
+        self.output_power.is_off(output) || !self.backend.is_active()
+    }
+
+    /// Whether the desktop on `output` cannot be seen: the session is locked or the output blank.
+    fn is_dark(&self, output: &Output) -> bool {
+        self.lock.locked || self.is_blank(output)
+    }
+
+    /// Whether nobody can see `window`: another workspace, a background tab, a locked session, a dark monitor.
+    fn is_hidden(&self, window: &Window) -> bool {
+        self.space.outputs_for_element(window).iter().all(|o| self.is_dark(o))
+    }
+
+    /// What is not on screen gets frame callbacks at most once per [`HIDDEN_FRAME_INTERVAL`]: often enough that
+    /// clients waiting for one never hang, rarely enough that hidden animations cost (almost) nothing.
+    pub fn send_hidden_frames(&self) {
+        let Some(output) = self.space.outputs().next() else { return };
+        let elapsed = self.start_time.elapsed();
+        let throttle = Some(HIDDEN_FRAME_INTERVAL);
+        for window in self.windows.all().filter(|w| self.is_hidden(w)) {
+            window.send_frame(output, elapsed, throttle, |_, _| None);
+        }
+        for output in self.space.outputs().filter(|o| self.is_dark(o)) {
+            for layer in layer_map_for_output(output).layers() {
+                layer.send_frame(output, elapsed, throttle, |_, _| None);
             }
         }
     }
 
-    fn has_hidden_windows(&self) -> bool {
-        self.windows.all().any(|w| self.space.element_location(w).is_none())
+    fn has_hidden_surfaces(&self) -> bool {
+        self.windows.all().any(|w| self.is_hidden(w))
+            || self.space.outputs().any(|o| self.is_dark(o) && layer_map_for_output(o).layers().next().is_some())
     }
 
-    /// Keeps a 1 Hz timer for hidden windows' frame callbacks, only while there are hidden windows.
+    /// Keeps a 1 Hz timer for hidden surfaces' frame callbacks, only while there are any.
     pub fn arm_hidden_frames(&mut self) {
-        if self.hidden_frames_armed || !self.has_hidden_windows() {
+        if self.hidden_frames_armed || !self.has_hidden_surfaces() {
             return;
         }
         self.hidden_frames_armed = true;
         let armed = self.loop_handle.insert_source(Timer::from_duration(HIDDEN_FRAME_INTERVAL), |_, _, state| {
             state.send_hidden_frames();
-            if state.has_hidden_windows() {
+            if state.has_hidden_surfaces() {
                 TimeoutAction::ToDuration(HIDDEN_FRAME_INTERVAL)
             } else {
                 state.hidden_frames_armed = false;

@@ -14,4 +14,18 @@ if command -v wlr-randr >/dev/null; then
 else
     echo "wlr-randr is not installed, skipping wlr-output-management"
 fi
+
+# A monitor that is plugged in while the session is locked: black, then the locker's surface; never the desktop.
+E=/src/target/e2e
+P="python3 /src/tests/e2e/png.py"
+rm -f /tmp/ri3-unlock-outputs
+wlr-randr --output HEADLESS-2 --off
+/src/target/debug/examples/test_client lock /tmp/ri3-unlock-outputs >/dev/null &
+sleep 1
+wlr-randr --output HEADLESS-2 --on
+sleep 0.5
+for o in HEADLESS-1 HEADLESS-2; do
+    grim -o $o "$E/outputs-locked-$o.png"; echo "locked $o: $($P "$E/outputs-locked-$o.png")"
+done
+touch /tmp/ri3-unlock-outputs; sleep 0.5; rm -f /tmp/ri3-unlock-outputs
 $M exit >/dev/null

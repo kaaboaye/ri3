@@ -284,6 +284,10 @@ pub struct Con {
     pub deco_rect: Rect,
     /// Floating geometry the window asked for (absolute).
     pub geometry: Rect,
+    /// The window has drawn something (see [`crate::Tree::window_drew`]).
+    pub drawn: bool,
+    /// A new floating window chooses its own size: its first contents tell which.
+    pub natural_size: bool,
     /// Whether layout placed this container on screen.
     pub mapped: bool,
 }
@@ -323,6 +327,8 @@ impl Con {
             window_rect: Rect::default(),
             deco_rect: Rect::default(),
             geometry: Rect::default(),
+            drawn: false,
+            natural_size: false,
             mapped: false,
         }
     }

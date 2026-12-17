@@ -449,13 +449,11 @@ impl Ri3 {
     // Agent input goes through the same paths as the user's devices: bindings, drags, the session lock.
 
     fn pointer_to(&mut self, location: Point<f64, Logical>) {
-        self.notify_activity();
         self.pointer_motion_to(location, InputTime::now());
     }
 
     fn button(&mut self, button: u32, pressed: bool) {
         let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
-        self.notify_activity();
         self.pointer_button(button, state, InputTime::now());
     }
 
@@ -467,13 +465,11 @@ impl Ri3 {
                 frame = frame.value(axis, clicks * 15.0).v120(axis, (clicks * 120.0) as i32);
             }
         }
-        self.notify_activity();
         self.pointer_axis(frame);
     }
 
     fn key(&mut self, keycode: u32, pressed: bool) {
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
-        self.notify_activity();
         self.handle_key(keycode.into(), state, InputTime::now());
     }
 

@@ -88,6 +88,19 @@ impl Backend {
         }
     }
 
+    /// Whether the outputs are ri3's to draw on; not while another virtual terminal is active.
+    pub fn is_active(&self) -> bool {
+        match self {
+            Backend::Udev(b) => b.is_active(),
+            _ => true,
+        }
+    }
+
+    /// Whether ri3 draws the pointer itself, so moving it changes the picture.
+    pub fn draws_pointer(&self) -> bool {
+        matches!(self, Backend::Udev(_))
+    }
+
     /// The pointer image clients asked for; only backends that draw the pointer care.
     pub fn set_cursor(&mut self, image: CursorImageStatus) {
         if let Backend::Udev(b) = self {
@@ -249,7 +262,6 @@ mod tests {
             &red_corner(),
             (40, 20).into(),
             1.0,
-            Transform::Normal,
         )
         .unwrap();
         assert_red_top_left(&shot);
@@ -268,8 +280,7 @@ mod tests {
         let context = EGLContext::new(&display).expect("EGL context");
         let mut renderer = unsafe { GlesRenderer::new(context) }.expect("GLES renderer");
         let shot =
-            render_to_image::<_, GlesTexture, _>(&mut renderer, &red_corner(), (40, 20).into(), 1.0, Transform::Normal)
-                .unwrap();
+            render_to_image::<_, GlesTexture, _>(&mut renderer, &red_corner(), (40, 20).into(), 1.0).unwrap();
         assert_red_top_left(&shot);
     }
 }

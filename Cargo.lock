@@ -1603,6 +1603,7 @@ dependencies = [
  "pangocairo",
  "png",
  "ri3-config",
+ "ri3-icons",
  "ri3-ipc",
  "ri3-tree",
  "serde",

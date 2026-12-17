@@ -148,21 +148,26 @@ as in i3. A key press during a drag cancels it. Games and 3D apps can lock or co
 
 i3 setups lock with `xss-lock`/`i3lock` and blank the screen with `xset dpms`; on Wayland the compositor provides
 the hooks and swayidle/swaylock use them (`pacman -S swaylock swayidle`). Monitors are turned off with sway's
-command `output <name|*> power off|on|toggle` (a ri3 extension) or any wlr-output-power-management tool (`wlopm`).
-For example:
+command `output <name|*> power off|on|toggle` (a ri3 extension) or any wlr-output-power-management tool (`wlopm`);
+when all are off, a key press or the mouse turns them on again, as X does. The i3 config this was written for:
 
-    # i3:  exec --no-startup-id xss-lock --transfer-sleep-lock -- i3lock --nofork -c 000000
-    #      exec --no-startup-id xset dpms 600
-    #      bindsym $mod+Escape exec loginctl lock-session
+    # in i3:
+    exec --no-startup-id xss-lock --transfer-sleep-lock -- ~/.config/i3/lock.sh   # i3lock -c 1a1a1a, dpms 30 while locked
+    exec --no-startup-id xset s 600 600 dpms 600 660 720
+    bindsym $mod+Shift+o exec --no-startup-id loginctl lock-session && sleep 0.5 && xset dpms force off
+
+    # in ri3:
     exec swayidle -w \
-        timeout 300 'swaylock -f -c 000000' \
-        timeout 600 'ri3-msg "output * power off"' resume 'ri3-msg "output * power on"' \
-        before-sleep 'swaylock -f -c 000000' \
-        lock 'swaylock -f -c 000000'
-    bindsym $mod+Escape exec loginctl lock-session
+        timeout 600 'swaylock -f -c 1a1a1a' \
+        timeout 605 'ri3-msg "output * power off"' resume 'ri3-msg "output * power on"' \
+        timeout 30 'pgrep -x swaylock && ri3-msg "output * power off"' resume 'ri3-msg "output * power on"' \
+        before-sleep 'swaylock -f -c 1a1a1a' \
+        lock 'swaylock -f -c 1a1a1a'
+    bindsym $mod+Shift+o exec swaylock -f -c 1a1a1a && ri3-msg 'output * power off'
 
 `-w` makes suspend wait until the screen is locked, like `--transfer-sleep-lock`; `lock` handles `loginctl
-lock-session` like xss-lock does. Windows that play video (mpv, Firefox, Chromium) inhibit idle while they are visible.
+lock-session` like xss-lock does; the 30 s line turns the monitors off sooner while locked. Windows that play video
+(mpv, Firefox, Chromium) inhibit idle while they are visible and the session is not locked.
 
 While the session is locked nothing but the lock screen is drawn (screenshots and screen recorders see it too), keys
 and clicks only reach the locker, and no binding runs (Ctrl+Alt+BackSpace does not quit; VT switching works). If the
@@ -177,6 +182,10 @@ focused window: `wl-copy`/`wl-paste` (also `--primary`), clipboard managers (`cl
 --watch`). X11 apps share the clipboard and the primary selection with Wayland apps. Agent sessions are separate
 displays: nothing in them can capture your screen or read your clipboard.
 
+    # maim | xclip -selection clipboard -t image/png, and maim -s for a region
+    bindsym Print exec grim - | wl-copy
+    bindsym $mod+Shift+s exec grim -g "$(slurp)" - | wl-copy
+
 ## Not tested yet
 
 Everything that needs the GPU's display side or real input devices has only been compiled, not run: the
@@ -188,6 +197,6 @@ is the most useful thing to bring back.
 
 Input settings, DPMS and per-keyboard layouts are only compiled for real devices; in the container they were tested
 with the headless backend (layouts, lock, idle, output power, screencopy, clipboard, mouse handling through injected
-pointer events).
+pointer events). Pointer lock/confinement, cursor shapes and presentation times have had no client test at all.
 
 Not there yet: custom modes (`mode --custom`), adaptive sync, the pointer in screenshots, dmabuf screencopy.

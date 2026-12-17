@@ -176,6 +176,7 @@ impl Ri3 {
         let (Some(id), Some(toplevel)) = (Windows::id_of(window), window.toplevel()) else { return };
         if with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false) {
             self.windows.with_content.insert(id);
+            self.window_drew(window);
         } else if self.windows.with_content.contains(&id) {
             let hidden = Window::new_wayland_window(toplevel.clone());
             self.unmanage(window);

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use ri3_tree::WindowId;
 use ri3_tree::snapshot::{Item, Placement, Snapshot};
 use ri3_tree::transaction::{Commit, Transactions};
+use smithay::desktop::Window;
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
@@ -231,11 +232,9 @@ impl Ri3 {
                 crate::xwayland::configure(x11, p.rect, p.visible, p.fullscreen, p.focused);
             } else if let Some(toplevel) = window.toplevel() {
                 let serial = configure_toplevel(toplevel, p);
-                let drawn = toplevel.with_committed_state(|state| state.and_then(|s| s.size));
-                let wanted = Some((p.rect.width, p.rect.height).into());
                 if let Some(serial) = serial
                     && p.visible
-                    && drawn != wanted
+                    && !(self.windows.has_content(p.window) && has_drawn(window, toplevel, p))
                 {
                     resized.push((p.window, serial.into()));
                 }
@@ -247,18 +246,39 @@ impl Ri3 {
     /// Whether a window on screen has not drawn the size the layout gives it.
     pub fn layout_is_torn(&self) -> bool {
         self.layouts.transactions.current().windows.iter().filter(|p| p.visible).any(|p| {
-            let toplevel = self.windows.get(p.window).and_then(|w| w.toplevel().cloned());
-            let drawn = toplevel.map(|t| t.with_committed_state(|state| state.and_then(|s| s.size)));
-            drawn.is_some_and(|size| size != Some((p.rect.width, p.rect.height).into()))
+            let window = self.windows.get(p.window);
+            window.is_some_and(|w| w.toplevel().is_some_and(|toplevel| !has_drawn(w, toplevel, p)))
         })
     }
+
+    /// Called when a managed toplevel has new contents: a floating window's container follows its size.
+    pub fn window_drew(&mut self, window: &Window) {
+        let (Some(id), Some(toplevel)) = (Windows::id_of(window), window.toplevel()) else { return };
+        let Some(con) = self.tree.find_window(id) else { return };
+        // Only the answer to the latest size says what the window makes of it.
+        let asked = toplevel.with_committed_state(|state| state.and_then(|s| s.size));
+        let latest = toplevel.with_pending_state(|state| state.size);
+        let size = window.geometry().size;
+        if asked == latest && self.tree.window_drew(con, size.w, size.h) {
+            self.apply_layout();
+        }
+    }
+}
+
+/// Whether a window's contents are for the size the layout gives it: it answered a configure with that size, or
+/// happens to have it.
+fn has_drawn(window: &Window, toplevel: &ToplevelSurface, p: &Placement) -> bool {
+    let wanted = (p.rect.width, p.rect.height).into();
+    toplevel.with_committed_state(|state| state.and_then(|s| s.size)) == Some(wanted) || window.geometry().size == wanted
 }
 
 /// Sends a toplevel its size and state if they changed.
 fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<Serial> {
     use xdg_toplevel::State;
     toplevel.with_pending_state(|state| {
-        if p.rect.width > 0 && p.rect.height > 0 {
+        if p.natural_size {
+            state.size = None;
+        } else if p.rect.width > 0 && p.rect.height > 0 {
             state.size = Some((p.rect.width, p.rect.height).into());
         }
         let tiled = [State::TiledLeft, State::TiledRight, State::TiledTop, State::TiledBottom].map(|s| (s, !p.floating));

@@ -77,6 +77,14 @@ impl Tree {
                 rect.height = rect.height.max(g.height);
             }
         }
+        if (rect.width == 0 || rect.height == 0) && self.is_window(con) {
+            // Wayland windows do not say how large they want to be. New ones choose by drawing (see
+            // `window_drew`); until then, and for windows that were tiled so far, use a part of the workspace.
+            let area = self.workspace_area(ws);
+            (rect.width, rect.height) = (area.width / 2, area.height * 3 / 4);
+            let drawn = self.get(con).drawn;
+            self.get_mut(con).natural_size = !drawn;
+        }
         self.get_mut(nc).rect = rect;
         self.get_mut(nc).nodes.push(con);
         self.get_mut(nc).focus.push(con);
@@ -102,7 +110,7 @@ impl Tree {
         let ws_rect = self.workspace_area(ws);
         let r = self.get(nc).rect;
         if r.x == 0 && r.y == 0 {
-            self.floating_center(nc, ws_rect);
+            self.floating_center(nc, self.floating_home(con, ws));
         }
         // Keep it on its workspace's output, at the same relative position if it was on another one.
         let correct_output = self.output_of(ws);
@@ -123,6 +131,50 @@ impl Tree {
         }
         self.push_event(Event::window("floating", con));
         true
+    }
+
+    /// What a floating window without a position is centered over: the window it belongs to (a dialog's parent),
+    /// or its workspace.
+    fn floating_home(&self, con: ConId, ws: ConId) -> Rect {
+        let parent = self.get(con).window.as_ref().and_then(|w| w.transient_for).and_then(|w| self.find_window(w));
+        let parent = parent.filter(|&p| self.workspace_of(p) == Some(ws) && self.is_window_visible(p));
+        parent.map_or_else(|| self.workspace_area(ws), |p| self.get(p).rect)
+    }
+
+    /// A window drew itself `width`×`height` large (without its border). A floating container follows its
+    /// window: a new one gets the size the window chose, and one that cannot be as small or large as asked, or
+    /// that grows by itself like a dialog showing more options, keeps fitting it. Returns whether the layout
+    /// changed.
+    pub fn window_drew(&mut self, con: ConId, width: i32, height: i32) -> bool {
+        self.get_mut(con).drawn = true;
+        let natural = std::mem::take(&mut self.get_mut(con).natural_size);
+        let Some(fc) = self.get(con).parent.filter(|&p| self.get(p).kind == ConKind::FloatingCon) else { return false };
+        let Some(ws) = self.workspace_of(con) else { return false };
+        if self.get(con).fullscreen != FullscreenMode::None || width <= 0 || height <= 0 {
+            return false;
+        }
+        let before = self.get(fc).rect;
+        let border = self.border_rect(con);
+        let mut size = (width - border.width, height - border.height);
+        if natural {
+            let area = self.workspace_area(ws);
+            size = (size.0.min(area.width), size.1.min(area.height));
+        }
+        let r = &mut self.get_mut(fc).rect;
+        (r.width, r.height) = size;
+        self.floating_check_size(fc);
+        if natural {
+            self.floating_center(fc, self.floating_home(con, ws));
+            self.floating_keep_inside(fc, self.workspace_area(ws));
+        }
+        natural || self.get(fc).rect != before
+    }
+
+    /// Moves a floating container so that it does not stick out of `area`, if it fits.
+    fn floating_keep_inside(&mut self, fc: ConId, area: Rect) {
+        let r = &mut self.get_mut(fc).rect;
+        r.x = r.x.min(area.x + area.width - r.width).max(area.x);
+        r.y = r.y.min(area.y + area.height - r.height).max(area.y);
     }
 
     /// Puts a floating window back into the tiling layout next to the workspace's focused tiling container
