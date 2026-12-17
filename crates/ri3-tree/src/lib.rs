@@ -9,6 +9,7 @@ pub mod con;
 pub mod dump;
 pub mod event;
 mod floating;
+mod groups;
 pub mod manage;
 mod matcher;
 pub mod mouse;
@@ -16,6 +17,8 @@ mod outputs;
 pub mod rect;
 pub mod render;
 pub mod settings;
+pub mod snapshot;
+pub mod transaction;
 pub mod tree;
 
 pub use commands::{CommandOutcome, Effect};

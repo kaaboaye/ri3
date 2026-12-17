@@ -24,6 +24,13 @@ impl Rect {
         x >= self.x && y >= self.y && x < self.x + self.width && y < self.y + self.height
     }
 
+    pub fn intersects(&self, other: &Rect) -> bool {
+        self.x < other.x + other.width
+            && other.x < self.x + self.width
+            && self.y < other.y + other.height
+            && other.y < self.y + self.height
+    }
+
     pub fn center(&self) -> (i32, i32) {
         (self.x + self.width / 2, self.y + self.height / 2)
     }
