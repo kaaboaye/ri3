@@ -1,4 +1,4 @@
-//! Application icons for titlebars.
+//! Application icons for titlebars and the tray.
 //!
 //! Wayland windows only say which application they belong to (`app_id`). Its `.desktop` file names an icon, and
 //! the icon theme has the image: [`Icons::for_app`] goes all the way. Everything here reads files, so call it
@@ -44,7 +44,13 @@ impl Icons {
 
     /// An icon by name (from the theme) or by absolute path, `size`×`size` pixels.
     pub fn named(&self, icon: &str, size: u32) -> Option<Image> {
-        let path = if Path::new(icon).is_absolute() { PathBuf::from(icon) } else { self.themes.find(icon, size)? };
+        self.named_in(icon, size, None)
+    }
+
+    /// Like [`Icons::named`], looking also in `extra`, a directory with an application's own icons: plain files
+    /// or laid out like the theme directories (a tray item's `IconThemePath`).
+    pub fn named_in(&self, icon: &str, size: u32, extra: Option<&Path>) -> Option<Image> {
+        let path = if Path::new(icon).is_absolute() { PathBuf::from(icon) } else { self.themes.find(icon, size, extra)? };
         Image::load(&path, size)
     }
 }
