@@ -1,49 +1,44 @@
-# What ri3 offers to apps, and what is missing
+# Protocol support
 
-Compared in December 2026 with the sources of sway, labwc, river, Hyprland, jay, niri and cosmic-comp ("of 7" below), and
-with what common programs ask for (the interface names in Chromium, Chrome, an Electron app, GTK 3 and 4, Qt 6, SDL 3, Mesa,
-Xwayland, Thunderbird).
+Status of Wayland protocols, X11/EWMH interfaces and desktop portals in ri3.
 
-A protocol is done when every request does something sensible. Announcing one and ignoring a request is worse than not
-having it: the app believes it worked. smithay's handler traits have empty default methods, so nothing warns about that
-(`xdg_toplevel.set_fullscreen` was lost this way). Look through them when adding a protocol or updating smithay.
+The gap list below was audited in December 2026 against seven Wayland compositors (sway, labwc, river, Hyprland, jay, niri and cosmic-comp; "of 7" below) and common client toolkits/apps (Chromium, Chrome, Electron, GTK 3/4, Qt 6, SDL 3, Mesa, Xwayland and Thunderbird).
 
-`ri3-session` only lets protocols through that it understands (`globals()` in `crates/ri3-keeper/src/protocols.rs`). It is
-replaced at login, so a protocol that is new there works from the next login on.
+## Implemented
 
-## Missing, in the order to do them
+- **Windows & surfaces:** `xdg-shell`, `xdg-decoration`, `kde-server-decoration`, `xdg-activation`, `xdg-foreign`, `xdg-toplevel-icon`, `wlr-layer-shell`, `ext-session-lock`, `wlr-foreign-toplevel-management`, `ext-foreign-toplevel-list`, Xwayland.
+- **Buffers & rendering:** `linux-dmabuf`, `linux-drm-syncobj`, `viewporter`, `fractional-scale`, `presentation-time`, `single-pixel-buffer`.
+- **Input:** `cursor-shape`, `relative-pointer`, `pointer-constraints`, `virtual-keyboard`, `text-input-v3`, `input-method-v2`, `keyboard-shortcuts-inhibit`, `xwayland-keyboard-grab`, `ext-idle-notify`, `idle-inhibit`.
+- **Clipboard & drag-and-drop:** core data device, primary selection, `wlr-data-control`, `ext-data-control`, drag-and-drop with drag icons including Wayland <-> X11 (XDND).
+- **Outputs & capture:** `xdg-output`, `wlr-output-management`, `wlr-output-power-management`, `wlr-screencopy`, `ext-image-copy-capture` (outputs).
+- **Desktop portals:** `ScreenCast`, `Screenshot` (v2, including `PickColor`), `GlobalShortcuts`.
+- **IPC:** i3 4.25 IPC protocol (complete).
 
-| what | who has it | why | known to ri3-session |
+## Missing (in planned priority order)
+
+| Protocol / feature | Compositors | Reason | Forwarded by `ri3-session` |
 | --- | --- | --- | --- |
-| **1. Noticed every day** | | | |
-| X11: sticky, `_NET_WM_DESKTOP`, `_NET_CURRENT_DESKTOP`, `_NET_CLOSE_WINDOW` from clients | i3 | i3 answers these | - |
-| **2. Small, smithay has most of it** | | | |
-| `gamma-control` | 6 of 7 | night light (gammastep, wlsunset) | yes |
-| `ext-workspace` | 7 of 7 | workspaces in other bars, docks and pagers | no |
-| `security-context` | 7 of 7 | Flatpaks must not capture the screen or read the clipboard behind the portal's back | no |
-| `xdg-dialog`, `xdg-system-bell` | 4, 1 | modal dialogs float; a bell makes the window urgent | yes |
-| `content-type`, `tearing-control`, `fifo`, `commit-timing` | 4, 5, 2, 2 | games and video: Mesa's Vulkan and SDL 3 ask for them | yes |
-| `pointer-gestures` | 7 of 7 | pinch and swipe on touchpads | yes |
-| `virtual-pointer`, capture of single windows (`ext-foreign-toplevel-image-capture-source`) | 6, 6 | automation; OBS and `grim` without the portal | yes |
-| `alpha-modifier`, `pointer-warp`, `wl_fixes` | 6, 2 | cheap | the first |
-| **3. Big** | | | |
-| `color-management`, `color-representation`, HDR output | 5 of 7 | asked for by 8 of the programs | no |
-| `xdg-toplevel-drag` | jay | browser tabs are dragged out as the window itself | no |
-| Portals `RemoteDesktop`, `InputCapture` (libei) | Hyprland | controlling this machine from another one | - |
-| `tablet-v2` | 7 of 7 | drawing tablets | yes |
-| `xdg-session-management` | jay | apps get their windows back where they were after a login | no |
+| **1. Daily X11 gaps** | | | |
+| X11: `sticky`, `_NET_WM_DESKTOP`, `_NET_CURRENT_DESKTOP`, `_NET_CLOSE_WINDOW` from clients | i3 | Expected by i3 workflows and X11 tools (`wmctrl`, `xdotool`) | — |
+| **2. Smaller protocols (mostly supported by smithay)** | | | |
+| `gamma-control` | 6 of 7 | Night light (`gammastep`, `wlsunset`) | yes |
+| `ext-workspace` | 7 of 7 | External bars, docks and pagers | no |
+| `security-context` | 7 of 7 | Prevent Flatpaks from bypassing portals for screen capture or clipboard | no |
+| `xdg-dialog`, `xdg-system-bell` | 4, 1 | Floating modal dialogs; urgency hint on bell | yes |
+| `content-type`, `tearing-control`, `fifo`, `commit-timing` | 4, 5, 2, 2 | Requested by Mesa Vulkan and SDL 3 for games and video | yes |
+| `pointer-gestures` | 7 of 7 | Touchpad pinch and swipe gestures | yes |
+| `virtual-pointer`, `ext-foreign-toplevel-image-capture-source` | 6, 6 | Input automation; single-window capture in OBS and `grim` without portal | yes |
+| `alpha-modifier`, `pointer-warp`, `wl_fixes` | 6, 2, — | Small protocol additions | `alpha-modifier` only |
+| **3. Larger features** | | | |
+| `color-management`, `color-representation`, HDR output | 5 of 7 | Requested by 8 of the audited clients | no |
+| `xdg-toplevel-drag` | jay | Detaching browser tabs directly as windows | no |
+| Portals `RemoteDesktop`, `InputCapture` (`libei`) | Hyprland | Remote input sharing between machines | — |
+| `tablet-v2` | 7 of 7 | Drawing tablets | yes |
+| `xdg-session-management` | jay | Restoring app window positions across logins | no |
 
-Not planned: `drm-lease` (VR headsets), `transient-seat`, `export-dmabuf` (replaced by image-copy-capture), old versions of
-text-input, `background-effect` (i3 has no blur).
+**Not planned:** `drm-lease` (VR headsets), `transient-seat`, `export-dmabuf` (superseded by `ext-image-copy-capture`), legacy `text-input` versions, `background-effect` (i3 does not blur backgrounds).
 
-## There
+## Implementation notes for contributors
 
-Windows: `xdg-shell`, `xdg-decoration` and KDE's, `xdg-activation`, `xdg-foreign`, `xdg-toplevel-icon`, `layer-shell`,
-`session-lock`, `wlr-foreign-toplevel-management`, `ext-foreign-toplevel-list`, Xwayland. Pictures: `linux-dmabuf`,
-`linux-drm-syncobj`, `viewporter`, `fractional-scale`, `presentation-time`, `single-pixel-buffer`. Input:
-`cursor-shape`, `relative-pointer`, `pointer-constraints`, `virtual-keyboard`, `text-input-v3`, `input-method-v2`,
-`keyboard-shortcuts-inhibit`, `xwayland-keyboard-grab`, `idle-notify`, `idle-inhibit`. Clipboard: core, primary
-selection, `data-control` (wlr and ext). Drag and drop: with the app's picture under the pointer, also from and to X11
-apps (XDND). Screens: `xdg-output`, `output-management`, `output-power-management`. Capture: `wlr-screencopy`,
-`ext-image-copy-capture` of outputs. Portals: `ScreenCast`, `Screenshot`
-(version 2: GTK picks colors with no other), `GlobalShortcuts`. Control: i3's IPC, complete.
+- A protocol is only advertised once all of its requests behave sensibly. Advertising a global while silently ignoring requests misleads clients. Because smithay's handler traits provide empty default methods (which once caused `xdg_toplevel.set_fullscreen` to be missed), review every trait method when implementing a protocol or upgrading smithay.
+- `ri3-session` only forwards Wayland globals it knows how to replay (`globals()` in [`crates/ri3-keeper/src/protocols.rs`](../crates/ri3-keeper/src/protocols.rs)). Because `ri3-session` only updates on the next login, newly forwarded protocols become active after logging out and back in.
