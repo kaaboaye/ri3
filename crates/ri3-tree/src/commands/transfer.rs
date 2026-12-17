@@ -166,11 +166,15 @@ impl Tree {
         }
     }
 
-    /// Moves `con` to the container with `mark` (i3's `con_move_to_mark` / `con_move_to_target`): into the
-    /// scratchpad, onto the workspace of a floating or empty-workspace target, or right after the target
-    /// (after the focused child of a split container).
+    /// Moves `con` to the container with `mark` (i3's `con_move_to_mark`).
     pub(crate) fn move_con_to_mark(&mut self, con: ConId, mark: &str, owner: &Owner) -> bool {
-        let Some(mut target) = self.con_with_mark(mark, owner) else { return false };
+        let Some(target) = self.con_with_mark(mark, owner) else { return false };
+        self.move_con_to_target(con, target, owner)
+    }
+
+    /// i3's `con_move_to_target`: into the scratchpad, onto the workspace of a floating or empty-workspace
+    /// target, or right after the target (after the focused child of a split container).
+    pub(crate) fn move_con_to_target(&mut self, con: ConId, mut target: ConId, owner: &Owner) -> bool {
         if self.workspace_of(target) == Some(self.scratch_workspace) {
             self.scratchpad_move(con, owner);
             return true;

@@ -45,6 +45,18 @@ pub enum PopupDuringFullscreen {
     All,
 }
 
+/// `tiling_drag`: how tiling containers are dragged with the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TilingDrag {
+    Off,
+    /// With the `floating_modifier` held, anywhere on the window.
+    #[default]
+    Modifier,
+    /// By the titlebar.
+    Titlebar,
+    ModifierOrTitlebar,
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub default_border: BorderStyle,
@@ -67,6 +79,8 @@ pub struct Settings {
     pub focus_wrapping: FocusWrapping,
     /// `mouse_warping output`: move the pointer along when focus moves to another output.
     pub mouse_warping: bool,
+    pub focus_follows_mouse: bool,
+    pub tiling_drag: TilingDrag,
     pub workspace_auto_back_and_forth: bool,
     /// -1 means unlimited.
     pub floating_minimum_size: (i32, i32),
@@ -98,6 +112,8 @@ impl Default for Settings {
             deco_height: 18,
             focus_wrapping: FocusWrapping::On,
             mouse_warping: true,
+            focus_follows_mouse: true,
+            tiling_drag: TilingDrag::Modifier,
             workspace_auto_back_and_forth: false,
             floating_minimum_size: (75, 50),
             floating_maximum_size: (0, 0),
@@ -182,6 +198,13 @@ impl Settings {
                 cfg::FocusWrapping::Workspace => FocusWrapping::Workspace,
             },
             mouse_warping: config.mouse_warping == cfg::MouseWarping::Output,
+            focus_follows_mouse: config.focus_follows_mouse,
+            tiling_drag: match config.tiling_drag {
+                cfg::TilingDrag::Off => TilingDrag::Off,
+                cfg::TilingDrag::Modifier => TilingDrag::Modifier,
+                cfg::TilingDrag::Titlebar => TilingDrag::Titlebar,
+                cfg::TilingDrag::ModifierOrTitlebar => TilingDrag::ModifierOrTitlebar,
+            },
             workspace_auto_back_and_forth: config.workspace_auto_back_and_forth,
             floating_minimum_size: (config.floating_minimum_size.width, config.floating_minimum_size.height),
             floating_maximum_size: (config.floating_maximum_size.width, config.floating_maximum_size.height),

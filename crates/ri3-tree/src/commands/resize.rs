@@ -98,7 +98,7 @@ impl Tree {
 
     /// i3's `resize_neighboring_cons`: `first` grows by `px` or `ppt` at the expense of `second`, unless
     /// either would end up smaller than one pixel.
-    fn resize_neighboring_cons(&mut self, first: ConId, second: ConId, px: i32, ppt: i32) -> bool {
+    pub(crate) fn resize_neighboring_cons(&mut self, first: ConId, second: ConId, px: i32, ppt: i32) -> bool {
         let parent = self.get(first).parent.unwrap();
         let delta = if ppt != 0 {
             ppt as f64 / 100.0
