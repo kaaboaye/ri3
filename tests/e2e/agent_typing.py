@@ -31,6 +31,7 @@ text.onkeydown = e => {
 onload = () => requestAnimationFrame(() => setTimeout(() => { text.focus(); report() }, 300))
 </script>"""
 
+keys_only = False
 state = {"value": None, "codes": {}, "changed": 0.0, "deleted": None}
 fails = 0
 
@@ -86,41 +87,67 @@ def types(description, text, allowed=(), known=None):
     used = [code for code, n in state["codes"].items() if n > codes.get(code, 0)]
     wrong = sorted(code for code in used if not TYPING_KEYS.match(code) and code not in allowed)
     check(f"  only keys that type ({len(text)} characters)", " ".join(wrong), "")
+    if keys_only:
+        check("  and they did", bool(used), True)
 
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 profile = tempfile.mkdtemp(prefix="ri3-typing.", dir="/dev/shm")
 log = open("/src/target/e2e/agent-typing-chromium.log", "w")
-browser = subprocess.Popen(["chromium", "--no-sandbox", "--test-type", "--no-first-run", f"--user-data-dir={profile}",
-                            f"http://127.0.0.1:{server.server_port}/"], stdout=log, stderr=log)
-wait_for(lambda: state["value"] is not None, 30)
-check("the page opens", str(state["value"]), "")
-subprocess.run([*AGENT, "left_click", "600", "400"], stdout=subprocess.DEVNULL)
+def browse(*flags):
+    """Opens the page in Chromium and clicks into the text field."""
+    state.update(value=None, codes={}, deleted=None)
+    browser = subprocess.Popen(["chromium", "--no-sandbox", "--test-type", "--no-first-run", f"--user-data-dir={profile}",
+                                *flags, f"http://127.0.0.1:{server.server_port}/"], stdout=log, stderr=log)
+    wait_for(lambda: state["value"] is not None, 30)
+    check(f"the page opens {' '.join(flags)}", str(state["value"]), "")
+    subprocess.run([*AGENT, "left_click", "600", "400"], stdout=subprocess.DEVNULL)
+    return browser
 
-types("Polish", "łódź żółw, zażółć gęślą jaźń")
-types("every character of the keyboard", "".join(map(chr, range(0x20, 0x7f))))
+
+def close(browser):
+    browser.terminate()
+    browser.wait()
+
+
 characters = [chr(c) for c in [*range(0xa1, 0xad), *range(0xae, 0x180), *range(0x391, 0x3a2), *range(0x3b1, 0x3ca),
                                *range(0x410, 0x450), *range(0x3042, 0x3097), *range(0x4e00, 0x4e80)]]
+mixed = "Zażółć gęślą jaźń 🦊👍🏽 日本語テキスト, Привет! „cudzysłów” – 10 €/h; path=/tmp/x?a=1&b=[2] "
+
+# Chromium as an app without text-input (it would ask for version 1, which ri3 does not have): everything is typed with
+# keys.
+browser = browse("--enable-wayland-ime", "--wayland-text-input-version=1")
+keys_only = True
+types("Polish", "łódź żółw, zażółć gęślą jaźń")
+types("every character of the keyboard", "".join(map(chr, range(0x20, 0x7f))))
 types(f"{len(characters)} different characters", "".join(characters) + "„”–—…€‰™")
 types("and in another order", "".join(sorted(characters, key=lambda c: ord(c) * 7919 % 1009)))
 types("the order of many characters", "A" + "".join(chr(0x4e00 + i) for i in range(199)) + "BABA")
 types("59 characters, one of them foreign", "ąabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ123456")
 types("newlines and tabs", "jeden\tdwa\n\ttrzy\nłąka\n\n", ("Enter", "Tab"))
-# Chromium cuts characters beyond U+FFFF to 16 bits. That must not disturb what comes after.
+# Chromium cuts characters beyond U+FFFF to 16 bits when they come as keys. That must not disturb what comes after.
 types("around an emoji", "lis 🦊!", known="lis \uf98a!")
 types("a long text", "Pchnąć w tę łódź jeża lub ośm skrzyń fig. ZAŻÓŁĆ GĘŚLĄ JAŹŃ! 0123456789 (ok?) " * 120)
 types("a long text in the layout", "The quick brown fox jumps over the lazy dog. 0123456789 {}[]()! " * 120)
+close(browser)
 
-browser.terminate()
-browser.wait()
+# Chromium as it is, with text-input: the text goes in as a whole, emoji included; line ends and tabs are keys.
+browser = browse()
+keys_only = False
+types("with text-input: emoji", "lis 🦊! 👍🏽 🇵🇱 family: 👨‍👩‍👧")
+types("Polish", "łódź żółw, zażółć gęślą jaźń")
+types("every character of the keyboard", "".join(map(chr, range(0x20, 0x7f))))
+types(f"{len(characters)} different characters", "".join(characters))
+types("newlines and tabs", "jeden\tdwa 🦊\n\ttrzy\nłąka\n\n", ("Enter", "Tab"))
+types("a long mixed text", (mixed + "\n") * 40, ("Enter",))
+close(browser)
 
-# A terminal takes everything, emoji included.
+# A terminal (with text-input) takes everything.
 typed = f"{profile}/typed.txt"
 terminal = subprocess.Popen(["foot", "-T", "typing", "sh", "-c", f"cat >{typed}"])
 wait_for(lambda: b"typing" in subprocess.run([*AGENT, "windows"], capture_output=True).stdout, 10)
 time.sleep(0.5)
-mixed = "Zażółć gęślą jaźń 🦊👍🏽 日本語テキスト, Привет! „cudzysłów” – 10 €/h; path=/tmp/x?a=1&b=[2] "
 text = "".join(mixed + "A" + "".join(map(chr, range(0x4e00 + n, 0x4e00 + n + 70))) + "BABA\n" for n in range(0, 700, 70))
 subprocess.run([*AGENT, "type", "--stdin"], input=text.encode(), stdout=subprocess.DEVNULL)
 got = lambda: open(typed, encoding="utf-8", errors="replace").read() if os.path.exists(typed) else ""

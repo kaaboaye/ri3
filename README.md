@@ -69,13 +69,18 @@ as `AGENTS.md` and points `$RI3_DOCS` there.
   `left_click_drag`, `mouse_move`, `left_mouse_down`/`left_mouse_up`, `cursor_position`, `scroll`, `type`, `key`,
   `hold_key`, `wait`. Coordinates are pixels of the session's screenshot, which shows its 1280×800 desktop.
   `type` handles any Unicode regardless of the keyboard layout (characters missing from it are typed through a
-  temporary keymap).
+  temporary keymap, emoji through text-input where the text field has it).
 - ri3-specific: `session start|stop|list`, `launch` (start an app inside the session; tells the windows it opened, or
   why it failed), `i3_command` (i3 commands in the session's own ri3), `windows` (the session's windows with app id,
-  title, geometry, focus).
+  title, geometry, focus), `session_status` and `wait_for_control` (whether the user is in control).
+- `batch` runs a list of actions in one call and can end with a screenshot once the picture is still: harnesses spend
+  seconds on every call, ri3 milliseconds.
+- `type` takes the text from a program's output if asked (`op read …`): the agent never sees the secret, and it is only
+  typed into the window that had the focus when the agent asked.
+- Failures carry a code next to the message; the MCP server returns replies as `structuredContent` too.
 - ri3 answers at once. What takes time (waiting, holding a key, watching what a launched program does, typing long
-  texts piece by piece) happens in `ri3-agent`.
-- Later: an accessibility tree with element refs (AT-SPI), wait-until-idle, per-seat clipboard access.
+  texts piece by piece, waiting for a still picture) happens in `ri3-agent`.
+- Later: an accessibility tree with element refs (AT-SPI), per-seat clipboard access.
 
 ## Architecture
 

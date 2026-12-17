@@ -5,7 +5,8 @@
 //! app so in a way that makes some (foot) drop the text. Here text goes out at the end of an event loop iteration,
 //! when everything the apps said until then is read, and always counts as an answer to that.
 //!
-//! Apps only hear of it while there is an input method, like in other compositors.
+//! Apps only hear of it while there is an input method, like in other compositors. In an agent session the agent is one
+//! (see `crate::agent::typing`).
 
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::{
     zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
@@ -71,6 +72,11 @@ impl TextFields {
         self.fields.iter().filter_map(move |f| Some((&f.object, surface.filter(|s| of(s, f))?)))
     }
 
+    /// How often the app committed the active field: it answers what it was written that way.
+    pub fn active_commits(&self) -> Option<u32> {
+        self.fields.iter().find(|f| Some(&f.object) == self.active.as_ref()).map(|f| f.commits)
+    }
+
     /// Writes into the active field.
     pub fn write(&self, text: Text) {
         let Some(field) = self.fields.iter().find(|f| Some(&f.object) == self.active.as_ref()) else { return };
@@ -95,7 +101,7 @@ impl Ri3 {
             .seat
             .get_keyboard()
             .and_then(|keyboard| keyboard.current_focus())
-            .filter(|_| self.input_method.is_connected() && !self.lock.locked)
+            .filter(|_| (self.input_method.is_connected() || self.agent_name.is_some()) && !self.lock.locked)
             .and_then(|target| target.wl_surface().map(|surface| surface.into_owned()));
         if focus == self.text_fields.focus {
             return;

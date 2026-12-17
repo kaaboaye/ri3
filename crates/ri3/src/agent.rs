@@ -15,6 +15,7 @@ pub mod supervisor;
 mod typing;
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use base64::Engine;
 use serde_json::{Value, json};
@@ -46,12 +47,62 @@ const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 
 /// What a ri3 that is an agent session knows about that.
-#[derive(Default)]
 pub struct AgentState {
     /// The session's first process, which ends it (see [`supervisor`]).
     pub supervisor: Option<i32>,
     pub control: control::UserControl,
     pub launches: launch::Launches,
+    typing: typing::Typing,
+    /// When the picture changed last, as far as ri3 knows: something was drawn or moved.
+    changed: Instant,
+}
+
+impl AgentState {
+    pub fn new(supervisor: Option<i32>) -> AgentState {
+        AgentState { supervisor, ..AgentState::default() }
+    }
+}
+
+impl Default for AgentState {
+    fn default() -> AgentState {
+        AgentState {
+            supervisor: None,
+            control: Default::default(),
+            launches: Default::default(),
+            typing: Default::default(),
+            changed: Instant::now(),
+        }
+    }
+}
+
+/// Why an action did nothing: a code for programs and a message for people. The codes are in docs/for-agents.md.
+#[derive(Debug)]
+pub struct Failure {
+    code: &'static str,
+    message: String,
+}
+
+impl Failure {
+    fn new(code: &'static str, message: impl Into<String>) -> Failure {
+        Failure { code, message: message.into() }
+    }
+
+    fn reply(self) -> Value {
+        json!({ "success": false, "error": self.message, "code": self.code })
+    }
+}
+
+/// Most messages say what is wrong with the request.
+impl From<String> for Failure {
+    fn from(message: String) -> Failure {
+        Failure::new("invalid_params", message)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Failure {
+        Failure::new("invalid_params", message)
+    }
 }
 
 /// The title of a session's window. The name comes first, so it is seen in a narrow tab.
@@ -64,8 +115,8 @@ fn session_of_title(title: &str) -> Option<&str> {
     title.strip_prefix("ri3 agent: ").or_else(|| title.strip_suffix(')')?.split_once(" (").map(|(name, _)| name))
 }
 
-fn error(message: impl Into<String>) -> Value {
-    json!({ "success": false, "error": message.into() })
+fn error(code: &'static str, message: impl Into<String>) -> Value {
+    Failure::new(code, message).reply()
 }
 
 /// The socket of the agent session called `name`.
@@ -154,17 +205,17 @@ impl Ri3 {
     pub fn handle_agent_request(&mut self, payload: &[u8]) -> Value {
         let request: Value = match serde_json::from_slice(payload) {
             Ok(v) => v,
-            Err(err) => return error(format!("invalid JSON: {err}")),
+            Err(err) => return error("invalid_params", format!("invalid JSON: {err}")),
         };
         let action = request["action"].as_str().unwrap_or("");
         match action {
             // A session's ri3 has no sessions of its own. One that only plays the agent in tests has.
             "session_start" | "session_stop" | "session_list" if matches!(self.backend, Backend::Nested(_)) => {
-                error("this is an agent session; manage sessions through the user's ri3")
+                error("not_here", "this is an agent session; manage sessions through the user's ri3")
             }
             "session_start" | "session_stop" | "session_list" => self.handle_session_request(action, &request),
             _ if self.agent_name.is_none() && action != "screenshot" => {
-                error("not an agent session: start one with `ri3-agent session start NAME`")
+                error("not_here", "not an agent session: start one with `ri3-agent session start NAME`")
             }
             _ => self.computer_use(action, &request),
         }
@@ -193,28 +244,98 @@ impl Ri3 {
         (x / s, y / s).into()
     }
 
-    fn capture(&mut self) -> Result<Screenshot, String> {
-        let output = self.space.outputs().next().cloned().ok_or("no output")?;
+    /// The size of screenshots.
+    fn screenshot_size(&self) -> (f64, f64) {
+        let (w, h) = self.desktop_size();
+        let s = self.screenshot_scale();
+        ((f64::from(w) * s).round(), (f64::from(h) * s).round())
+    }
+
+    /// The place `key` of a request names, if it names one. A place beside the screen is a mistake, not the edge.
+    fn place(&self, r: &Value, key: &str) -> Result<Option<Point<f64, Logical>>, Failure> {
+        let Some((x, y)) = point(&r[key]) else { return Ok(None) };
+        let (w, h) = self.input_area();
+        if !(0.0..w).contains(&x) || !(0.0..h).contains(&y) {
+            let message = format!("{key} [{x}, {y}] is outside the screen, which is {w}x{h} pixels in screenshots");
+            return Err(Failure::new("out_of_screen", message));
+        }
+        Ok(Some(self.to_output((x, y))))
+    }
+
+    /// Where input can go, in screenshot pixels: a session's one screen, all monitors of a ri3 that only plays the agent.
+    fn input_area(&self) -> (f64, f64) {
+        let geometries = self.space.outputs().filter_map(|output| self.space.output_geometry(output));
+        let Some(area) = geometries.reduce(|a, b| a.merge(b)) else { return self.screenshot_size() };
+        let s = self.screenshot_scale();
+        ((f64::from(area.loc.x + area.size.w) * s).round(), (f64::from(area.loc.y + area.size.h) * s).round())
+    }
+
+    /// What `status` tells: who is in control, whether the picture is still, which window has the focus.
+    fn status(&self) -> Value {
+        let control = &self.agent.control;
+        let in_control = control.is_active();
+        let (w, h) = self.screenshot_size();
+        let focused = self.tree.focused(&Owner::User).and_then(|con| {
+            let window = self.tree.get(con).window.as_ref()?;
+            Some(json!({ "id": con.0, "app_id": window.class, "title": window.title }))
+        });
+        let mut reply = json!({
+            "success": true,
+            "user_in_control": in_control,
+            "screen": [w as u32, h as u32],
+            "still_ms": self.agent.changed.elapsed().as_millis() as u64,
+            "focused": focused,
+            "windows": self.tree.all_windows().len(),
+            "typing": self.agent.typing.pending(),
+        });
+        if in_control {
+            let idle = control.idle(Instant::now());
+            reply["user_idle_s"] = json!(idle.as_secs());
+            reply["control_back_in_s"] = json!(control::idle_limit().saturating_sub(idle).as_secs());
+        }
+        reply
+    }
+
+    /// Runs after every turn of the event loop in a session.
+    pub fn agent_after_dispatch(&mut self) {
+        if self.needs_redraw {
+            self.agent.changed = Instant::now();
+        }
+        self.type_queued(false);
+    }
+
+    fn capture(&mut self) -> Result<Screenshot, Failure> {
+        let output = self.space.outputs().next().cloned().ok_or(Failure::new("failed", "no output"))?;
         let (mut scene, backend) = self.scene();
-        backend.screenshot(&mut scene, &output)
+        backend.screenshot(&mut scene, &output).map_err(|err| Failure::new("failed", err))
     }
 
     fn computer_use(&mut self, action: &str, r: &Value) -> Value {
         // Letting go of a key is allowed as well, or it would stay down for the user.
         let mutating = !matches!(
             action,
-            "screenshot" | "zoom" | "cursor_position" | "windows" | "wait" | "key_up" | "launch_status" | "close_windows"
+            "screenshot"
+                | "zoom"
+                | "cursor_position"
+                | "windows"
+                | "status"
+                | "wait"
+                | "key_up"
+                | "launch_status"
+                | "close_windows"
         );
+        // What was typed before comes first, also for a client that does not wait until it is.
+        self.type_queued(mutating && action != "type");
         if mutating && self.agent.control.is_active() {
-            let idle = self.agent.control.idle(std::time::Instant::now()).as_secs();
-            return error(format!(
+            let idle = self.agent.control.idle(Instant::now()).as_secs();
+            return error("user_in_control", format!(
                 "user_in_control: the user clicked or typed in this session, last {idle} s ago, and is working in it. Wait \
                  and try again: you get control back when they leave its window, or after {} s without input. Take a new \
                  screenshot then.",
                 control::idle_limit().as_secs()
             ));
         }
-        let result = match action {
+        let result: Result<Value, Failure> = match action {
             "screenshot" => self.capture().map(|shot| {
                 let scaled = scale_image(&shot, self.scale_to_screenshot(&shot));
                 image_reply(&scaled)
@@ -226,19 +347,29 @@ impl Ri3 {
                 });
                 match region {
                     None => Err("zoom needs region: [x0, y0, x1, y1]".into()),
+                    Some((x0, y0, x1, y1)) if x0.max(x1) > self.screenshot_size().0 || y0.max(y1) > self.screenshot_size().1 => {
+                        // Screenshots only show the first monitor.
+                        let (w, h) = self.screenshot_size();
+                        Err(Failure::new("out_of_screen", format!("the region is not on the screen, which is {w}x{h} pixels")))
+                    }
                     Some((x0, y0, x1, y1)) => self.capture().map(|shot| {
                         let s = self.scale_to_screenshot(&shot);
                         image_reply(&crop(&shot, x0 / s, y0 / s, x1 / s, y1 / s))
                     }),
                 }
             }
-            "mouse_move" => self.require_point(r, "coordinate").map(|p| {
-                self.pointer_to(p);
-                json!({ "success": true })
-            }),
+            "mouse_move" => match self.place(r, "coordinate") {
+                Ok(Some(p)) => {
+                    self.pointer_to(p);
+                    Ok(json!({ "success": true }))
+                }
+                Ok(None) => Err("missing coordinate: [x, y]".into()),
+                Err(failure) => Err(failure),
+            },
             "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" => {
-                if let Some(p) = point(&r["coordinate"]) {
-                    self.pointer_to(self.to_output(p));
+                match self.place(r, "coordinate") {
+                    Ok(p) => p.into_iter().for_each(|p| self.pointer_to(p)),
+                    Err(failure) => return failure.reply(),
                 }
                 let button = match action {
                     "right_click" => BTN_RIGHT,
@@ -259,22 +390,24 @@ impl Ri3 {
                     }
                 })
                 .map(|_| json!({ "success": true }))
+                .map_err(Failure::from)
             }
             "left_mouse_down" | "left_mouse_up" => {
-                if let Some(p) = point(&r["coordinate"]) {
-                    self.pointer_to(self.to_output(p));
+                match self.place(r, "coordinate") {
+                    Ok(p) => p.into_iter().for_each(|p| self.pointer_to(p)),
+                    Err(failure) => return failure.reply(),
                 }
                 // Modifiers are held around the press or release only, e.g. for a `floating_modifier` drag.
                 let mods: Vec<Keysym> =
                     r["text"].as_str().unwrap_or("").split('+').filter(|s| !s.is_empty()).filter_map(modifier_keysym).collect();
                 let down = action == "left_mouse_down";
-                self.with_modifiers(&mods, |state| state.button(BTN_LEFT, down)).map(|_| json!({ "success": true }))
+                self.with_modifiers(&mods, |state| state.button(BTN_LEFT, down)).map(|_| json!({ "success": true })).map_err(Failure::from)
             }
-            "left_click_drag" => match (point(&r["start_coordinate"]), point(&r["coordinate"])) {
-                (Some(a), Some(b)) => {
-                    self.pointer_to(self.to_output(a));
+            "left_click_drag" => match (self.place(r, "start_coordinate"), self.place(r, "coordinate")) {
+                (Err(failure), _) | (_, Err(failure)) => Err(failure),
+                (Ok(Some(a)), Ok(Some(b))) => {
+                    self.pointer_to(a);
                     self.button(BTN_LEFT, true);
-                    let (a, b) = (self.to_output(a), self.to_output(b));
                     for i in 1..=10 {
                         let t = i as f64 / 10.0;
                         self.pointer_to((a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t).into());
@@ -290,8 +423,9 @@ impl Ri3 {
                 Ok(json!({ "success": true, "coordinate": [(p.x * s).round() as i64, (p.y * s).round() as i64] }))
             }
             "scroll" => {
-                if let Some(p) = point(&r["coordinate"]) {
-                    self.pointer_to(self.to_output(p));
+                match self.place(r, "coordinate") {
+                    Ok(p) => p.into_iter().for_each(|p| self.pointer_to(p)),
+                    Err(failure) => return failure.reply(),
                 }
                 let amount = r["scroll_amount"].as_f64().unwrap_or(3.0);
                 let (h, v) = match r["scroll_direction"].as_str().unwrap_or("down") {
@@ -299,14 +433,18 @@ impl Ri3 {
                     "down" => (0.0, amount),
                     "left" => (-amount, 0.0),
                     "right" => (amount, 0.0),
-                    other => return error(format!("unknown scroll_direction {other:?}")),
+                    other => return error("invalid_params", format!("unknown scroll_direction {other:?}")),
                 };
                 self.scroll(h, v);
                 Ok(json!({ "success": true }))
             }
-            "type" => match r["text"].as_str() {
-                Some(text) => self.type_text(text).map(|_| json!({ "success": true })),
-                None => Err("type needs text".into()),
+            "type" => match (r["text"].as_str(), r["window"].as_u64()) {
+                // Text meant for another window, such as a password, is not typed.
+                (Some(_), Some(window)) if self.tree.focused(&Owner::User).map(|con| con.0) != Some(window) => {
+                    Err(Failure::new("focus_changed", "another window has the focus now; nothing was typed"))
+                }
+                (Some(text), _) => self.type_text(text).map(|_| json!({ "success": true })).map_err(Failure::from),
+                (None, _) => Err("type needs text".into()),
             },
             "key" | "key_down" | "key_up" => match r["text"].as_str() {
                 Some(combo) => {
@@ -318,9 +456,9 @@ impl Ri3 {
                             break;
                         }
                     }
-                    result.map(|_| json!({ "success": true }))
+                    result.map(|_| json!({ "success": true })).map_err(Failure::from)
                 }
-                None => Err(format!("{action} needs text, e.g. \"ctrl+l\"")),
+                None => Err(format!("{action} needs text, e.g. \"ctrl+l\"").into()),
             },
             "launch" => match r["command"].as_str() {
                 Some(command) => self.launch(command),
@@ -331,17 +469,17 @@ impl Ri3 {
                 Some(command) => Ok(self.i3_command(command)),
                 None => Err("i3_command needs command".into()),
             },
-            "windows" => Ok(json!({ "success": true, "windows": self.windows_list() })),
+            "windows" => {
+                let windows = self.windows_list();
+                Ok(json!({ "success": true, "user_in_control": self.agent.control.is_active(), "windows": windows }))
+            }
+            "status" => Ok(self.status()),
             "close_windows" => Ok(self.close_windows()),
             "wait" => Ok(json!({ "success": true })),
-            other => Err(format!("unknown action {other:?}")),
+            other => Err(Failure::new("unknown_action", format!("unknown action {other:?}"))),
         };
         self.apply_layout();
-        result.unwrap_or_else(error)
-    }
-
-    fn require_point(&self, r: &Value, key: &str) -> Result<Point<f64, Logical>, String> {
-        point(&r[key]).map(|p| self.to_output(p)).ok_or_else(|| format!("missing {key}: [x, y]"))
+        result.unwrap_or_else(Failure::reply)
     }
 
     // Agent input goes through the same paths as the user's devices: bindings, drags, the session lock.

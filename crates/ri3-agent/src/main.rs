@@ -9,6 +9,7 @@
 
 mod actions;
 mod mcp;
+mod secret;
 mod session;
 
 use std::io::Read;
@@ -32,14 +33,23 @@ actions (coordinates are pixels of the session's screenshots):
   scroll X Y up|down|left|right [AMOUNT]
   type TEXT...                         type text (any Unicode)
   type --stdin                         type text read from stdin (keeps secrets out of command lines)
+  type --command [--timeout S] PROGRAM [ARGS...]
+                                       type what a program prints, e.g. `op read op://…`, into the window that has the
+                                       focus now; nothing of it is printed, also not when it fails
   key COMBO [--repeat N]               e.g. Return, ctrl+l, ctrl+shift+t
   hold_key COMBO SECONDS
   wait SECONDS
   launch COMMAND...                    start a program in the session; prints the windows it opened, or why it failed
   i3_command COMMAND...                run i3 commands in the session (not in the user's ri3)
-  windows                              list the session's windows
+  windows                              list the session's windows, and whether the user is in control
+  session_status                       who is in control, the screen size, the focused window, how still the picture is
+  wait_for_control [SECONDS]           wait until the user is no longer in control (default 60 s)
+  batch [-o FILE]                      run the actions in the JSON on stdin, in one go; stops at the first that fails:
+                                       {\"actions\": [{\"action\": \"key\", \"text\": \"ctrl+l\"}, …], \"screenshot\": true}
 
   user-screenshot [-o FILE]            screenshot of the user's own screen (not a session; for tests)
+
+Failures print {\"success\": false, \"error\": …, \"code\": …} and end with status 1. The codes are in the guide.
 
 The session comes from --session or $RI3_AGENT_SESSION.";
 
@@ -62,20 +72,22 @@ fn print_reply(reply: &Value) -> ExitCode {
     if reply["success"] == true { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-/// Saves the image of a screenshot/zoom reply and replaces the data with the file path.
-fn save_image(reply: Value, file: Option<String>, session: &str) -> ExitCode {
-    if reply["success"] != true {
+/// Saves the image of a screenshot, zoom or batch reply and replaces the data with the file path.
+fn save_image(mut reply: Value, file: Option<String>, session: &str) -> ExitCode {
+    if reply.get("png").is_none() {
         return print_reply(&reply);
     }
     let png = match session::decode_png(&reply) {
         Ok(p) => p,
-        Err(e) => return fail(e),
+        Err(e) => return print_reply(&e.reply()),
     };
     let path = file.map(Into::into).unwrap_or_else(|| session::default_screenshot_path(session));
     if let Err(e) = std::fs::write(&path, png) {
         return fail(format!("{}: {e}", path.display()));
     }
-    print_reply(&json!({ "success": true, "file": path, "width": reply["width"], "height": reply["height"] }))
+    reply.as_object_mut().map(|reply| reply.remove("png"));
+    reply["file"] = json!(path);
+    print_reply(&reply)
 }
 
 fn main() -> ExitCode {
@@ -105,7 +117,7 @@ fn main() -> ExitCode {
             };
             return match reply {
                 Ok(r) => print_reply(&r),
-                Err(e) => fail(e),
+                Err(e) => print_reply(&e.reply()),
             };
         }
         "mcp" => return mcp::serve(session),
@@ -113,7 +125,7 @@ fn main() -> ExitCode {
             let file = rest.iter().position(|a| a == "-o").and_then(|i| rest.get(i + 1)).cloned();
             return match session::to_main(json!({ "action": "screenshot" })) {
                 Ok(reply) => save_image(reply, file, "user"),
-                Err(e) => fail(e),
+                Err(e) => print_reply(&e.reply()),
             };
         }
         _ => {}
@@ -133,7 +145,23 @@ fn main() -> ExitCode {
     }
 
     let params = match action.as_str() {
-        "screenshot" | "cursor_position" | "windows" => json!({}),
+        "screenshot" | "cursor_position" | "windows" | "session_status" => json!({}),
+        "wait_for_control" => match rest.first().map(|s| s.parse::<f64>()) {
+            Some(Ok(secs)) => json!({ "timeout": secs }),
+            Some(Err(_)) => return usage(),
+            None => json!({}),
+        },
+        "batch" => {
+            let mut input = String::new();
+            if let Err(e) = std::io::stdin().read_to_string(&mut input) {
+                return fail(e);
+            }
+            match serde_json::from_str::<Value>(&input) {
+                Ok(actions @ Value::Array(_)) => json!({ "actions": actions }),
+                Ok(batch @ Value::Object(_)) => batch,
+                _ => return fail("batch reads JSON from stdin: a list of actions, or {\"actions\": […], \"screenshot\": true}"),
+            }
+        }
         "zoom" => match (num(rest.first()), num(rest.get(1)), num(rest.get(2)), num(rest.get(3))) {
             (Some(a), Some(b), Some(c), Some(d)) => json!({ "region": [a, b, c, d] }),
             _ => return usage(),
@@ -170,6 +198,20 @@ fn main() -> ExitCode {
             }
             _ => return usage(),
         },
+        "type" if rest.first().map(String::as_str) == Some("--command") => {
+            let mut command = &rest[1..];
+            let mut p = json!({});
+            if command.first().map(String::as_str) == Some("--timeout") {
+                let Some(secs) = command.get(1).and_then(|s| s.parse::<f64>().ok()) else { return usage() };
+                p["timeout"] = json!(secs);
+                command = &command[2..];
+            }
+            if command.is_empty() {
+                return usage();
+            }
+            p["from_command"] = json!(command);
+            p
+        }
         "type" => {
             if rest.first().map(String::as_str) == Some("--stdin") {
                 let mut text = String::new();
@@ -209,9 +251,13 @@ fn main() -> ExitCode {
     };
 
     match actions::run(&session, &action, &params) {
-        Ok(reply) if matches!(action.as_str(), "screenshot" | "zoom") => save_image(reply, output_file, &session),
+        Ok(reply) if matches!(action.as_str(), "screenshot" | "zoom" | "batch") => save_image(reply, output_file, &session),
         Ok(reply) => print_reply(&reply),
-        Err(e) if e.starts_with("no agent session") => fail(format!("{e}; start it with `ri3-agent session start {session}`")),
-        Err(e) => fail(e),
+        Err(mut e) => {
+            if e.code == "no_session" {
+                e.message.push_str(&format!("; start it with `ri3-agent session start {session}`"));
+            }
+            print_reply(&e.reply())
+        }
     }
 }

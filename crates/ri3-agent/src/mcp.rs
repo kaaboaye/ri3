@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use serde_json::{Value, json};
 
 use crate::actions::{ACTIONS, find, run};
-use crate::session;
+use crate::session::{self, Failure};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -46,66 +46,63 @@ fn tools() -> Vec<Value> {
     tools
 }
 
-fn text_result(value: &Value, is_error: bool) -> Value {
-    json!({ "content": [{ "type": "text", "text": value.to_string() }], "isError": is_error })
+/// A tool's result: the reply as structured content and as text, with its image if it has one.
+fn result(mut reply: Value) -> Value {
+    let is_error = reply["success"] != true;
+    let png = reply.as_object_mut().and_then(|reply| reply.remove("png"));
+    let mut content: Vec<Value> = png.map(|png| json!({ "type": "image", "data": png, "mimeType": "image/png" })).into_iter().collect();
+    content.push(json!({ "type": "text", "text": reply.to_string() }));
+    json!({ "content": content, "structuredContent": reply, "isError": is_error })
+}
+
+fn failure(failure: Failure) -> Value {
+    result(failure.reply())
+}
+
+/// A session is missing: the tool to start one is right there.
+fn hint(mut failure: Failure) -> Failure {
+    if failure.code == "no_session" {
+        failure.message.push_str("; start it with the session_start tool");
+    }
+    failure
 }
 
 fn call(name: &str, args: &Value, current: &mut Option<String>) -> Value {
     match name {
         "session_start" => {
             let Some(session_name) = args["name"].as_str() else {
-                return text_result(&json!("session_start needs name"), true);
+                return failure(Failure::from("session_start needs name"));
             };
             match session::start(session_name) {
                 Ok(reply) => {
-                    let ok = reply["success"] == true;
-                    if ok {
+                    if reply["success"] == true {
                         *current = Some(session_name.to_string());
                     }
-                    text_result(&reply, !ok)
+                    result(reply)
                 }
-                Err(e) => text_result(&json!(e), true),
+                Err(e) => failure(e),
             }
         }
         "session_stop" => {
             let Some(session_name) = args["name"].as_str() else {
-                return text_result(&json!("session_stop needs name"), true);
+                return failure(Failure::from("session_stop needs name"));
             };
             current.take_if(|current| current == session_name);
-            match session::stop(session_name) {
-                Ok(r) => text_result(&r, r["success"] != true),
-                Err(e) => text_result(&json!(e), true),
-            }
+            session::stop(session_name).map_or_else(failure, result)
         }
-        "session_list" => match session::to_main(json!({ "action": "session_list" })) {
-            Ok(r) => text_result(&r, false),
-            Err(e) => text_result(&json!(e), true),
-        },
+        "session_list" => session::to_main(json!({ "action": "session_list" })).map_or_else(failure, result),
         _ if find(name).is_some() => {
             let session = args["session"].as_str().map(String::from).or_else(|| current.clone());
             let Some(session) = session else {
-                return text_result(&json!("no session: call session_start first"), true);
+                return failure(Failure::new("no_session", "no session: call session_start first"));
             };
             let mut params = args.clone();
             if let Some(obj) = params.as_object_mut() {
                 obj.remove("session");
             }
-            match run(&session, name, &params) {
-                Ok(reply) if reply["success"] == true && reply.get("png").is_some() => json!({
-                    "content": [
-                        { "type": "image", "data": reply["png"], "mimeType": "image/png" },
-                        { "type": "text", "text": format!("{}x{} screenshot", reply["width"], reply["height"]) },
-                    ],
-                    "isError": false,
-                }),
-                Ok(reply) => text_result(&reply, reply["success"] != true),
-                Err(e) if e.starts_with("no agent session") => {
-                    text_result(&json!(format!("{e}; start it with the session_start tool")), true)
-                }
-                Err(e) => text_result(&json!(e), true),
-            }
+            run(&session, name, &params).map_err(hint).map_or_else(failure, result)
         }
-        _ => text_result(&json!(format!("unknown tool {name}")), true),
+        _ => failure(Failure::new("unknown_action", format!("unknown tool {name}"))),
     }
 }
 
@@ -131,9 +128,11 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                 "serverInfo": { "name": "ri3-agent", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": format!(
                     "Computer use in a ri3 agent session, a desktop of your own (1280x800) that the user sees as a window. \
-                     Start with session_start, then take a screenshot; coordinates are pixels of the screenshot. An action \
-                     that fails with user_in_control did nothing: the user is working in the session, so wait and try \
-                     again.{}",
+                     Start with session_start, then take a screenshot; coordinates are pixels of the screenshot. Several \
+                     steps in a row go faster in one batch, which can end with a screenshot. Errors have a code in \
+                     structuredContent: user_in_control means the user is working in the session and nothing was done, so \
+                     call wait_for_control and take a new screenshot. To type a secret, give type a from_command (e.g. op \
+                     read): you never see it.{}",
                     ri3_ipc::guide_hint()
                 ),
             }))),

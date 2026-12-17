@@ -31,20 +31,33 @@ step in. It looks the same to you whatever they do with that window, also while 
                                                     # opened, or why it failed
     ri3-agent screenshot                            # prints the path of a PNG to look at
     ri3-agent left_click 640 400                    # pixels of that screenshot
-    ri3-agent type 'some text'                      # secrets: … | ri3-agent type --stdin
+    ri3-agent type 'some text'                      # any text, emoji included
+    ri3-agent type --command op read op://Private/GitHub/password   # a secret, see below
     ri3-agent key ctrl+l
     ri3-agent windows
     ri3-agent i3_command '[class="foot"] focus'     # i3 commands for the windows in your session, not for the user's
+    echo '{"actions": [{"action": "key", "text": "ctrl+l"}, {"action": "type", "text": "example.com\n"}],
+           "screenshot": true}' | ri3-agent batch  # several steps in one go, then a screenshot once the screen is still
     ri3-agent session stop NAME                     # when you are done; closes everything in it
 
-- `ri3-agent --help` lists all actions, `ri3-agent mcp` is the same as an MCP server.
-- `user_in_control`: the user clicked or typed in your session and is working in it, for example to log in for you. Wait,
-  then try again: you get control back when they leave its window, or after two minutes without input. Take a new
-  screenshot then, as they changed things. Screenshots work meanwhile.
+- `ri3-agent --help` lists all actions, `ri3-agent mcp` is the same as an MCP server. Each call there costs a round trip
+  of yours: `batch` runs a list of actions in one, stops at the first that fails and says which (`failed_at`, `done`),
+  and can end with a screenshot or zoom.
+- `user_in_control`: the user clicked or typed in your session and is working in it, for example to log in for you.
+  Nothing was done. `ri3-agent wait_for_control [SECONDS]` waits until they leave its window, or until two minutes
+  without input; take a new screenshot then, as they changed things. Screenshots work meanwhile. `session_status` and
+  `windows` say who is in control.
+- Secrets: `type --command PROGRAM ARGS…` (`from_command` in MCP) types what the program prints, without its last line
+  end, into the window that has the focus now, and nothing if another one gets it meanwhile. You never see the output,
+  not even in errors. The program runs with your environment, so `op` can ask the user for approval in 1Password first.
+  Nothing checks which page is open: look at a screenshot before.
 - File choosers and dialogs open inside the session; type a path into them.
 - Your files, `op`, ssh and gpg work in the session as outside. The keyring, `systemctl --user` and notifications do not.
-- `type` takes any text, but Chromium and Electron apps do not get emoji right yet.
 - Everything you start with `launch` ends with the session.
+- Failures say `"success": false` with an `error` for you to read and a `code`: `user_in_control`; `no_session` (start
+  it); `out_of_screen` (a coordinate beside the screenshot); `invalid_params`; `not_found`; `unknown_action`;
+  `command_failed` (`launch` or `--command`); `focus_changed` (a secret was not typed); `timeout`; `session_stopping`;
+  `no_ri3`; `failed` for anything else.
 
 ## Which tools work
 

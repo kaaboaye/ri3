@@ -189,11 +189,12 @@ impl Ri3 {
         let screencopy = crate::screencopy::Screencopy::new(&dh);
         let output_power = crate::output_power::OutputPower::new(&dh);
         let shortcuts = crate::shortcuts::Shortcuts::new(&dh);
+        // In an agent session the agent types, and writes into text fields.
         if options.agent.is_none() {
             crate::virtual_keyboard::create_global(&dh);
-            crate::text_input::create_global(&dh);
             crate::input_method::create_global(&dh);
         }
+        crate::text_input::create_global(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(Default::default(), 600, 25)?;
@@ -285,7 +286,7 @@ impl Ri3 {
             binding_mode: "default".into(),
             ipc_clients: IpcClients::default(),
             agent_name: options.agent.clone(),
-            agent: crate::agent::AgentState { supervisor: options.supervisor, ..Default::default() },
+            agent: crate::agent::AgentState::new(options.supervisor),
             sessions: Default::default(),
             bars: Default::default(),
             nagbars: Default::default(),
@@ -375,6 +376,9 @@ impl Ri3 {
         self.finish_popup_grab();
         self.update_drag();
         self.update_input_method();
+        if self.agent_name.is_some() {
+            self.agent_after_dispatch();
+        }
         self.update_shortcuts();
         self.update_surfaces_above();
         if self.needs_redraw {

@@ -86,6 +86,69 @@ check "scrolling does" "$(agent type no)" "False user_in_control"
 $U mouse_move 1200 333 >/dev/null
 check "until the pointer leaves" "$(agent key Return)" "True "
 
+echo "== who is in control"
+check "nobody" "$($A session_status | field "r['user_in_control'], r['screen'], r['focused']['title']")" "False [1280, 800] inside"
+click 320 300
+check "the user" "$($A session_status | field "r['user_in_control'], r['control_back_in_s'] <= 1")$($A windows | field "r['user_in_control']")" "True TrueTrue"
+check "waiting in vain" "$($A wait_for_control 0.3 | field "r['success'], r['code']")" "False timeout"
+check "waiting until they forget about it" "$($A wait_for_control 5 | field "r['success'], r['waited_s'] < 3")" "True True"
+check "an action outside the screen" "$($A left_click 1280 10 | field "r['success'], r['code']")" "False out_of_screen"
+$U left_click 1200 333 >/dev/null
+
+echo "== batch"
+batch() { $A batch -o "$E/agent-batch.png" | field "r['success'], r['done'], r.get('failed_at'), r.get('code'), r.get('settled'), 'file' in r"; }
+check "in one go" "$(echo '{"actions": [{"action": "type", "text": "b1 "}, {"action": "key", "text": "Return"},
+    {"action": "type", "text": "b2 "}], "screenshot": true}' | batch)" "True 3 None None True True"
+check "up to a mistake" "$(echo '[{"action": "type", "text": "b3 "}, {"action": "mouse_move", "coordinate": [2000, 10]},
+    {"action": "type", "text": "never"}]' | batch)" "False 1 1 out_of_screen None False"
+click 320 300
+check "or until the user takes control, with a picture all the same" "$(echo '{"actions": [{"action": "key", "text": "x"}],
+    "zoom": [0, 0, 100, 100]}' | batch)" "False 0 0 user_in_control True True"
+$U left_click 1200 333 >/dev/null
+check "no screenshot in the middle" "$(echo '[{"action": "screenshot"}, {"action": "key", "text": "x"}]' | batch)" "False 0 0 invalid_params None False"
+$A key Return >/dev/null; sleep 0.3
+check "what was typed" "$(tail -3 "$E/agent-typed.txt" | tr '\n' '|')" "six |b1 |b2 b3 |"
+
+echo "== secrets"
+# Not in /dev/shm, from where nothing may run in some containers.
+work=$(mktemp -d /tmp/ri3-agent.XXXXXX)
+secret="correct horse 🐴 battery"
+# A stand-in for the 1Password app in the user's runtime directory, which hands the secret over once the user approved,
+# and for `op`, which asks it.
+cat >"$work/app.py" <<PY
+import os, socket, time
+server = socket.socket(socket.AF_UNIX); server.bind("$XDG_RUNTIME_DIR/stand-in-1password.sock"); server.listen()
+while True:
+    client, _ = server.accept()
+    while not os.path.exists("$work/approved"): time.sleep(0.05)
+    os.remove("$work/approved"); client.sendall("$secret".encode()); client.close()
+PY
+cat >"$work/op" <<PY
+#!/usr/bin/env python3
+import os, socket, sys
+client = socket.socket(socket.AF_UNIX); client.connect(os.environ["XDG_RUNTIME_DIR"] + "/stand-in-1password.sock")
+sys.stdout.write(client.recv(999).decode() + "\n")
+PY
+chmod +x "$work/op"
+python3 "$work/app.py" & app=$!
+$A launch "foot -T secret sh -c 'stty -echo -icanon; cat >$work/typed'" >/dev/null
+secret_type() { $A type --command "$@" | tee -a "$work/replies" | field "r['success'], r.get('code')"; tail -1 "$work/replies" >&2; }
+(sleep 1; touch "$work/approved") &
+check "typed once the user approved" "$(secret_type "$work/op" read op://Private/stand-in/password)" "True None"
+wait_for '[ "$(cat "$work/typed")" = "$secret" ]'
+(sleep 1; $A i3_command '[title="inside"] focus' >/dev/null; touch "$work/approved") &
+check "not if another window got the focus meanwhile" "$(secret_type "$work/op" read op://Private/stand-in/password)" "False focus_changed"
+$A i3_command '[title="secret"] focus' >/dev/null
+check "a program that fails" "$(secret_type sh -c "echo '$secret'; echo '$secret' >&2; exit 1")" "False command_failed"
+check "or takes too long" "$(secret_type --timeout 0.5 "$work/op" read op://Private/stand-in/password)" "False timeout"
+rm -f "$work/approved"
+sleep 0.3
+check "only the right window got it" "$(cat "$work/typed")|$(grep -c horse "$E/agent-typed.txt")" "$secret|0"
+check "the agent never saw it" "$(grep -c horse "$work/replies")" 0
+check "nor did a log" "$(grep -c horse "$E/agent.log")" 0
+kill $app
+rm -rf "$work"
+
 echo "== the desktop stays the same"
 desktop="1280 800"
 check "in a tile" "$(size tile)" "$desktop"
@@ -120,13 +183,32 @@ def ask(method, **params):
 def call(tool, /, **arguments):
     reply = ask("tools/call", name=tool, arguments=arguments)
     return reply["isError"], reply["content"][0].get("text") or reply["content"][0]["type"]
+def structured(tool, /, **arguments):
+    reply = ask("tools/call", name=tool, arguments=arguments)
+    return reply["structuredContent"]
 ask("initialize")
 tools = {t["name"]: t["inputSchema"] for t in ask("tools/list")["tools"]}
 print("required:", *(f"{n}({', '.join(t['required'])})" for n, t in tools.items() if t.get("required")))
-print("before a session:", *call("windows"))
+print("before a session:", *call("windows"), structured("windows")["code"])
 print("start:", call("session_start", name="mcp")[0], call("screenshot"))
 print("launch:", *(json.loads(t)["windows"][0]["title"] if not e else t for e, t in [call("launch", command="foot -T mcp sleep 60")]))
 print("command:", *call("i3_command", command="floating enable"))
+print("codes:", structured("left_click", coordinate=[5000, 1])["code"], structured("key", text="no-such-key")["code"],
+      structured("type", from_command=["false"])["code"], structured("nonsense")["code"])
+print("status:", {k: v for k, v in structured("session_status").items() if k in ("user_in_control", "screen", "session")})
+# Time per call through MCP, without a model in between: five calls, then the same as one batch.
+import time
+steps = [("key", {"text": "ctrl+a"}), ("type", {"text": "hello"}), ("key", {"text": "Return"}), ("key", {"text": "b"})]
+started = time.monotonic()
+for tool, arguments in steps:
+    call(tool, **arguments)
+call("zoom", region=[0, 0, 400, 300])
+one_by_one = time.monotonic() - started
+started = time.monotonic()
+reply = structured("batch", actions=[{"action": tool, **arguments} for tool, arguments in steps], zoom=[0, 0, 400, 300])
+in_a_batch = time.monotonic() - started
+print("batch:", reply["success"], reply["done"], reply["width"], "png" not in reply)
+print(f"     five calls one by one: {one_by_one * 1000:.0f} ms, in a batch: {in_a_batch * 1000:.0f} ms", file=sys.stderr)
 print("stop:", call("session_stop", name="mcp")[0])
 print("after it:", *call("windows"))
 print("by its name:", *call("windows", session="mcp"))
@@ -135,6 +217,6 @@ PY
 echo "== closing"
 $M '[class="ri3-agent" title="^demo "] kill' >/dev/null
 wait_for '[ "$($R session list | field "len(r[\"sessions\"])")" = 0 ]'
-check "ends the session" "$($A windows 2>&1 | cut -d'(' -f1)" 'ri3-agent: no agent session "demo" runs '
+check "ends the session" "$($A windows | field "r['code']")" no_session
 echo "== $fails failures"
 $M exit >/dev/null

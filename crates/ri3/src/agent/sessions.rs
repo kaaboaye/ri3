@@ -128,10 +128,10 @@ impl Ri3 {
                 let list: Vec<Value> = self.sessions.sessions.iter().map(|(name, s)| self.describe_session(name, s)).collect();
                 json!({ "success": true, "sessions": list })
             }
-            "session_start" if !valid_name(name) => error("session names are 1-64 characters of A-Z a-z 0-9 - _ ."),
+            "session_start" if !valid_name(name) => error("invalid_params", "session names are 1-64 characters of A-Z a-z 0-9 - _ ."),
             "session_start" => match self.sessions.sessions.get(name) {
                 Some(s) if s.stopping => {
-                    let mut reply = error(format!("the session {name:?} is still stopping; try again in a moment"));
+                    let mut reply = error("session_stopping", format!("the session {name:?} is still stopping; try again in a moment"));
                     reply["stopping"] = json!(true);
                     reply
                 }
@@ -143,7 +143,7 @@ impl Ri3 {
                 }
                 None => match self.start_session(name) {
                     Ok(socket) => json!({ "success": true, "name": name, "socket": socket }),
-                    Err(err) => error(err),
+                    Err(err) => error("failed", err),
                 },
             },
             "session_stop" => match self.sessions.sessions.get_mut(name) {
@@ -151,7 +151,7 @@ impl Ri3 {
                     s.stop();
                     json!({ "success": true })
                 }
-                None => error(format!("no session called {name:?}")),
+                None => error("not_found", format!("no session called {name:?}")),
             },
             _ => unreachable!("only called for these"),
         }

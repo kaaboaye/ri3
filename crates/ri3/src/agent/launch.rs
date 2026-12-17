@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::error;
+use super::{Failure, error};
 use crate::state::Ri3;
 
 /// So much of the end of a program's output is kept.
@@ -71,15 +71,16 @@ fn follow(mut child: Child, mut output: std::io::PipeReader) -> Arc<Mutex<State>
 
 impl Ri3 {
     /// Starts `command` with the shell. The reply has a number to ask [`Ri3::launch_status`] for.
-    pub(super) fn launch(&mut self, command: &str) -> Result<Value, String> {
+    pub(super) fn launch(&mut self, command: &str) -> Result<Value, Failure> {
+        let failed = |err: std::io::Error| Failure::new("command_failed", format!("cannot start it: {err}"));
         let pipe = || -> std::io::Result<_> {
             let (reader, writer) = std::io::pipe()?;
             Ok((reader, writer.try_clone()?, writer))
         };
-        let (reader, stdout, stderr) = pipe().map_err(|err| format!("cannot start it: {err}"))?;
+        let (reader, stdout, stderr) = pipe().map_err(failed)?;
         let mut process = self.session_command(command);
         process.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
-        let child = process.spawn().map_err(|err| format!("cannot start it: {err}"))?;
+        let child = process.spawn().map_err(failed)?;
         // Its ends of the pipe are the program's alone, or it would never be silent.
         drop(process);
         let launches = &mut self.agent.launches;
@@ -93,7 +94,7 @@ impl Ri3 {
 
     pub(super) fn launch_status(&self, id: Option<u64>) -> Value {
         let Some(launch) = self.agent.launches.launches.iter().find(|l| Some(l.id) == id) else {
-            return error("no such launch");
+            return error("not_found", "no such launch");
         };
         // Those that have something to show, or the next screenshot would be too early.
         let has_drawn = |id: u64| {

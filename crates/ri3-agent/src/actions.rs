@@ -5,10 +5,18 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::session::to_session;
+use crate::session::{Failure, Reply, to_session};
 
 /// Pause before screenshots so the previous action's result is on screen.
 const SETTLE_MS: u64 = 250;
+/// At the end of a batch the picture has to be still for so long, unless that takes too long (an animation, a blinking
+/// text cursor).
+const STILL: Duration = Duration::from_millis(300);
+const STILL_AT_MOST: Duration = Duration::from_secs(2);
+
+/// How long `wait_for_control` waits unless told otherwise, and how often it looks.
+const CONTROL_WAIT: f64 = 60.0;
+const CONTROL_POLL: Duration = Duration::from_millis(200);
 
 /// `launch` watches what it started for so long: until a window opens, and after the command ended successfully without
 /// one, as when it hands over to an app that runs already.
@@ -20,6 +28,9 @@ const POLL: Duration = Duration::from_millis(50);
 /// with its input loses its connection.
 const PIECE: usize = 200;
 const PIECE_PAUSE: Duration = Duration::from_millis(40);
+/// How long typing may take in ri3, and how often to ask whether it is done.
+const TYPING: Duration = Duration::from_secs(30);
+const TYPING_POLL: Duration = Duration::from_millis(5);
 
 pub struct Action {
     pub name: &'static str,
@@ -84,10 +95,22 @@ pub const ACTIONS: &[Action] = &[
     },
     Action {
         name: "type",
-        description: "Type text into the focused window. Any Unicode works, regardless of the keyboard layout; only emoji do not \
-                      arrive in Chromium and Electron apps yet. Line ends and tabs press Return and Tab.",
-        params: || json!({ "text": { "type": "string" } }),
-        required: &["text"],
+        description: "Type text into the focused window. Any Unicode works, emoji included, regardless of the keyboard layout. \
+                      Line ends and tabs press Return and Tab. Give text, or from_command for a secret: the program's output \
+                      is typed but never shown to you.",
+        params: || json!({
+            "text": { "type": "string" },
+            "from_command": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "a program and its arguments, run without a shell, e.g. [\"op\", \"read\", \"op://Private/GitHub/password\"]. \
+                                Its output without the last line end is typed into the window that has the focus now; if \
+                                another one gets it before, nothing is typed. It may ask the user first, e.g. for approval in \
+                                1Password. Errors only say that it failed.",
+            },
+            "timeout": { "type": "number", "description": "seconds from_command may take, default 120" },
+        }),
+        required: &[],
     },
     Action {
         name: "key",
@@ -117,15 +140,55 @@ pub const ACTIONS: &[Action] = &[
         params: || json!({ "command": { "type": "string" } }),
         required: &["command"],
     },
-    Action { name: "windows", description: "List the session's windows: app id, title, focus, visibility, geometry in screenshot pixels.", params: none, required: &[] },
+    Action {
+        name: "windows",
+        description: "List the session's windows: app id, title, focus, visibility, geometry in screenshot pixels; and \
+                      whether the user is in control.",
+        params: none,
+        required: &[],
+    },
+    Action {
+        name: "session_status",
+        description: "Whether the user is in control of the session, the screen size, which window has the focus, and how long \
+                      the picture has been still.",
+        params: none,
+        required: &[],
+    },
+    Action {
+        name: "wait_for_control",
+        description: "Wait until the user is no longer in control of the session (after a user_in_control error).",
+        params: || json!({ "timeout": { "type": "number", "description": "seconds, default 60" } }),
+        required: &[],
+    },
+    Action {
+        name: "batch",
+        description: "Run several actions in a row, in one call: e.g. key ctrl+f, type, key Return, then a screenshot. Stops at \
+                      the first that fails (also when the user takes control) and says which one; the others did not run. \
+                      With screenshot or zoom it ends with a picture taken once the screen is still.",
+        params: || json!({
+            "actions": {
+                "type": "array",
+                "description": "actions as for their own tools, with the name in \"action\": [{\"action\": \"key\", \"text\": \"ctrl+l\"}, \
+                                {\"action\": \"type\", \"text\": \"example.com\\n\"}]",
+                "items": { "type": "object", "properties": { "action": { "type": "string" } }, "required": ["action"] },
+            },
+            "screenshot": { "type": "boolean", "description": "end with a screenshot" },
+            "zoom": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "end with this region at full resolution instead" },
+        }),
+        required: &["actions"],
+    },
 ];
+
+/// Actions a batch may not contain: what manages sessions, and pictures, which come at its end.
+const NOT_IN_BATCH: [&str; 4] = ["batch", "screenshot", "zoom", "session_status"];
 
 pub fn find(name: &str) -> Option<&'static Action> {
     ACTIONS.iter().find(|a| a.name == name)
 }
 
-/// Runs an action against a session. `hold_key` and `wait` are timed here so ri3 never blocks.
-pub fn run(session: &str, name: &str, params: &Value) -> Result<Value, String> {
+/// Runs an action against a session. What takes time (waiting, holding a key, typing long texts) is timed here, so ri3
+/// never blocks.
+pub fn run(session: &str, name: &str, params: &Value) -> Reply {
     let mut request = params.clone();
     if !request.is_object() {
         request = json!({});
@@ -146,26 +209,8 @@ pub fn run(session: &str, name: &str, params: &Value) -> Result<Value, String> {
             std::thread::sleep(Duration::from_secs_f64(secs));
             to_session(session, json!({ "action": "key_up", "text": text }))
         }
-        "type" => {
-            let text = params["text"].as_str().ok_or("type needs text")?.replace("\r\n", "\n");
-            let text: Vec<char> = text.chars().collect();
-            let mut typed = 0;
-            for piece in text.chunks(PIECE) {
-                if typed > 0 {
-                    std::thread::sleep(PIECE_PAUSE);
-                }
-                let request = json!({ "action": "type", "text": piece.iter().collect::<String>() });
-                let mut reply = to_session(session, request)?;
-                if reply["success"] != true {
-                    if typed > 0 {
-                        reply["typed"] = json!(typed);
-                    }
-                    return Ok(reply);
-                }
-                typed += piece.len();
-            }
-            Ok(json!({ "success": true }))
-        }
+        "type" if params.get("from_command").is_some() => crate::secret::type_output(session, params),
+        "type" => type_text(session, params["text"].as_str().ok_or("type needs text or from_command")?, None),
         "launch" => {
             request["action"] = json!("launch");
             let reply = to_session(session, request)?;
@@ -181,6 +226,13 @@ pub fn run(session: &str, name: &str, params: &Value) -> Result<Value, String> {
             request["action"] = json!(name);
             to_session(session, request)
         }
+        "session_status" => {
+            let mut status = to_session(session, json!({ "action": "status" }))?;
+            status["session"] = json!(session);
+            Ok(status)
+        }
+        "wait_for_control" => wait_for_control(session, params["timeout"].as_f64().unwrap_or(CONTROL_WAIT)),
+        "batch" => batch(session, params),
         _ => {
             request["action"] = json!(name);
             to_session(session, request)
@@ -188,8 +240,141 @@ pub fn run(session: &str, name: &str, params: &Value) -> Result<Value, String> {
     }
 }
 
+/// Types text in pieces. `window`: only into the window with this id, which has to keep the focus.
+pub fn type_text(session: &str, text: &str, window: Option<u64>) -> Reply {
+    let text: Vec<char> = text.replace("\r\n", "\n").chars().collect();
+    let mut typed = 0;
+    for piece in text.chunks(PIECE) {
+        if typed > 0 {
+            std::thread::sleep(PIECE_PAUSE);
+        }
+        let mut request = json!({ "action": "type", "text": piece.iter().collect::<String>() });
+        if let Some(window) = window {
+            request["window"] = json!(window);
+        }
+        let mut reply = to_session(session, request)?;
+        if reply["success"] != true {
+            if typed > 0 {
+                reply["typed"] = json!(typed);
+            }
+            return Ok(reply);
+        }
+        typed += piece.len();
+        typed_out(session)?;
+    }
+    Ok(json!({ "success": true }))
+}
+
+/// Waits until ri3 has typed everything: text for a field waits for the app.
+fn typed_out(session: &str) -> Result<(), Failure> {
+    let started = Instant::now();
+    // A session from before it said doesn't make anything wait.
+    while to_session(session, json!({ "action": "status" }))?["typing"].as_u64().unwrap_or(0) > 0 {
+        if started.elapsed() > TYPING {
+            return Err(Failure::new("failed", "the text is still being typed"));
+        }
+        std::thread::sleep(TYPING_POLL);
+    }
+    Ok(())
+}
+
+/// Waits until the user is no longer in control.
+fn wait_for_control(session: &str, timeout: f64) -> Reply {
+    let started = Instant::now();
+    let timeout = Duration::from_secs_f64(timeout.clamp(0.0, 3600.0));
+    loop {
+        let status = to_session(session, json!({ "action": "status" }))?;
+        if status["success"] != true {
+            return Ok(status);
+        }
+        if status["user_in_control"] != true {
+            let waited = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+            return Ok(json!({ "success": true, "user_in_control": false, "waited_s": waited }));
+        }
+        if started.elapsed() >= timeout {
+            let message = format!("the user is still in control after {} s", timeout.as_secs());
+            return Ok(Failure::new("timeout", message).reply());
+        }
+        std::thread::sleep(CONTROL_POLL);
+    }
+}
+
+/// Waits until the picture has not changed for a moment. Returns whether it got that still.
+fn settle(session: &str) -> Result<bool, Failure> {
+    let started = Instant::now();
+    loop {
+        let status = to_session(session, json!({ "action": "status" }))?;
+        // A session from before it knew. Then as for a screenshot of its own.
+        let Some(still) = status["still_ms"].as_u64() else {
+            std::thread::sleep(Duration::from_millis(SETTLE_MS));
+            return Ok(true);
+        };
+        let still = Duration::from_millis(still);
+        if still >= STILL {
+            return Ok(true);
+        }
+        if started.elapsed() + STILL - still > STILL_AT_MOST {
+            std::thread::sleep(STILL_AT_MOST.saturating_sub(started.elapsed()));
+            return Ok(false);
+        }
+        std::thread::sleep(STILL - still);
+    }
+}
+
+/// Runs a list of actions, as far as they work, and takes a picture at the end if asked to.
+fn batch(session: &str, params: &Value) -> Reply {
+    let actions = params["actions"].as_array().ok_or("batch needs actions: a list of {\"action\": NAME, …}")?;
+    for (index, action) in actions.iter().enumerate() {
+        let name = action["action"].as_str().unwrap_or("");
+        if find(name).is_none() || NOT_IN_BATCH.contains(&name) {
+            let hint = if matches!(name, "screenshot" | "zoom") { "; end with \"screenshot\": true or \"zoom\" instead" } else { "" };
+            return Ok(json!({
+                "success": false,
+                "code": "invalid_params",
+                "error": format!("action {index} ({name:?}) cannot be in a batch{hint}"),
+                "done": 0,
+                "failed_at": index,
+            }));
+        }
+    }
+    let mut results = Vec::new();
+    let mut reply = json!({ "success": true });
+    for (index, action) in actions.iter().enumerate() {
+        let mut params = action.clone();
+        let name = params.as_object_mut().and_then(|o| o.remove("action")).unwrap_or_default();
+        let result = run(session, name.as_str().unwrap_or(""), &params).unwrap_or_else(|failure| failure.reply());
+        let ok = result["success"] == true;
+        results.push(result);
+        if !ok {
+            let failed = &results[index];
+            reply = json!({ "success": false, "failed_at": index, "error": failed["error"], "code": failed["code"] });
+            break;
+        }
+    }
+    reply["done"] = json!(results.iter().filter(|r| r["success"] == true).count());
+    reply["results"] = json!(results);
+    // The picture shows how far it got, also after a failure.
+    let picture = match (&params["zoom"], params["screenshot"] == true) {
+        (region @ Value::Array(_), _) => Some(json!({ "action": "zoom", "region": region })),
+        (_, true) => Some(json!({ "action": "screenshot" })),
+        _ => None,
+    };
+    if let Some(picture) = picture.filter(|_| reply["code"] != "no_session") {
+        reply["settled"] = json!(settle(session)?);
+        let shot = to_session(session, picture)?;
+        if shot["success"] == true {
+            for key in ["width", "height", "png"] {
+                reply[key] = shot[key].clone();
+            }
+        } else {
+            reply["picture_error"] = shot["error"].clone();
+        }
+    }
+    Ok(reply)
+}
+
 /// Waits a moment for what becomes of a program: windows, or a failure.
-fn follow_launch(session: &str, id: u64) -> Result<Value, String> {
+fn follow_launch(session: &str, id: u64) -> Reply {
     let started = Instant::now();
     let mut ended: Option<Instant> = None;
     loop {
@@ -202,7 +387,7 @@ fn follow_launch(session: &str, id: u64) -> Result<Value, String> {
         if let Some(code) = exit_status.filter(|code| *code != 0) {
             let reason = output.as_str().and_then(|text| text.trim_end().lines().last()).unwrap_or("it said nothing");
             let error = format!("the command failed with exit status {code}: {reason}");
-            return Ok(json!({ "success": false, "error": error, "exit_status": code, "output": output }));
+            return Ok(json!({ "success": false, "error": error, "code": "command_failed", "exit_status": code, "output": output }));
         }
         if status["windows"].as_array().is_some_and(|windows| !windows.is_empty()) {
             return Ok(json!({ "success": true, "windows": status["windows"] }));
@@ -222,6 +407,17 @@ fn follow_launch(session: &str, id: u64) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batches_only_take_actions_they_can_run() {
+        let rejected = |actions: Value| batch("nowhere", &json!({ "actions": actions })).unwrap()["failed_at"].clone();
+        assert_eq!(rejected(json!([{ "action": "key", "text": "a" }, { "action": "screenshot" }])), 1);
+        assert_eq!(rejected(json!([{ "action": "batch" }])), 0);
+        assert_eq!(rejected(json!([{ "text": "a" }])), 0);
+        // Valid ones are run, which needs a session.
+        assert_eq!(batch("nowhere", &json!({ "actions": [{ "action": "wait", "duration": 0 }, { "action": "key", "text": "a" }] }))
+            .unwrap()["code"], "no_session");
+    }
 
     #[test]
     fn required_parameters_exist() {

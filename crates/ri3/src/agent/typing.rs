@@ -1,15 +1,43 @@
-//! Typing text with keys.
+//! Typing text.
+//!
+//! Text is typed with keys: pages see real key presses, for shortcuts, suggestions as you type and checks of what is
+//! typed. Chromium cuts characters beyond U+FFFF (most emoji) to 16 bits that come as keys, though, so text with such
+//! characters goes as a whole into a text field that speaks text-input (see [`crate::text_input`]), as from an input
+//! method. In a session the agent counts as one, so apps enable their fields. Line ends and tabs are keys all the same.
 //!
 //! Characters of the session's keyboard layout are typed with their own keys. For others the layout is replaced for a
 //! moment by one that has them on keys of this text's characters the layout does not need. Only keys that type
 //! something on every keyboard are used for that: browsers also go by the physical key, so a letter on the place of
 //! Escape would be Escape to them.
+//!
+//! What is to be typed goes out at the end of the event loop iteration, when ri3 has read everything the apps said
+//! until then. Text crossing a message of the app would be dropped by some (see [`crate::text_input`]), so text for a
+//! field also waits until the app answered what it got before and has not said anything for a moment. `ri3-agent` waits
+//! until everything is typed before it goes on.
 
 use std::collections::{HashMap, HashSet};
 
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
 use smithay::input::keyboard::{Keysym, xkb};
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 
 use crate::state::Ri3;
+use crate::text_input::Text;
+
+/// Text for a field goes out in parts of at most so many bytes, as Wayland's messages are small.
+const COMMIT: usize = 1000;
+/// How long text for a field waits for the app to answer what it got before, how long the app has to be quiet then, and
+/// how often it looks.
+const ANSWER: Duration = Duration::from_millis(150);
+const QUIET: Duration = Duration::from_millis(40);
+const LOOK: Duration = Duration::from_millis(5);
+
+/// Whether text has characters that do not arrive intact as keys everywhere.
+fn needs_text_input(text: &str) -> bool {
+    text.chars().any(|c| c as u32 > 0xffff)
+}
 
 const TAB: u32 = 23;
 const RETURN: u32 = 36;
@@ -133,6 +161,71 @@ fn passages(syms: &[Keysym], layout: &KeyTable) -> Vec<Passage> {
     passages
 }
 
+/// Text and keys waiting to be typed.
+#[derive(Default)]
+pub struct Typing {
+    queue: VecDeque<Piece>,
+    /// What the app with the text field had committed when it got something last, and when that was.
+    sent: Option<(Option<u32>, Instant)>,
+    /// What it had committed when that last changed.
+    seen: Option<(Option<u32>, Instant)>,
+    /// A timer looks again.
+    waiting: bool,
+}
+
+impl Typing {
+    /// How much is still to be typed.
+    pub fn pending(&self) -> usize {
+        self.queue.len()
+    }
+}
+
+enum Piece {
+    Text(String),
+    /// Return or Tab.
+    Key(Keysym),
+}
+
+/// The text in pieces: what is between line ends and tabs, and those.
+fn pieces(text: &str) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    let mut run = String::new();
+    for c in text.replace("\r\n", "\n").chars() {
+        let key = match c {
+            '\n' | '\r' => Keysym::Return,
+            '\t' => Keysym::Tab,
+            c => {
+                run.push(c);
+                continue;
+            }
+        };
+        if !run.is_empty() {
+            pieces.push(Piece::Text(std::mem::take(&mut run)));
+        }
+        pieces.push(Piece::Key(key));
+    }
+    if !run.is_empty() {
+        pieces.push(Piece::Text(run));
+    }
+    pieces
+}
+
+/// Splits text into parts of at most `max` bytes, between characters.
+fn parts(text: &str, max: usize) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(max);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (part, after) = rest.split_at(end);
+        parts.push(part);
+        rest = after;
+    }
+    parts
+}
+
 /// The text as keysyms. Line ends and tabs are the Return and Tab keys; other control characters are no text.
 fn keysyms(text: &str) -> Result<Vec<Keysym>, String> {
     let text = text.replace("\r\n", "\n");
@@ -156,13 +249,60 @@ impl Ri3 {
         keyboard.with_xkb_state(self, |ctx| ctx.xkb().lock().unwrap().keymap_as_string())
     }
 
-    /// Types `text` into the focused window.
-    //
-    // Text fields that use text-input (see `crate::text_input`) could take whole strings without any keys, emoji in
-    // Chromium included. Apps only hear of it while there is an input method, so the agent would have to count as one.
-    // This is the place to try that first, for everything between line ends and tabs.
+    /// Types `text` into the focused window, at the end of the event loop iteration. Fails before typing anything if
+    /// the text has characters that cannot be typed.
     pub fn type_text(&mut self, text: &str) -> Result<(), String> {
-        self.type_with_keys(&keysyms(text)?)
+        keysyms(text)?;
+        self.agent.typing.queue.extend(pieces(text));
+        Ok(())
+    }
+
+    /// Types what is waiting: into a text field with text-input where the focus is in one, else with keys. `hurry`: also
+    /// what would have to wait for the app.
+    pub(super) fn type_queued(&mut self, hurry: bool) {
+        while let Some(piece) = self.agent.typing.queue.pop_front() {
+            let commits = self.text_fields.active_commits();
+            let typing = &mut self.agent.typing;
+            if typing.seen.is_none_or(|(seen, _)| seen != commits) {
+                typing.seen = Some((commits, Instant::now()));
+            }
+            let result = match piece {
+                Piece::Text(mut text) if commits.is_some() && needs_text_input(&text) => {
+                    let answered = typing.sent.is_none_or(|(before, at)| before != commits || at.elapsed() >= ANSWER);
+                    let quiet = typing.seen.is_none_or(|(_, at)| at.elapsed() >= QUIET);
+                    if !(answered && quiet) && !hurry {
+                        self.agent.typing.queue.push_front(Piece::Text(text));
+                        return self.look_again();
+                    }
+                    let part = parts(&text, COMMIT)[0].len();
+                    let rest = text.split_off(part);
+                    if !rest.is_empty() {
+                        self.agent.typing.queue.push_front(Piece::Text(rest));
+                    }
+                    self.text_fields.write(Text { commit: Some(text), ..Text::default() });
+                    Ok(())
+                }
+                Piece::Text(text) => keysyms(&text).and_then(|syms| self.type_with_keys(&syms)),
+                Piece::Key(key) => self.type_with_keys(&[key]),
+            };
+            let now = Instant::now();
+            self.agent.typing.sent = Some((commits, now));
+            self.agent.typing.seen = Some((commits, now));
+            if let Err(err) = result {
+                tracing::warn!(err, "cannot type");
+            }
+        }
+    }
+
+    fn look_again(&mut self) {
+        if std::mem::replace(&mut self.agent.typing.waiting, true) {
+            return;
+        }
+        let _ = self.loop_handle.insert_source(Timer::from_duration(LOOK), |_, _, state| {
+            state.agent.typing.waiting = false;
+            state.type_queued(false);
+            TimeoutAction::Drop
+        });
     }
 
     fn type_with_keys(&mut self, syms: &[Keysym]) -> Result<(), String> {
@@ -248,6 +388,26 @@ mod tests {
         let passages = passages(&keysyms("ałA").unwrap(), &table);
         assert_eq!(passages[0].strokes[0], (38, false));
         assert_eq!(passages[0].strokes[2], (38, true));
+    }
+
+    #[test]
+    fn line_ends_and_tabs_are_keys_between_the_text() {
+        let kinds: Vec<String> = pieces("ab\r\n\tc🦊\n")
+            .into_iter()
+            .map(|piece| match piece {
+                Piece::Text(text) => text,
+                Piece::Key(key) => format!("<{}>", key.name().unwrap_or_default()),
+            })
+            .collect();
+        assert_eq!(kinds, ["ab", "<XK_Return>", "<XK_Tab>", "c🦊", "<XK_Return>"]);
+    }
+
+    #[test]
+    fn long_text_goes_in_parts_between_characters() {
+        let text = "żółw🦊".repeat(300);
+        let parts = parts(&text, COMMIT);
+        assert!(parts.iter().all(|part| part.len() <= COMMIT));
+        assert_eq!(parts.concat(), text);
     }
 
     #[test]
