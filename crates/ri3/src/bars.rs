@@ -15,6 +15,7 @@ use ri3_ipc::{EventType, reply};
 use smithay::input::keyboard::ModifiersState;
 use smithay::reexports::rustix::process::{Pid, Signal, kill_process_group};
 
+use crate::stand_ins::find_program;
 use crate::state::Ri3;
 
 #[derive(Default)]
@@ -107,7 +108,8 @@ pub fn bar_reply(bar: &BarConfig) -> reply::BarConfig {
     }
 }
 
-fn shell_quote(s: &str) -> String {
+/// `s` as one word for the shell.
+pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -126,16 +128,6 @@ fn bar_command_line(bar: &BarConfig, ri3_bar: &str, socket: &Path) -> String {
     };
     let verbose = if bar.verbose { "-V" } else { "" };
     format!("{program} {verbose} --bar_id={} --socket=\"{}\"", bar.id, socket.display())
-}
-
-/// `ri3-bar` next to the running `ri3` (a build tree or an install prefix), else from `PATH`.
-fn ri3_bar_program() -> String {
-    std::env::current_exe()
-        .ok()
-        .map(|exe| exe.with_file_name("ri3-bar"))
-        .filter(|p| p.is_file())
-        .map(|p| shell_quote(&p.display().to_string()))
-        .unwrap_or_else(|| "ri3-bar".into())
 }
 
 /// The X11 modifier mask of the keyboard state, as bar configs give modifiers.
@@ -173,7 +165,7 @@ impl Ri3 {
 
     /// Starts one bar process per `bar {}` block.
     pub fn start_bars(&mut self) {
-        let program = ri3_bar_program();
+        let program = find_program("ri3-bar").map_or("ri3-bar".into(), |p| shell_quote(&p.display().to_string()));
         for bar in &self.config.config.bars {
             let line = bar_command_line(bar, &program, &self.ipc_socket);
             tracing::info!(command = %line, "starting bar");

@@ -1,0 +1,7 @@
+[package]
+name = "ri3-compat"
+description = "Stand-ins for the programs i3 configs start: i3-sensible-terminal, -editor, -pager and i3lock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true

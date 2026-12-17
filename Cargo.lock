@@ -1859,6 +1859,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ri3-compat"
+version = "0.1.0"
+
+[[package]]
 name = "ri3-config"
 version = "0.1.0"
 dependencies = [

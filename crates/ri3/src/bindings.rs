@@ -110,10 +110,13 @@ impl Ri3 {
             }
         });
         self.broadcast(ri3_ipc::EventType::Binding, &payload);
-        match con {
+        let results = match con {
             Some(con) => self.run_user_command(&format!("[con_id={}] {}", con.0, binding.command)),
             None => self.run_user_command(&binding.command),
         };
+        if let Some(error) = results.iter().find(|r| r.parse_error) {
+            self.show_command_error(&binding.command, error);
+        }
     }
 }
 

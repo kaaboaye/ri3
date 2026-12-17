@@ -1,7 +1,7 @@
 //! The compositor state shared by all handlers.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,8 @@ pub struct Ri3 {
     pub socket_name: OsString,
     /// Path of the i3 IPC socket, given to clients as `I3SOCK`.
     pub ipc_socket: PathBuf,
+    /// The directory with `i3-msg`, `i3-nagbar` and so on that comes first in the `PATH` of what ri3 starts.
+    pub stand_ins: Option<PathBuf>,
 
     pub space: Space<Window>,
     pub popups: PopupManager,
@@ -94,6 +96,8 @@ pub struct Ri3 {
     pub sessions: crate::agent::Sessions,
     /// Bar processes started for the config's `bar {}` blocks.
     pub bars: crate::bars::Bars,
+    /// Messages about errors on the screen.
+    pub nagbars: crate::nagbar::Nagbars,
     /// Screen casts, the share picker and the portal backend.
     pub screencast: crate::screencast::ScreenCast,
 
@@ -164,6 +168,7 @@ impl Ri3 {
 
         let socket_name = Self::listen_wayland(display, &loop_handle)?;
         let ipc_socket = crate::ipc::listen(&loop_handle, options.ipc_socket.as_deref())?;
+        let stand_ins = crate::stand_ins::install(&socket_name);
 
         let mut space = Space::default();
         let backend = match options.backend {
@@ -216,6 +221,7 @@ impl Ri3 {
             loop_signal: event_loop.get_signal(),
             socket_name,
             ipc_socket,
+            stand_ins,
             space,
             popups: PopupManager::default(),
             backend,
@@ -241,6 +247,7 @@ impl Ri3 {
             user_in_control: false,
             sessions: Default::default(),
             bars: Default::default(),
+            nagbars: Default::default(),
             screencast: Default::default(),
             compositor_state,
             xdg_shell_state,
@@ -525,8 +532,18 @@ impl Ri3 {
 
     /// `sh -c command` in the session environment.
     pub fn session_command(&self, command: &str) -> std::process::Command {
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.arg("-c").arg(command).env_remove("DISPLAY").envs(self.session_env());
+        let mut cmd = self.session_program(Path::new("/bin/sh"));
+        cmd.arg("-c").arg(command);
+        cmd
+    }
+
+    /// `program` in the session environment.
+    pub fn session_program(&self, program: &Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new(program);
+        cmd.env_remove("DISPLAY").envs(self.session_env());
+        if let Some(dir) = &self.stand_ins {
+            cmd.env("PATH", crate::stand_ins::search_path(dir));
+        }
         cmd
     }
 

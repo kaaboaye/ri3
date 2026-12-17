@@ -1,0 +1,10 @@
+config with an error: red bar, workspace at y=35
+i3-msg is ri3-msg, i3lock is ri3-compat
+show errors: 1 line(s) with the mistake
+edit config opened: nagbar-extra.config
+after the editor fixed it and i3-msg reload: no bar, workspace at y=0
+the fix is loaded: marks 1
+a binding that is no command: red bar, workspace at y=35
+closed with X: no bar, workspace at y=0
+exit binding: yellow bar, workspace at y=31
+ri3 exited with 0

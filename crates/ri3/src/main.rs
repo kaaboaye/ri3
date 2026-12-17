@@ -17,6 +17,7 @@ mod layer_shell;
 mod layout;
 mod lock;
 mod mouse;
+mod nagbar;
 mod output_management;
 mod output_power;
 mod outputs;
@@ -24,6 +25,7 @@ mod protocols;
 mod render;
 mod screencast;
 mod screencopy;
+mod stand_ins;
 mod state;
 mod text;
 mod windows;
@@ -194,12 +196,14 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.run_startup_execs(true);
     state.start_bars();
     state.start_screencast();
+    state.show_config_errors();
     if let Some(command) = &options.startup_command {
         state.spawn(command);
     }
 
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;
     state.stop_bars();
+    state.stop_nagbars();
     Ok(())
 }
 

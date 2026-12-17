@@ -21,6 +21,9 @@ pub struct LoadedConfig {
     pub path: Option<PathBuf>,
     pub raw: String,
     pub files: Vec<(PathBuf, String)>,
+    /// What is wrong with it, as text, and the first file something is wrong in.
+    pub errors: Vec<String>,
+    pub error_file: Option<String>,
 }
 
 /// Where i3 looks for its config, with ri3's own location first.
@@ -50,7 +53,7 @@ pub fn find_config(explicit: Option<&Path>) -> Option<PathBuf> {
 
 pub fn load_agent() -> LoadedConfig {
     let result = Config::from_str(AGENT_CONFIG, "<agent>");
-    LoadedConfig { config: result.config, path: None, raw: AGENT_CONFIG.to_string(), files: Vec::new() }
+    LoadedConfig { config: result.config, path: None, raw: AGENT_CONFIG.to_string(), files: Vec::new(), errors: Vec::new(), error_file: None }
 }
 
 pub fn load(explicit: Option<&Path>) -> LoadedConfig {
@@ -64,9 +67,14 @@ pub fn load(explicit: Option<&Path>) -> LoadedConfig {
             (Config::from_str(DEFAULT_CONFIG, "<default>"), None, DEFAULT_CONFIG.to_string())
         }
     };
-    for line in error_lines(&result.errors) {
+    let errors = error_lines(&result.errors);
+    for line in &errors {
         tracing::error!("{line}");
     }
+    let error_file = result.errors.first().map(|error| match error {
+        LoadError::Syntax { file, .. } => file.clone(),
+        LoadError::Semantic(diagnostic) => diagnostic.file.clone(),
+    });
     for w in &result.warnings {
         tracing::warn!("{w}");
     }
@@ -76,7 +84,7 @@ pub fn load(explicit: Option<&Path>) -> LoadedConfig {
         .filter(|f| Some(*f) != path.as_ref())
         .map(|f| (f.clone(), std::fs::read_to_string(f).unwrap_or_default()))
         .collect();
-    LoadedConfig { config: result.config, path, raw, files }
+    LoadedConfig { config: result.config, path, raw, files, errors, error_file }
 }
 
 /// Config errors as text: syntax errors with the place in the line marked, like i3 logs them.
@@ -175,5 +183,7 @@ impl Ri3 {
         self.apply_layout();
         self.broadcast(ri3_ipc::EventType::Workspace, &serde_json::json!({ "change": "reload" }));
         self.restart_bars();
+        self.stop_nagbars();
+        self.show_config_errors();
     }
 }
