@@ -6,6 +6,13 @@ Read README.md first: it holds the product decisions and the crate layout.
 - Single developer, no PRs: commit small, tested steps straight to `main` and push.
 - Build, test and run only inside the dev container: `./dev cargo build`, `./dev cargo test`.
   Never install packages on the host; add them to `docker/dev/Dockerfile` instead.
+- Before a commit: `./dev tests/check.sh` (unit tests, clippy, e2e; about a minute). After changing anything about
+  rendering also `./dev env RI3_E2E_BACKEND=headless-gpu tests/e2e/run-all.sh`, after changing the `udev` backend or
+  `ri3-keeper` also `tests/vm/run.sh`.
+- The developer may be working inside ri3. `./update` builds a release, replaces the programs in `dist/` and makes the
+  running ri3 switch to them without closing any app. Only do that when asked, and only with committed, checked code.
+- Fields added to what ri3 saves for its successor (`Con` in `ri3-tree`, `Saved` in `restart.rs`) need a default: the
+  old version wrote the file the new one reads.
 - Never point a test or a nested ri3 at the host's real session (its Wayland socket or `:0`) except through
   `RI3_NESTED=1`, which only opens a window.
 

@@ -29,7 +29,7 @@ starts on a VT and neither `WAYLAND_DISPLAY` nor `DISPLAY` is set.
 2. Start ri3 with a log file, and your keyboard layout if it is not US:
 
        cd ~/code/ri3
-       target/debug/ri3 2>/tmp/ri3.log
+       target/debug/ri3-session 2>/tmp/ri3.log
 
    ri3 logs `ri3 is running` with the Wayland socket and the IPC socket, one `enabled` line per monitor, and
    exits with an error (giving the console back) if it cannot open the seat, the GPU or any monitor. The keyboard
@@ -63,9 +63,28 @@ If ri3 hangs, VT switching stops working too (ri3 itself asks for the switch). T
 
 ## From a display manager
 
-Copy `contrib/ri3.desktop` to `/usr/share/wayland-sessions/` and make `ri3` available on `PATH`, e.g.
-`sudo install -m755 target/release/ri3 target/release/ri3-msg /usr/local/bin/`. LightDM, SDDM and GDM then offer
-"ri3" next to "i3" at login.
+Once, after trying it: put the programs into `dist/` and add ri3 to the sessions LightDM, SDDM or GDM offer at login.
+
+    ./update
+    sed "s|^Exec=.*|Exec=${PWD}/dist/ri3-session --backend udev|" contrib/ri3.desktop |
+        sudo tee /usr/share/wayland-sessions/ri3.desktop
+
+## Updating and restarting while you work
+
+`ri3-session` starts ri3 and keeps the apps when ri3 restarts. Start it instead of `ri3`, with the same options.
+
+- `./update` builds the current source, replaces the programs in `dist/` and restarts the running ri3 into the new
+  version. The monitors are black for a moment, then everything is where it was: windows, tabs, focus, marks,
+  scratchpad, floating windows, binding mode, clipboard, agent sessions.
+- The `restart` command (`$mod+Shift+r` in i3's default config, or `ri3-msg restart`) does the same without building.
+- If the new version does not start, the one before it continues. If ri3 crashes, it is started again in the same way.
+  After several crashes in a minute it starts without the old layout, then in the last version that worked.
+- A locked screen stays locked.
+
+What you may notice: open menus and drags end, and so do screen shares (the app has to ask again). `exec_always`
+commands run again, `exec` ones do not, like in i3.
+
+Without `ri3-session` (`ri3` started directly) `restart` only reloads the config.
 
 ## Session environment
 

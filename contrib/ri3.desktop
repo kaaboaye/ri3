@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=ri3
 Comment=i3-compatible tiling Wayland compositor
-Exec=ri3 --backend udev
-TryExec=ri3
+# The full path to dist/ri3-session also works, see docs/running.md.
+Exec=ri3-session --backend udev
 Type=Application
 DesktopNames=ri3

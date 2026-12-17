@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Builds ri3 and puts it into dist/. A ri3 that was started from there (as dist/ri3-session, see docs/running.md)
+# switches to the new version at once; all apps stay open and keep their places.
+#   ./update                 build, replace, restart
+#   ./update --no-restart    build and replace; `ri3-msg restart` switches later
+set -euo pipefail
+cd "$(dirname "$0")"
+
+./dev cargo build --release --workspace --bins </dev/null
+mkdir -p dist
+changed=()
+for name in ri3 ri3-session ri3-bar ri3-msg ri3-agent; do
+    if ! cmp -s "target/release/${name}" "dist/${name}"; then
+        # A new file in place of the old one, which running programs keep using.
+        cp "target/release/${name}" "dist/${name}.new"
+        mv -f "dist/${name}.new" "dist/${name}"
+        changed+=("${name}")
+    fi
+done
+echo "dist/: ${changed[*]:-nothing} changed"
+missing=$(ldd dist/ri3 | grep 'not found' || true)
+[[ -z "${missing}" ]] || echo "Missing on this system:"$'\n'"${missing}"
+
+[[ "${1:-}" == "--no-restart" || ${#changed[@]} -eq 0 ]] && exit
+for pid in $(pgrep -u "$(id -u)" -x ri3-session || true); do
+    [[ "$(readlink "/proc/${pid}/exe")" == "${PWD}/dist/ri3-session"* ]] || continue
+    socket="${XDG_RUNTIME_DIR}/ri3/ipc-socket.${pid}"
+    [[ -S "${socket}" ]] || continue
+    dist/ri3-msg -s "${socket}" restart >/dev/null && echo "ri3 restarted"
+    if [[ " ${changed[*]} " == *" ri3-session "* ]]; then
+        echo "ri3-session itself changed: that part is used from the next login on"
+    fi
+done
