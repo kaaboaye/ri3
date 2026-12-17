@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use drm::control::Device as _;
-use ri3_keeper::control::{DISPLAY_ENV, SOCKET_ENV, STATE_ENV, ToCompositor, X11_ENV, send};
+use ri3_keeper::control::{DISPLAY_ENV, NOTICE_ENV, SOCKET_ENV, STATE_ENV, ToCompositor, X11_ENV, send};
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
@@ -48,6 +48,8 @@ pub struct Supervisor {
     /// The proven version runs because the new one failed.
     fell_back: bool,
     crashes: Vec<Instant>,
+    /// For the user, shown by the next ri3.
+    notice: Option<&'static str>,
     limit: Rlimit,
 }
 
@@ -88,6 +90,7 @@ impl Supervisor {
             proven: None,
             fell_back: false,
             crashes: Vec::new(),
+            notice: None,
             limit,
         })
     }
@@ -106,7 +109,8 @@ impl Supervisor {
             .env(SOCKET_ENV, theirs.as_raw_fd().to_string())
             .env(STATE_ENV, self.state.as_raw_fd().to_string())
             .env(DISPLAY_ENV, &self.display)
-            .envs(self.x11_display.map(|display| (X11_ENV, display.to_string())));
+            .envs(self.x11_display.map(|display| (X11_ENV, display.to_string())))
+            .envs(self.notice.map(|notice| (NOTICE_ENV, notice)));
         let inherited = [theirs.as_raw_fd(), self.state.as_raw_fd()];
         let limit = self.limit;
         // Safety: only system calls that are allowed between fork and exec.
@@ -133,6 +137,7 @@ impl Supervisor {
 
     pub fn is_ready(&mut self) {
         self.ready = true;
+        self.notice = None;
     }
 
     /// The socket has nothing more to say.
@@ -161,6 +166,7 @@ impl Supervisor {
             log(&format!("ri3 crashed ({}), starting it again", signal.map_or(format!("exit code {}", code.unwrap_or_default()), |s| format!("signal {s}"))));
             self.crashes.retain(|at| at.elapsed() < CRASH_WINDOW);
             self.crashes.push(Instant::now());
+            self.notice = Some("ri3 crashed and was started again. Your apps are still running.");
             match self.crashes.len() {
                 // The layout itself may be what it cannot take.
                 3 => drop(self.state.set_len(0)),
@@ -171,6 +177,7 @@ impl Supervisor {
         } else if self.proven.is_some() && !self.fell_back {
             log("the new version of ri3 does not start, going back to the previous one");
             self.fell_back = true;
+            self.notice = Some("The new version of ri3 does not start, so the previous one goes on. Its log says why.");
             return self.start().map(|()| Next::Started);
         } else {
             return Ok(Next::Exit(ExitCode::from(code.filter(|c| *c != 0).unwrap_or(1) as u8)));

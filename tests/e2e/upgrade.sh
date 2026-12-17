@@ -34,6 +34,7 @@ sleep 1
 replace /usr/bin/false
 restart
 check "a version that does not start" "$(runs)" "the old one"
+check "the user is told" "$(pkill -x ri3-nagbar -P "$(ri3_pid)" && echo yes)" yes
 check "the window is still there" "$(windows)" 1
 replace /usr/bin/sleep # ends with an error about its arguments
 restart

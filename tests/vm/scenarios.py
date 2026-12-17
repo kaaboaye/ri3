@@ -479,6 +479,9 @@ def restart(run):
         before, old = vm.shot(), run.sh("pgrep -x ri3")
         end()
         run.eventually(f"{what}: another ri3 runs", lambda: run.sh("pgrep -x ri3") not in ("", old), timeout=8)
+        if what == "crash":
+            run.eventually("the user is told", lambda: run.sh("pgrep -c -x ri3-nagbar"), "1")
+            run.sh("pkill -x ri3-nagbar")
         run.eventually("the picture is the same", lambda: vm.shot().pixels == before.pixels, timeout=8)
         run.eventually("one bar", lambda: run.sh("pgrep -c -x i3bar"), "1")
         vm.type(f"{code}\n")

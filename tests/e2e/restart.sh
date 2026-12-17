@@ -101,6 +101,8 @@ sleep 0.7
 old=$(ri3_pid)
 kill -ABRT "$old"
 wait_restart "$old"
+check "the user is told" "$(pkill -x ri3-nagbar -P "$(ri3_pid)" && echo yes)" yes
+sleep 0.5 # the bar takes some space until it is closed
 tree >"$E/restart-tree-4"
 check "the same tree after a crash" "$(diff "$E/restart-tree-3" "$E/restart-tree-4" && echo same)" same
 changes "X11 apps still draw after a crash" 6

@@ -43,6 +43,8 @@ pub struct Keeper {
     pub display: String,
     /// The X11 display, if the keeper runs Xwayland.
     pub x11_display: Option<u32>,
+    /// What the user should know about this start.
+    pub notice: Option<String>,
     /// Windows of the previous ri3 that are not back yet.
     expected: Vec<SavedWindow>,
     save_scheduled: bool,
@@ -100,6 +102,7 @@ impl Keeper {
             state: descriptor(state)?.into(),
             display: display?,
             x11_display: take(control::X11_ENV).and_then(|n| n.parse().ok()),
+            notice: take(control::NOTICE_ENV),
             expected: Vec::new(),
             save_scheduled: false,
         })

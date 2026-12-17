@@ -12,6 +12,7 @@ use crate::state::Ri3;
 pub struct Nagbars {
     config: Option<Child>,
     command: Option<Child>,
+    notice: Option<Child>,
 }
 
 /// `-b LABEL ACTION`: a button that runs a shell command in a terminal.
@@ -25,6 +26,13 @@ impl Ri3 {
         buttons.extend(self.show_errors_button("config-errors", &self.config.errors));
         if !is_running(&mut self.nagbars.config) {
             self.nagbars.config = self.start_nagbar("You have an error in your i3 config file!", &buttons);
+        }
+    }
+
+    /// Shows what ri3-session has to say about this start, such as that ri3 crashed.
+    pub fn show_notice(&mut self) {
+        if let Some(notice) = self.keeper.as_ref().and_then(|k| k.notice.clone()) {
+            self.nagbars.notice = self.start_nagbar(&notice, &[]);
         }
     }
 
@@ -42,7 +50,7 @@ impl Ri3 {
 
     /// Takes the messages off the screen: before a reload, or when ri3 exits.
     pub fn stop_nagbars(&mut self) {
-        for mut child in [self.nagbars.config.take(), self.nagbars.command.take()].into_iter().flatten() {
+        for mut child in [self.nagbars.config.take(), self.nagbars.command.take(), self.nagbars.notice.take()].into_iter().flatten() {
             let _ = child.kill();
             let _ = child.wait();
         }

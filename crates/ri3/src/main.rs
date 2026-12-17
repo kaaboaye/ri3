@@ -214,6 +214,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.start_bars();
     state.start_screencast();
     state.show_config_errors();
+    state.show_notice();
     if let Some(command) = options.startup_command.as_ref().filter(|_| !restored) {
         state.spawn(command);
     }

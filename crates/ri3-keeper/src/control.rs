@@ -15,6 +15,8 @@ pub const SOCKET_ENV: &str = "RI3_KEEPER_FD";
 pub const STATE_ENV: &str = "RI3_KEEPER_STATE_FD";
 /// The number of the X11 display, if the keeper runs Xwayland.
 pub const X11_ENV: &str = "RI3_KEEPER_X11";
+/// Something the user should know about this start: that it follows a crash, for example.
+pub const NOTICE_ENV: &str = "RI3_KEEPER_NOTICE";
 /// The Wayland socket's name; the keeper listens on it.
 pub const DISPLAY_ENV: &str = "RI3_KEEPER_DISPLAY";
 
