@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use smithay::backend::renderer::element::RenderElementStates;
 use smithay::desktop::utils::send_frames_surface_tree;
 use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType, layer_map_for_output};
 use smithay::output::Output;
@@ -64,6 +65,8 @@ pub struct Ri3 {
     pub icons: crate::icons::Icons,
     /// The layout on screen, and the one waiting for its windows.
     pub layouts: crate::layout::Layouts,
+    /// Commits waiting for a GPU to finish drawing.
+    pub fences: crate::fences::Fences,
     /// What closed windows showed last, while the layout on screen still has them.
     pub closing: crate::closing::ClosingWindows,
     /// Something changed since the last frame.
@@ -220,6 +223,7 @@ impl Ri3 {
             text,
             icons: Default::default(),
             layouts: Default::default(),
+            fences: Default::default(),
             closing: Default::default(),
             needs_redraw: true,
             overlays: Vec::new(),
@@ -354,8 +358,8 @@ impl Ri3 {
         self.needs_redraw = false;
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
             self.lock_frame_done(&output);
-            let feedback = self.take_presentation_feedback(&output);
-            self.presented(&output, feedback);
+            let feedback = self.take_presentation_feedback(&output, &RenderElementStates::default());
+            self.presented(&output, feedback, None);
             self.screencopy_frame_done(&output);
             self.send_output_frames(&output);
         }

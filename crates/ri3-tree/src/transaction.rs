@@ -35,17 +35,6 @@ struct Wait {
     ready: bool,
 }
 
-/// What a window's commit means for the transaction in flight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Commit {
-    /// The window is not part of the transaction, or has not drawn its new size yet: apply the commit now.
-    Unrelated,
-    /// The window drew its new size but others have not: hold the commit back until the transaction completes.
-    Hold,
-    /// This was the last window: complete the transaction (and apply this commit with it).
-    Complete,
-}
-
 /// Whether `serial` is `wanted` or newer, with wrap-around.
 fn reached(serial: u32, wanted: u32) -> bool {
     serial.wrapping_sub(wanted) < u32::MAX / 2
@@ -96,15 +85,24 @@ impl<L> Transactions<L> {
         false
     }
 
-    /// A window committed content for the configure `serial` (the last one it acknowledged).
-    pub fn committed(&mut self, window: WindowId, serial: u32) -> Commit {
-        let Some(t) = &mut self.in_flight else { return Commit::Unrelated };
-        let Some(wait) = t.windows.get_mut(&window) else { return Commit::Unrelated };
-        if !reached(serial, wait.serial) {
-            return Commit::Unrelated;
+    /// Whether a commit of `window`, made after it acknowledged the configure `serial`, has its contents for the
+    /// layout in flight. Such commits are held back until the transaction completes.
+    pub fn includes(&self, window: WindowId, serial: u32) -> bool {
+        let wait = self.in_flight.as_ref().and_then(|t| t.windows.get(&window));
+        wait.is_some_and(|wait| reached(serial, wait.serial))
+    }
+
+    /// A window finished drawing contents that the transaction [includes](Transactions::includes). Returns
+    /// whether it was the last one, so the transaction can complete now.
+    pub fn drew(&mut self, window: WindowId, serial: u32) -> bool {
+        if !self.includes(window, serial) {
+            return false;
         }
-        wait.ready = true;
-        if t.is_complete() { Commit::Complete } else { Commit::Hold }
+        let Some(t) = &mut self.in_flight else { return false };
+        if let Some(wait) = t.windows.get_mut(&window) {
+            wait.ready = true;
+        }
+        t.is_complete()
     }
 
     /// Stops waiting for a window that went away. Returns whether the transaction can complete now.
@@ -176,10 +174,10 @@ mod tests {
         assert!(!start(&mut t, "new", &[(A, 10), (B, 11)]));
         assert_eq!(*t.current(), "old");
         assert_eq!(*t.latest(), "new");
-        assert_eq!(t.committed(A, 10), Commit::Hold);
+        assert!(t.includes(A, 10) && !t.drew(A, 10));
         assert_eq!(*t.current(), "old", "A alone must not show the new layout");
         assert_eq!(t.missing(), [B]);
-        assert_eq!(t.committed(B, 11), Commit::Complete);
+        assert!(t.drew(B, 11));
         assert!(t.complete());
         assert_eq!(*t.current(), "new");
     }
@@ -188,17 +186,17 @@ mod tests {
     fn commits_for_older_configures_do_not_count() {
         let mut t = Transactions::new("old");
         start(&mut t, "new", &[(A, 10)]);
-        assert_eq!(t.committed(A, 9), Commit::Unrelated);
-        assert_eq!(t.committed(B, 10), Commit::Unrelated, "B is not resized");
-        assert_eq!(t.committed(A, 12), Commit::Complete, "a newer configure includes the older one");
+        assert!(!t.includes(A, 9));
+        assert!(!t.includes(B, 10), "B is not resized");
+        assert!(t.drew(A, 12), "a newer configure includes the older one");
     }
 
     #[test]
     fn serials_wrap_around() {
         let mut t = Transactions::new("old");
         start(&mut t, "new", &[(A, u32::MAX)]);
-        assert_eq!(t.committed(A, u32::MAX - 1), Commit::Unrelated);
-        assert_eq!(t.committed(A, 3), Commit::Complete);
+        assert!(!t.includes(A, u32::MAX - 1));
+        assert!(t.drew(A, 3));
     }
 
     #[test]
@@ -209,7 +207,7 @@ mod tests {
         t.queue("third");
         assert_eq!(t.take_next(), None, "one transaction at a time");
         assert_eq!(*t.latest(), "third");
-        assert_eq!(t.committed(A, 1), Commit::Complete);
+        assert!(t.drew(A, 1));
         t.complete();
         assert_eq!(*t.current(), "first");
         assert_eq!(t.take_next(), Some("third"));
@@ -219,7 +217,7 @@ mod tests {
     fn a_closed_window_is_not_waited_for() {
         let mut t = Transactions::new("old");
         start(&mut t, "new", &[(A, 1), (B, 2)]);
-        assert_eq!(t.committed(A, 1), Commit::Hold);
+        assert!(t.includes(A, 1) && !t.drew(A, 1));
         assert!(t.forget(B));
         assert!(t.complete());
         assert_eq!(*t.current(), "new");
@@ -231,10 +229,11 @@ mod tests {
         let mut t = Transactions::new("old");
         start(&mut t, "new", &[(A, 1), (B, 2)]);
         assert!(t.deadline().is_some());
-        assert_eq!(t.committed(A, 1), Commit::Hold);
+        assert!(t.includes(A, 1) && !t.drew(A, 1));
         assert!(t.complete());
         assert_eq!(*t.current(), "new");
         assert_eq!(t.deadline(), None);
-        assert_eq!(t.committed(B, 2), Commit::Unrelated, "B's late commit simply applies");
+        assert!(!t.includes(B, 2), "B's late commit simply applies");
+        assert!(!t.drew(B, 2), "its GPU finishing later changes nothing");
     }
 }

@@ -25,7 +25,9 @@ use smithay::backend::SwapBuffersError;
 use smithay::backend::drm::compositor::{FrameFlags, RenderFrameError};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
-use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmNode, NodeType};
+use smithay::backend::drm::{
+    DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, DrmSurface, NodeType,
+};
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
 use smithay::backend::input::InputEvent;
@@ -33,7 +35,8 @@ use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface}
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree};
 use smithay::backend::renderer::damage::Error as DamageError;
-use smithay::backend::renderer::element::{Kind, render_elements};
+use smithay::backend::renderer::element::utils::select_dmabuf_feedback;
+use smithay::backend::renderer::element::{Kind, RenderElementStates, render_elements};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiRenderer};
@@ -52,12 +55,14 @@ use smithay::reexports::drm::Device as _;
 use smithay::reexports::drm::control::{Device as _, ModeFlags, ModeTypeFlags, connector, crtc};
 use smithay::reexports::input::{self as libinput, DeviceCapability, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
+use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::utils::{DeviceFd, IsAlive, Logical, Point, Rectangle, Size};
 use smithay::wayland::compositor::with_states;
-use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
+use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
+use smithay::wayland::drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd};
 use smithay_drm_extras::display_info;
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 
@@ -128,6 +133,7 @@ struct Connector {
     global: Option<GlobalId>,
     /// What drives the monitor, while it is enabled.
     surface: Option<GbmDrmOutput>,
+    hints: Option<BufferHints>,
     frame: FrameState,
     /// Something changed since the last frame.
     redraw: bool,
@@ -157,8 +163,17 @@ struct OutputId {
 
 enum RenderOutcome {
     Skipped,
-    Queued,
+    /// How each surface got on screen: drawn by ri3, or scanned out directly.
+    Queued(RenderElementStates),
     NoDamage,
+}
+
+/// Which buffers clients should allocate for a monitor (sent through linux-dmabuf).
+struct BufferHints {
+    /// Anything the GPU can draw from.
+    render: DmabufFeedback,
+    /// Preferably what the monitor can scan out directly, so a fullscreen window needs no copy at all.
+    scanout: DmabufFeedback,
 }
 
 type BoxError = Box<dyn std::error::Error>;
@@ -348,6 +363,11 @@ impl Udev {
                 match result {
                     Ok(surface) => {
                         tracing::info!(output = %name, mode = ?drm_mode, "enabled");
+                        drop(renderer);
+                        conn.hints = surface
+                            .with_compositor(|c| buffer_hints(&mut self.gpus, primary_gpu, render_node, id.node, c.surface()))
+                            .inspect_err(|err| tracing::warn!(output = %name, err, "no direct scanout"))
+                            .ok();
                         conn.surface = Some(surface);
                         conn.global = Some(output.create_global::<Ri3>(&self.dh));
                         conn.frame = FrameState::Idle;
@@ -436,7 +456,7 @@ impl Udev {
         let (mut reset, mut failed) = (false, false);
         let outcome = match surface.render_frame(&mut renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT) {
             Ok(result) if !result.is_empty => match surface.queue_frame(()) {
-                Ok(()) => RenderOutcome::Queued,
+                Ok(()) => RenderOutcome::Queued(result.states),
                 Err(err) => {
                     let err = SwapBuffersError::from(err);
                     (reset, failed) = (test_failed(&err), true);
@@ -456,8 +476,8 @@ impl Udev {
                 RenderOutcome::NoDamage
             }
         };
-        match outcome {
-            RenderOutcome::Queued => conn.frame = FrameState::Queued,
+        match &outcome {
+            RenderOutcome::Queued(_) => conn.frame = FrameState::Queued,
             // Try again after the throttle period, damage or not.
             _ if failed => conn.redraw = true,
             _ => {}
@@ -476,6 +496,41 @@ impl Udev {
         }
         outcome
     }
+}
+
+/// The buffer hints for a monitor driven by `surface`.
+fn buffer_hints(
+    gpus: &mut GpuManager<GpuBackend>,
+    primary_gpu: DrmNode,
+    render_node: DrmNode,
+    display_node: DrmNode,
+    surface: &DrmSurface,
+) -> Result<BufferHints, String> {
+    let mut formats_of = |node| gpus.single_renderer(node).map(|r| r.dmabuf_formats()).map_err(|err| err.to_string());
+    let primary_formats = formats_of(&primary_gpu)?;
+    let render_formats = formats_of(&render_node)?;
+    // Only what ri3 can also draw from: a window is not always alone on the monitor.
+    let drawable: FormatSet = primary_formats.iter().chain(render_formats.iter()).copied().collect();
+    let planes = surface.planes().clone();
+    let scanout_formats: FormatSet = surface
+        .plane_info()
+        .formats
+        .iter()
+        .copied()
+        .chain(planes.overlay.into_iter().flat_map(|plane| plane.formats))
+        .filter(|format| drawable.contains(format))
+        .collect();
+    let display = surface.device_fd().dev_id().map_err(|err| err.to_string())?;
+
+    let builder = DmabufFeedbackBuilder::new(primary_gpu.dev_id(), primary_formats);
+    let render = builder.clone().add_preference_tranche(render_node.dev_id(), TrancheFlags::Sampling, render_formats.clone(), 3..=6);
+    let scanout = builder
+        .add_preference_tranche(display, TrancheFlags::Scanout, scanout_formats, 4..=6)
+        .add_preference_tranche(display_node.dev_id(), TrancheFlags::Sampling, render_formats, 4..=6);
+    Ok(BufferHints {
+        render: render.build().map_err(|err| err.to_string())?,
+        scanout: scanout.build().map_err(|err| err.to_string())?,
+    })
 }
 
 /// Withdraws a `wl_output` global now and destroys it a bit later, so clients binding it at this moment are not
@@ -613,6 +668,12 @@ impl Ri3 {
         drop(renderer);
         self.dmabuf_state.create_global_with_default_feedback::<Ri3>(&self.display_handle, &feedback);
 
+        // Explicit sync, through the display device of the GPU that renders.
+        let device = udev.devices.iter().find(|(node, _)| is_primary(node.dev_id()));
+        if let Some(fd) = device.map(|(_, d)| d.drm.device().device_fd()).filter(|fd| supports_syncobj_eventfd(fd)) {
+            self.fences.syncobj = Some(DrmSyncobjState::new::<Ri3>(&self.display_handle, fd.clone()));
+        }
+
         self.configure_outputs();
         let Backend::Udev(udev) = &self.backend else { return Ok(()) };
         if udev.outputs.is_empty() {
@@ -672,8 +733,8 @@ impl Ri3 {
 
         let token = self
             .loop_handle
-            .insert_source(notifier, move |event, _, state| match event {
-                DrmEvent::VBlank(crtc) => state.on_vblank(OutputId { node, crtc }),
+            .insert_source(notifier, move |event, metadata, state| match event {
+                DrmEvent::VBlank(crtc) => state.on_vblank(OutputId { node, crtc }, metadata.take()),
                 DrmEvent::Error(err) => tracing::error!(%node, ?err, "DRM error"),
             })
             .map_err(|err| err.error.to_string())?;
@@ -786,6 +847,7 @@ impl Ri3 {
             output: output.clone(),
             global: None,
             surface: None,
+            hints: None,
             frame: FrameState::Idle,
             redraw: true,
             powered_off: false,
@@ -972,8 +1034,9 @@ impl Ri3 {
 
         match outcome {
             RenderOutcome::Skipped => {}
-            RenderOutcome::Queued => {
-                let feedback = self.take_presentation_feedback(&output);
+            RenderOutcome::Queued(states) => {
+                let feedback = self.take_presentation_feedback(&output, &states);
+                self.send_buffer_hints(id, &output, &states);
                 let locked = self.lock.locked;
                 if let Backend::Udev(udev) = &mut self.backend
                     && let Some(conn) = udev.connector(id)
@@ -1007,7 +1070,23 @@ impl Ri3 {
         }
     }
 
-    fn on_vblank(&mut self, id: OutputId) {
+    /// Tells clients shown on `output` which buffers work best: scanout-capable ones for a window that could
+    /// skip ri3's rendering, drawable ones for all others. Clients hear about changes only.
+    fn send_buffer_hints(&self, id: OutputId, output: &Output, states: &RenderElementStates) {
+        let Backend::Udev(udev) = &self.backend else { return };
+        let conn = udev.devices.get(&id.node).and_then(|d| d.connectors.get(&id.crtc));
+        let Some(hints) = conn.and_then(|c| c.hints.as_ref()) else { return };
+        for window in self.space.elements() {
+            if self.space.outputs_for_element(window).contains(output) {
+                window.send_dmabuf_feedback(output, |_, _| Some(output.clone()), |surface, _| {
+                    select_dmabuf_feedback(surface, states, &hints.render, &hints.scanout)
+                });
+            }
+        }
+    }
+
+    /// A frame reached the monitor at `time` (the kernel's timestamp of the vblank).
+    fn on_vblank(&mut self, id: OutputId, metadata: Option<DrmEventMetadata>) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let Some(conn) = udev.connector(id) else { return };
         if let Some(surface) = conn.surface.as_mut()
@@ -1020,7 +1099,11 @@ impl Ri3 {
         let (feedback, output, redraw) = (conn.feedback.take(), conn.output.clone(), conn.redraw);
         let locked = std::mem::take(&mut conn.locked_frame);
         if let Some(feedback) = feedback {
-            self.presented(&output, feedback);
+            let vblank = metadata.and_then(|m| match m.time {
+                DrmEventTime::Monotonic(time) => Some((time.into(), m.sequence)),
+                DrmEventTime::Realtime(_) => None,
+            });
+            self.presented(&output, feedback, vblank);
         }
         if locked {
             self.lock_frame_done(&output);

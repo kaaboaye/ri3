@@ -47,6 +47,10 @@ impl CompositorHandler for Ri3 {
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
+    fn new_surface(&mut self, surface: &WlSurface) {
+        add_pre_commit_hook::<Ri3, _>(surface, |state, _, surface| state.wait_for_buffer(surface));
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         self.backend.early_import(surface);
         on_commit_buffer_handler::<Self>(surface);

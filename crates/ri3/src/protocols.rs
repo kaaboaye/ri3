@@ -16,6 +16,7 @@
 
 use std::time::Duration;
 
+use smithay::backend::renderer::element::RenderElementStates;
 use smithay::desktop::utils::{OutputPresentationFeedback, surface_presentation_feedback_flags_from_states};
 use smithay::desktop::layer_map_for_output;
 use smithay::input::pointer::PointerHandle;
@@ -26,7 +27,7 @@ use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_k
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, WEnum};
-use smithay::utils::{Clock, Logical, Monotonic, Point};
+use smithay::utils::{Clock, Logical, Monotonic, Point, Time};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::pointer_constraints::{
     PointerConstraint, PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint,
@@ -190,39 +191,48 @@ impl Ri3 {
     }
 
     /// Tells clients whose surfaces were just drawn on `output` when that happened (`presentation-time`).
-    pub fn take_presentation_feedback(&self, output: &Output) -> OutputPresentationFeedback {
+    pub fn take_presentation_feedback(&self, output: &Output, elements: &RenderElementStates) -> OutputPresentationFeedback {
         let mut feedback = OutputPresentationFeedback::new(output);
         let flags = |surface: &WlSurface, states: &_| surface_presentation_feedback_flags_from_states(surface, None, states);
         let primary = |_: &WlSurface, _: &_| Some(output.clone());
-        // Elements are not tracked per frame, so every visible surface counts as presented on this output.
-        let none = smithay::backend::renderer::element::RenderElementStates::default();
         for window in self.space.elements() {
             if self.space.outputs_for_element(window).contains(output) {
-                window.take_presentation_feedback(&mut feedback, primary, |s, _| flags(s, &none));
+                window.take_presentation_feedback(&mut feedback, primary, |s, _| flags(s, elements));
             }
         }
         for layer in layer_map_for_output(output).layers() {
-            layer.take_presentation_feedback(&mut feedback, primary, |s, _| flags(s, &none));
+            layer.take_presentation_feedback(&mut feedback, primary, |s, _| flags(s, elements));
         }
         if let Some(lock) = self.lock_surface(output) {
             smithay::desktop::utils::take_presentation_feedback_surface_tree(
                 lock.wl_surface(),
                 &mut feedback,
                 primary,
-                |s, _| flags(s, &none),
+                |s, _| flags(s, elements),
             );
         }
         feedback
     }
 
-    /// Reports a frame of `output` as presented now.
-    pub fn presented(&self, output: &Output, mut feedback: OutputPresentationFeedback) {
+    /// Reports a frame of `output` as presented: at the given vblank (time and sequence number) if the hardware
+    /// told, else now.
+    pub fn presented(
+        &self,
+        output: &Output,
+        mut feedback: OutputPresentationFeedback,
+        vblank: Option<(Time<Monotonic>, u32)>,
+    ) {
         let refresh = output
             .current_mode()
             .filter(|m| m.refresh > 0)
             .map(|m| Refresh::Fixed(Duration::from_nanos(1_000_000_000_000 / m.refresh as u64)))
             .unwrap_or(Refresh::Unknown);
-        feedback.presented(self.protocols.clock.now(), refresh, 0, wp_presentation_feedback::Kind::empty());
+        use wp_presentation_feedback::Kind;
+        let (time, sequence, flags) = match vblank {
+            Some((time, sequence)) => (time, sequence, Kind::Vsync | Kind::HwClock | Kind::HwCompletion),
+            None => (self.protocols.clock.now(), 0, Kind::empty()),
+        };
+        feedback.presented(time, refresh, sequence as u64, flags);
     }
 }
 

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use ri3_tree::WindowId;
 use ri3_tree::snapshot::{Item, Placement, Snapshot};
-use ri3_tree::transaction::{Commit, Transactions};
+use ri3_tree::transaction::Transactions;
 use smithay::desktop::Window;
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -38,7 +38,7 @@ const TIMEOUT_ENV: &str = "RI3_LAYOUT_TIMEOUT_MS";
 
 pub struct Layouts {
     transactions: Transactions<Rc<Snapshot>>,
-    /// Commits of windows that drew their new size before the others.
+    /// Commits of windows that drew their new size before the others, in the order they came.
     held: Vec<HeldCommit>,
     timer: Option<RegistrationToken>,
     /// The transaction completes at the end of this event loop iteration.
@@ -47,6 +47,11 @@ pub struct Layouts {
 }
 
 struct HeldCommit {
+    window: WindowId,
+    /// The configure the window answered.
+    serial: u32,
+    /// Buffers of the window the GPU has not finished (see `crate::fences`).
+    fences: Vec<u64>,
     barrier: Barrier,
     client: Client,
 }
@@ -140,17 +145,37 @@ impl Ri3 {
         // A window that has nothing on screen yet is ready with its first buffer. Others may keep theirs, for
         // example at their minimum size: acknowledging is enough.
         let Some(serial) = serial.filter(|_| new_buffer || self.windows.has_content(id)) else { return };
-        let commit = self.layouts.transactions.committed(id, serial.into());
-        if commit == Commit::Unrelated {
+        let serial = serial.into();
+        if !self.layouts.transactions.includes(id, serial) {
             return;
         }
-        if let Some(client) = surface.client() {
-            let barrier = Barrier::new(false);
-            add_blocker(surface, barrier.clone());
-            self.layouts.held.push(HeldCommit { barrier, client });
-        }
-        if commit == Commit::Complete {
+        let Some(client) = surface.client() else { return };
+        let barrier = Barrier::new(false);
+        add_blocker(surface, barrier.clone());
+        let fences = self.fences.pending_for(surface);
+        self.layouts.held.push(HeldCommit { window: id, serial, fences, barrier, client });
+        self.window_ready(id);
+    }
+
+    /// Counts a window as ready for the layout once the GPU finished its first contents for it.
+    fn window_ready(&mut self, window: WindowId) {
+        let Some(first) = self.layouts.held.iter().find(|c| c.window == window) else { return };
+        if first.fences.is_empty() && self.layouts.transactions.drew(window, first.serial) {
             self.finish_layout_soon();
+        }
+    }
+
+    /// The GPU finished a buffer.
+    pub fn fence_signaled_in_layouts(&mut self, fence: u64) {
+        let mut waited = None;
+        for commit in &mut self.layouts.held {
+            if let Some(i) = commit.fences.iter().position(|f| *f == fence) {
+                commit.fences.swap_remove(i);
+                waited = Some(commit.window);
+            }
+        }
+        if let Some(window) = waited {
+            self.window_ready(window);
         }
     }
 
