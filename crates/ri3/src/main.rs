@@ -178,6 +178,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let mut state = Ri3::new(&mut event_loop, display, options)?;
     let restored = state.restore();
     state.apply_input_config();
+    state.wait_for_session(&mut event_loop)?;
     state.start_backend()?;
     state.configure_outputs();
     if xwayland {
@@ -196,6 +197,9 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
 
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;
     state.stop_bars();
+    if !state.restarting {
+        state::restore_session_env(std::mem::take(&mut state.env_before));
+    }
     Ok(())
 }
 

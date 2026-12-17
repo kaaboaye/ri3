@@ -27,7 +27,7 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::shell::xdg::ToplevelSurface;
 
 use crate::agent::SavedSession;
-use crate::state::{ClientState, Ri3};
+use crate::state::{ClientState, Ri3, SharedEnv};
 use crate::windows::Windows;
 
 /// How long after a change the layout is saved; more changes meanwhile are saved along.
@@ -58,6 +58,8 @@ struct Saved {
     binding_mode: String,
     locked: bool,
     sessions: Vec<SavedSession>,
+    #[serde(default)]
+    env_before: SharedEnv,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +178,7 @@ impl Ri3 {
         while u32::from(SERIAL_COUNTER.next_serial()) < saved.serial.saturating_add(10_000) {}
         self.lock.locked = saved.locked;
         self.sessions.adopt(saved.sessions);
+        self.env_before = saved.env_before;
         true
     }
 
@@ -264,6 +267,7 @@ impl Ri3 {
             binding_mode: self.binding_mode.clone(),
             locked: self.lock.locked,
             sessions: self.sessions.save(),
+            env_before: self.env_before.clone(),
         };
         let text = serde_json::to_string(&saved).expect("plain data");
         if let Err(err) = state::write(&keeper.state, &text) {
@@ -281,6 +285,7 @@ impl Ri3 {
         self.save();
         self.broadcast(ri3_ipc::EventType::Shutdown, &serde_json::json!({ "change": "restart" }));
         self.end_casts("ri3 restarts");
+        self.restarting = true;
         self.loop_signal.stop();
     }
 }

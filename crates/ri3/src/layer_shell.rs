@@ -100,11 +100,12 @@ where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Clone + 'static,
 {
+    let scale = Scale::from(output.current_scale().fractional_scale());
     let map = layer_map_for_output(output);
     for surface in map.layers_on(layer).rev() {
         let Some(geo) = map.layer_geometry(surface) else { continue };
-        let surfaces: Vec<WaylandSurfaceRenderElement<R>> =
-            surface.render_elements(renderer, geo.loc.to_physical(1), Scale::from(1.0), 1.0);
+        let location = geo.loc.to_physical_precise_round(scale);
+        let surfaces: Vec<WaylandSurfaceRenderElement<R>> = surface.render_elements(renderer, location, scale, 1.0);
         elements.extend(surfaces.into_iter().map(OutputElements::Surface));
     }
 }

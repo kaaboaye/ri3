@@ -109,19 +109,25 @@ impl Gpus {
     }
 
     /// The buffer hints for a monitor driven by `surface`, a display controller of the GPU `display`, with
-    /// framebuffers made by `render_node`.
-    pub fn buffer_hints(&mut self, render_node: DrmNode, display: DrmNode, surface: &DrmSurface) -> Result<BufferHints, String> {
+    /// framebuffers made by `render_node`. `overlays`: windows can also be shown on overlay planes.
+    pub fn buffer_hints(
+        &mut self,
+        render_node: DrmNode,
+        display: DrmNode,
+        surface: &DrmSurface,
+        overlays: bool,
+    ) -> Result<BufferHints, String> {
         let primary_formats = self.formats(self.primary)?;
         let render_formats = self.formats(render_node)?;
         // Only what ri3 can also draw from: a window is not always alone on the monitor.
         let drawable: FormatSet = primary_formats.iter().chain(render_formats.iter()).copied().collect();
-        let planes = surface.planes().clone();
+        let overlays = if overlays { surface.planes().overlay.clone() } else { Vec::new() };
         let scanout_formats: FormatSet = surface
             .plane_info()
             .formats
             .iter()
             .copied()
-            .chain(planes.overlay.into_iter().flat_map(|plane| plane.formats))
+            .chain(overlays.into_iter().flat_map(|plane| plane.formats))
             .filter(|format| drawable.contains(format))
             .collect();
         let scanout_device = surface.device_fd().dev_id().map_err(|err| err.to_string())?;

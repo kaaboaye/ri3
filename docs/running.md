@@ -12,7 +12,8 @@ starts on a VT and neither `WAYLAND_DISPLAY` nor `DISPLAY` is set.
 2. **Host libraries.** The binary is built in the Arch container and runs on the host, so the host needs the
    same shared libraries. Check with `ldd target/debug/ri3 | grep 'not found'`. On this machine everything is there
    except `libseat.so.1`, which comes with the `seatd` package (`sudo pacman -S seatd`). Installing it is enough:
-   libseat talks to systemd-logind, the seatd service does not need to run.
+   libseat talks to systemd-logind, the seatd service does not need to run. X11 programs need `xorg-xwayland`, and
+   `foot`, `swaylock` and `swayidle` are good to have (see below).
 3. **A way out.** Ctrl+Alt+BackSpace always quits ri3 on real hardware. i3's default exit binding runs
    `i3-nagbar`, which is X11-only and does nothing here, so either use Ctrl+Alt+BackSpace, `ri3-msg exit`, or bind
    `bindsym $mod+Shift+e exit` (in `~/.config/ri3/config`, which ri3 reads before `~/.config/i3/config`).
@@ -34,6 +35,9 @@ starts on a VT and neither `WAYLAND_DISPLAY` nor `DISPLAY` is set.
    exits with an error (giving the console back) if it cannot open the seat, the GPU or any monitor. The keyboard
    layout comes from `input` lines in the config (see [Keyboard, mouse and touchpad](#keyboard-mouse-and-touchpad));
    without them, `XKB_DEFAULT_LAYOUT=pl` in front of the command does the same.
+   Programs that keep one instance per user (xfce4-terminal, Chromium, Thunderbird) open their windows in the
+   session they already run in. While X is still running, start a terminal that does not (foot, `xfce4-terminal
+   --disable-server`) or log out of X first.
 3. What to expect: the monitors switch mode (they go black for a moment), then you see an empty black desktop
    with a mouse pointer and your `bar {}` blocks drawn by `ri3-bar` (it has to sit next to the `ri3` binary or
    be on `PATH`). Your config's `exec` lines run and your bindings work: `$mod+Return`
@@ -67,7 +71,10 @@ Copy `contrib/ri3.desktop` to `/usr/share/wayland-sessions/` and make `ri3` avai
 
 Programs started by ri3 (`exec`, bindings, `ri3-msg exec`) get `WAYLAND_DISPLAY`, `I3SOCK`,
 `XDG_SESSION_TYPE=wayland`, `XDG_CURRENT_DESKTOP=ri3` and Xwayland's `DISPLAY`. On real hardware ri3 also hands them
-to D-Bus and systemd, for programs those start later (portals, notification daemons).
+to D-Bus and systemd, for programs those start later (portals, notification daemons). These are shared by all sessions
+of a user: while ri3 runs next to an X session, they open their windows in ri3. ri3 puts the old values back when it
+exits; after a crash, run `dbus-update-activation-environment --systemd DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP` and
+`systemctl --user unset-environment WAYLAND_DISPLAY` in the X session.
 
 Other knobs, read when ri3 starts:
 
@@ -76,6 +83,7 @@ Other knobs, read when ri3 starts:
 | `XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_VARIANT`, `XKB_DEFAULT_OPTIONS` | keyboard layout where no `input` line sets one |
 | `XCURSOR_THEME`, `XCURSOR_SIZE` | pointer theme and size (default `default`, 24) |
 | `RI3_DRM_DEVICE` | render with this GPU, e.g. `/dev/dri/card1`, instead of the boot GPU |
+| `RI3_PLANES` | what the display controller may show by itself: `default` the pointer and fullscreen windows, `none` nothing (try it when the picture flickers or the pointer misbehaves), `overlays` other windows too (saves power, can drop frames) |
 | `RUST_LOG` | log level |
 
 Chromium and Electron apps need `--ozone-platform-hint=auto` (or `--ozone-platform=wayland`) to run as Wayland
@@ -91,17 +99,24 @@ and are applied at startup, on `reload` and whenever a monitor is plugged in:
     output <name> [mode <width>x<height>[@<rate>Hz]] [position <x> <y>] [scale <factor>]
                   [transform normal|90|180|270|flipped|flipped-90|flipped-180|flipped-270] [enable|disable]
 
-`<name>` is the connector (`DP-1`, `HDMI-A-1`, `eDP-1`), the monitor's `"make model serial"` as logged at
+`<name>` is the connector (`DP-1`, `HDMI-A-1`, `eDP-1`; `ls /sys/class/drm` lists them), the monitor's `"make model serial"` as logged at
 `monitor connected` (it follows the monitor to another port), or `*` for all. Positions and sizes are in logical
-pixels, so a 2560x1440 monitor at scale 1.5 is 1707x960 wide. The setup this was written for:
+pixels, so a 2560x1440 monitor at scale 1.5 is 1707x960 wide. Rotations are clockwise. Without a rate a mode runs at
+the monitor's preferred one, often 60 Hz. The setup this was written for:
 
     # 1440p at 1.5 on the left, 4K at 1 on its right
-    output DP-1 mode 2560x1440 scale 1.5 position 0 0
-    output DP-2 mode 3840x2160@60Hz position 1707 0
+    output DP-1 mode 2560x1440@144Hz scale 1.5 position 0 0
+    output DP-3 mode 3840x2160@60Hz position 1707 0
+
+X's AMD driver has its own names and counts from 0: its `DisplayPort-0` is `DP-1`, `DisplayPort-2` is `DP-3`. An i3
+config can serve both, as outputs that are not there are skipped: `workspace 1 output DisplayPort-0 DP-1`.
 
 Leaving out the positions places them the same way automatically. Clients that support
 `wp-fractional-scale-v1` (GTK 4, Qt 6, Chromium, Firefox, foot, …) draw sharply at 1.5; others draw at 2 and are
 scaled down. Titlebars are drawn at the monitor's resolution.
+
+A monitor that is unplugged, or disconnects when it is switched off or falls asleep (many DisplayPort ones do), gives
+its workspaces to another one and gets them back when it returns.
 
 `wlr-randr` and `kanshi` work through wlr-output-management; what they change lasts until the next `reload`.
 
@@ -109,7 +124,8 @@ scaled down. Titlebars are drawn at the monitor's resolution.
 
 i3 leaves input devices to X (`setxkbmap`, `xset r rate`, `xinput`, `/etc/X11/xorg.conf.d`); ri3 configures them
 itself with sway's `input` directive. i3 would reject it, so to share one config keep the ri3-only lines in
-`~/.config/ri3/config` (read instead of the i3 one) next to `include ~/.config/i3/config`:
+`~/.config/ri3/config` (read instead of the i3 one) next to `include ~/.config/i3/config`. To give a key another
+binding than the i3 config does, put it above the `include`: of two bindings for a key the first one counts.
 
     # setxkbmap pl -option caps:escape; xset r rate 250 40
     input type:keyboard {
@@ -219,18 +235,16 @@ ends a cast.
 If no picker appears, check that ri3 logged `screen cast portal on the session bus`, and what
 `journalctl --user -u xdg-desktop-portal -b` says.
 
-## Not tested yet
+## What is tested and what is not
 
-Everything that needs the GPU's display side or real input devices has only been compiled, not run: the
-container cannot take over the GPU while the X session owns it. What was tested in the container: the `output`
-parser and the mode/placement rules (unit tests), rendering at scale 1.5 and with rotated outputs on headless
-outputs, wlr-output-management with `wlr-randr`, all scenarios drawn by the real GPU through its render node
-(`--backend headless-gpu`: GPU clients, explicit sync, screen sharing), and the error path when no seat is
-available. Only scanout, vblank and hotplug have never run. Expect the first run on hardware to find problems; the
-log is the most useful thing to bring back.
+`tests/vm/run.sh` runs this backend in a virtual machine (see [its README](../tests/vm/README.md)): login on a console,
+keyboard and mouse, modes, scale and rotation, hotplug of monitors and GPUs, DPMS, VT switching, locking, direct
+scanout, the hardware cursor, exit, crashes and startup errors. The GPU there is virtual but draws with the real one.
 
-Input settings, DPMS and per-keyboard layouts are only compiled for real devices; in the container they were tested
-with the headless backend (layouts, lock, idle, output power, screencopy, clipboard, mouse handling through injected
-pointer events). Pointer lock/confinement, cursor shapes and presentation times have had no client test at all.
+Only real hardware can show: the AMD driver's framebuffer layouts and memory bandwidth limits with several monitors,
+the hardware cursor's picture, high refresh rates, DisplayPort link problems, docks, suspend and resume. If something is
+wrong there, the log is the most useful thing to bring back, and whether `RI3_PLANES=none` changes it.
+
+Pointer lock/confinement, cursor shapes and presentation times have had no client test at all.
 
 Not there yet: custom modes (`mode --custom`), adaptive sync, the pointer in screenshots, dmabuf screencopy.

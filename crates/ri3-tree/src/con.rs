@@ -203,6 +203,7 @@ impl ScratchpadState {
 
 /// What the tree knows about a window. The compositor keeps it up to date.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WindowInfo {
     pub id: Option<WindowId>,
     /// Wayland `app_id` or X11 `WM_CLASS` class.
@@ -237,7 +238,18 @@ pub struct Gaps {
     pub left: i32,
 }
 
+/// Where a workspace was before its output went away.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Displaced {
+    /// The output's name.
+    pub output: String,
+    /// It was the workspace the output showed.
+    pub visible: bool,
+}
+
+// Saved for the next ri3 (see `crate::saved`), which may be older or newer: fields it misses get their defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Con {
     pub id: ConId,
     pub kind: ConKind,
@@ -273,6 +285,8 @@ pub struct Con {
     pub window: Option<WindowInfo>,
     /// Per-workspace gaps (added to the global ones).
     pub gaps: Gaps,
+    /// A workspace whose output went away, until it returns (see [`crate::Tree::remove_output`]).
+    pub displaced: Option<Displaced>,
     pub owner: Owner,
     /// The `for_window` rules that already ran for this window; i3 runs each rule at most once per window.
     #[serde(skip)]
@@ -292,6 +306,12 @@ pub struct Con {
     pub natural_size: bool,
     /// Whether layout placed this container on screen.
     pub mapped: bool,
+}
+
+impl Default for Con {
+    fn default() -> Con {
+        Con::new(ConId(0), ConKind::Con)
+    }
 }
 
 impl Con {
@@ -323,6 +343,7 @@ impl Con {
             window_icon_padding: -1,
             window: None,
             gaps: Gaps::default(),
+            displaced: None,
             owner: Owner::User,
             ran_for_window: Vec::new(),
             rect: Rect::default(),

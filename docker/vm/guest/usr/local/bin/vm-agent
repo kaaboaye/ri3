@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Runs commands for the test driver outside the VM, one at a time, over a virtio serial port.
+
+A request is a JSON line {"user", "command", "timeout"}, the answer one with {"code", "output"}.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+
+def run(request):
+    command = ["runuser", "-u", request["user"], "--", "bash", "-c", request["command"]]
+    env = {**os.environ, "XDG_RUNTIME_DIR": "/run/user/1000"}
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=request["timeout"], cwd="/src", env=env)
+        return done.returncode, done.stdout
+    except subprocess.TimeoutExpired as err:
+        return -1, (err.stdout or b"") + b"\n(timed out)"
+
+
+with open(sys.argv[1], "r+b", buffering=0) as port:
+    buffer = b""
+    while True:
+        data = port.read(65536)
+        if not data:  # Nobody is connected outside.
+            time.sleep(0.05)
+            continue
+        buffer += data
+        while b"\n" in buffer:
+            line, buffer = buffer.split(b"\n", 1)
+            code, output = run(json.loads(line))
+            answer = json.dumps({"code": code, "output": output.decode(errors="replace")}).encode() + b"\n"
+            while answer:
+                answer = answer[port.write(answer):]

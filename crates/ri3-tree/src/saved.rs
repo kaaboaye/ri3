@@ -149,6 +149,19 @@ mod tests {
     }
 
     #[test]
+    fn another_version_may_know_other_fields() {
+        let tree = busy_tree();
+        let mut saved = tree.save();
+        for con in saved["cons"].as_array_mut().unwrap() {
+            con.as_object_mut().unwrap().remove("sticky");
+            con["from_the_future"] = serde_json::json!(1);
+        }
+        let mut other = Tree::new(Settings::default());
+        other.restore(saved).unwrap();
+        assert_eq!(other.all_windows().len(), tree.all_windows().len());
+    }
+
+    #[test]
     fn rules_do_not_run_again() {
         let title = Some(Pattern::Regex("w1".into()));
         let rule = (Criteria { title, ..Criteria::default() }, "floating enable".to_string());

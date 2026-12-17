@@ -126,8 +126,7 @@ impl Tree {
         }
         self.push_event(Event::workspace("rename", Some(ws), None));
 
-        let assigned = self.settings.assigned_output(new_name, workspace_number(new_name)).map(str::to_string);
-        if let Some(output) = assigned.and_then(|o| self.output_named(&o, ctx.owner)) {
+        if let Some(output) = self.output_assigned_to(new_name, workspace_number(new_name), ctx.owner) {
             self.workspace_move_to_output(ws, output, ctx.owner);
         }
         if self.exists(focused) {
@@ -409,6 +408,7 @@ impl Tree {
         }
 
         self.detach(ws);
+        self.get_mut(ws).displaced = None;
         if was_visible && let Some(&next) = self.get(old_content).focus.first() {
             self.show_workspace(next, owner);
         }
@@ -429,10 +429,8 @@ impl Tree {
     /// A workspace for an output that is about to lose its last one: the first workspace assigned to it that
     /// does not exist yet, else the lowest free number.
     fn create_replacement_workspace(&mut self, output: ConId, owner: &Owner) {
-        let output_name = self.get(output).name().to_string();
         let assigned = self.settings.workspace_outputs.iter().map(|(name, _)| name.clone()).find(|name| {
-            let triggers =
-                self.settings.assigned_output(name, -1).is_some_and(|o| o.eq_ignore_ascii_case(&output_name));
+            let triggers = self.output_assigned_to(name, -1, owner) == Some(output);
             let num = workspace_number(name);
             let exists = if num == -1 {
                 self.workspace_named(owner, name).is_some()

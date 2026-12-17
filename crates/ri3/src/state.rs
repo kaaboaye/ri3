@@ -66,6 +66,10 @@ pub struct Ri3 {
     pub layouts: crate::layout::Layouts,
     /// `ri3-session`, if it started this ri3: apps survive a restart then.
     pub keeper: Option<crate::restart::Keeper>,
+    /// What the user's services had in their environment before ri3, to put it back at the end.
+    pub env_before: SharedEnv,
+    /// This ri3 ends to make room for the next one.
+    pub restarting: bool,
     /// Commits waiting for a GPU to finish drawing.
     pub fences: crate::fences::Fences,
     /// What closed windows showed last, while the layout on screen still has them.
@@ -239,6 +243,8 @@ impl Ri3 {
             icons: Default::default(),
             layouts: Default::default(),
             keeper,
+            env_before: Vec::new(),
+            restarting: false,
             fences: Default::default(),
             closing: Default::default(),
             needs_redraw: true,
@@ -327,11 +333,12 @@ impl Ri3 {
         if self.needs_redraw {
             self.damage_casts();
             match &mut self.backend {
-                Backend::Udev(_) => self.udev_render_pending(),
+                Backend::Udev(_) => {}
                 Backend::Winit(b) => b.request_redraw(),
                 Backend::Headless(_) | Backend::Nested(_) => self.schedule_render(),
             }
         }
+        self.udev_render_pending();
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!(?err, "failed to flush clients");
         }
@@ -524,7 +531,7 @@ impl Ri3 {
         }
     }
 
-    fn warp_pointer(&mut self, x: i32, y: i32) {
+    pub fn warp_pointer(&mut self, x: i32, y: i32) {
         let pointer = self.seat.get_pointer().unwrap();
         let location = Point::from((x as f64, y as f64));
         let under = self.surface_under(location);
@@ -575,10 +582,16 @@ impl Ri3 {
     /// chooser. Otherwise they open their windows wherever D-Bus itself was started, for an agent session in the
     /// user's ri3. Only for a bus that belongs to this session: an agent's private one, or the user's on real
     /// hardware (where systemd's user services get it too).
-    pub fn export_session_env(&self) {
+    ///
+    /// Remembers what the user's services had before, for [`restore_session_env`].
+    pub fn export_session_env(&mut self) {
         let systemd = matches!(self.backend, Backend::Udev(_));
         if !systemd && std::env::var_os(crate::agent::PRIVATE_BUS_ENV).is_none() {
             return;
+        }
+        // After a restart that is already known: the services have what the previous ri3 gave them.
+        if systemd && self.env_before.is_empty() {
+            self.env_before = shared_env(self.session_env().into_iter().map(|(name, _)| name));
         }
         let mut cmd = std::process::Command::new("dbus-update-activation-environment");
         cmd.args(systemd.then_some("--systemd"));
@@ -612,6 +625,35 @@ impl Ri3 {
             })
             .or_else(|| self.layer_surface_under(pos, false))
     }
+}
+
+/// Variables with the values they had, if any.
+pub type SharedEnv = Vec<(String, Option<String>)>;
+
+/// What the user's systemd has for `names`. Another session of the same user, like i3 on the next VT, put it there
+/// and shares it with ri3.
+fn shared_env(names: impl Iterator<Item = &'static str>) -> SharedEnv {
+    let output = std::process::Command::new("systemctl").args(["--user", "show-environment"]).output();
+    let text = output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let value = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('=')).map(str::to_string);
+    names.map(|name| (name.to_string(), value(name))).collect()
+}
+
+/// Puts back what [`Ri3::export_session_env`] replaced, so services started after ri3 is gone find the session that
+/// is still there.
+pub fn restore_session_env(before: SharedEnv) {
+    let run = |program: &str, args: &[&str], values: Vec<String>| {
+        if !values.is_empty() {
+            let result = std::process::Command::new(program).args(args).args(values).status();
+            if !result.as_ref().is_ok_and(|s| s.success()) {
+                tracing::warn!(?result, "could not restore the environment of the user's services");
+            }
+        }
+    };
+    let (set, unset): (SharedEnv, SharedEnv) = before.into_iter().partition(|(_, value)| value.is_some());
+    let assignments = set.into_iter().map(|(name, value)| format!("{name}={}", value.unwrap_or_default())).collect();
+    run("dbus-update-activation-environment", &["--systemd"], assignments);
+    run("systemctl", &["--user", "unset-environment"], unset.into_iter().map(|(name, _)| name).collect());
 }
 
 #[derive(Default)]
