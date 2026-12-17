@@ -44,6 +44,7 @@ use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, WmWindowType
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 
 use crate::focus::KeyboardFocusTarget;
+use crate::render::Origin;
 use crate::state::Ri3;
 use crate::windows::Windows;
 
@@ -155,9 +156,14 @@ pub fn configure(surface: &X11Surface, rect: Rect, visible: bool, fullscreen: bo
     }
 }
 
-/// Override-redirect windows that overlap `output` (in global coordinates), front to back, positioned relative
-/// to the output's origin.
-pub fn unmanaged_elements<R>(windows: &Windows, renderer: &mut R, output: Rect) -> Vec<WaylandSurfaceRenderElement<R>>
+/// Override-redirect windows that overlap `output` (in global coordinates), front to back, as the output at `origin`
+/// shows them.
+pub fn unmanaged_elements<R>(
+    windows: &Windows,
+    renderer: &mut R,
+    output: Rect,
+    origin: Origin,
+) -> Vec<WaylandSurfaceRenderElement<R>>
 where
     R: Renderer + ImportAll,
     R::TextureId: Clone + 'static,
@@ -172,13 +178,8 @@ where
             && loc.y < output.y + output.height
             && loc.y + size.h > output.y;
         if overlaps {
-            let at = (loc.x - output.x, loc.y - output.y);
-            elements.extend(window.render_elements::<WaylandSurfaceRenderElement<R>>(
-                renderer,
-                at.into(),
-                Scale::from(1.0),
-                1.0,
-            ));
+            let (at, scale) = (origin.point(loc.x, loc.y), Scale::from(origin.scale));
+            elements.extend(window.render_elements::<WaylandSurfaceRenderElement<R>>(renderer, at, scale, 1.0));
         }
     }
     elements
