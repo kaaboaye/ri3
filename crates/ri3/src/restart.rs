@@ -42,8 +42,10 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 const KEYS_UP: Duration = Duration::from_secs(2);
 const KEY_CHECK: Duration = Duration::from_millis(5);
 
-/// How long after a restart X11 windows may take to come back.
-const X11_WINDOWS: Duration = Duration::from_secs(3);
+/// How long after a restart windows may take to come back. Wayland apps have their connection back at once, but under
+/// load or with a slow GPU some take a while to show their windows again (seen with Chromium, Thunderbird and GTK apps
+/// on a 4K monitor). X11 windows appear one by one once the window manager runs. Until then their places stay empty.
+const LATE_WINDOWS: Duration = Duration::from_secs(5);
 
 pub struct Keeper {
     control: OwnedFd,
@@ -278,9 +280,13 @@ impl Ri3 {
     fn windows_are_back(&mut self) {
         self.manage_new_toplevels();
         self.clients_are_back();
-        self.stop_expecting(|place| matches!(place, Place::Wayland { .. }));
-        // X11 windows appear one by one once the window manager runs.
-        let _ = self.loop_handle.insert_source(Timer::from_duration(X11_WINDOWS), |_, _, state| {
+        if let Some(keeper) = &self.keeper
+            && !keeper.expected.is_empty()
+        {
+            let late: Vec<_> = keeper.expected.iter().map(|w| w.app_id.clone().unwrap_or_default()).collect();
+            tracing::info!(?late, "waiting for windows that are not back yet");
+        }
+        let _ = self.loop_handle.insert_source(Timer::from_duration(LATE_WINDOWS), |_, _, state| {
             state.stop_expecting(|_| true);
             TimeoutAction::Drop
         });
@@ -306,8 +312,14 @@ impl Ri3 {
         let place = self.place_of(window)?;
         let expected = &mut self.keeper.as_mut()?.expected;
         let same = |w: &SavedWindow| w.place == place && w.app_id.as_deref() == app_id;
-        let saved = expected.iter().position(same)?;
+        let Some(saved) = expected.iter().position(same) else {
+            // Either a new window, or one that is not recognized: the log tells which, should a place stay empty.
+            let waiting: Vec<_> = expected.iter().map(|w| (w.app_id.clone().unwrap_or_default(), w.place.clone())).collect();
+            tracing::info!(?app_id, ?place, ?waiting, "a window that is not expected");
+            return None;
+        };
         let id = WindowId(expected.swap_remove(saved).id);
+        tracing::info!(?app_id, ?place, "a window is back");
         self.tree.find_window(id).map(|_| id)
     }
 

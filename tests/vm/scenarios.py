@@ -849,6 +849,44 @@ def restart_input(run):
     run.stop()
 
 
+def restart_apps(run, keeper="ri3-session"):
+    """Everyday apps keep their places over restarts: Chromium, GTK 3 (xfce4-terminal, gtk3-demo), foot, in tabs."""
+    run.start(BAR, env="RI3_PROGRAM=/src/target/debug/ri3", program=keeper)
+    run.msg("'exec foot -T term'")
+    run.wait(lambda: "term" in run.windows())
+    run.msg("'split h; layout tabbed'")
+    run.msg("exec xfce4-terminal --disable-server -T xfce")
+    run.msg("exec gtk3-demo")
+    run.msg("'exec chromium --no-sandbox --test-type --no-first-run --user-data-dir=/tmp/chromium-profile about:blank 2>/dev/null'")
+    places = lambda: sorted((c["id"], c.get("app_id") or "") for c in leaves(run.get("tree")))
+    run.wait(lambda: len(places()) >= 4, 20)
+    time.sleep(2)
+    before = places()
+    run.check("four apps", len(before) == 4, before)
+    for time_ in ("first", "second", "third"):
+        old = run.sh("pgrep -x ri3")
+        run.msg("restart")
+        run.wait(lambda: run.sh("pgrep -x ri3") not in ("", old))
+        time.sleep(3)
+        run.check(f"{time_} restart: every window back in its place", places() == before, places())
+        run.check("no window left out", "did not come back" not in run.log(), run.log().count("did not come back"))
+    run.stop()
+
+
+def restart_apps_old(run):
+    """The same under a ri3-session from before 2026-12-17 22:30, if target/vm/old-ri3-session has one."""
+    if run.sh("ls target/vm/old-ri3-session 2>/dev/null"):
+        restart_apps(run, "../vm/old-ri3-session")
+
+
+def leaves(node):
+    """Containers with a window."""
+    if node.get("window") or node.get("app_id"):
+        yield node
+    for child in node["nodes"] + node["floating_nodes"]:
+        yield from leaves(child)
+
+
 def restart_plain(run):
     """ri3 restarts on its own: under a ri3-session from before it could hold the seat. The console shows in between,
     but the monitors keep their signal."""
@@ -1025,7 +1063,7 @@ END""", root=True)
 
 
 SCENARIOS = [desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch, lock, scanout, fullscreen,
-             second_gpu, crash, restart, restart_input, restart_plain, restart_away, restart_never, display_manager,
+             second_gpu, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain, restart_away, restart_never, display_manager,
              start_errors]
 
 

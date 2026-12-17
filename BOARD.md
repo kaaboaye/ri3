@@ -55,6 +55,9 @@ tell the developer what to try, remove the worktree.
 - `vt_switch` failed once at its first step (Mod+Return opened no terminal), not seen again in 40 runs.
 - Slower than i3 still: the first reaction (5 to 10 ms, i3 1 ms), opening a GTK terminal (54 ms, i3 22 ms), the finished
   picture after a change of focus, tab or workspace (17 ms, i3 2 to 5 ms).
+- After a restart three windows (Chromium, Thunderbird, xfce4-terminal) were taken for new ones and lost their places,
+  once, on the real desktop, under the ri3-session from before the login fixes; not seen in the VM with the same programs.
+  Places now wait 5 s for late windows, and the log says which window came back, which is late and which was not recognized.
 - A restart sometimes holds the old picture for a whole second instead of 50 ms (`the desktop is back on the monitors
   after=1.02s`): something did not have its contents in time.
 - `second_gpu` failed once in the VM: the new GPU could not be read yet when it was announced.
