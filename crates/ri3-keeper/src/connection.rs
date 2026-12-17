@@ -1,0 +1,911 @@
+//! One client's connection, as it passes through the keeper.
+//!
+//! Every message is read, its object ids translated between the two sides, and passed on. On the way the keeper
+//! remembers what the client's objects are made of. When the compositor is replaced, [`Connection::restart`]
+//! creates them again on the new one, in the order the client did:
+//!
+//! 1. The globals. The new compositor numbers them its own way; the client keeps the names it knows.
+//! 2. All objects that still exist and the state they were given, and whatever those depend on.
+//! 3. Windows, panels and lock screens have to ask for a size before they may show anything. Once the compositor
+//!    answered, every surface gets the contents it had.
+//!
+//! The client sees none of that, only what could happen at any time: its windows lose the focus and get it back,
+//! menus close, outputs announce themselves again. What it sends meanwhile waits.
+
+use std::collections::VecDeque;
+use std::os::fd::OwnedFd;
+use std::rc::Rc;
+
+use wayland_client::Proxy;
+use wayland_client::backend::protocol::{AllowNull, ArgumentType, Interface, MessageDesc};
+use wayland_client::protocol::wl_display::WlDisplay;
+
+use crate::object::{Detail, Ids, Kept, Object, Request, SERVER_IDS, Shell, Surface, Value};
+use crate::protocols::{Keep, farewell, global, keep};
+use crate::wire::{self, Arg, Header};
+
+/// Messages on their way out, with the file descriptors they carry.
+#[derive(Default)]
+pub struct Outbox {
+    pub bytes: Vec<u8>,
+    pub fds: VecDeque<Rc<OwnedFd>>,
+    /// For each descriptor, where in the whole stream the message carrying it starts.
+    pub fd_positions: VecDeque<u64>,
+    /// Bytes sent so far.
+    pub sent: u64,
+}
+
+impl Outbox {
+    pub fn write(&mut self, object: u32, opcode: u16, args: &[Arg]) {
+        let position = self.sent + self.bytes.len() as u64;
+        wire::write(object, opcode, args, &mut self.bytes, &mut self.fds);
+        self.fd_positions.resize(self.fds.len(), position);
+    }
+}
+
+/// A global as both sides know it.
+struct Global {
+    /// Its name for the client.
+    name: u32,
+    /// Its name on the compositor; `None` while it is not known to exist there.
+    server_name: Option<u32>,
+    interface: &'static Interface,
+    version: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Live,
+    /// Waiting for the new compositor's globals.
+    Globals,
+    /// Waiting for the sizes of windows.
+    Sizes,
+}
+
+pub struct Connection {
+    pub to_client: Outbox,
+    pub to_server: Outbox,
+    client: Ids,
+    server: Ids,
+    display: Rc<Object>,
+    globals: Vec<Global>,
+    made: u64,
+    epoch: u32,
+    phase: Phase,
+    /// The keeper's own `wl_display.sync` on the compositor.
+    barrier: Option<Rc<Object>>,
+    /// Windows whose size the restart still waits for.
+    unsized_shells: Vec<Rc<Object>>,
+    /// Objects the client destroyed that had to be made again because others need them.
+    leftovers: Vec<Rc<Object>>,
+    /// Who offers what to paste: data devices with the source that was set on them.
+    selections: Vec<(Rc<Object>, Rc<Object>)>,
+    /// The same after a restart, with the source the keeper offers in the client's place.
+    stand_ins: Vec<(Rc<Object>, Rc<Object>, Rc<Object>)>,
+    /// What the client is dragging.
+    drag: Option<Rc<Object>>,
+    /// Timeline points nobody else will signal anymore.
+    pub signals: Vec<(Rc<OwnedFd>, u64)>,
+    /// Why the compositor ended the connection; nothing more comes after what is in `to_client`.
+    pub error: Option<String>,
+}
+
+type Outcome = Result<(), String>;
+
+impl Connection {
+    pub fn new() -> Connection {
+        let display = Rc::new(Object::new(WlDisplay::interface(), 1, 0, 0));
+        display.client_id.set(1);
+        display.server_id.set(1);
+        let mut connection = Connection {
+            to_client: Outbox::default(),
+            to_server: Outbox::default(),
+            client: Ids::default(),
+            server: Ids::default(),
+            display: display.clone(),
+            globals: Vec::new(),
+            made: 0,
+            epoch: 0,
+            phase: Phase::Live,
+            barrier: None,
+            unsized_shells: Vec::new(),
+            leftovers: Vec::new(),
+            selections: Vec::new(),
+            stand_ins: Vec::new(),
+            drag: None,
+            signals: Vec::new(),
+            error: None,
+        };
+        connection.client.insert(1, display.clone());
+        connection.server.insert(1, display);
+        connection
+    }
+
+    /// Whether the client's messages can be handled; while a restart is going on they have to wait.
+    pub fn is_live(&self) -> bool {
+        self.phase == Phase::Live
+    }
+
+    // ---- Requests ----
+
+    /// Handles a request: `body` is the message without its header.
+    pub fn request(&mut self, header: Header, body: &[u8], fds: &mut VecDeque<OwnedFd>) -> Outcome {
+        let target = self.client.get(header.object).cloned().ok_or_else(|| format!("no object {}", header.object))?;
+        let desc = target.interface.requests.get(header.opcode as usize);
+        let desc = desc.ok_or_else(|| format!("{target:?} has no request {}", header.opcode))?;
+        let context = |err| format!("{target:?}.{}: {err}", desc.name);
+        let args = wire::parse(desc, body, fds).map_err(|err| context(format!("{err:?}")))?;
+
+        let mut values = Vec::with_capacity(args.len());
+        let mut new_id = None;
+        for arg in args {
+            values.push(match arg {
+                Arg::Object(0) => Value::Object(None),
+                Arg::Object(id) => {
+                    let object = self.client.get(id).cloned();
+                    Value::Object(Some(object.ok_or_else(|| context(format!("no object {id}")))?))
+                }
+                Arg::NewId(id) => {
+                    new_id = Some(id);
+                    Value::Itself
+                }
+                other => Value::Plain(other),
+            });
+        }
+        let request = Request { target: target.clone(), opcode: header.opcode, args: values };
+        match new_id {
+            Some(id) => self.create(id, desc, request).map_err(context),
+            None => {
+                self.change(desc, request);
+                Ok(())
+            }
+        }
+    }
+
+    /// A request that makes an object.
+    fn create(&mut self, id: u32, desc: &'static MessageDesc, mut request: Request) -> Outcome {
+        let (interface, version) = match desc.child_interface {
+            Some(interface) => (interface, request.target.version),
+            // wl_registry.bind names the interface in its arguments.
+            None => {
+                let [Value::Plain(name), Value::Plain(interface), Value::Plain(version), _] = &request.args[..] else {
+                    return Err("unexpected arguments".into());
+                };
+                let interface = interface.string().and_then(global).ok_or("an unknown interface")?;
+                let (name, version) = (name.number().unwrap_or_default(), version.number().unwrap_or_default());
+                request.args[0] = Value::Global(name);
+                (interface, version)
+            }
+        };
+        self.made += 1;
+        let object = Rc::new(Object::new(interface, version, self.made, self.epoch));
+        object.client_id.set(id);
+        if !self.client.insert(id, object.clone()) {
+            return Err(format!("id {id} is not free"));
+        }
+        self.link(&object, &request);
+        *object.creation.borrow_mut() = Some(request);
+        self.create_on_server(&object, id);
+        if object.lost.get() && object.is("xdg_popup") {
+            // Its parent is gone, so it cannot open.
+            self.event(&object, "popup_done", &[]);
+        }
+        Ok(())
+    }
+
+    /// Notes how a new object relates to others.
+    fn link(&mut self, object: &Rc<Object>, creation: &Request) {
+        let objects: Vec<&Rc<Object>> =
+            creation.args.iter().filter_map(|v| if let Value::Object(Some(o)) = v { Some(o) } else { None }).collect();
+        match object.interface.name {
+            "xdg_surface" | "zwlr_layer_surface_v1" | "ext_session_lock_surface_v1" => {
+                let Some(surface) = objects.first() else { return };
+                object.shell(|shell| {
+                    shell.surface = Rc::downgrade(surface);
+                    shell.ready = !object.is("xdg_surface");
+                });
+                surface.surface(|s| s.shell = Rc::downgrade(object));
+            }
+            "xdg_toplevel" => {
+                creation.target.shell(|shell| shell.ready = true);
+            }
+            "wl_subsurface" => {
+                if let [surface, parent, ..] = objects[..] {
+                    surface.surface(|s| s.parent = Rc::downgrade(parent));
+                }
+            }
+            "wp_linux_drm_syncobj_surface_v1" => {
+                if let Some(surface) = objects.first() {
+                    surface.surface(|s| s.sync = Rc::downgrade(object));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A request to an object that makes no other.
+    fn change(&mut self, desc: &'static MessageDesc, request: Request) {
+        let Request { target, opcode, args } = request;
+        let forward = match (target.interface.name, desc.name) {
+            ("wl_surface", "attach") => {
+                if let Some(Value::Object(buffer)) = args.first() {
+                    target.surface(|s| s.pending = Some(buffer.clone()));
+                }
+                true
+            }
+            ("wl_surface", "commit") => {
+                self.committed(&target);
+                true
+            }
+            (_, "ack_configure") => {
+                let serial = args.first().and_then(number).unwrap_or_default();
+                target.shell(|shell| shell.acknowledge(serial)).unwrap_or(true)
+            }
+            ("wl_shm_pool", "resize") => {
+                // The pool has its last size from the start when it is made again.
+                if let (Some(creation), Some(size)) = (&mut *target.creation.borrow_mut(), args.first()) {
+                    creation.args[2] = size.clone();
+                }
+                true
+            }
+            ("zwp_linux_buffer_params_v1", "create") => {
+                *target.detail.borrow_mut() = Detail::Params(Some(args.clone()));
+                true
+            }
+            ("wp_linux_drm_syncobj_surface_v1", "set_acquire_point" | "set_release_point") => {
+                if let Detail::Sync(points) = &mut *target.detail.borrow_mut() {
+                    points.retain(|(o, _)| *o != opcode);
+                    points.push((opcode, args.clone()));
+                }
+                if let (true, Some((timeline, point))) = (desc.name == "set_release_point", timeline_point(&args)) {
+                    *timeline.detail.borrow_mut() = Detail::Timeline(point);
+                }
+                true
+            }
+            ("wl_data_device" | "zwp_primary_selection_device_v1", "set_selection") => {
+                self.selections.retain(|(device, _)| !Rc::ptr_eq(device, &target));
+                self.stand_ins.retain(|(device, ..)| !Rc::ptr_eq(device, &target));
+                if let Some(Value::Object(Some(source))) = args.first() {
+                    self.selections.push((target.clone(), source.clone()));
+                }
+                true
+            }
+            ("wl_data_device", "start_drag") => {
+                self.drag = args.iter().find_map(|a| match a {
+                    Value::Object(Some(source)) if source.is("wl_data_source") => Some(source.clone()),
+                    _ => None,
+                });
+                true
+            }
+            _ => true,
+        };
+        if !desc.is_destructor {
+            let how = match keep(target.interface.name, desc.name) {
+                Keep::Last(key) => Some((Some(key), false)),
+                Keep::LastLate(key) => Some((Some(key), true)),
+                Keep::All => Some((None, false)),
+                Keep::AllLate => Some((None, true)),
+                Keep::Nothing => None,
+            };
+            if let Some((key, late)) = how {
+                let mut kept = target.kept.borrow_mut();
+                kept.retain(|k| key.is_none() || k.key != key);
+                kept.push(Kept { key, late, opcode, args: args.clone() });
+            }
+        }
+        if forward {
+            self.send(&target, opcode, &args, None);
+        }
+        if desc.is_destructor {
+            self.destroyed(&target);
+        }
+    }
+
+    /// The client destroyed an object.
+    fn destroyed(&mut self, object: &Rc<Object>) {
+        object.ended.set(true);
+        self.selections.retain(|(device, source)| !Rc::ptr_eq(device, object) && !Rc::ptr_eq(source, object));
+        let stand_in = self.stand_ins.iter().position(|(_, source, _)| Rc::ptr_eq(source, object));
+        if let Some((.., own)) = stand_in.map(|i| self.stand_ins.swap_remove(i)) {
+            self.send(&own, own.request("destroy"), &[], None);
+        }
+        let id = object.client_id.get();
+        if id >= SERVER_IDS {
+            // Such ids are free for the compositor again without further notice.
+            self.client.remove(id);
+            object.client_id.set(0);
+            if object.server_id.get() >= SERVER_IDS {
+                self.server.remove(object.server_id.get());
+            }
+        } else if object.server_id.get() == 0 {
+            self.confirm_end(object);
+        }
+    }
+
+    /// The compositor is done with what a client offered to paste or dragged.
+    fn forget_source(&mut self, source: &Rc<Object>) {
+        self.stand_ins.retain(|(_, _, own)| !Rc::ptr_eq(own, source));
+        self.selections.retain(|(_, s)| !Rc::ptr_eq(s, source));
+        self.drag.take_if(|s| Rc::ptr_eq(s, source));
+        let mentions = |value: &Value| matches!(value, Value::Object(Some(o)) if Rc::ptr_eq(o, source));
+        for device in self.client.iter() {
+            device.kept.borrow_mut().retain(|k| !k.args.iter().any(mentions));
+        }
+    }
+
+    /// Tells the client that an object's id is free.
+    fn confirm_end(&mut self, object: &Rc<Object>) {
+        let id = object.client_id.replace(0);
+        if id != 0 && id < SERVER_IDS {
+            self.client.remove(id);
+            let display = self.display.clone();
+            self.event(&display, "delete_id", &[Arg::Number(id)]);
+        }
+    }
+
+    fn committed(&mut self, surface: &Rc<Object>) {
+        let pending = surface.surface(|s| {
+            s.committed = true;
+            s.pending.take()
+        });
+        let Some(Some(buffer)) = pending else { return };
+        if let Some(buffer) = &buffer {
+            *buffer.detail.borrow_mut() = Detail::Buffer { busy: true };
+        }
+        let old = surface.surface(|s| std::mem::replace(&mut s.buffer, buffer)).flatten();
+        drop(old);
+        self.drop_leftovers();
+    }
+
+    // ---- Events ----
+
+    /// Handles an event: `body` is the message without its header.
+    pub fn server_event(&mut self, header: Header, body: &[u8], fds: &mut VecDeque<OwnedFd>) -> Outcome {
+        // Events for objects that just went away are normal.
+        let Some(target) = self.server.get(header.object).cloned() else { return Ok(()) };
+        let desc = target.interface.events.get(header.opcode as usize);
+        let desc = desc.ok_or_else(|| format!("{target:?} has no event {}", header.opcode))?;
+        let context = |err| format!("{target:?}.{}: {err}", desc.name);
+        let mut args = wire::parse(desc, body, fds).map_err(|err| context(format!("{err:?}")))?;
+
+        if self.barrier.as_ref().is_some_and(|b| Rc::ptr_eq(b, &target)) {
+            self.barrier = None;
+            self.globals_known();
+            return Ok(());
+        }
+        match (target.interface.name, desc.name) {
+            ("wl_display", "delete_id") => {
+                let id = args.first().and_then(Arg::number).unwrap_or_default();
+                if let Some(object) = self.server.remove(id) {
+                    object.server_id.set(0);
+                    self.confirm_end(&object);
+                }
+                return Ok(());
+            }
+            ("wl_display", "error") => {
+                let object = if let Some(Arg::Object(id)) = args.first() { self.server.get(*id) } else { None };
+                let message = args.last().and_then(Arg::string).unwrap_or_default();
+                self.error = Some(format!("{object:?}: {message}"));
+            }
+            ("wl_registry", "global") => {
+                self.global_announced(&target, &args);
+                return Ok(());
+            }
+            ("wl_registry", "global_remove") => {
+                let name = args.first().and_then(Arg::number);
+                let Some(global) = self.globals.iter().find(|g| g.server_name == name) else { return Ok(()) };
+                args = vec![Arg::Number(global.name)];
+            }
+            ("wl_buffer", "release") => {
+                // After a restart the compositor may release contents the client has back already.
+                let was = target.detail.replace(Detail::Buffer { busy: false });
+                if matches!(was, Detail::Buffer { busy: false }) {
+                    return Ok(());
+                }
+            }
+            (_, "configure") if matches!(*target.detail.borrow(), Detail::Shell(_)) => {
+                // The serial comes first in all of these.
+                let serial = args.first().and_then(Arg::number).unwrap_or_default();
+                target.shell(|shell| shell.serials.push_back(serial));
+            }
+            ("wl_pointer" | "wl_keyboard", "enter") | ("wl_touch", "down") => {
+                let surface = args.iter().find_map(|a| if let Arg::Object(id) = a { self.server.get(*id) } else { None });
+                let serial = args.first().and_then(Arg::number).unwrap_or_default();
+                *target.detail.borrow_mut() = Detail::Focus(surface.cloned().map(|surface| (surface, serial)));
+            }
+            ("wl_pointer" | "wl_keyboard", "leave") | ("wl_touch", "up" | "cancel") => {
+                *target.detail.borrow_mut() = Detail::Focus(None);
+            }
+            (_, "cancelled") => self.forget_source(&target),
+            ("wl_data_source", "dnd_finished") => self.drag = None,
+            ("ext_idle_notification_v1", event) => *target.detail.borrow_mut() = Detail::Idle(event == "idled"),
+            _ => {}
+        }
+
+        let mut signature = desc.signature.iter();
+        let mut interfaces = desc.arg_interfaces.iter();
+        for arg in &mut args {
+            let argument = signature.next();
+            match arg {
+                Arg::Object(id) if *id != 0 => {
+                    let known = self.server.get(*id).map(|o| o.client_id.get()).filter(|id| *id != 0);
+                    if known.is_none() && argument == Some(&ArgumentType::Object(AllowNull::No)) {
+                        return Ok(()); // about something the client does not know anymore
+                    }
+                    *id = known.unwrap_or(0);
+                }
+                Arg::NewId(id) => {
+                    let interface = desc.child_interface.or(interfaces.next().copied()).ok_or_else(|| context("what?".into()))?;
+                    *id = self.server_created(&target, interface, *id);
+                }
+                _ => {}
+            }
+        }
+        if let Detail::StandIn(source) = &*target.detail.borrow() {
+            // The keeper offers this on behalf of the client's own source, which has the same events.
+            self.event(source, desc.name, &args);
+        } else if target.client_id.get() != 0 {
+            self.to_client.write(target.client_id.get(), header.opcode, &args);
+        }
+        if self.phase == Phase::Sizes {
+            self.unsized_shells.retain(|shell| shell.shell(|s| s.serials.is_empty()) == Some(true));
+            if self.unsized_shells.is_empty() {
+                self.show_contents();
+            }
+        }
+        Ok(())
+    }
+
+    /// An object made by the compositor in an event of `parent`. Returns its id for the client.
+    fn server_created(&mut self, parent: &Rc<Object>, interface: &'static Interface, server_id: u32) -> u32 {
+        self.made += 1;
+        // The client does not hear of what the keeper's own objects bring.
+        let id = if parent.client_id.get() == 0 { 0 } else { self.client.free(server_id) };
+        let object = Rc::new(Object::new(interface, parent.version, self.made, self.epoch));
+        object.client_id.set(id);
+        object.server_id.set(server_id);
+        // A buffer from `create` can be made again with `create_immed`.
+        if let Detail::Params(create) = &mut *parent.detail.borrow_mut()
+            && let Some(args) = create.take()
+        {
+            let args = std::iter::once(Value::Itself).chain(args).collect();
+            *object.creation.borrow_mut() =
+                Some(Request { target: parent.clone(), opcode: parent.request("create_immed"), args });
+        }
+        self.server.remove(server_id);
+        self.server.insert(server_id, object.clone());
+        if id != 0 {
+            self.client.insert(id, object);
+        }
+        id
+    }
+
+    fn global_announced(&mut self, registry: &Rc<Object>, args: &[Arg]) {
+        let [Arg::Number(server_name), interface, Arg::Number(version)] = args else { return };
+        let Some(interface) = interface.string().and_then(global) else { return };
+        // Clients must not use parts of a protocol the keeper does not know either.
+        let version = (*version).min(interface.version);
+        if self.globals.iter().any(|g| g.server_name == Some(*server_name)) {
+            // Another registry of the client already told. After a restart nothing is new in this one either.
+            if self.phase == Phase::Globals {
+                return;
+            }
+        } else if let Some(known) = self.globals.iter_mut().find(|g| g.server_name.is_none() && g.interface.name == interface.name) {
+            // The same global of the previous compositor; outputs are matched in their order.
+            known.server_name = Some(*server_name);
+            known.version = version;
+            return;
+        } else {
+            let taken = |name: u32| self.globals.iter().any(|g| g.name == name);
+            let name = if taken(*server_name) { self.globals.iter().map(|g| g.name).max().unwrap_or(0) + 1 } else { *server_name };
+            self.globals.push(Global { name, server_name: Some(*server_name), interface, version });
+        }
+        let Some(global) = self.globals.iter().find(|g| g.server_name == Some(*server_name)) else { return };
+        let args =
+            [Arg::Number(global.name), Arg::Str(Some(interface.name.as_bytes().to_vec())), Arg::Number(global.version)];
+        self.event(registry, "global", &args);
+    }
+
+    // ---- Messages out ----
+
+    /// Sends the client an event of its object.
+    fn event(&mut self, object: &Object, name: &str, args: &[Arg]) {
+        if object.client_id.get() != 0 {
+            self.to_client.write(object.client_id.get(), object.event(name), args);
+        }
+    }
+
+    /// Sends the compositor a request, if it knows all objects in it. `itself` is the object it makes.
+    fn send(&mut self, target: &Object, opcode: u16, args: &[Value], itself: Option<&Object>) -> bool {
+        let mut out = Vec::with_capacity(args.len());
+        for value in args {
+            out.push(match value {
+                Value::Plain(arg) => arg.clone(),
+                Value::Object(None) => Arg::Object(0),
+                Value::Object(Some(object)) if object.server_id.get() == 0 => return false,
+                Value::Object(Some(object)) => Arg::Object(object.server_id.get()),
+                Value::Itself => Arg::NewId(itself.map_or(0, |o| o.server_id.get())),
+                Value::Global(name) => {
+                    let global = self.globals.iter().find(|g| g.name == *name);
+                    let usable = global.filter(|g| itself.is_none_or(|o| o.version <= g.version));
+                    let Some(name) = usable.and_then(|g| g.server_name) else { return false };
+                    Arg::Number(name)
+                }
+            });
+        }
+        if target.server_id.get() == 0 {
+            return false;
+        }
+        self.to_server.write(target.server_id.get(), opcode, &out);
+        true
+    }
+
+    /// Creates an object on the compositor with the request that made it.
+    fn create_on_server(&mut self, object: &Rc<Object>, preferred: u32) {
+        let creation = object.creation.borrow().clone();
+        let id = self.server.free(preferred);
+        object.server_id.set(id);
+        if creation.is_some_and(|c| self.send(&c.target, c.opcode, &c.args, Some(object))) {
+            self.server.insert(id, object.clone());
+        } else {
+            object.server_id.set(0);
+            object.lost.set(true);
+        }
+    }
+
+    // ---- Restart ----
+
+    /// The compositor is gone and `to_server` now leads to a new one.
+    pub fn restart(&mut self) {
+        self.epoch += 1;
+        self.to_server = Outbox::default();
+        self.server = Ids::default();
+        self.barrier = None;
+        self.leftovers.clear();
+        self.selections.extend(self.stand_ins.drain(..).map(|(device, source, _)| (device, source)));
+        self.unsized_shells.clear();
+        self.phase = Phase::Globals;
+        for global in &mut self.globals {
+            global.server_name = None;
+        }
+
+        let mut objects: Vec<Rc<Object>> = self.client.iter().cloned().collect();
+        objects.sort_by_key(|o| o.order);
+        for object in &objects {
+            object.server_id.set(0);
+        }
+        self.display.server_id.set(1);
+        self.display.epoch.set(self.epoch);
+        self.server.insert(1, self.display.clone());
+        // Newest first: a menu closes before the one it was opened from.
+        for object in objects.iter().rev() {
+            self.part(object);
+        }
+
+        let registries: Vec<_> = objects.iter().filter(|o| o.is("wl_registry")).cloned().collect();
+        for registry in &registries {
+            self.ensure(registry);
+        }
+        if registries.is_empty() {
+            // Nothing was bound, so there is nothing to wait for.
+            return self.globals_known();
+        }
+        self.synchronize();
+    }
+
+    /// Tells the client what it loses with the old compositor.
+    fn part(&mut self, object: &Rc<Object>) {
+        if object.ended.get() {
+            return self.confirm_end(object);
+        }
+        if let Some(event) = farewell(object.interface.name) {
+            object.lost.set(true);
+            let event_desc = &object.interface.events[object.event(event) as usize];
+            let args: Vec<Arg> = event_desc.signature.iter().map(|_| Arg::Number(0)).collect();
+            self.event(object, event, &args);
+            if event_desc.is_destructor {
+                self.confirm_end(object);
+            }
+            if object.is("xdg_popup")
+                && let Some(creation) = &*object.creation.borrow()
+            {
+                // Its surface can become something else, but not this popup again.
+                creation.target.lost.set(true);
+                if let Some(surface) = creation.target.shell(|s| s.surface.upgrade()).flatten() {
+                    surface.surface(|s| *s = Surface::default());
+                }
+            }
+            return;
+        }
+        if self.drag.take_if(|source| Rc::ptr_eq(source, object)).is_some() {
+            self.event(object, "cancelled", &[]);
+        }
+        let focus = match &mut *object.detail.borrow_mut() {
+            Detail::Focus(focus) => focus.take(),
+            Detail::Idle(idle @ true) => {
+                *idle = false;
+                None
+            }
+            Detail::Buffer { busy: true } => None,
+            _ => return,
+        };
+        match (object.interface.name, focus) {
+            ("wl_buffer", _) => {
+                if !self.is_shown(object) {
+                    *object.detail.borrow_mut() = Detail::Buffer { busy: false };
+                    self.event(object, "release", &[]);
+                }
+            }
+            ("ext_idle_notification_v1", _) => self.event(object, "resumed", &[]),
+            ("wl_touch", Some(_)) => self.event(object, "cancel", &[]),
+            (_, Some((surface, serial))) => {
+                self.event(object, "leave", &[Arg::Number(serial), Arg::Object(surface.client_id.get())]);
+                if object.is("wl_pointer") && object.version >= 5 {
+                    self.event(object, "frame", &[]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether a surface shows this buffer.
+    fn is_shown(&self, buffer: &Rc<Object>) -> bool {
+        self.client.iter().any(|o| o.surface(|s| s.buffer.as_ref().is_some_and(|b| Rc::ptr_eq(b, buffer))) == Some(true))
+    }
+
+    /// Asks the compositor for a sign that it handled everything so far.
+    fn synchronize(&mut self) {
+        self.barrier = Some(self.own_child(&self.display.clone(), "sync", vec![Value::Itself]));
+    }
+
+    /// Makes an object on the new compositor, after everything it needs. `false` if that is impossible.
+    fn ensure(&mut self, object: &Rc<Object>) -> bool {
+        if object.epoch.get() == self.epoch || object.lost.get() {
+            return object.server_id.get() != 0;
+        }
+        object.epoch.set(self.epoch);
+        let Some(creation) = object.creation.borrow().clone() else {
+            object.lost.set(true);
+            return false;
+        };
+        object.server_id.set(0);
+        if !self.ensure(&creation.target) || !self.ensure_all(&creation.args) {
+            object.lost.set(true);
+            return false;
+        }
+        let preferred = Some(object.client_id.get()).filter(|id| (1..SERVER_IDS).contains(id));
+        self.create_on_server(object, preferred.unwrap_or(1));
+        if object.client_id.get() == 0 {
+            self.leftovers.push(object.clone());
+        }
+        self.repeat(object, false);
+        !object.lost.get()
+    }
+
+    fn ensure_all(&mut self, args: &[Value]) -> bool {
+        args.iter().all(|value| match value {
+            Value::Object(Some(object)) => self.ensure(object),
+            _ => true,
+        })
+    }
+
+    /// Sends the requests that make up an object's state.
+    fn repeat(&mut self, object: &Rc<Object>, late: bool) {
+        let kept: Vec<(u16, Vec<Value>)> =
+            object.kept.borrow().iter().filter(|k| k.late == late).map(|k| (k.opcode, k.args.clone())).collect();
+        for (opcode, args) in kept {
+            if self.ensure_all(&args) {
+                self.send(object, opcode, &args, None);
+            }
+        }
+    }
+
+    /// The new compositor's globals are known: make all objects.
+    fn globals_known(&mut self) {
+        let gone: Vec<u32> = self.globals.iter().filter(|g| g.server_name.is_none()).map(|g| g.name).collect();
+        self.globals.retain(|g| g.server_name.is_some());
+        let mut objects: Vec<Rc<Object>> = self.client.iter().cloned().collect();
+        objects.sort_by_key(|o| o.order);
+        for registry in objects.iter().filter(|o| o.is("wl_registry")) {
+            for name in &gone {
+                self.event(registry, "global_remove", &[Arg::Number(*name)]);
+            }
+        }
+        for object in &objects {
+            self.ensure(object);
+        }
+        for object in &objects {
+            self.repeat(object, true);
+        }
+
+        // The first commit of a window, without contents, asks for its size.
+        self.phase = Phase::Sizes;
+        for object in &objects {
+            let surface = object.shell(|s| (s.ready).then(|| s.surface.upgrade()).flatten()).flatten();
+            object.shell(|s| {
+                s.serials.clear();
+                s.acknowledged = None;
+            });
+            let Some(surface) = surface.filter(|_| object.server_id.get() != 0) else { continue };
+            if surface.surface(|s| s.committed) == Some(true) {
+                self.send(&surface, surface.request("commit"), &[], None);
+                self.unsized_shells.push(object.clone());
+            }
+        }
+        if self.unsized_shells.is_empty() {
+            self.show_contents();
+        }
+    }
+
+    /// Stops waiting for the sizes of windows the compositor did not answer for.
+    pub fn stop_waiting(&mut self) {
+        if self.phase == Phase::Sizes {
+            self.unsized_shells.clear();
+            self.show_contents();
+        }
+    }
+
+    /// Windows have their sizes: gives all surfaces their contents and the connection back to the client.
+    fn show_contents(&mut self) {
+        let mut surfaces: Vec<Rc<Object>> =
+            self.client.iter().filter(|o| o.surface(|s| s.committed) == Some(true)).cloned().collect();
+        // Parts of a window before the window, so it appears in one piece.
+        surfaces.sort_by_key(|s| std::cmp::Reverse(s.depth()));
+        for surface in surfaces {
+            let Some((shell, buffer, sync)) = surface.surface(|s| (s.shell.upgrade(), s.buffer.clone(), s.sync.upgrade())) else {
+                continue;
+            };
+            if let Some(shell) = shell.filter(|s| !s.ended.get()) {
+                // Without an answer it has to wait for the client, which gets the size as usual.
+                let Some(serial) = shell.shell(|s| s.serials.back().copied()).flatten() else { continue };
+                shell.shell(|s| s.acknowledged = Some(serial));
+                self.send(&shell, shell.request("ack_configure"), &[Value::Plain(Arg::Number(serial))], None);
+            }
+            if let Some(buffer) = buffer.filter(|b| self.ensure(b)) {
+                let zero = || Value::Plain(Arg::Number(0));
+                let all = || Value::Plain(Arg::Number(i32::MAX as u32));
+                self.send(&surface, surface.request("attach"), &[Value::Object(Some(buffer)), zero(), zero()], None);
+                let damage = if surface.version >= 4 { "damage_buffer" } else { "damage" };
+                self.send(&surface, surface.request(damage), &[zero(), zero(), all(), all()], None);
+                if let Some(sync) = sync.filter(|s| !s.ended.get()) {
+                    let points = if let Detail::Sync(points) = &*sync.detail.borrow() { points.clone() } else { Vec::new() };
+                    for (opcode, args) in points {
+                        if self.ensure_all(&args) {
+                            self.send(&sync, opcode, &args, None);
+                        }
+                    }
+                }
+            }
+            self.send(&surface, surface.request("commit"), &[], None);
+        }
+        // What the client attached but did not commit yet.
+        for surface in self.client.iter().filter(|o| o.is("wl_surface")).cloned().collect::<Vec<_>>() {
+            let Some(buffer) = surface.surface(|s| s.pending.clone()).flatten() else { continue };
+            let zero = || Value::Plain(Arg::Number(0));
+            self.send(&surface, surface.request("attach"), &[Value::Object(buffer), zero(), zero()], None);
+        }
+        self.offer_selections();
+        self.signal_old_points();
+        self.drop_leftovers();
+        self.phase = Phase::Live;
+    }
+
+    /// The old compositor owed the client a signal for every buffer it was done with.
+    fn signal_old_points(&mut self) {
+        let shown: Vec<(Rc<Object>, u64)> = self
+            .client
+            .iter()
+            .filter_map(|o| o.surface(|s| s.buffer.as_ref().and(s.sync.upgrade())).flatten())
+            .filter_map(|sync| {
+                let Detail::Sync(points) = &*sync.detail.borrow() else { return None };
+                let release = sync.request("set_release_point");
+                points.iter().find(|(o, _)| *o == release).and_then(|(_, args)| timeline_point(args))
+            })
+            .collect();
+        for timeline in self.client.iter().filter(|o| o.is("wp_linux_drm_syncobj_timeline_v1")) {
+            let Detail::Timeline(point) = *timeline.detail.borrow() else { continue };
+            let still_used = shown.iter().any(|(t, p)| Rc::ptr_eq(t, timeline) && *p == point);
+            let creation = timeline.creation.borrow();
+            let fd = creation.iter().flat_map(|c| &c.args).find_map(|v| match v {
+                Value::Plain(Arg::Fd(fd)) => Some(fd.clone()),
+                _ => None,
+            });
+            if let (Some(fd), point @ 1..) = (fd, point - u64::from(still_used)) {
+                self.signals.push((fd, point));
+            }
+        }
+    }
+
+    /// Destroys objects that were only made again for others that are done with them.
+    fn drop_leftovers(&mut self) {
+        let leftovers = std::mem::take(&mut self.leftovers);
+        for object in leftovers {
+            let Some(destructor) = object.destructor() else { continue };
+            if object.is("wl_buffer") && self.is_shown(&object) {
+                self.leftovers.push(object);
+            } else {
+                self.send(&object, destructor, &[], None);
+                object.epoch.set(u32::MAX);
+            }
+        }
+    }
+
+    /// Offers what the client had copied again. Doing that the client's way needs the keyboard focus, so the
+    /// keeper uses the protocol for clipboard managers and stands in for the client's source.
+    fn offer_selections(&mut self) {
+        for (device, source) in std::mem::take(&mut self.selections) {
+            let Some(seat) = device.creation.borrow().as_ref().and_then(|c| c.args.last().cloned()) else { continue };
+            let Some(manager) = global("ext_data_control_manager_v1") else { continue };
+            let Some(name) = self.globals.iter().find(|g| g.interface.name == manager.name).map(|g| g.name) else { continue };
+            let Some(registry) = self.client.iter().find(|o| o.is("wl_registry")).cloned() else { continue };
+            let bind = vec![
+                Value::Global(name),
+                Value::Plain(Arg::Str(Some(manager.name.as_bytes().to_vec()))),
+                Value::Plain(Arg::Number(1)),
+                Value::Itself,
+            ];
+            let manager = self.own(manager, Request { target: registry, opcode: 0, args: bind });
+            let own_source = self.own_child(&manager, "create_data_source", vec![Value::Itself]);
+            let own_device = self.own_child(&manager, "get_data_device", vec![Value::Itself, seat]);
+            let types: Vec<Vec<Value>> =
+                source.kept.borrow().iter().filter(|k| k.key.is_none()).map(|k| k.args.clone()).collect();
+            for mime in types {
+                self.send(&own_source, own_source.request("offer"), &mime, None);
+            }
+            *own_source.detail.borrow_mut() = Detail::StandIn(source.clone());
+            let set = if device.is("wl_data_device") { "set_selection" } else { "set_primary_selection" };
+            self.send(&own_device, own_device.request(set), &[Value::Object(Some(own_source.clone()))], None);
+            self.send(&own_device, own_device.request("destroy"), &[], None);
+            self.send(&manager, manager.request("destroy"), &[], None);
+            self.stand_ins.push((device, source, own_source));
+        }
+    }
+
+    /// Makes an object the client does not know about.
+    fn own(&mut self, interface: &'static Interface, creation: Request) -> Rc<Object> {
+        let object = Rc::new(Object::new(interface, 1, 0, self.epoch));
+        *object.creation.borrow_mut() = Some(creation);
+        self.create_on_server(&object, 1);
+        object
+    }
+
+    fn own_child(&mut self, parent: &Rc<Object>, request: &str, args: Vec<Value>) -> Rc<Object> {
+        let opcode = parent.request(request);
+        let interface = parent.interface.requests[opcode as usize].child_interface.expect("makes an object");
+        self.own(interface, Request { target: parent.clone(), opcode, args })
+    }
+
+    /// How many windows the client has.
+    pub fn windows(&self) -> usize {
+        self.client.iter().filter(|o| o.is("xdg_toplevel") && !o.ended.get()).count()
+    }
+}
+
+impl Default for Connection {
+    fn default() -> Connection {
+        Connection::new()
+    }
+}
+
+impl Shell {
+    /// The client acknowledged `serial`. Returns whether the compositor should hear about it: not if the serial
+    /// came from a previous one, or the keeper did it already.
+    fn acknowledge(&mut self, serial: u32) -> bool {
+        let Some(i) = self.serials.iter().position(|s| *s == serial) else { return false };
+        self.serials.drain(..=i);
+        self.acknowledged != Some(serial)
+    }
+}
+
+fn number(value: &Value) -> Option<u32> {
+    if let Value::Plain(arg) = value { arg.number() } else { None }
+}
+
+/// The timeline and point in the arguments of `set_acquire_point` and `set_release_point`.
+fn timeline_point(args: &[Value]) -> Option<(Rc<Object>, u64)> {
+    let [Value::Object(Some(timeline)), high, low] = args else { return None };
+    Some((timeline.clone(), u64::from(number(high)?) << 32 | u64::from(number(low)?)))
+}
+
+#[cfg(test)]
+mod tests;

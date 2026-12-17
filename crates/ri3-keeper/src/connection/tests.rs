@@ -1,0 +1,485 @@
+//! A client and a compositor played by hand. Messages show up as text, like with `WAYLAND_DEBUG`, with the ids
+//! the receiving side sees.
+
+use std::collections::HashMap;
+
+use super::*;
+
+const COMPOSITOR: u32 = 1;
+const SHM: u32 = 2;
+const SHELL: u32 = 3;
+const SEAT: u32 = 4;
+const DATA: u32 = 5;
+const CONTROL: u32 = 6;
+
+/// The globals in the order the compositor announces them.
+const GLOBALS: [(u32, &str, u32); 6] = [
+    (COMPOSITOR, "wl_compositor", 5),
+    (SHM, "wl_shm", 1),
+    (SHELL, "xdg_wm_base", 5),
+    (SEAT, "wl_seat", 7),
+    (DATA, "wl_data_device_manager", 3),
+    (CONTROL, "ext_data_control_manager_v1", 1),
+];
+
+struct World {
+    connection: Connection,
+    /// What lives at which id on the compositor.
+    objects: HashMap<u32, &'static Interface>,
+}
+
+fn n(n: u32) -> Arg {
+    Arg::Number(n)
+}
+fn o(id: u32) -> Arg {
+    Arg::Object(id)
+}
+fn new(id: u32) -> Arg {
+    Arg::NewId(id)
+}
+fn s(text: &str) -> Arg {
+    Arg::Str(Some(text.as_bytes().to_vec()))
+}
+fn fd() -> Arg {
+    Arg::Fd(Rc::new(std::fs::File::open("/dev/null").unwrap().into()))
+}
+
+fn at(id: u32) -> String {
+    if id >= SERVER_IDS { format!("@s{}", id - SERVER_IDS) } else { format!("@{id}") }
+}
+
+fn show(args: &[Arg]) -> String {
+    let show = |arg: &Arg| match arg {
+        Arg::Number(n) => (*n as i32).to_string(),
+        Arg::Str(text) => format!("{:?}", text.as_ref().map(|t| String::from_utf8_lossy(t)).unwrap_or_default()),
+        Arg::Object(id) => at(*id),
+        Arg::NewId(id) => format!("new {}", at(*id)),
+        Arg::Array(_) => "array".into(),
+        Arg::Fd(_) => "fd".into(),
+    };
+    args.iter().map(show).collect::<Vec<_>>().join(", ")
+}
+
+impl World {
+    /// A client with a registry at id 2 that bound the globals at ids 3 to 8.
+    fn new() -> World {
+        let mut world =
+            World { connection: Connection::new(), objects: HashMap::from([(1, WlDisplay::interface())]) };
+        world.request(1, "get_registry", &[new(2)]);
+        world.server();
+        world.announce(&GLOBALS);
+        for (i, (name, interface, version)) in GLOBALS.into_iter().enumerate() {
+            world.request(2, "bind", &[n(name), s(interface), n(version), new(3 + i as u32)]);
+        }
+        world.server();
+        world.client();
+        world
+    }
+
+    fn announce(&mut self, globals: &[(u32, &str, u32)]) {
+        let registry = *self.objects.iter().find(|(_, i)| i.name == "wl_registry").unwrap().0;
+        for (name, interface, version) in globals {
+            self.event(registry, "global", &[n(*name), s(interface), n(*version)]);
+        }
+    }
+
+    /// The client says something.
+    fn request(&mut self, id: u32, name: &str, args: &[Arg]) {
+        let interface = self.connection.client.get(id).unwrap_or_else(|| panic!("the client has no @{id}")).interface;
+        let opcode = interface.requests.iter().position(|r| r.name == name).expect(name) as u16;
+        let (header, body, mut fds) = message(id, opcode, args);
+        self.connection.request(header, &body, &mut fds).unwrap();
+    }
+
+    /// The compositor says something.
+    fn event(&mut self, id: u32, name: &str, args: &[Arg]) {
+        let interface = self.objects[&id];
+        let opcode = interface.events.iter().position(|e| e.name == name).expect(name) as u16;
+        for (arg, child) in args.iter().zip(std::iter::repeat(interface.events[opcode as usize].child_interface)) {
+            if let (Arg::NewId(id), Some(child)) = (arg, child) {
+                self.objects.insert(*id, child);
+            }
+        }
+        if let ("delete_id", [Arg::Number(id)]) = (name, args) {
+            self.objects.remove(id);
+        }
+        let (header, body, mut fds) = message(id, opcode, args);
+        self.connection.server_event(header, &body, &mut fds).unwrap();
+    }
+
+    /// The id on the compositor of what the client knows as `id`. They differ after a restart.
+    fn on_server(&self, id: u32) -> u32 {
+        self.connection.client.get(id).unwrap().server_id.get()
+    }
+
+    /// The compositor answers with the size of the window made by [`World::window`].
+    fn configure(&mut self, serial: u32) {
+        self.event(self.on_server(11), "configure", &[n(640), n(480), Arg::Array(vec![])]);
+        self.event(self.on_server(10), "configure", &[n(serial)]);
+    }
+
+    /// What the compositor received, as text. It confirms destroyed objects like libwayland.
+    fn server(&mut self) -> Vec<String> {
+        let mut seen = Vec::new();
+        let mut ended = Vec::new();
+        let outbox = std::mem::take(&mut self.connection.to_server);
+        read(&outbox, |id, opcode, body, fds| {
+            let interface = *self.objects.get(&id).unwrap_or_else(|| panic!("the compositor has no @{id}: {seen:?}"));
+            let desc = &interface.requests[opcode as usize];
+            let args = wire::parse(desc, body, fds).unwrap();
+            for arg in &args {
+                if let Arg::NewId(id) = arg {
+                    let child = desc.child_interface.or_else(|| global(args[1].string().unwrap()));
+                    assert!(self.objects.insert(*id, child.unwrap()).is_none(), "@{id} is taken: {seen:?}");
+                }
+            }
+            seen.push(format!("{}{}.{}({})", interface.name, at(id), desc.name, show(&args)));
+            if desc.is_destructor {
+                self.objects.remove(&id);
+                ended.push(id);
+            }
+        });
+        for id in ended {
+            self.event(1, "delete_id", &[n(id)]);
+        }
+        seen
+    }
+
+    /// What the client received, as text, without confirmations of ids.
+    fn client(&mut self) -> Vec<String> {
+        let mut seen = Vec::new();
+        let outbox = std::mem::take(&mut self.connection.to_client);
+        let connection = &self.connection;
+        read(&outbox, |id, opcode, body, fds| {
+            let Some(object) = connection.client.get(id) else {
+                return seen.push(format!("event {opcode} for the former @{id}"));
+            };
+            let desc = &object.interface.events[opcode as usize];
+            let args = wire::parse(desc, body, fds).unwrap();
+            if desc.name != "delete_id" {
+                seen.push(format!("{}{}.{}({})", object.interface.name, at(id), desc.name, show(&args)));
+            }
+        });
+        seen
+    }
+
+    /// A new compositor, which answers until the client's objects exist again. Returns everything it was asked
+    /// for after the globals.
+    fn restart(&mut self) -> Vec<String> {
+        self.objects = HashMap::from([(1, WlDisplay::interface())]);
+        self.connection.restart();
+        assert_eq!(self.server(), ["wl_display@1.get_registry(new @2)", "wl_display@1.sync(new @3)"]);
+        // It numbers its globals differently.
+        let globals: Vec<_> = GLOBALS.iter().map(|(name, interface, version)| (name + 100, *interface, *version)).collect();
+        self.announce(&globals);
+        self.synchronized(3);
+        self.server()
+    }
+
+    fn synchronized(&mut self, callback: u32) {
+        self.event(callback, "done", &[n(0)]);
+        self.event(1, "delete_id", &[n(callback)]);
+    }
+
+    fn id_of(&self, interface: &str) -> u32 {
+        *self.objects.iter().find(|(_, i)| i.name == interface).unwrap_or_else(|| panic!("no {interface}")).0
+    }
+
+    /// A window: surface 10, xdg_surface 11, toplevel 12, with a first size and a buffer (14, from pool 13).
+    fn window(&mut self) {
+        self.request(3, "create_surface", &[new(9)]);
+        self.request(5, "get_xdg_surface", &[new(10), o(9)]);
+        self.request(10, "get_toplevel", &[new(11)]);
+        self.request(11, "set_title", &[s("one")]);
+        self.request(11, "set_title", &[s("two")]);
+        self.request(9, "commit", &[]);
+        self.server();
+        self.event(11, "configure", &[n(640), n(480), Arg::Array(vec![])]);
+        self.event(10, "configure", &[n(7)]);
+        self.request(10, "ack_configure", &[n(7)]);
+        self.request(4, "create_pool", &[new(12), fd(), n(100)]);
+        self.request(12, "create_buffer", &[new(13), n(0), n(5), n(5), n(20), n(0)]);
+        self.request(9, "attach", &[o(13), n(0), n(0)]);
+        self.request(9, "damage", &[n(0), n(0), n(5), n(5)]);
+        self.request(9, "commit", &[]);
+        self.server();
+        self.client();
+    }
+}
+
+fn message(id: u32, opcode: u16, args: &[Arg]) -> (Header, Vec<u8>, VecDeque<OwnedFd>) {
+    let (mut bytes, mut fds) = (Vec::new(), VecDeque::new());
+    wire::write(id, opcode, args, &mut bytes, &mut fds);
+    let header = wire::header(&bytes).unwrap().unwrap();
+    (header, bytes[wire::HEADER..].to_vec(), fds.iter().map(|fd| fd.try_clone().unwrap()).collect())
+}
+
+fn read(outbox: &Outbox, mut each: impl FnMut(u32, u16, &[u8], &mut VecDeque<OwnedFd>)) {
+    let mut fds = outbox.fds.iter().map(|fd| fd.try_clone().unwrap()).collect();
+    let mut bytes = &outbox.bytes[..];
+    while let Some(header) = wire::header(bytes).unwrap() {
+        each(header.object, header.opcode, &bytes[wire::HEADER..header.size], &mut fds);
+        bytes = &bytes[header.size..];
+    }
+    assert!(bytes.is_empty() && fds.is_empty());
+}
+
+#[test]
+fn messages_pass_unchanged() {
+    let mut w = World::new();
+    w.request(3, "create_surface", &[new(9)]);
+    w.request(9, "set_buffer_scale", &[n(2)]);
+    assert_eq!(w.server(), ["wl_compositor@3.create_surface(new @9)", "wl_surface@9.set_buffer_scale(2)"]);
+    w.request(7, "get_data_device", &[new(10), o(6)]);
+    w.server();
+    w.event(10, "data_offer", &[new(SERVER_IDS)]);
+    w.event(SERVER_IDS, "offer", &[s("text/plain")]);
+    assert_eq!(w.client(), ["wl_data_device@10.data_offer(new @s0)", "wl_data_offer@s0.offer(\"text/plain\")"]);
+}
+
+#[test]
+fn a_window_comes_back_with_its_contents() {
+    let mut w = World::new();
+    w.window();
+    let asked = w.restart();
+    // The compositor's ids are one ahead: the keeper used one to wait for the globals.
+    assert_eq!(
+        asked[6..],
+        [
+            "wl_compositor@4.create_surface(new @10)",
+            "xdg_wm_base@6.get_xdg_surface(new @11, @10)",
+            "xdg_surface@11.get_toplevel(new @12)",
+            "xdg_toplevel@12.set_title(\"two\")",
+            "wl_shm@5.create_pool(new @13, fd, 100)",
+            "wl_shm_pool@13.create_buffer(new @14, 0, 5, 5, 20, 0)",
+            "wl_surface@10.commit()",
+        ]
+    );
+    assert_eq!(w.client(), [""; 0], "the client hears nothing yet");
+    w.configure(1);
+    assert_eq!(
+        w.server(),
+        [
+            "xdg_surface@11.ack_configure(1)",
+            "wl_surface@10.attach(@14, 0, 0)",
+            "wl_surface@10.damage_buffer(0, 0, 2147483647, 2147483647)",
+            "wl_surface@10.commit()",
+        ]
+    );
+    assert!(w.connection.is_live());
+    assert_eq!(w.client(), ["xdg_toplevel@11.configure(640, 480, array)", "xdg_surface@10.configure(1)"]);
+    // The client acknowledges the size too; the compositor heard that already.
+    w.request(10, "ack_configure", &[n(1)]);
+    w.request(9, "commit", &[]);
+    assert_eq!(w.server(), ["wl_surface@10.commit()"]);
+}
+
+#[test]
+fn an_answer_to_the_old_compositor_is_dropped() {
+    let mut w = World::new();
+    w.window();
+    w.event(10, "configure", &[n(8)]);
+    w.restart();
+    w.configure(1);
+    w.server();
+    w.request(10, "ack_configure", &[n(8)]);
+    assert_eq!(w.server(), [""; 0]);
+    w.configure(2);
+    w.request(10, "ack_configure", &[n(2)]);
+    assert_eq!(w.server(), ["xdg_surface@11.ack_configure(2)"]);
+}
+
+#[test]
+fn destroyed_objects_that_others_need_come_back_for_a_moment() {
+    let mut w = World::new();
+    w.window();
+    w.request(12, "resize", &[n(200)]);
+    w.request(12, "destroy", &[]);
+    w.request(13, "destroy", &[]);
+    w.server();
+    w.client();
+    // The ids of both are used again.
+    w.request(3, "create_region", &[new(12)]);
+    w.request(12, "add", &[n(0), n(0), n(5), n(5)]);
+    w.request(9, "set_opaque_region", &[o(12)]);
+    w.request(12, "destroy", &[]);
+    w.server();
+    w.client();
+    w.request(3, "create_surface", &[new(12)]);
+    let asked = w.restart();
+    let position = |what: &str| asked.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("{what}: {asked:#?}"));
+    assert!(position("wl_region") < position("set_opaque_region"), "{asked:#?}");
+    assert!(position("set_opaque_region") < position("create_surface(new @14)"), "{asked:#?}");
+    w.configure(1);
+    let shown = w.server();
+    let pool = shown.iter().position(|l| l.contains("create_pool") && l.ends_with("fd, 200)")).expect("with its last size");
+    let attach = shown.iter().position(|l| l.contains("attach")).unwrap();
+    assert!(pool < attach, "{shown:#?}");
+    // The region and the pool have done their duty, the buffer is still shown.
+    assert!(shown.iter().any(|l| l.starts_with("wl_region") && l.contains("destroy")), "{shown:#?}");
+    assert!(shown.iter().any(|l| l.starts_with("wl_shm_pool") && l.contains("destroy")), "{shown:#?}");
+    assert!(!shown.iter().any(|l| l.starts_with("wl_buffer")), "{shown:#?}");
+    // Until the client shows something else.
+    w.request(9, "attach", &[o(0), n(0), n(0)]);
+    w.request(9, "commit", &[]);
+    assert!(w.server().iter().any(|l| l.starts_with("wl_buffer") && l.contains("destroy")));
+}
+
+#[test]
+fn menus_close() {
+    let mut w = World::new();
+    w.window();
+    w.request(3, "create_surface", &[new(14)]);
+    w.request(5, "get_xdg_surface", &[new(15), o(14)]);
+    w.request(5, "create_positioner", &[new(16)]);
+    w.request(15, "get_popup", &[new(17), o(10), o(16)]);
+    w.request(14, "commit", &[]);
+    w.server();
+    let asked = w.restart();
+    assert!(!asked.iter().any(|l| l.contains("get_popup")), "{asked:#?}");
+    assert_eq!(w.client(), ["xdg_popup@17.popup_done()"]);
+    // The client takes the menu apart; its ids are free without the compositor.
+    w.configure(1);
+    w.server();
+    w.request(17, "destroy", &[]);
+    w.request(15, "destroy", &[]);
+    assert_eq!(w.server(), [""; 0]);
+    w.request(3, "create_region", &[new(17)]);
+    assert_eq!(w.server().len(), 1);
+}
+
+#[test]
+fn focus_and_buffers_are_given_back() {
+    let mut w = World::new();
+    w.window();
+    w.request(12, "create_buffer", &[new(14), n(0), n(5), n(5), n(20), n(0)]);
+    w.request(9, "attach", &[o(14), n(0), n(0)]);
+    w.request(9, "commit", &[]);
+    w.request(6, "get_pointer", &[new(15)]);
+    w.request(6, "get_keyboard", &[new(16)]);
+    w.server();
+    w.event(15, "enter", &[n(3), o(9), n(0), n(0)]);
+    w.event(16, "enter", &[n(3), o(9), Arg::Array(vec![])]);
+    w.client();
+    w.restart();
+    let mut heard = w.client();
+    heard.sort();
+    assert_eq!(
+        heard,
+        [
+            "wl_buffer@13.release()",
+            "wl_keyboard@16.leave(3, @9)",
+            "wl_pointer@15.frame()",
+            "wl_pointer@15.leave(3, @9)",
+        ],
+        "buffer 14 is still shown"
+    );
+}
+
+#[test]
+fn the_clipboard_survives() {
+    let mut w = World::new();
+    w.request(7, "create_data_source", &[new(9)]);
+    w.request(9, "offer", &[s("text/plain")]);
+    w.request(9, "offer", &[s("text/html")]);
+    w.request(7, "get_data_device", &[new(10), o(6)]);
+    w.request(10, "set_selection", &[o(9), n(5)]);
+    w.server();
+    let asked = w.restart();
+    let offered: Vec<_> = asked.iter().filter(|l| l.starts_with("ext_data_control_source_v1")).collect();
+    assert_eq!(offered.len(), 2, "{asked:#?}");
+    assert!(asked.iter().any(|l| l.contains("ext_data_control_device_v1") && l.contains("set_selection(@")), "{asked:#?}");
+    let source = w.id_of("ext_data_control_source_v1");
+    w.event(source, "send", &[s("text/plain"), fd()]);
+    assert_eq!(w.client(), ["wl_data_source@9.send(\"text/plain\", fd)"]);
+    w.event(source, "cancelled", &[]);
+    assert_eq!(w.client(), ["wl_data_source@9.cancelled()"]);
+}
+
+#[test]
+fn ids_stay_apart_after_a_restart() {
+    let mut w = World::new();
+    // The client has used ids that are free now, so the new compositor's ids differ from here on.
+    w.request(3, "create_region", &[new(9)]);
+    w.request(3, "create_surface", &[new(10)]);
+    w.request(9, "destroy", &[]);
+    w.server();
+    w.client();
+    w.restart();
+    w.request(10, "frame", &[new(9)]);
+    w.request(10, "commit", &[]);
+    let asked = w.server();
+    let callback = w.id_of("wl_callback");
+    assert_eq!(asked.len(), 2);
+    w.event(callback, "done", &[n(1)]);
+    assert_eq!(w.client(), ["wl_callback@9.done(1)"]);
+    w.event(1, "delete_id", &[n(callback)]);
+    w.request(10, "frame", &[new(9)]);
+    assert_eq!(w.server().len(), 1);
+}
+
+#[test]
+fn a_second_restart_works_like_the_first() {
+    let mut w = World::new();
+    w.window();
+    for _ in 0..3 {
+        w.restart();
+        w.configure(1);
+        let shown = w.server();
+        assert!(shown.iter().any(|l| l.contains("attach(@")), "{shown:#?}");
+        w.client();
+    }
+}
+
+#[test]
+fn a_missing_global_takes_its_objects_along() {
+    let mut w = World::new();
+    w.request(7, "create_data_source", &[new(9)]);
+    w.server();
+    w.objects = HashMap::from([(1, WlDisplay::interface())]);
+    w.connection.restart();
+    w.server();
+    w.announce(&GLOBALS[..4]);
+    w.synchronized(3);
+    let asked = w.server();
+    assert!(!asked.iter().any(|l| l.contains("data")), "{asked:#?}");
+    assert_eq!(w.client(), [5, 6].map(|name| format!("wl_registry@2.global_remove({name})")));
+    w.request(9, "offer", &[s("text/plain")]);
+    assert_eq!(w.server(), [""; 0]);
+}
+
+#[test]
+fn explicit_sync_goes_with_the_contents() {
+    const SYNC: (u32, &str, u32) = (7, "wp_linux_drm_syncobj_manager_v1", 1);
+    let mut w = World::new();
+    w.announce(&[SYNC]);
+    w.window();
+    w.request(2, "bind", &[n(7), s(SYNC.1), n(1), new(14)]);
+    w.request(14, "get_surface", &[new(15), o(9)]);
+    w.request(14, "import_timeline", &[new(16), fd()]);
+    w.request(14, "import_timeline", &[new(17), fd()]);
+    for (timeline, point) in [(17, 8), (16, 4)] {
+        w.request(15, "set_acquire_point", &[o(16), n(0), n(point - 1)]);
+        w.request(15, "set_release_point", &[o(timeline), n(0), n(point)]);
+        w.request(9, "attach", &[o(13), n(0), n(0)]);
+        w.request(9, "commit", &[]);
+    }
+    w.server();
+
+    w.objects = HashMap::from([(1, WlDisplay::interface())]);
+    w.connection.restart();
+    w.server();
+    w.announce(&GLOBALS);
+    w.announce(&[SYNC]);
+    w.synchronized(3);
+    let asked = w.server();
+    assert!(!asked.iter().any(|l| l.contains("_point")), "without contents that is an error: {asked:#?}");
+    w.configure(1);
+    let shown = w.server();
+    let position = |what: &str| shown.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("{what}: {shown:#?}"));
+    assert!(position("attach") < position("set_release_point") && position("set_release_point") < position("commit"));
+    // The client gets back the buffer it waits for, but not the one on screen.
+    let mut points: Vec<u64> = w.connection.signals.iter().map(|(_, point)| *point).collect();
+    points.sort();
+    assert_eq!(points, [3, 8]);
+}

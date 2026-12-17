@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 ri3-config = { path = "../ri3-config" }
+ri3-keeper = { path = "../ri3-keeper" }
 ri3-icons = { path = "../ri3-icons" }
 ri3-ipc = { path = "../ri3-ipc" }
 ri3-tree = { path = "../ri3-tree" }

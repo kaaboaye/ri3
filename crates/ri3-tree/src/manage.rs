@@ -202,6 +202,15 @@ impl Tree {
         }
     }
 
+    /// Counts the `for_window` rules that match a window now as done: it went through them before ri3 restarted.
+    pub(crate) fn skip_matching_rules(&mut self, con: ConId) {
+        let Some(window) = self.get(con).window.clone() else { return };
+        let owner = self.get(con).owner.clone();
+        let rules = self.settings.for_window.clone();
+        let matching = rules.into_iter().filter(|rule| self.rule_matches(&rule.0, &window, Some(con), &owner)).collect();
+        self.get_mut(con).ran_for_window = matching;
+    }
+
     /// The parent a new container goes into when opened at `focused` (i3's `tree_open_con` without a
     /// parent): the workspace if `focused` is one, else `focused`'s parent; for floating containers the
     /// workspace's focused tiling spot.

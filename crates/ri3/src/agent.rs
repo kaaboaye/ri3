@@ -13,6 +13,7 @@ use base64::Engine;
 use ri3_config::config::{AssignTarget, Assignment};
 use ri3_config::criteria::Criteria;
 use ri3_tree::Owner;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use smithay::backend::input::{ButtonState, InputTime, KeyState};
 use smithay::input::keyboard::{Keysym, xkb};
@@ -37,15 +38,34 @@ const BTN_MIDDLE: u32 = 0x112;
 pub struct Session {
     pub workspace: String,
     pub socket: PathBuf,
-    child: Child,
+    /// Its process group.
+    pid: u32,
+    /// Not for sessions the previous ri3 started.
+    child: Option<Child>,
+}
+
+/// A session as the next ri3 finds it after a restart.
+#[derive(Serialize, Deserialize)]
+pub struct SavedSession {
+    name: String,
+    workspace: String,
+    socket: PathBuf,
+    pid: u32,
 }
 
 impl Session {
     /// Ends the session and everything started in it (its ri3, Xwayland, D-Bus daemon and apps share one
     /// process group): SIGTERM now, SIGKILL for whatever is left a moment later.
+    fn is_running(&mut self) -> bool {
+        match &mut self.child {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => std::path::Path::new(&format!("/proc/{}", self.pid)).exists(),
+        }
+    }
+
     fn stop(mut self) {
         use smithay::reexports::rustix::process::{Pid, Signal, kill_process_group};
-        let pid = Pid::from_raw(self.child.id() as i32);
+        let pid = Pid::from_raw(self.pid as i32);
         if let Some(pid) = pid {
             let _ = kill_process_group(pid, Signal::TERM);
         }
@@ -55,7 +75,7 @@ impl Session {
             if let Some(pid) = pid {
                 let _ = kill_process_group(pid, Signal::KILL);
             }
-            let _ = self.child.wait();
+            let _ = self.child.as_mut().map(Child::wait);
         });
     }
 }
@@ -66,6 +86,23 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    pub fn save(&self) -> Vec<SavedSession> {
+        let save = |(name, s): (&String, &Session)| SavedSession {
+            name: name.clone(),
+            workspace: s.workspace.clone(),
+            socket: s.socket.clone(),
+            pid: s.pid,
+        };
+        self.sessions.iter().map(save).collect()
+    }
+
+    /// Takes over the sessions of the previous ri3.
+    pub fn adopt(&mut self, saved: Vec<SavedSession>) {
+        for SavedSession { name, workspace, socket, pid } in saved {
+            self.sessions.insert(name, Session { workspace, socket, pid, child: None });
+        }
+    }
+
     /// Stops every session (when ri3 exits).
     pub fn stop_all(&mut self) {
         for (_, session) in self.sessions.drain() {
@@ -252,7 +289,7 @@ impl Ri3 {
 
     /// Forgets sessions whose process exited.
     fn reap_sessions(&mut self) {
-        self.sessions.sessions.retain(|_, s| matches!(s.child.try_wait(), Ok(None)));
+        self.sessions.sessions.retain(|_, s| s.is_running());
     }
 
     /// Spawns `ri3 --agent NAME` inside our session; its window goes to a new workspace "N: NAME".
@@ -292,7 +329,9 @@ impl Ri3 {
             .env_remove(ri3_ipc::RI3_SOCKET_ENV)
             .env_remove("DBUS_SESSION_BUS_ADDRESS");
         let child = cmd.spawn().map_err(|e| format!("failed to start the session: {e}"))?;
-        self.sessions.sessions.insert(name.to_string(), Session { workspace: workspace.clone(), socket: socket.clone(), child });
+        let session = Session { workspace: workspace.clone(), socket: socket.clone(), pid: child.id(), child: Some(child) };
+        self.sessions.sessions.insert(name.to_string(), session);
+        self.save_soon();
         Ok((workspace, socket))
     }
 

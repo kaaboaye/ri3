@@ -84,6 +84,7 @@ impl Ri3 {
         self.update_keyboard_focus();
         // Before the configures, so clients draw their new size at the right resolution.
         self.update_surface_scales();
+        self.save_soon();
 
         let layout = self.tree.snapshot(&self.screencast.groups());
         if layout != **self.layouts.transactions.latest() {
@@ -215,7 +216,7 @@ impl Ri3 {
     }
 
     /// Puts the windows where the current layout has them.
-    fn show_layout(&mut self) {
+    pub fn show_layout(&mut self) {
         let layout = self.layouts.current();
         let placements: HashMap<WindowId, &Placement> = layout.windows.iter().map(|p| (p.window, p)).collect();
         // Back to front, floating windows above the tiling ones of every output.

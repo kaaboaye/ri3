@@ -27,11 +27,15 @@ struct IpcClient {
 }
 
 /// Creates the socket and serves it from the event loop. Returns its path.
-pub fn listen(loop_handle: &LoopHandle<'static, Ri3>, explicit: Option<&std::path::Path>) -> io::Result<PathBuf> {
+pub fn listen(
+    loop_handle: &LoopHandle<'static, Ri3>,
+    explicit: Option<&std::path::Path>,
+    process: u32,
+) -> io::Result<PathBuf> {
     let dir = runtime_dir();
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let path = explicit.map(PathBuf::from).unwrap_or_else(|| dir.join(format!("ipc-socket.{}", std::process::id())));
+    let path = explicit.map(PathBuf::from).unwrap_or_else(|| dir.join(format!("ipc-socket.{process}")));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
     listener.set_nonblocking(true)?;

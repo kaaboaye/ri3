@@ -16,6 +16,7 @@ pub mod mouse;
 mod outputs;
 pub mod rect;
 pub mod render;
+mod saved;
 pub mod settings;
 pub mod snapshot;
 pub mod transaction;

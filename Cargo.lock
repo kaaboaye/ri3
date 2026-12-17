@@ -1820,6 +1820,7 @@ dependencies = [
  "ri3-config",
  "ri3-icons",
  "ri3-ipc",
+ "ri3-keeper",
  "ri3-tree",
  "rustix 1.1.6",
  "serde",
@@ -1882,6 +1883,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ri3-keeper"
+version = "0.1.0"
+dependencies = [
+ "drm",
+ "rustix 1.1.6",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
 name = "ri3-msg"
 version = "0.1.0"
 dependencies = [
@@ -1896,6 +1909,7 @@ dependencies = [
  "regex",
  "ri3-config",
  "ri3-ipc",
+ "serde",
  "serde_json",
 ]
 

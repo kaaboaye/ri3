@@ -22,6 +22,7 @@ mod output_power;
 mod outputs;
 mod protocols;
 mod render;
+mod restart;
 mod screencast;
 mod screencopy;
 mod state;
@@ -174,6 +175,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let display: Display<Ri3> = Display::new()?;
     let xwayland = options.xwayland;
     let mut state = Ri3::new(&mut event_loop, display, options)?;
+    let restored = state.restore();
     state.apply_input_config();
     state.start_backend()?;
     state.configure_outputs();
@@ -183,12 +185,13 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.export_session_env();
 
     state.apply_layout();
-    state.run_startup_execs(true);
+    state.run_startup_execs(!restored);
     state.start_bars();
     state.start_screencast();
-    if let Some(command) = &options.startup_command {
+    if let Some(command) = options.startup_command.as_ref().filter(|_| !restored) {
         state.spawn(command);
     }
+    state.listen_to_keeper()?;
 
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;
     state.stop_bars();

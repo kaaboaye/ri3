@@ -27,7 +27,7 @@ $M '[title="B"] resize set 400 297, move position 700 200' >/dev/null; sleep 0.3
 $A left_mouse_down 900 300 --mod super >/dev/null; $A mouse_move 950 350 >/dev/null; $A mouse_move 1000 400 >/dev/null
 $A left_mouse_up >/dev/null; step "super+drag floating B by 100,100" --rects
 $A left_mouse_down 1198 595 >/dev/null; $A mouse_move 1220 620 >/dev/null; $A mouse_move 1248 645 >/dev/null
-$A left_mouse_up >/dev/null
+$A left_mouse_up >/dev/null; sleep 0.6 # foot waits a moment before it draws a new size
 step "drag the bottom right corner of B's border by 50,50" --rects
 
 $M '[title="B"] floating disable' >/dev/null

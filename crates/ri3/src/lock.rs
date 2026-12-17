@@ -100,6 +100,8 @@ impl SessionLockHandler for Ri3 {
         tracing::info!("locking the session");
         self.lock.locked = true;
         self.lock.pending = Some((confirmation, Vec::new()));
+        // Should ri3 crash, the next one must not show the desktop.
+        self.save();
         self.cancel_mouse_drag();
         self.cancel_share_requests();
         self.lock_input();

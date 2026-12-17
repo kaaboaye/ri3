@@ -16,7 +16,7 @@ use smithay::reexports::calloop::{EventLoop, Interest, LoopHandle, LoopSignal, M
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
-use smithay::utils::{Logical, Point};
+use smithay::utils::{Clock, Logical, Monotonic, Point};
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::dmabuf::DmabufState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
@@ -45,7 +45,6 @@ const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 pub const HIDDEN_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Ri3 {
-    pub start_time: Instant,
     pub display_handle: DisplayHandle,
     pub loop_handle: LoopHandle<'static, Ri3>,
     pub loop_signal: LoopSignal,
@@ -65,6 +64,8 @@ pub struct Ri3 {
     pub icons: crate::icons::Icons,
     /// The layout on screen, and the one waiting for its windows.
     pub layouts: crate::layout::Layouts,
+    /// `ri3-session`, if it started this ri3: apps survive a restart then.
+    pub keeper: Option<crate::restart::Keeper>,
     /// Commits waiting for a GPU to finish drawing.
     pub fences: crate::fences::Fences,
     /// What closed windows showed last, while the layout on screen still has them.
@@ -131,6 +132,12 @@ pub struct Ri3 {
     pub mouse: crate::mouse::Mouse,
 }
 
+/// The time in frame callbacks: the system's monotonic clock, like in other compositors, so it also goes on over
+/// a restart.
+pub fn frame_time() -> Duration {
+    Clock::<Monotonic>::new().now().into()
+}
+
 impl Ri3 {
     pub fn new(
         event_loop: &mut EventLoop<'static, Ri3>,
@@ -162,8 +169,11 @@ impl Ri3 {
         seat.add_keyboard(Default::default(), 600, 25)?;
         seat.add_pointer();
 
-        let socket_name = Self::listen_wayland(display, &loop_handle)?;
-        let ipc_socket = crate::ipc::listen(&loop_handle, options.ipc_socket.as_deref())?;
+        let keeper = crate::restart::Keeper::from_environment();
+        let socket_name = Self::listen_wayland(display, &loop_handle, keeper.as_ref())?;
+        // The keeper's process id stays, so scripts find the next ri3 at the same place.
+        let process = if keeper.is_some() { std::os::unix::process::parent_id() } else { std::process::id() };
+        let ipc_socket = crate::ipc::listen(&loop_handle, options.ipc_socket.as_deref(), process)?;
 
         let mut space = Space::default();
         let backend = match options.backend {
@@ -210,7 +220,6 @@ impl Ri3 {
         );
 
         Ok(Ri3 {
-            start_time: Instant::now(),
             display_handle: dh,
             loop_handle,
             loop_signal: event_loop.get_signal(),
@@ -226,6 +235,7 @@ impl Ri3 {
             text,
             icons: Default::default(),
             layouts: Default::default(),
+            keeper,
             fences: Default::default(),
             closing: Default::default(),
             needs_redraw: true,
@@ -269,14 +279,22 @@ impl Ri3 {
     fn listen_wayland(
         display: Display<Ri3>,
         loop_handle: &LoopHandle<'static, Ri3>,
+        keeper: Option<&crate::restart::Keeper>,
     ) -> Result<OsString, Box<dyn std::error::Error>> {
-        let socket = ListeningSocketSource::new_auto()?;
-        let name = socket.socket_name().to_os_string();
-        loop_handle.insert_source(socket, |stream, _, state| {
-            if let Err(err) = state.display_handle.insert_client(stream, Arc::new(ClientState::default())) {
-                tracing::warn!(?err, "failed to add Wayland client");
+        let name = match keeper {
+            // It brings the clients, see `Ri3::listen_to_keeper`.
+            Some(keeper) => OsString::from(&keeper.display),
+            None => {
+                let socket = ListeningSocketSource::new_auto()?;
+                let name = socket.socket_name().to_os_string();
+                loop_handle.insert_source(socket, |stream, _, state| {
+                    if let Err(err) = state.display_handle.insert_client(stream, Arc::new(ClientState::default())) {
+                        tracing::warn!(?err, "failed to add Wayland client");
+                    }
+                })?;
+                name
             }
-        })?;
+        };
         loop_handle.insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, state| {
             // Safety: the display is never dropped while the loop runs.
             unsafe { display.get_mut().dispatch_clients(state)? };
@@ -375,7 +393,7 @@ impl Ri3 {
     /// Frame callbacks after `output` drew a frame, for everything visible on it: the lock surface while locked,
     /// else its windows and layer surfaces.
     pub fn send_output_frames(&self, output: &Output) {
-        let elapsed = self.start_time.elapsed();
+        let elapsed = frame_time();
         let now = Some(Duration::ZERO);
         if self.lock.locked {
             if let Some(lock) = self.lock.surface(output) {
@@ -412,7 +430,7 @@ impl Ri3 {
     /// clients waiting for one never hang, rarely enough that hidden animations cost (almost) nothing.
     pub fn send_hidden_frames(&self) {
         let Some(output) = self.space.outputs().next() else { return };
-        let elapsed = self.start_time.elapsed();
+        let elapsed = frame_time();
         let throttle = Some(HIDDEN_FRAME_INTERVAL);
         for window in self.windows.all().filter(|w| self.is_hidden(w)) {
             window.send_frame(output, elapsed, throttle, |_, _| None);
@@ -478,8 +496,8 @@ impl Ri3 {
                     self.sessions.stop_all();
                     self.loop_signal.stop();
                 }
-                // On Wayland a restart would end every client's connection; like sway, restart reloads.
-                Effect::Reload | Effect::Restart => self.reload_config(),
+                Effect::Reload => self.reload_config(),
+                Effect::Restart => self.restart(),
                 Effect::Bar { command } => self.bar_command(&command),
                 Effect::WarpPointer { x, y } => self.warp_pointer(x, y),
                 Effect::OutputPower { output, power } => self.output_power_command(&output, power),
@@ -596,6 +614,8 @@ impl Ri3 {
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    /// The connection's number at `ri3-session`, which outlives this ri3.
+    pub keeper_id: Option<u64>,
 }
 
 impl ClientData for ClientState {

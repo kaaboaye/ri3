@@ -14,8 +14,8 @@ pub const INTERNAL_OUTPUT: &str = "__i3";
 pub const SCRATCH_WORKSPACE: &str = "__i3_scratch";
 
 pub struct Tree {
-    cons: HashMap<ConId, Con>,
-    next_id: u64,
+    pub(crate) cons: HashMap<ConId, Con>,
+    pub(crate) next_id: u64,
     pub root: ConId,
     pub settings: Settings,
     /// The focused container of each owner (user, agents).
@@ -30,7 +30,7 @@ pub struct Tree {
     /// Pointer position per owner (each agent has its own seat), for `move position mouse`.
     pub(crate) pointers: HashMap<Owner, (i32, i32)>,
     /// Sequence number handed out when a window becomes urgent.
-    urgency_clock: u64,
+    pub(crate) urgency_clock: u64,
     pub scratch_workspace: ConId,
 }
 

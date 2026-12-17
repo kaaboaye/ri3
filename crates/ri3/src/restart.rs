@@ -1,0 +1,253 @@
+//! Restarting without losing the apps, when ri3 runs under `ri3-session` (the `ri3-keeper` crate).
+//!
+//! The keeper holds the apps' connections. ri3 gets them one by one over the control socket and leaves its
+//! layout in a file the keeper keeps: a little after every change, so also a crash loses nothing. The next ri3
+//! loads the tree from there. As the apps' windows come back, they take their old places in it instead of being
+//! managed as new ones.
+//!
+//! Windows are recognized by their app's connection, which keeps its number, and their position among that
+//! app's windows: the keeper brings them back in the order they were made.
+
+use std::fs::File;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ri3_keeper::control::{self, ToCompositor, ToKeeper};
+use ri3_keeper::state;
+use ri3_tree::WindowId;
+use serde::{Deserialize, Serialize};
+use smithay::desktop::Window;
+use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::calloop::{Interest, Mode, PostAction};
+use smithay::reexports::wayland_server::Resource;
+use smithay::utils::SERIAL_COUNTER;
+use smithay::wayland::shell::xdg::ToplevelSurface;
+
+use crate::agent::SavedSession;
+use crate::state::{ClientState, Ri3};
+use crate::windows::Windows;
+
+/// How long after a change the layout is saved; more changes meanwhile are saved along.
+const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+pub struct Keeper {
+    control: OwnedFd,
+    state: File,
+    /// The Wayland socket the keeper listens on.
+    pub display: String,
+    /// Windows of the previous ri3 that are not back yet.
+    expected: Vec<SavedWindow>,
+    save_scheduled: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    tree: serde_json::Value,
+    windows: Vec<SavedWindow>,
+    next_window: u64,
+    /// Event serials go on from here: some clients (Chromium) expect them to grow.
+    serial: u32,
+    binding_mode: String,
+    locked: bool,
+    sessions: Vec<SavedSession>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedWindow {
+    id: u64,
+    /// The keeper's number for the app's connection.
+    client: u64,
+    /// The window's position among the app's windows.
+    index: usize,
+    app_id: Option<String>,
+}
+
+impl Keeper {
+    /// The keeper this ri3 was started by, if any. Has to run before any thread is started.
+    pub fn from_environment() -> Option<Keeper> {
+        let take = |name: &str| {
+            let value = std::env::var(name).ok();
+            // Safety: there are no other threads yet. Apps must not see these.
+            unsafe { std::env::remove_var(name) };
+            value
+        };
+        let (socket, state, display) = (take(control::SOCKET_ENV), take(control::STATE_ENV), take(control::DISPLAY_ENV));
+        let descriptor = |text: Option<String>| {
+            let fd: i32 = text?.parse().ok()?;
+            // Safety: the keeper opened it for us and nothing else here knows about it.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            smithay::reexports::rustix::io::fcntl_setfd(&fd, smithay::reexports::rustix::io::FdFlags::CLOEXEC).ok()?;
+            Some(fd)
+        };
+        Some(Keeper {
+            control: descriptor(socket)?,
+            state: descriptor(state)?.into(),
+            display: display?,
+            expected: Vec::new(),
+            save_scheduled: false,
+        })
+    }
+
+    fn tell(&self, message: ToKeeper) {
+        if let Err(err) = control::send(&self.control, message.encode(), None) {
+            tracing::warn!(%err, "cannot reach ri3-session");
+        }
+    }
+}
+
+impl Ri3 {
+    /// Takes clients from the keeper from now on.
+    pub fn listen_to_keeper(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(keeper) = &self.keeper else { return Ok(()) };
+        let control = keeper.control.try_clone()?;
+        self.loop_handle.insert_source(Generic::new(control, Interest::READ, Mode::Level), |_, control, state| {
+            match control::receive(&*control) {
+                Ok(Some((text, socket))) => state.keeper_says(&text, socket),
+                _ => {
+                    // Without the keeper there are no clients anymore.
+                    tracing::error!("ri3-session is gone, exiting");
+                    state.loop_signal.stop();
+                    return Ok(PostAction::Remove);
+                }
+            }
+            Ok(PostAction::Continue)
+        })?;
+        keeper.tell(ToKeeper::Ready);
+        Ok(())
+    }
+
+    fn keeper_says(&mut self, text: &str, socket: Option<OwnedFd>) {
+        match (ToCompositor::decode(text), socket) {
+            (Some(ToCompositor::Client { id, pid }), Some(socket)) => {
+                tracing::debug!(id, pid, "client from ri3-session");
+                let data = Arc::new(ClientState { keeper_id: Some(id), ..ClientState::default() });
+                if let Err(err) = self.display_handle.insert_client(UnixStream::from(socket), data) {
+                    tracing::warn!(?err, "failed to add Wayland client");
+                }
+            }
+            (Some(ToCompositor::Restored), _) => self.windows_are_back(),
+            _ => {}
+        }
+    }
+
+    /// Loads what the previous ri3 left. Returns whether there was anything.
+    pub fn restore(&mut self) -> bool {
+        let Some(keeper) = &mut self.keeper else { return false };
+        let Some(text) = state::read(&keeper.state) else { return false };
+        let saved: Saved = match serde_json::from_str(&text) {
+            Ok(saved) => saved,
+            Err(err) => {
+                tracing::warn!(%err, "cannot read the previous layout");
+                return false;
+            }
+        };
+        if let Err(err) = self.tree.restore(saved.tree) {
+            tracing::warn!(err, "cannot use the previous layout");
+            return false;
+        }
+        tracing::info!(windows = saved.windows.len(), "continuing where the previous ri3 stopped");
+        keeper.expected = saved.windows;
+        self.windows.continue_after(saved.next_window);
+        self.binding_mode = saved.binding_mode;
+        // A bit further, as a crash loses the last ones.
+        while u32::from(SERIAL_COUNTER.next_serial()) < saved.serial.saturating_add(10_000) {}
+        self.lock.locked = saved.locked;
+        self.sessions.adopt(saved.sessions);
+        true
+    }
+
+    /// All apps from before the restart are connected again.
+    fn windows_are_back(&mut self) {
+        self.manage_new_toplevels();
+        let Some(keeper) = &mut self.keeper else { return };
+        for window in keeper.expected.drain(..) {
+            tracing::info!(app_id = ?window.app_id, "a window did not come back after the restart");
+        }
+        let windows = &self.windows;
+        self.tree.close_missing(|id| windows.get(id).is_some());
+        self.apply_layout();
+    }
+
+    /// The window's id from before the restart, if it is one that comes back.
+    pub fn returning_window(&mut self, toplevel: &ToplevelSurface, app_id: Option<&str>) -> Option<WindowId> {
+        if self.keeper.as_ref()?.expected.is_empty() {
+            return None;
+        }
+        let (client, index) = self.place_among_windows(toplevel)?;
+        let expected = &mut self.keeper.as_mut()?.expected;
+        let same = |w: &SavedWindow| w.client == client && w.index == index && w.app_id.as_deref() == app_id;
+        let saved = expected.iter().position(same)?;
+        let id = WindowId(expected.swap_remove(saved).id);
+        self.tree.find_window(id).map(|_| id)
+    }
+
+    /// The app's number at the keeper and the window's position among its windows.
+    fn place_among_windows(&self, toplevel: &ToplevelSurface) -> Option<(u64, usize)> {
+        let client = toplevel.wl_surface().client()?;
+        let id = client.get_data::<ClientState>()?.keeper_id?;
+        let of_client = |t: &&ToplevelSurface| t.wl_surface().client().is_some_and(|c| c.id() == client.id());
+        let mut windows = self.xdg_shell_state.toplevel_surfaces().iter().filter(of_client);
+        Some((id, windows.position(|t| t == toplevel)?))
+    }
+
+    /// Something changed that the next ri3 should know.
+    pub fn save_soon(&mut self) {
+        let Some(keeper) = &mut self.keeper else { return };
+        if std::mem::replace(&mut keeper.save_scheduled, true) {
+            return;
+        }
+        let saving = self.loop_handle.insert_source(Timer::from_duration(SAVE_DELAY), |_, _, state| {
+            if let Some(keeper) = &mut state.keeper {
+                keeper.save_scheduled = false;
+            }
+            state.save();
+            TimeoutAction::Drop
+        });
+        if saving.is_err() {
+            self.save();
+        }
+    }
+
+    pub fn save(&self) {
+        let Some(keeper) = &self.keeper else { return };
+        // Windows that are still on their way keep their places.
+        let mut windows = keeper.expected.clone();
+        windows.extend(self.windows.all().filter_map(|window: &Window| {
+            let toplevel = window.toplevel()?;
+            let (client, index) = self.place_among_windows(toplevel)?;
+            let id = Windows::id_of(window)?;
+            let con = self.tree.find_window(id)?;
+            let app_id = self.tree.get(con).window.as_ref().and_then(|w| w.class.clone());
+            Some(SavedWindow { id: id.0, client, index, app_id })
+        }));
+        let saved = Saved {
+            tree: self.tree.save(),
+            windows,
+            next_window: self.windows.last_id(),
+            serial: SERIAL_COUNTER.next_serial().into(),
+            binding_mode: self.binding_mode.clone(),
+            locked: self.lock.locked,
+            sessions: self.sessions.save(),
+        };
+        let text = serde_json::to_string(&saved).expect("plain data");
+        if let Err(err) = state::write(&keeper.state, &text) {
+            tracing::warn!(%err, "cannot save the layout");
+        }
+    }
+
+    /// The `restart` command. Without a keeper the apps would end with ri3, so then it only reloads, like sway.
+    pub fn restart(&mut self) {
+        let Some(keeper) = &self.keeper else {
+            tracing::info!("not started by ri3-session: restart only reloads the config");
+            return self.reload_config();
+        };
+        keeper.tell(ToKeeper::Restart);
+        self.save();
+        self.broadcast(ri3_ipc::EventType::Shutdown, &serde_json::json!({ "change": "restart" }));
+        self.end_casts("ri3 restarts");
+        self.loop_signal.stop();
+    }
+}

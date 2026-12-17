@@ -63,7 +63,7 @@ use super::cursor::CursorTheme;
 use super::gpu::{BufferHints, GpuRenderer, Gpus};
 use super::{Backend, CLEAR_COLOR};
 use crate::render::{OutputElements, Scene};
-use crate::state::Ri3;
+use crate::state::{Ri3, frame_time};
 
 /// Formats for the monitors' framebuffers, in order of preference. 8 bits per channel is what every driver
 /// scans out well.
@@ -1024,7 +1024,7 @@ impl Ri3 {
     /// Frame callbacks for what is on `output`, plus hidden windows (on the first output's pace) and the
     /// client's cursor.
     fn send_frame_callbacks(&mut self, output: &Output) {
-        let time = self.start_time.elapsed();
+        let time = frame_time();
         let throttle = Some(Duration::ZERO);
         self.send_output_frames(output);
         if self.space.outputs().next() == Some(output) {
