@@ -1,5 +1,7 @@
 //! Integer rectangles in logical pixels.
 
+use std::ops::{Add, Sub};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Rect {
     pub x: i32,
@@ -11,11 +13,6 @@ pub struct Rect {
 impl Rect {
     pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Rect {
         Rect { x, y, width, height }
-    }
-
-    /// Adds every field of `other` (i3's `rect_add`, used with relative insets).
-    pub fn add(self, other: Rect) -> Rect {
-        Rect::new(self.x + other.x, self.y + other.y, self.width + other.width, self.height + other.height)
     }
 
     /// Clamps negative sizes to zero (i3's `rect_sanitize_dimensions`).
@@ -33,5 +30,23 @@ impl Rect {
 
     pub fn to_ipc(self) -> ri3_ipc::reply::Rect {
         ri3_ipc::reply::Rect { x: self.x, y: self.y, width: self.width, height: self.height }
+    }
+}
+
+/// Adds every field (i3's `rect_add`, used with relative insets).
+impl Add for Rect {
+    type Output = Rect;
+
+    fn add(self, other: Rect) -> Rect {
+        Rect::new(self.x + other.x, self.y + other.y, self.width + other.width, self.height + other.height)
+    }
+}
+
+/// Subtracts every field (i3's `rect_sub`).
+impl Sub for Rect {
+    type Output = Rect;
+
+    fn sub(self, other: Rect) -> Rect {
+        Rect::new(self.x - other.x, self.y - other.y, self.width - other.width, self.height - other.height)
     }
 }

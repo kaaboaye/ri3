@@ -20,6 +20,53 @@ pub enum Direction {
     Down,
 }
 
+impl Direction {
+    /// Horizontal for left/right, vertical for up/down (i3's `orientation_from_direction`).
+    pub fn orientation(self) -> Orientation {
+        match self {
+            Direction::Left | Direction::Right => Orientation::Horizontal,
+            Direction::Up | Direction::Down => Orientation::Vertical,
+        }
+    }
+
+    /// Left and up point towards the start of a container's child list (i3's `BEFORE` position).
+    pub fn is_backwards(self) -> bool {
+        matches!(self, Direction::Left | Direction::Up)
+    }
+
+    /// The direction towards the start (`backwards`) or end of a container with this orientation
+    /// (i3's `direction_from_orientation_position`).
+    pub fn along(orientation: Orientation, backwards: bool) -> Direction {
+        match (orientation == Orientation::Vertical, backwards) {
+            (false, true) => Direction::Left,
+            (false, false) => Direction::Right,
+            (true, true) => Direction::Up,
+            (true, false) => Direction::Down,
+        }
+    }
+
+    /// The reverse direction.
+    pub fn opposite(self) -> Direction {
+        match self {
+            Direction::Left => Direction::Right,
+            Direction::Right => Direction::Left,
+            Direction::Up => Direction::Down,
+            Direction::Down => Direction::Up,
+        }
+    }
+}
+
+impl From<ri3_config::command::Direction> for Direction {
+    fn from(direction: ri3_config::command::Direction) -> Direction {
+        match direction {
+            ri3_config::command::Direction::Left => Direction::Left,
+            ri3_config::command::Direction::Right => Direction::Right,
+            ri3_config::command::Direction::Up => Direction::Up,
+            ri3_config::command::Direction::Down => Direction::Down,
+        }
+    }
+}
+
 struct Params {
     rect: Rect,
     x: i32,
@@ -120,12 +167,10 @@ impl Tree {
     fn border_rect_without_title(&self, id: ConId) -> Rect {
         let hide = self.settings.hide_edge_borders;
         let single = || self.workspace_of(id).is_some_and(|ws| self.num_visible_children(ws) <= 1);
-        if (hide == HideEdgeBorders::Smart && single())
-            || (hide == HideEdgeBorders::SmartNoGaps && single() && !self.has_outer_gaps(self.effective_gaps(id)))
-        {
-            if !self.is_floating(id) {
-                return Rect::default();
-            }
+        let smart = (hide == HideEdgeBorders::Smart && single())
+            || (hide == HideEdgeBorders::SmartNoGaps && single() && !self.has_outer_gaps(self.effective_gaps(id)));
+        if smart && !self.is_floating(id) {
+            return Rect::default();
         }
         let style = self.effective_border_style(id);
         if style == BorderStyle::None {
@@ -234,26 +279,39 @@ impl Tree {
 
     /// Finds the container next to `id` in `direction` and the ancestor of `id` that borders it.
     pub fn tiling_participants(&self, id: ConId, direction: Direction) -> Option<(ConId, ConId)> {
-        let wanted = match direction {
-            Direction::Left | Direction::Right => Orientation::Horizontal,
-            Direction::Up | Direction::Down => Orientation::Vertical,
-        };
+        let (first, second) = self.resize_participants(id, direction, false);
+        Some((first, second?))
+    }
+
+    /// i3's `resize_find_tiling_participants`: walks up from `id` to the first ancestor (or `id` itself) whose
+    /// parent splits in `direction`'s orientation and that has a sibling in `direction` (or, with `both_sides`,
+    /// in the opposite direction). Stacked and tabbed parents are skipped. Returns the last container looked at
+    /// and the sibling, if one was found.
+    pub fn resize_participants(&self, id: ConId, direction: Direction, both_sides: bool) -> (ConId, Option<ConId>) {
+        let wanted = direction.orientation();
         let mut first = id;
         loop {
-            let parent = self.get(first).parent?;
+            let con = self.get(first);
+            let Some(parent) = con.parent.filter(|_| !matches!(con.kind, ConKind::Workspace | ConKind::FloatingCon))
+            else {
+                return (first, None);
+            };
             let p = self.get(parent);
-            if matches!(p.kind, ConKind::Workspace | ConKind::Con) && p.layout.orientation() == wanted {
-                let i = p.nodes.iter().position(|&c| c == first)?;
-                let other = match direction {
-                    Direction::Left | Direction::Up => i.checked_sub(1).map(|j| p.nodes[j]),
-                    Direction::Right | Direction::Down => p.nodes.get(i + 1).copied(),
-                };
-                if let Some(second) = other {
-                    return Some((first, second));
-                }
+            if p.layout.navigation_orientation() != wanted || matches!(p.layout, Layout::Stacked | Layout::Tabbed) {
+                first = parent;
+                continue;
             }
-            if p.kind != ConKind::Con {
-                return None;
+            let i = p.nodes.iter().position(|&c| c == first).expect("child not in its parent");
+            let before = i.checked_sub(1).map(|j| p.nodes[j]);
+            let after = p.nodes.get(i + 1).copied();
+            let second = match (direction.is_backwards(), both_sides) {
+                (true, true) => before.or(after),
+                (true, false) => before,
+                (false, true) => after.or(before),
+                (false, false) => after,
+            };
+            if second.is_some() {
+                return (first, second);
             }
             first = parent;
         }
@@ -379,8 +437,8 @@ impl Tree {
             let g = self.effective_gaps(id);
             let inset = Rect::new(g.left, g.top, -(g.left + g.right), -(g.top + g.bottom));
             let con = self.get_mut(id);
-            con.rect = con.rect.add(inset);
-            p.rect = p.rect.add(inset);
+            con.rect = con.rect + inset;
+            p.rect = p.rect + inset;
             p.x += g.left;
             p.y += g.top;
         }
@@ -397,9 +455,9 @@ impl Tree {
             inset.width -= inset.x;
             inset.height -= inset.y;
             if self.get(id).fullscreen == FullscreenMode::None {
-                p.rect = p.rect.add(inset);
+                p.rect = p.rect + inset;
                 let con = self.get_mut(id);
-                con.rect = con.rect.add(inset);
+                con.rect = con.rect + inset;
             }
             p.x = self.get(id).rect.x;
             p.y = self.get(id).rect.y;
@@ -411,7 +469,7 @@ impl Tree {
             let r = self.get(id).rect;
             let mut inset = Rect::new(0, 0, r.width, r.height);
             if self.get(id).fullscreen == FullscreenMode::None {
-                inset = inset.add(self.border_rect(id));
+                inset = inset + self.border_rect(id);
             }
             self.get_mut(id).window_rect = inset.sanitize();
         }
@@ -419,13 +477,13 @@ impl Tree {
         let kind = self.get(id).kind;
         if kind != ConKind::Output {
             let mode = if kind == ConKind::Root { FullscreenMode::Global } else { FullscreenMode::Output };
-            if let Some(fs) = self.fullscreen_con(id, mode) {
-                if kind != ConKind::Workspace || self.get(fs).kind != ConKind::Workspace {
-                    self.get_mut(fs).rect = p.rect;
-                    self.render_con(fs);
-                    if kind != ConKind::Root {
-                        return;
-                    }
+            if let Some(fs) = self.fullscreen_con(id, mode)
+                && (kind != ConKind::Workspace || self.get(fs).kind != ConKind::Workspace)
+            {
+                self.get_mut(fs).rect = p.rect;
+                self.render_con(fs);
+                if kind != ConKind::Root {
+                    return;
                 }
             }
         }

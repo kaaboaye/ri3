@@ -65,10 +65,12 @@ pub struct Settings {
     /// Titlebar height in logical pixels (from the font, computed by the compositor).
     pub deco_height: i32,
     pub focus_wrapping: FocusWrapping,
+    /// `mouse_warping output`: move the pointer along when focus moves to another output.
+    pub mouse_warping: bool,
     pub workspace_auto_back_and_forth: bool,
     /// -1 means unlimited.
     pub floating_minimum_size: (i32, i32),
-    /// -1 means unlimited, 0 means the output size.
+    /// -1 means unlimited, 0 means the combined size of all outputs.
     pub floating_maximum_size: (i32, i32),
     pub popup_during_fullscreen: PopupDuringFullscreen,
     /// `for_window <criteria> <command>` rules, in config order.
@@ -95,6 +97,7 @@ impl Default for Settings {
             workspace_outputs: Vec::new(),
             deco_height: 18,
             focus_wrapping: FocusWrapping::On,
+            mouse_warping: true,
             workspace_auto_back_and_forth: false,
             floating_minimum_size: (75, 50),
             floating_maximum_size: (0, 0),
@@ -178,6 +181,7 @@ impl Settings {
                 cfg::FocusWrapping::Force => FocusWrapping::Force,
                 cfg::FocusWrapping::Workspace => FocusWrapping::Workspace,
             },
+            mouse_warping: config.mouse_warping == cfg::MouseWarping::Output,
             workspace_auto_back_and_forth: config.workspace_auto_back_and_forth,
             floating_minimum_size: (config.floating_minimum_size.width, config.floating_minimum_size.height),
             floating_maximum_size: (config.floating_maximum_size.width, config.floating_maximum_size.height),

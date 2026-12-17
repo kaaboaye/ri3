@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use crate::commands::Effect;
 use crate::con::*;
 use crate::event::{Event, IpcEvent};
 use crate::rect::Rect;
@@ -18,10 +19,18 @@ pub struct Tree {
     pub root: ConId,
     pub settings: Settings,
     /// The focused container of each owner (user, agents).
-    focused: HashMap<Owner, ConId>,
+    pub(crate) focused: HashMap<Owner, ConId>,
     /// Name of the previously focused workspace per owner, for `workspace back_and_forth`.
     pub previous_workspace: HashMap<Owner, String>,
     pub(crate) events: Vec<IpcEvent>,
+    /// Effects produced outside of [`Tree::run_commands`] (by `for_window` rules), see [`Tree::take_effects`].
+    pub(crate) pending_effects: Vec<Effect>,
+    /// The user's focused window as last announced with a `window::focus` event.
+    announced_focus: Option<ConId>,
+    /// Pointer position per owner (each agent has its own seat), for `move position mouse`.
+    pub(crate) pointers: HashMap<Owner, (i32, i32)>,
+    /// Sequence number handed out when a window becomes urgent.
+    urgency_clock: u64,
     pub scratch_workspace: ConId,
 }
 
@@ -35,6 +44,10 @@ impl Tree {
             focused: HashMap::new(),
             previous_workspace: HashMap::new(),
             events: Vec::new(),
+            pending_effects: Vec::new(),
+            announced_focus: None,
+            pointers: HashMap::new(),
+            urgency_clock: 0,
             scratch_workspace: ConId(0),
         };
         let root = tree.new_con(ConKind::Root);
@@ -73,10 +86,14 @@ impl Tree {
         self.cons.contains_key(&id)
     }
 
+    /// A new detached container. Like i3's `con_new`, every container starts with the configured
+    /// `default_border`.
     pub(crate) fn new_con(&mut self, kind: ConKind) -> ConId {
         let id = ConId(self.next_id);
         self.next_id += 1;
-        self.cons.insert(id, Con::new(id, kind));
+        let mut con = Con::new(id, kind);
+        con.border_style = self.settings.default_border;
+        self.cons.insert(id, con);
         id
     }
 
@@ -86,6 +103,13 @@ impl Tree {
 
     pub fn all(&self) -> impl Iterator<Item = &Con> {
         self.cons.values()
+    }
+
+    /// All containers of `owner` in creation order (i3's `all_cons` list).
+    pub fn cons_of(&self, owner: &Owner) -> Vec<ConId> {
+        let mut ids: Vec<ConId> = self.cons.values().filter(|c| &c.owner == owner).map(|c| c.id).collect();
+        ids.sort();
+        ids
     }
 
     // ----- structure -----
@@ -129,11 +153,12 @@ impl Tree {
         self.get(output).name() == INTERNAL_OUTPUT
     }
 
+    /// Whether `id` is inside a floating container.
     pub fn is_floating(&self, id: ConId) -> bool {
         self.ancestors(id).any(|c| self.get(c).kind == ConKind::FloatingCon)
     }
 
-    /// The `FloatingCon` wrapping `id`, if it floats.
+    /// The `FloatingCon` wrapping `id` (or `id` itself), if it floats (i3's `con_inside_floating`).
     pub fn floating_con_of(&self, id: ConId) -> Option<ConId> {
         self.ancestor_of_kind(id, ConKind::FloatingCon)
     }
@@ -142,7 +167,7 @@ impl Tree {
         self.get(id).window.is_some()
     }
 
-    /// Children in the tiling list plus floating list.
+    /// Number of tiling children (i3's `con_num_children`).
     pub fn num_children(&self, id: ConId) -> usize {
         self.get(id).nodes.len()
     }
@@ -164,8 +189,7 @@ impl Tree {
 
     /// Whether the workspace has no windows at all (i3 closes such workspaces when leaving them).
     pub fn workspace_is_empty(&self, ws: ConId) -> bool {
-        let con = self.get(ws);
-        con.nodes.is_empty() && con.floating_nodes.is_empty()
+        !self.get(ws).has_children()
     }
 
     /// Number of visible tiling children of a workspace, counting through tabbed/stacked like i3's
@@ -188,8 +212,15 @@ impl Tree {
 
     /// Attaches `con` to `parent` like i3's `con_attach`: workspaces sorted by number, floating containers
     /// to the floating list, tiling containers after the parent's focused tiling child (unless
-    /// `ignore_focus`). Workspaces with a `workspace_layout` get a wrapping container.
+    /// `ignore_focus`). Windows attached to a workspace with a `workspace_layout` go into a new container
+    /// with that layout.
     pub fn attach(&mut self, con: ConId, parent: ConId, ignore_focus: bool) {
+        self.attach_after(con, parent, None, ignore_focus);
+    }
+
+    /// i3's `_con_attach`: like [`Tree::attach`], but a tiling container goes right after `previous` when
+    /// given (and focus is ignored).
+    pub(crate) fn attach_after(&mut self, con: ConId, parent: ConId, previous: Option<ConId>, ignore_focus: bool) {
         let kind = self.get(con).kind;
         let mut target = parent;
 
@@ -211,21 +242,20 @@ impl Tree {
         } else if kind == ConKind::FloatingCon {
             self.get_mut(parent).floating_nodes.push(con);
         } else {
-            let mut after = None;
+            let mut after = previous;
             if !ignore_focus {
-                after = self.get(parent).focus.iter().copied().find(|&c| self.get(c).kind != ConKind::FloatingCon);
+                let focused_tiling =
+                    self.get(parent).focus.iter().copied().find(|&c| self.get(c).kind != ConKind::FloatingCon);
+                after = focused_tiling.or(after);
             }
             let p = self.get(parent);
-            if self.get(con).window.is_some() && p.kind == ConKind::Workspace && p.workspace_layout != Layout::Default
-            {
-                target = self.workspace_attach_target(parent);
+            if self.get(con).window.is_some() && p.kind == ConKind::Workspace && p.workspace_layout != Layout::Default {
+                target = self.workspace_attach_to(parent);
                 after = None;
             }
-            let nodes = &mut self.get_mut(target).nodes;
-            match after.and_then(|a| nodes.iter().position(|&c| c == a)) {
-                Some(i) if self.get(target).kind != ConKind::Output => {
-                    self.get_mut(target).nodes.insert(i + 1, con)
-                }
+            let position = after.and_then(|a| self.get(target).nodes.iter().position(|&c| c == a));
+            match position {
+                Some(i) if self.get(target).kind != ConKind::Output => self.get_mut(target).nodes.insert(i + 1, con),
                 _ => self.get_mut(target).nodes.push(con),
             }
         }
@@ -233,30 +263,23 @@ impl Tree {
         self.get_mut(target).focus.push(con);
     }
 
-    /// For workspaces with `workspace_layout stacked|tabbed`: the container new windows go into, creating it
-    /// (and moving existing children into it) when needed. i3's `workspace_attach_to`.
-    fn workspace_attach_target(&mut self, ws: ConId) -> ConId {
+    /// The container a window attached to `ws` goes into (i3's `workspace_attach_to`): the workspace itself,
+    /// or a new container with the workspace's `workspace_layout`.
+    pub(crate) fn workspace_attach_to(&mut self, ws: ConId) -> ConId {
         let layout = self.get(ws).workspace_layout;
-        if self.get(ws).nodes.is_empty() {
-            let new = self.new_con(ConKind::Con);
-            self.get_mut(new).layout = layout;
-            self.get_mut(new).parent = Some(ws);
-            self.get_mut(ws).nodes.push(new);
-            self.get_mut(ws).focus.push(new);
-            return new;
+        if layout == Layout::Default {
+            return ws;
         }
-        // Use the focused tiling child if it already has the layout; otherwise the existing single child.
-        let first = self.get(ws).nodes[0];
-        if self.get(ws).nodes.len() == 1 && self.get(first).layout == layout && !self.get(first).is_leaf() {
-            return first;
+        let new = self.new_con(ConKind::Con);
+        let owner = self.get(ws).owner.clone();
+        {
+            let c = self.get_mut(new);
+            c.layout = layout;
+            c.owner = owner;
         }
-        let focused = self.get(ws).focus.iter().copied().find(|&c| self.get(c).kind != ConKind::FloatingCon);
-        if let Some(f) = focused {
-            if self.get(f).layout == layout && !self.get(f).is_leaf() {
-                return f;
-            }
-        }
-        first
+        self.attach(new, ws, false);
+        self.fix_percent(ws);
+        new
     }
 
     /// Removes `con` from its parent's lists (it stays in the arena).
@@ -269,30 +292,40 @@ impl Tree {
         self.get_mut(con).parent = None;
     }
 
-    /// Gives every child of a split container an equal share, keeping existing proportions where set
-    /// (i3's `con_fix_percent`).
+    /// Normalizes the children's shares of a split container (i3's `con_fix_percent`): children without a
+    /// share get the average of the others (the running total, as i3 computes it), then all are scaled to
+    /// sum up to 1.
     pub fn fix_percent(&mut self, con: ConId) {
         let children = self.get(con).nodes.clone();
         if children.is_empty() {
             return;
         }
-        let n = children.len() as f64;
-        let total: f64 = children.iter().map(|&c| self.get(c).percent).sum();
-        let has_unset = children.iter().any(|&c| self.get(c).percent <= 0.0);
-        if has_unset {
-            // New children get the average of the others; then normalize.
-            let set: Vec<f64> = children.iter().map(|&c| self.get(c).percent).filter(|&p| p > 0.0).collect();
-            let fill = if set.is_empty() { 1.0 / n } else { total / set.len() as f64 };
+        let mut total: f64 = 0.0;
+        let mut with_percent = 0;
+        for &c in &children {
+            let p = self.get(c).percent;
+            if p > 0.0 {
+                total += p;
+                with_percent += 1;
+            }
+        }
+        if with_percent != children.len() {
             for &c in &children {
                 if self.get(c).percent <= 0.0 {
-                    self.get_mut(c).percent = fill;
+                    let share = if with_percent == 0 { 1.0 } else { total / with_percent as f64 };
+                    self.get_mut(c).percent = share;
+                    total += share;
                 }
             }
         }
-        let total: f64 = children.iter().map(|&c| self.get(c).percent).sum();
-        for &c in &children {
-            let p = self.get(c).percent;
-            self.get_mut(c).percent = if total > 0.0 { p / total } else { 1.0 / n };
+        if total == 0.0 {
+            for &c in &children {
+                self.get_mut(c).percent = 1.0 / children.len() as f64;
+            }
+        } else if total != 1.0 {
+            for &c in &children {
+                self.get_mut(c).percent /= total;
+            }
         }
     }
 
@@ -303,14 +336,18 @@ impl Tree {
         self.focused.get(owner).copied().filter(|&c| self.exists(c))
     }
 
-    /// Focuses `con` for its owner: moves it to the front of every focus stack up to the root
-    /// (i3's `con_focus`) and clears its urgency.
+    /// Focuses `con` for `owner`: moves it to the front of every focus stack up to the root (i3's
+    /// `con_focus`) and clears its urgency. Which workspace an output shows is not a focus matter (i3 tracks
+    /// it separately), so the workspace order of an output's content container is left alone; see
+    /// [`Tree::show_workspace`].
     pub fn focus(&mut self, con: ConId, owner: &Owner) {
         let mut child = con;
         while let Some(parent) = self.get(child).parent {
-            let focus = &mut self.get_mut(parent).focus;
-            focus.retain(|&c| c != child);
-            focus.insert(0, child);
+            if self.get(child).kind != ConKind::Workspace {
+                let focus = &mut self.get_mut(parent).focus;
+                focus.retain(|&c| c != child);
+                focus.insert(0, child);
+            }
             child = parent;
         }
         self.focused.insert(owner.clone(), con);
@@ -340,30 +377,66 @@ impl Tree {
         }
     }
 
+    /// Sets or clears a container's urgency (i3's `con_set_urgency`), updating its parents and workspace.
+    /// A window focused by its owner never becomes urgent.
     pub fn set_urgent(&mut self, con: ConId, urgent: bool) {
-        if self.get(con).urgent == urgent {
+        let owner = self.get(con).owner.clone();
+        if urgent && self.focused(&owner) == Some(con) {
             return;
         }
+        let old = self.get(con).urgent;
         self.get_mut(con).urgent = urgent;
         if self.get(con).window.is_some() {
+            let since = if urgent {
+                self.urgency_clock += 1;
+                Some(self.urgency_clock)
+            } else {
+                None
+            };
+            self.get_mut(con).urgent_since = since;
+        }
+        self.update_parents_urgency(con);
+        if let Some(ws) = self.workspace_of(con) {
+            self.update_workspace_urgency(ws);
+        }
+        if old != urgent {
             self.push_event(Event::window("urgent", con));
         }
-        // Propagate to parents: a container is urgent if any child is.
-        let mut cur = self.get(con).parent;
-        while let Some(p) = cur {
-            let any = {
-                let pc = self.get(p);
-                pc.nodes.iter().chain(pc.floating_nodes.iter()).any(|&c| self.get(c).urgent)
-            };
-            if self.get(p).urgent == any {
-                break;
+    }
+
+    /// i3's `con_update_parents_urgency`: split containers up to the workspace are urgent while any child is.
+    fn update_parents_urgency(&mut self, con: ConId) {
+        if self.get(con).kind == ConKind::Workspace {
+            return;
+        }
+        let urgent = self.get(con).urgent;
+        let mut parent = self.get(con).parent;
+        while let Some(p) = parent.filter(|&p| !matches!(self.get(p).kind, ConKind::Workspace | ConKind::Dockarea)) {
+            if urgent {
+                self.get_mut(p).urgent = true;
+            } else if !self.has_urgent_child(p) {
+                self.get_mut(p).urgent = false;
             }
-            self.get_mut(p).urgent = any;
-            if self.get(p).kind == ConKind::Workspace {
-                self.push_event(Event::workspace("urgent", Some(p), None));
-                break;
-            }
-            cur = self.get(p).parent;
+            parent = self.get(p).parent;
+        }
+    }
+
+    /// i3's `con_has_urgent_child` (tiling children only).
+    fn has_urgent_child(&self, con: ConId) -> bool {
+        let c = self.get(con);
+        if c.is_leaf() { c.urgent } else { c.nodes.iter().any(|&n| self.has_urgent_child(n)) }
+    }
+
+    /// Recomputes a workspace's urgency from all its descendants (i3's `workspace_update_urgent_flag`).
+    pub(crate) fn update_workspace_urgency(&mut self, ws: ConId) {
+        fn any_urgent(tree: &Tree, con: ConId) -> bool {
+            let c = tree.get(con);
+            c.nodes.iter().chain(&c.floating_nodes).any(|&n| tree.get(n).urgent || any_urgent(tree, n))
+        }
+        let urgent = any_urgent(self, ws);
+        if self.get(ws).urgent != urgent {
+            self.get_mut(ws).urgent = urgent;
+            self.push_event(Event::workspace("urgent", Some(ws), None));
         }
     }
 
@@ -379,7 +452,8 @@ impl Tree {
             o.owner = owner.clone();
         }
         self.attach(output, self.root, true);
-        for (kind, name) in [(ConKind::Dockarea, "topdock"), (ConKind::Con, "content"), (ConKind::Dockarea, "bottomdock")]
+        for (kind, name) in
+            [(ConKind::Dockarea, "topdock"), (ConKind::Con, "content"), (ConKind::Dockarea, "bottomdock")]
         {
             let c = self.new_con(kind);
             let con = self.get_mut(c);
@@ -405,18 +479,13 @@ impl Tree {
 
     /// The focused output of `owner`: the first of its outputs in the root's focus stack.
     pub fn focused_output(&self, owner: &Owner) -> Option<ConId> {
-        if let Some(f) = self.focused(owner) {
-            if let Some(o) = self.output_of(f) {
-                if !self.is_internal_output(o) {
-                    return Some(o);
-                }
-            }
+        if let Some(f) = self.focused(owner)
+            && let Some(o) = self.output_of(f)
+            && !self.is_internal_output(o)
+        {
+            return Some(o);
         }
-        self.get(self.root)
-            .focus
-            .iter()
-            .copied()
-            .find(|&o| !self.is_internal_output(o) && &self.get(o).owner == owner)
+        self.get(self.root).focus.iter().copied().find(|&o| !self.is_internal_output(o) && &self.get(o).owner == owner)
     }
 
     /// The visible workspace on `output`.
@@ -507,7 +576,7 @@ impl Tree {
         self.push_event(Event::output_change());
     }
 
-    fn close_recursive(&mut self, con: ConId) {
+    pub(crate) fn close_recursive(&mut self, con: ConId) {
         let children: Vec<ConId> = {
             let c = self.get(con);
             c.nodes.iter().chain(c.floating_nodes.iter()).copied().collect()
@@ -523,12 +592,10 @@ impl Tree {
 
     /// The name for a new workspace on `output`: its assigned workspace if one is free, else the lowest free
     /// number (i3's `create_workspace_on_output`).
-    fn free_workspace_name_for(&self, output: ConId) -> String {
+    pub(crate) fn free_workspace_name_for(&self, output: ConId) -> String {
         let output_name = self.get(output).name().to_string();
         for (ws_name, outputs) in &self.settings.workspace_outputs {
-            if outputs.first().is_some_and(|o| *o == output_name || o == "primary" && false)
-                && self.workspace_by_name(ws_name).is_none()
-            {
+            if outputs.first().is_some_and(|o| *o == output_name) && self.workspace_by_name(ws_name).is_none() {
                 return ws_name.clone();
             }
         }
@@ -580,17 +647,36 @@ impl Tree {
     }
 
     /// Makes `ws` the visible workspace of its output without changing focus.
-    fn show_workspace_on_output(&mut self, ws: ConId) {
+    pub(crate) fn show_workspace_on_output(&mut self, ws: ConId) {
         let content = self.get(ws).parent.unwrap();
         let focus = &mut self.get_mut(content).focus;
         focus.retain(|&c| c != ws);
         focus.insert(0, ws);
     }
 
+    /// The workspace called `name` among `owner`'s workspaces (case-insensitively, like i3's
+    /// `get_existing_workspace_by_name`). Each owner has its own workspace names.
+    pub fn workspace_named(&self, owner: &Owner, name: &str) -> Option<ConId> {
+        self.find_workspace(owner, |ws| ws.name().eq_ignore_ascii_case(name))
+    }
+
+    /// The owner's workspace with number `num` (i3's `get_existing_workspace_by_num`).
+    pub fn workspace_numbered(&self, owner: &Owner, num: i32) -> Option<ConId> {
+        self.find_workspace(owner, |ws| ws.num == num)
+    }
+
+    /// The first matching workspace of an output, where a later output's match wins like in i3.
+    fn find_workspace(&self, owner: &Owner, matches: impl Fn(&Con) -> bool) -> Option<ConId> {
+        self.outputs_of(owner)
+            .into_iter()
+            .rev()
+            .find_map(|o| self.get(self.output_content(o)).nodes.iter().copied().find(|&w| matches(self.get(w))))
+    }
+
     /// The workspace called `name`, created on the owner's focused output (or its assigned output) if missing
     /// (i3's `workspace_get`).
     pub fn get_or_create_workspace(&mut self, name: &str, owner: &Owner) -> ConId {
-        if let Some(ws) = self.workspace_by_name(name) {
+        if let Some(ws) = self.workspace_named(owner, name) {
             return ws;
         }
         let num = workspace_number(name);
@@ -605,47 +691,56 @@ impl Tree {
     }
 
     /// Switches `owner` to `ws` (i3's `workspace_show`): shows it on its output, focuses its focused
-    /// container, and closes the previous workspace if it is now empty and hidden.
+    /// container, closes the workspace the output showed before if it is empty, and pushes sticky windows
+    /// to the visible workspaces.
     pub fn show_workspace(&mut self, ws: ConId, owner: &Owner) {
-        let old_focused = self.focused(owner);
-        let old_ws = old_focused.and_then(|f| self.workspace_of(f));
-        if old_ws == Some(ws) {
+        if self.get(ws).is_internal() {
             return;
         }
-        if let Some(old) = old_ws {
-            self.previous_workspace.insert(owner.clone(), self.get(old).name().to_string());
-        }
-        let output = self.output_of(ws).unwrap();
-        let old_visible_here = self.visible_workspace(output);
+        let Some(output) = self.output_of(ws) else { return };
+        let old = self.visible_workspace(output);
         self.show_workspace_on_output(ws);
+        let current = self.focused(owner).and_then(|f| self.workspace_of(f));
+        if current == Some(ws) {
+            return;
+        }
+        let mut old_focus = old.map(|o| self.descend_focused(o));
+        if let Some(cur) = current.filter(|&c| !self.get(c).is_internal()) {
+            self.previous_workspace.insert(owner.clone(), self.get(cur).name().to_string());
+        }
         let next = self.descend_focused(ws);
         self.focus(next, owner);
-
-        // Sticky floating windows follow to the newly shown workspace on the same output.
-        if let Some(prev) = old_visible_here.filter(|&p| p != ws) {
-            self.move_sticky_windows(prev, ws);
+        if owner == &Owner::User {
+            self.push_event(Event::workspace("focus", Some(ws), current));
         }
 
-        self.push_event(Event::workspace("focus", Some(ws), old_ws));
-        for old in [old_ws, old_visible_here].into_iter().flatten() {
-            if old != ws && self.exists(old) && self.workspace_is_empty(old) && !self.is_visible_workspace(old) {
-                self.close_workspace(old);
+        if let Some(old) = old.filter(|&o| o != ws && self.workspace_is_empty(o) && !self.is_visible_workspace(o)) {
+            self.close_workspace(old);
+            if old_focus == Some(old) {
+                old_focus = None;
             }
         }
+        self.push_sticky_windows(old_focus, owner);
     }
 
-    fn move_sticky_windows(&mut self, from: ConId, to: ConId) {
-        let sticky: Vec<ConId> = self
-            .get(from)
-            .floating_nodes
-            .iter()
-            .copied()
-            .filter(|&f| self.windows_below(f).iter().any(|&w| self.get(w).sticky) || self.get(f).sticky)
-            .collect();
-        for f in sticky {
-            self.detach(f);
-            self.attach(f, to, true);
+    /// With `mouse_warping output`, asks the compositor to move the user's pointer into the focused container
+    /// when focus ended up on another output than `before` (and the pointer is not there already), like i3
+    /// does when it pushes focus changes.
+    pub(crate) fn warp_pointer_if_output_changed(&mut self, before: Option<ConId>) {
+        if !self.settings.mouse_warping {
+            return;
         }
+        let Some(focused) = self.focused(&Owner::User) else { return };
+        let Some(after) = self.output_of(focused).filter(|&o| Some(o) != before && !self.is_internal_output(o)) else {
+            return;
+        };
+        let rect = self.get(focused).rect;
+        let rect = if rect.width > 0 && rect.height > 0 { rect } else { self.get(after).rect };
+        if self.pointers.get(&Owner::User).is_some_and(|&(x, y)| rect.contains(x, y)) {
+            return;
+        }
+        let (x, y) = rect.center();
+        self.pending_effects.push(Effect::WarpPointer { x, y });
     }
 
     pub(crate) fn close_workspace(&mut self, ws: ConId) {
@@ -656,6 +751,8 @@ impl Tree {
         self.close_recursive(ws);
     }
 
+    /// Moves a workspace to another output when outputs come and go, keeping the target output's visible
+    /// workspace visible and giving the old output a new workspace if it would be left without one.
     pub fn move_workspace_to_output(&mut self, ws: ConId, output: ConId) {
         let old_output = self.output_of(ws).unwrap();
         if old_output == output {
@@ -687,41 +784,38 @@ impl Tree {
 
     // ----- windows -----
 
-    /// Closes a container (and everything below it). Moves focus away first if needed, then removes
-    /// split containers left empty (i3's `tree_close_internal` + `con_on_remove_child`).
+    /// Closes a container (and everything below it) like i3's `tree_close_internal`: clears its urgency,
+    /// moves the focus of every owner focused inside it to the next container (i3's `con_next_focused`),
+    /// then lets the parent clean up (empty split containers and floating containers close, empty hidden
+    /// workspaces too).
     pub fn close(&mut self, con: ConId) {
         let parent = self.get(con).parent;
-        let ws = self.workspace_of(con);
-        let had_window = self.get(con).window.is_some();
+        if self.get(con).urgent {
+            self.set_urgent(con, false);
+        }
 
-        // Pick the next focus for every owner whose focus is inside the closed subtree.
         let owners: Vec<Owner> = self
             .focused
             .iter()
-            .filter(|&(_, &f)| f == con || self.has_ancestor(f, con))
+            .filter(|&(_, &f)| self.exists(f) && (f == con || self.has_ancestor(f, con)))
             .map(|(o, _)| o.clone())
             .collect();
-        let next_focus = self.next_focused(con);
+        let next_focus = if owners.is_empty() { None } else { self.next_focused(con) };
+        let ws = self.workspace_of(con);
 
-        if had_window {
+        if self.get(con).window.is_some() {
             self.push_event(Event::window("close", con));
         }
-        // Detach first so floating parents can be cleaned up.
-        let floating_parent = parent.filter(|&p| self.get(p).kind == ConKind::FloatingCon);
+        let floating = self.get(con).kind == ConKind::FloatingCon;
         self.close_recursive(con);
-
-        if let Some(fp) = floating_parent {
-            if self.get(fp).nodes.is_empty() {
-                self.close_recursive(fp);
-            }
-        } else if let Some(p) = parent {
-            self.on_remove_child(p);
+        if let Some(p) = parent.filter(|_| !floating) {
+            self.fix_percent(p);
         }
 
         for owner in owners {
-            let target = next_focus.filter(|&n| self.exists(n)).or_else(|| {
-                ws.filter(|&w| self.exists(w)).map(|w| self.descend_focused(w))
-            });
+            let target = next_focus
+                .filter(|&n| self.exists(n))
+                .or_else(|| ws.filter(|&w| self.exists(w)).map(|w| self.descend_focused(w)));
             if let Some(t) = target {
                 self.focus(t, &owner);
             } else if let Some(o) = self.focused_output(&owner).or_else(|| self.outputs_of(&owner).first().copied()) {
@@ -730,54 +824,62 @@ impl Tree {
                 self.focus(t, &owner);
             }
         }
+
+        if let Some(w) = ws.filter(|&w| self.exists(w)) {
+            self.update_workspace_urgency(w);
+        }
+        if let Some(p) = parent {
+            self.on_remove_child(p);
+        }
     }
 
-    /// After a child was removed: split containers that became empty are closed; one-child split
-    /// containers keep existing (i3 only flattens on explicit commands).
-    fn on_remove_child(&mut self, con: ConId) {
+    /// i3's `con_on_remove_child`: split and floating containers left without children close, empty
+    /// workspaces close once they are no longer visible.
+    pub(crate) fn on_remove_child(&mut self, con: ConId) {
         if !self.exists(con) {
             return;
         }
         let c = self.get(con);
-        match c.kind {
-            ConKind::Con if c.nodes.is_empty() && c.floating_nodes.is_empty() && c.window.is_none() => {
-                let parent = c.parent;
-                self.close_recursive(con);
-                if let Some(p) = parent {
-                    self.on_remove_child(p);
-                }
+        let above_content = matches!(c.kind, ConKind::Output | ConKind::Root | ConKind::Dockarea)
+            || c.parent.is_some_and(|p| self.get(p).kind == ConKind::Output);
+        if above_content {
+            return;
+        }
+        if c.kind == ConKind::Workspace {
+            if c.focus.is_empty() && !self.is_visible_workspace(con) {
+                self.close_workspace(con);
             }
-            ConKind::Con => self.fix_percent(con),
-            ConKind::Workspace => {
-                self.fix_percent(con);
-                if self.workspace_is_empty(con) && !self.is_visible_workspace(con) {
-                    self.close_workspace(con);
-                }
-            }
-            _ => {}
+            return;
+        }
+        let urgent = self.has_urgent_child(con);
+        self.get_mut(con).urgent = urgent;
+        self.update_parents_urgency(con);
+        let c = self.get(con);
+        if c.nodes.is_empty() && c.window.is_none() {
+            self.close(con);
         }
     }
 
-    /// Where focus goes when `con` disappears (i3's `con_next_focused`): the next in its parent's focus
-    /// stack, descended; for floating windows the next floating window or the tiling focus.
+    /// Where focus goes when `con` disappears (i3's `con_next_focused`): the first other entry of its
+    /// parent's focus stack (or the parent), descended along the focus stacks.
     pub fn next_focused(&self, con: ConId) -> Option<ConId> {
-        if let Some(f) = self.floating_con_of(con) {
-            let ws = self.workspace_of(f)?;
-            let next = self.get(ws).focus.iter().copied().find(|&c| c != f);
-            return next.map(|n| self.descend_focused(n)).or(Some(ws));
-        }
-        let mut cur = con;
-        loop {
-            let parent = self.get(cur).parent?;
-            let p = self.get(parent);
-            if let Some(&next) = p.focus.iter().find(|&&c| c != cur) {
-                return Some(self.descend_focused(next));
+        let con = if self.get(con).floating.is_on() { self.get(con).parent? } else { con };
+        let parent = self.get(con).parent?;
+        let focus = &self.get(parent).focus;
+        let mut next = match focus.first() {
+            Some(&first) if first != con => first,
+            _ => focus.iter().skip_while(|&&c| c != con).nth(1).copied().unwrap_or(parent),
+        };
+        while let Some(&first) = self.get(next).focus.first() {
+            if first == con {
+                break;
             }
-            if p.kind == ConKind::Workspace {
-                return Some(parent);
-            }
-            cur = parent;
+            next = first;
         }
+        if self.get(con).kind == ConKind::FloatingCon && next != parent {
+            next = self.descend_focused(next);
+        }
+        Some(next)
     }
 
     pub(crate) fn push_event(&mut self, event: Event) {
@@ -785,9 +887,34 @@ impl Tree {
         self.events.push(event);
     }
 
+    /// Sends a `window::focus` event when the user's focused window changed since the last one (i3 does this
+    /// when it pushes focus to X11 after a change).
+    pub(crate) fn announce_focus(&mut self) {
+        let focused = self.focused(&Owner::User);
+        if focused == self.announced_focus {
+            return;
+        }
+        self.announced_focus = focused;
+        if let Some(f) = focused.filter(|&f| self.get(f).window.is_some()) {
+            self.push_event(Event::window("focus", f));
+        }
+    }
+
     /// Events since the last call, for IPC subscribers.
     pub fn take_events(&mut self) -> Vec<IpcEvent> {
+        self.announce_focus();
         std::mem::take(&mut self.events)
+    }
+
+    /// Effects produced outside of a command run, by `for_window` rules applied in [`Tree::manage`] or when a
+    /// window's class or type changes. The compositor carries them out like a command's effects.
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.pending_effects)
+    }
+
+    /// Records where `owner`'s pointer is, in absolute logical coordinates (for `move position mouse`).
+    pub fn set_pointer_position(&mut self, owner: &Owner, x: i32, y: i32) {
+        self.pointers.insert(owner.clone(), (x, y));
     }
 
     /// Containers with a window, in tree order.

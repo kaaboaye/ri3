@@ -1,0 +1,168 @@
+use ri3_ipc::EventType;
+
+use super::Fixture;
+use crate::settings::Settings;
+
+fn with_workspaces(names: &[&str]) -> Fixture {
+    let mut f = Fixture::new();
+    for name in names {
+        f.ok(&format!("workspace {name}"));
+        f.open(&format!("w{name}"));
+    }
+    f
+}
+
+#[test]
+fn next_and_prev_go_through_numbers_then_names() {
+    // 528-workspace-next-prev-reversed.t, 535-workspace-next-prev.t
+    let mut f = with_workspaces(&["1", "mail", "10", "3"]);
+    f.ok("workspace 1");
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        f.ok("workspace next");
+        seen.push(f.ws_name());
+    }
+    assert_eq!(seen, ["3", "10", "mail", "1"]);
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        f.ok("workspace prev");
+        seen.push(f.ws_name());
+    }
+    assert_eq!(seen, ["mail", "10", "3", "1"]);
+}
+
+#[test]
+fn next_and_prev_on_output() {
+    let mut f = Fixture::with_two_outputs();
+    f.open("a");
+    f.ok("workspace 3");
+    f.open("b");
+    f.ok("focus output right, workspace 4");
+    f.open("c");
+    f.ok("focus output left");
+    assert_eq!(f.ws_name(), "3");
+    f.ok("workspace next_on_output");
+    assert_eq!(f.ws_name(), "1");
+    f.ok("workspace prev_on_output");
+    assert_eq!(f.ws_name(), "3");
+    // Across outputs, `next` goes to workspace 4 on OUT-2.
+    f.ok("workspace next");
+    assert_eq!(f.ws_name(), "4");
+}
+
+#[test]
+fn back_and_forth() {
+    // 176-workspace-baf.t
+    let mut f = Fixture::new();
+    f.ok("workspace 1, workspace 2, workspace 3");
+    f.ok("workspace back_and_forth");
+    assert_eq!(f.ws_name(), "2");
+    // Without auto back-and-forth, switching to the focused workspace does nothing.
+    f.ok("workspace 2");
+    assert_eq!(f.ws_name(), "2");
+}
+
+#[test]
+fn auto_back_and_forth() {
+    // 176-workspace-baf.t
+    let mut f = Fixture::with_settings(Settings { workspace_auto_back_and_forth: true, ..Settings::default() });
+    f.ok("workspace number 5");
+    f.ok("open");
+    f.ok("workspace number 6");
+    f.ok("open");
+    f.ok("workspace number 6");
+    assert_eq!(f.ws_name(), "5");
+    f.ok("rename workspace 5 to 5: foo");
+    f.ok("rename workspace 6 to 6: baz");
+    assert_eq!(f.ws_name(), "5: foo");
+    f.ok("workspace number 6");
+    assert_eq!(f.ws_name(), "6: baz");
+    f.ok("workspace number 6");
+    assert_eq!(f.ws_name(), "5: foo");
+    f.ok("workspace --no-auto-back-and-forth 5: foo");
+    assert_eq!(f.ws_name(), "5: foo");
+}
+
+#[test]
+fn back_and_forth_follows_renames() {
+    // 176-workspace-baf.t, issue #3694
+    let mut f = Fixture::new();
+    f.ok("workspace --no-auto-back-and-forth 1");
+    f.open("a");
+    f.ok("workspace --no-auto-back-and-forth 2");
+    f.ok("rename workspace 1 to 3");
+    f.ok("workspace back_and_forth");
+    assert_eq!(f.ws_name(), "3");
+}
+
+#[test]
+fn empty_workspaces_close_when_left() {
+    // 227-ipc-workspace-empty.t
+    let mut f = Fixture::new();
+    f.ok("workspace 2");
+    f.events();
+    f.ok("workspace 3");
+    let events = f.events();
+    assert!(events.contains(&(EventType::Workspace, "init".into())));
+    assert!(events.contains(&(EventType::Workspace, "focus".into())));
+    assert!(events.contains(&(EventType::Workspace, "empty".into())));
+    assert_eq!(f.workspace_names(), ["3"]);
+}
+
+#[test]
+fn workspace_number_and_names() {
+    // 518-interpret-workspace-numbers.t
+    let mut f = Fixture::new();
+    f.ok("workspace 3: mail");
+    f.open("m");
+    f.ok("workspace 1");
+    f.ok("workspace number 3");
+    assert_eq!(f.ws_name(), "3: mail");
+    f.ok("workspace number 4: www");
+    assert_eq!(f.ws_name(), "4: www");
+    assert_eq!(f.error("workspace number foo"), "Could not parse initial part of \"foo\" as a number.");
+    assert_eq!(
+        f.error("workspace __i3_scratch"),
+        "You cannot switch to the i3-internal workspaces (\"__i3_scratch\")."
+    );
+    // Workspace names are case-insensitive, like in i3.
+    f.ok("workspace MAIL, open, workspace mail");
+    assert_eq!(f.ws_name(), "MAIL");
+}
+
+#[test]
+fn rename_workspace() {
+    let mut f = with_workspaces(&["1", "2"]);
+    f.ok("rename workspace to 5");
+    assert_eq!(f.workspace_names(), ["1", "5"]);
+    assert_eq!(f.ws_name(), "5");
+    f.ok("rename workspace 1 to 7");
+    assert_eq!(f.workspace_names(), ["5", "7"]);
+    assert_eq!(f.ws_name(), "5");
+    assert_eq!(f.error("rename workspace 5 to 7"), "New workspace \"7\" already exists");
+    assert_eq!(f.error("rename workspace 9 to 8"), "Old workspace \"9\" not found");
+    assert_eq!(
+        f.error("rename workspace to __x"),
+        "Cannot rename workspace to \"__x\": names starting with __ are i3-internal."
+    );
+    // Changing the case of the same workspace is fine.
+    f.ok("rename workspace 5 to 5");
+    assert!(f.events().contains(&(EventType::Workspace, "rename".into())));
+}
+
+#[test]
+fn move_workspace_to_output() {
+    // 504-move-workspace-to-output.t
+    let mut f = Fixture::with_two_outputs();
+    f.open("a");
+    f.ok("move workspace to output right");
+    assert_eq!((f.ws_name().as_str(), f.focused_name().as_str()), ("1", "a"));
+    let out2 = f.tree.output_by_name("OUT-2").unwrap();
+    assert_eq!(f.tree.visible_workspace(out2), Some(f.ws()));
+    // OUT-1 got a new workspace; the empty workspace 2 that OUT-2 showed is gone.
+    assert_eq!(f.workspace_names(), ["3", "1"]);
+    f.ok("move workspace to output left");
+    // Now OUT-2 needs a new workspace, and the empty workspace 3 is closed.
+    assert_eq!(f.workspace_names(), ["1", "2"]);
+    assert_eq!(f.ws_name(), "1");
+}

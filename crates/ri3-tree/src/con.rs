@@ -1,5 +1,7 @@
 //! Containers: the nodes of the tree.
 
+use ri3_config::criteria::Criteria;
+
 use crate::rect::Rect;
 
 /// Stable container id; also the `id` field in IPC replies.
@@ -71,11 +73,27 @@ impl Layout {
         matches!(self, Layout::SplitH | Layout::SplitV)
     }
 
+    /// The split layout for an orientation (`None` gives splith, like i3's fallbacks).
+    pub fn split(orientation: Orientation) -> Layout {
+        if orientation == Orientation::Vertical { Layout::SplitV } else { Layout::SplitH }
+    }
+
+    /// The orientation reported over IPC: only split layouts have one.
     pub fn orientation(self) -> Orientation {
         match self {
             Layout::SplitH => Orientation::Horizontal,
             Layout::SplitV => Orientation::Vertical,
             _ => Orientation::None,
+        }
+    }
+
+    /// The orientation children are navigated in (i3's `con_orientation`): stacked containers behave like
+    /// vertical splits, tabbed containers like horizontal ones.
+    pub fn navigation_orientation(self) -> Orientation {
+        match self {
+            Layout::SplitH | Layout::Tabbed => Orientation::Horizontal,
+            Layout::SplitV | Layout::Stacked => Orientation::Vertical,
+            Layout::Default | Layout::Dockarea | Layout::Output => Orientation::None,
         }
     }
 }
@@ -105,6 +123,15 @@ pub enum BorderStyle {
 }
 
 impl BorderStyle {
+    /// The style after this one for `border toggle`: none → pixel → normal → none (i3's enum order).
+    pub fn toggled(self) -> BorderStyle {
+        match self {
+            BorderStyle::None => BorderStyle::Pixel,
+            BorderStyle::Pixel => BorderStyle::Normal,
+            BorderStyle::Normal => BorderStyle::None,
+        }
+    }
+
     pub fn ipc_name(self) -> &'static str {
         match self {
             BorderStyle::Normal => "normal",
@@ -236,6 +263,8 @@ pub struct Con {
     pub scratchpad: ScratchpadState,
     pub sticky: bool,
     pub urgent: bool,
+    /// When the window became urgent, as a tree-wide sequence number (for `urgent=latest|oldest`).
+    pub urgent_since: Option<u64>,
     pub marks: Vec<String>,
     pub title_format: Option<String>,
     pub window_icon: bool,
@@ -244,6 +273,8 @@ pub struct Con {
     /// Per-workspace gaps (added to the global ones).
     pub gaps: Gaps,
     pub owner: Owner,
+    /// The `for_window` rules that already ran for this window; i3 runs each rule at most once per window.
+    pub ran_for_window: Vec<(Criteria, String)>,
 
     /// Computed by layout: outer rectangle.
     pub rect: Rect,
@@ -279,6 +310,7 @@ impl Con {
             scratchpad: ScratchpadState::None,
             sticky: false,
             urgent: false,
+            urgent_since: None,
             marks: Vec::new(),
             title_format: None,
             window_icon: false,
@@ -286,6 +318,7 @@ impl Con {
             window: None,
             gaps: Gaps::default(),
             owner: Owner::User,
+            ran_for_window: Vec::new(),
             rect: Rect::default(),
             window_rect: Rect::default(),
             deco_rect: Rect::default(),
@@ -298,9 +331,25 @@ impl Con {
         self.name.as_deref().unwrap_or("")
     }
 
-    /// A leaf: no tiling or floating children (a window, or an empty split container).
+    /// A leaf: no tiling children (a window, or an empty container).
     pub fn is_leaf(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    /// Has tiling or floating children (i3's `con_has_children`).
+    pub fn has_children(&self) -> bool {
+        !self.nodes.is_empty() || !self.floating_nodes.is_empty()
+    }
+
+    /// A container with children whose layout splits them (i3's `con_is_split`): not a leaf, not an output
+    /// or dock area.
+    pub fn is_split(&self) -> bool {
+        !self.is_leaf() && !matches!(self.layout, Layout::Dockarea | Layout::Output)
+    }
+
+    /// Names starting with `__` are i3-internal (the `__i3` output and the `__i3_scratch` workspace).
+    pub fn is_internal(&self) -> bool {
+        self.name().starts_with("__")
     }
 }
 

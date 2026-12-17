@@ -1,0 +1,347 @@
+//! Floating containers (i3's `floating.c`): entering and leaving floating mode, size constraints,
+//! positioning, and sticky windows following the visible workspace.
+
+use crate::con::*;
+use crate::event::Event;
+use crate::rect::Rect;
+use crate::tree::Tree;
+
+/// i3's minimum floating size when `floating_minimum_size` is 0.
+const SANE_MIN_SIZE: (i32, i32) = (75, 50);
+
+impl Tree {
+    /// Makes `con` float (i3's `floating_enable`): wraps it in a new floating container on its workspace,
+    /// sized like the window's requested geometry (plus decoration) and centered if it has no position.
+    /// `automatic` (dialogs and the like) applies `default_floating_border`. Returns whether it changed.
+    pub fn floating_enable(&mut self, con: ConId, automatic: bool, owner: &Owner) -> bool {
+        let set_focus = self.focused(owner) == Some(con);
+        if self.get(con).floating.is_on() || self.get(con).kind != ConKind::Con {
+            return false;
+        }
+        let Some(ws) = self.workspace_of(con) else { return false };
+
+        // Find where in the workspace's focus stack the floating container goes: next to the workspace
+        // child containing `con`, before it if `con` was focused inside it.
+        let mut placeholder = None;
+        let mut focus_before_parent = true;
+        if !set_focus {
+            let mut ancestor = con;
+            while let Some(parent) = self.get(ancestor).parent.filter(|&p| p != ws) {
+                focus_before_parent &= self.get(parent).focus.first() == Some(&ancestor);
+                ancestor = parent;
+            }
+            let ws_focus = &self.get(ws).focus;
+            if let Some(i) = ws_focus.iter().position(|&c| c == ancestor) {
+                placeholder = if focus_before_parent {
+                    i.checked_sub(1).map(|j| ws_focus[j])
+                } else {
+                    ws_focus.get(i + 1).copied()
+                };
+            }
+        }
+
+        let old_parent = self.get(con).parent.expect("floating_enable on a detached container");
+        self.detach(con);
+        self.fix_percent(old_parent);
+
+        let nc = self.new_con(ConKind::FloatingCon);
+        let con_owner = self.get(con).owner.clone();
+        {
+            let c = self.get_mut(nc);
+            c.layout = Layout::SplitH;
+            c.parent = Some(ws);
+            c.owner = con_owner;
+        }
+        self.get_mut(ws).floating_nodes.insert(0, nc);
+        let focus = &mut self.get_mut(ws).focus;
+        let at = match (focus_before_parent, placeholder) {
+            (true, Some(p)) => focus.iter().position(|&c| c == p).map_or(0, |i| i + 1),
+            (true, None) => 0,
+            (false, Some(p)) => focus.iter().position(|&c| c == p).unwrap_or(focus.len()),
+            (false, None) => focus.len(),
+        };
+        focus.insert(at, nc);
+
+        // The old parent goes away if this was its last child.
+        if matches!(self.get(old_parent).kind, ConKind::Con | ConKind::FloatingCon)
+            && self.get(old_parent).nodes.is_empty()
+        {
+            self.close(old_parent);
+        }
+
+        let mut rect = self.get(con).geometry;
+        if rect == Rect::default() {
+            for &child in &self.get(con).nodes {
+                let g = self.get(child).geometry;
+                rect.width += g.width;
+                rect.height = rect.height.max(g.height);
+            }
+        }
+        self.get_mut(nc).rect = rect;
+        self.get_mut(nc).nodes.push(con);
+        self.get_mut(nc).focus.push(con);
+        {
+            let c = self.get_mut(con);
+            c.parent = Some(nc);
+            c.percent = 1.0;
+            c.floating = FloatingState::UserOn;
+        }
+        if automatic {
+            self.get_mut(con).border_style = self.settings.default_floating_border;
+        }
+
+        // Grow the floating container by the decoration so the window keeps its size.
+        let bsr = self.border_rect(con);
+        {
+            let r = &mut self.get_mut(nc).rect;
+            r.height -= bsr.height;
+            r.width -= bsr.width;
+        }
+        self.floating_check_size(nc);
+
+        let ws_rect = self.workspace_area(ws);
+        let r = self.get(nc).rect;
+        if r.x == 0 && r.y == 0 {
+            self.floating_center(nc, ws_rect);
+        }
+        // Keep it on its workspace's output, at the same relative position if it was on another one.
+        let correct_output = self.output_of(ws);
+        let mut current_output = self.output_from_rect(self.get(nc).rect, owner);
+        if current_output != correct_output {
+            if let (Some(current), Some(correct)) = (current_output, correct_output) {
+                let (from, to) = (self.output_rect(current), self.output_rect(correct));
+                self.floating_fix_coordinates(nc, from, to);
+                current_output = self.output_from_rect(self.get(nc).rect, owner);
+            }
+            if current_output != correct_output {
+                self.floating_center(nc, ws_rect);
+            }
+        }
+
+        if set_focus {
+            self.activate(con, owner);
+        }
+        self.push_event(Event::window("floating", con));
+        true
+    }
+
+    /// Puts a floating window back into the tiling layout next to the workspace's focused tiling container
+    /// (i3's `floating_disable`). Returns whether it changed.
+    pub fn floating_disable(&mut self, con: ConId, owner: &Owner) -> bool {
+        if !self.get(con).floating.is_on() {
+            return false;
+        }
+        let Some(ws) = self.workspace_of(con) else { return false };
+        if self.get(ws).is_internal() {
+            return false;
+        }
+        let tiling_focused = self.descend_tiling_focused_for(ws, owner);
+        if self.get(tiling_focused).kind == ConKind::Workspace {
+            let fc = self.get(con).parent.expect("floating window without floating container");
+            self.detach(con);
+            self.close_recursive(fc);
+            self.attach(con, tiling_focused, false);
+            self.get_mut(con).percent = 0.0;
+            let parent = self.get(con).parent.unwrap();
+            self.fix_percent(parent);
+        } else {
+            self.insert_con_into(con, tiling_focused, true);
+        }
+        self.get_mut(con).floating = FloatingState::UserOff;
+        self.push_event(Event::window("floating", con));
+        true
+    }
+
+    /// `floating toggle` (i3's `toggle_floating_mode`).
+    pub(crate) fn toggle_floating(&mut self, con: ConId, automatic: bool, owner: &Owner) {
+        if self.get(con).kind == ConKind::FloatingCon {
+            return;
+        }
+        if self.get(con).floating.is_on() {
+            self.floating_disable(con, owner);
+        } else {
+            self.floating_enable(con, automatic, owner);
+        }
+    }
+
+    /// Applies the window's and the config's size limits to a floating container (i3's
+    /// `floating_check_size`; Wayland has no size increments or aspect ratios).
+    pub fn floating_check_size(&mut self, fc: ConId) {
+        let focused = self.descend_focused(fc);
+        let border = self.border_rect(focused);
+        let (bw, bh) = (-border.width, -border.height);
+        let limits = self.get(focused).window.as_ref().map(|w| (w.min_size, w.max_size));
+        let owner = self.get(fc).owner.clone();
+        let total = self
+            .outputs_of(&owner)
+            .iter()
+            .map(|&o| self.get(o).rect)
+            .fold((0, 0), |(w, h), r| (w + r.width, h + r.height));
+        let (min_w, min_h) = self.settings.floating_minimum_size;
+        let (max_w, max_h) = self.settings.floating_maximum_size;
+
+        let r = &mut self.get_mut(fc).rect;
+        if let Some((min, max)) = limits {
+            if let Some((w, h)) = min {
+                if w > 0 {
+                    r.width = (r.width - bw).max(w) + bw;
+                }
+                if h > 0 {
+                    r.height = (r.height - bh).max(h) + bh;
+                }
+            }
+            if let Some((w, h)) = max {
+                if w > 0 {
+                    r.width = (r.width - bw).min(w) + bw;
+                }
+                if h > 0 {
+                    r.height = (r.height - bh).min(h) + bh;
+                }
+            }
+        }
+        if min_h != -1 {
+            r.height = (r.height - bh).max(if min_h == 0 { SANE_MIN_SIZE.1 } else { min_h }) + bh;
+        }
+        if min_w != -1 {
+            r.width = (r.width - bw).max(if min_w == 0 { SANE_MIN_SIZE.0 } else { min_w }) + bw;
+        }
+        if max_h != -1 && (max_h != 0 || total.1 > 0) {
+            r.height = (r.height - bh).min(if max_h == 0 { total.1 } else { max_h }) + bh;
+        }
+        if max_w != -1 && (max_w != 0 || total.0 > 0) {
+            r.width = (r.width - bw).min(if max_w == 0 { total.0 } else { max_w }) + bw;
+        }
+    }
+
+    /// The workspace's rectangle, or its output's before the first layout pass.
+    pub fn workspace_area(&self, ws: ConId) -> Rect {
+        let r = self.get(ws).rect;
+        if r.width > 0 && r.height > 0 {
+            return r;
+        }
+        self.output_of(ws).map(|o| self.output_rect(o)).unwrap_or_default()
+    }
+
+    /// Centers a floating container over `within` (i3's `floating_center`).
+    pub fn floating_center(&mut self, fc: ConId, within: Rect) {
+        let r = &mut self.get_mut(fc).rect;
+        r.x = within.x + within.width / 2 - r.width / 2;
+        r.y = within.y + within.height / 2 - r.height / 2;
+    }
+
+    /// Moves a floating container to `rect` if that is on one of the owner's outputs, then moves it to the
+    /// workspace of the output it ended up on (i3's `floating_reposition`).
+    pub(crate) fn floating_reposition(&mut self, fc: ConId, rect: Rect, owner: &Owner) -> bool {
+        if self.output_containing_rect(rect, owner).is_none() {
+            return false;
+        }
+        self.get_mut(fc).rect = rect;
+        self.floating_maybe_reassign_ws(fc, owner);
+        self.mark_scratchpad_changed(fc);
+        true
+    }
+
+    /// Resizes a floating container within the size limits (i3's `floating_resize`).
+    pub(crate) fn floating_resize(&mut self, fc: ConId, width: i32, height: i32) {
+        if self.get(self.descend_focused(fc)).window.is_none() {
+            return;
+        }
+        {
+            let r = &mut self.get_mut(fc).rect;
+            r.width = width;
+            r.height = height;
+        }
+        self.floating_check_size(fc);
+        self.mark_scratchpad_changed(fc);
+    }
+
+    /// A scratchpad window that was moved or resized is no longer re-centered when shown.
+    pub(crate) fn mark_scratchpad_changed(&mut self, fc: ConId) {
+        if self.get(fc).scratchpad == ScratchpadState::Fresh {
+            self.get_mut(fc).scratchpad = ScratchpadState::Changed;
+        }
+    }
+
+    /// Keeps a floating container at the same relative position when it moves from the output area `from`
+    /// to `to` (i3's `floating_fix_coordinates`).
+    pub(crate) fn floating_fix_coordinates(&mut self, fc: ConId, from: Rect, to: Rect) {
+        if from.width <= 0 || from.height <= 0 {
+            return;
+        }
+        let r = &mut self.get_mut(fc).rect;
+        let rel_x = r.x - from.x + r.width / 2;
+        let rel_y = r.y - from.y + r.height / 2;
+        r.x = (to.x as f64 + (rel_x as f64 * to.width as f64) / from.width as f64 - (r.width / 2) as f64) as i32;
+        r.y = (to.y as f64 + (rel_y as f64 * to.height as f64) / from.height as f64 - (r.height / 2) as f64) as i32;
+    }
+
+    /// Moves a floating container to the visible workspace of the output its center is on, if that is
+    /// another output (i3's `floating_maybe_reassign_ws`).
+    pub(crate) fn floating_maybe_reassign_ws(&mut self, fc: ConId, owner: &Owner) -> bool {
+        let Some(ws) = self.workspace_of(fc) else { return false };
+        if self.get(ws).is_internal() {
+            return false;
+        }
+        let Some(output) = self.output_from_rect(self.get(fc).rect, owner) else { return false };
+        if self.output_of(fc) == Some(output) {
+            return false;
+        }
+        let Some(target) = self.visible_workspace(output) else { return false };
+        let leaf = self.descend_focused(fc);
+        let needs_focus = self.focused(owner).is_some_and(|f| f == leaf || self.has_ancestor(leaf, f));
+        self.move_con_to_workspace(fc, target, false, false, owner);
+        if needs_focus {
+            self.show_workspace(target, owner);
+            self.activate(leaf, owner);
+        }
+        true
+    }
+
+    /// Puts a floating container on top of its workspace's other floating containers.
+    pub(crate) fn raise_floating(&mut self, fc: ConId) {
+        let Some(ws) = self.get(fc).parent else { return };
+        let list = &mut self.get_mut(ws).floating_nodes;
+        if let Some(i) = list.iter().position(|&c| c == fc) {
+            list.remove(i);
+            list.push(fc);
+        }
+    }
+
+    /// Whether the container or one of its tiling descendants is sticky (i3's `con_is_sticky`).
+    fn is_sticky(&self, con: ConId) -> bool {
+        let c = self.get(con);
+        c.sticky || c.nodes.iter().any(|&n| self.is_sticky(n))
+    }
+
+    /// Moves floating containers holding sticky windows to the visible workspace of their output (i3's
+    /// `output_push_sticky_windows`). A sticky window that was focused (`old_focus`) keeps the focus.
+    pub(crate) fn push_sticky_windows(&mut self, old_focus: Option<ConId>, owner: &Owner) {
+        let outputs: Vec<ConId> =
+            self.get(self.root).focus.iter().copied().filter(|&o| self.outputs_of(owner).contains(&o)).collect();
+        for output in outputs {
+            let Some(visible) = self.visible_workspace(output) else { continue };
+            let workspaces = self.get(self.output_content(output)).focus.clone();
+            for ws in workspaces {
+                if !self.exists(ws) {
+                    continue;
+                }
+                for child in self.get(ws).focus.clone() {
+                    if !self.exists(child) || self.get(child).kind != ConKind::FloatingCon || !self.is_sticky(child) {
+                        continue;
+                    }
+                    let ignore_focus = old_focus.is_none_or(|f| self.get(f).parent != Some(child));
+                    self.move_con_to_workspace(child, visible, true, ignore_focus, owner);
+                    if !ignore_focus {
+                        let current_ws = self.focused(owner).and_then(|f| self.workspace_of(f));
+                        let leaf = self.descend_focused(child);
+                        self.activate(leaf, owner);
+                        if let Some(cw) = current_ws {
+                            let back = self.descend_focused(cw);
+                            self.activate(back, owner);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
