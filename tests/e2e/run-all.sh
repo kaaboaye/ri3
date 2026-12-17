@@ -58,7 +58,9 @@ wrapper="dbus-run-session --"
 run tray 1280x720 tray.config $(agent tray)
 wrapper=""
 RI3_LAYOUT_TIMEOUT_MS=2000 run transactions 1280x720 test.config
+run fullscreen 1280x720,1920x1080 fullscreen.config $(agent fullscreen)
 # Under ri3-session, which keeps the apps while ri3 restarts.
+RI3_E2E_PROGRAM=ri3-session run fullscreen-video 1280x720,1920x1080 fullscreen.config $(agent fullscreen-video)
 RI3_E2E_PROGRAM=ri3-session run restart 1280x720 test.config
 mkdir -p /tmp/ri3-upgrade && cp target/debug/ri3 target/debug/ri3-nagbar /tmp/ri3-upgrade/
 RI3_PROGRAM=/tmp/ri3-upgrade/ri3 RI3_E2E_PROGRAM=ri3-session run upgrade 1280x720 test.config

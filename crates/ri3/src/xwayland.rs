@@ -18,7 +18,6 @@ use std::process::Stdio;
 
 use ri3_config::command::KillMode;
 use ri3_keeper::x11::{Impatient, connect};
-use ri3_tree::con::FullscreenMode;
 use ri3_tree::{ConId, Rect, WindowInfo};
 use smithay::backend::renderer::element::AsRenderElements;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
@@ -336,6 +335,7 @@ impl Ri3 {
             urgent: is_urgent(surface),
             min_size: size(surface.min_size()),
             max_size: size(surface.max_size()),
+            fullscreen: surface.is_fullscreen(),
             requested_size: size(Some(geometry.size)),
             pid: surface.pid(),
             x11_id: Some(surface.window_id()),
@@ -359,11 +359,7 @@ impl Ri3 {
         if self.windows.find_x11(&surface).is_some() {
             return;
         }
-        let fullscreen = surface.is_fullscreen();
-        let con = self.manage_window(Window::new_x11_window(surface), info);
-        if fullscreen && self.tree.exists(con) {
-            self.run_on_con(con, "fullscreen enable");
-        }
+        self.manage_window(Window::new_x11_window(surface), info);
     }
 
     /// Shows a menu, tooltip or other override-redirect window.
@@ -484,11 +480,7 @@ impl Ri3 {
 
     fn x11_fullscreen_request(&mut self, surface: &X11Surface, enable: bool) {
         match self.x11_con(surface) {
-            Some(con) => {
-                if (self.tree.get(con).fullscreen != FullscreenMode::None) != enable {
-                    self.run_on_con(con, if enable { "fullscreen enable" } else { "fullscreen disable" });
-                }
-            }
+            Some(con) => self.fullscreen_request(con, enable, None),
             // Not managed yet: it goes fullscreen when it is mapped.
             None => {
                 let _ = surface.set_fullscreen(enable);

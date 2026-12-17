@@ -223,6 +223,11 @@ pub struct WindowInfo {
     pub max_size: Option<(i32, i32)>,
     /// The size the window asked for, used when it floats.
     pub requested_size: Option<(i32, i32)>,
+    /// It wants to open fullscreen, on the output with this name if it says so. Only matters for [`Tree::manage`].
+    ///
+    /// [`Tree::manage`]: crate::tree::Tree::manage
+    pub fullscreen: bool,
+    pub fullscreen_output: Option<String>,
     pub pid: Option<u32>,
     pub owner: Owner,
     /// Whether this is an X11 window (shows up as `window` in IPC replies).

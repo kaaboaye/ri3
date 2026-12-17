@@ -397,6 +397,7 @@ def scanout(run):
     run.eventually("a GPU window", lambda: len(run.windows()), 1)
     time.sleep(0.5)
     run.check("is drawn by ri3", drawn_by() == "ri3")
+    run.msg("layout tabbed")  # it is in a container now, not directly on the workspace
     run.msg("fullscreen enable")
     # The kernel does not let ri3 use this GPU's cursor plane (a VM's pointer has to stay in step with the host's),
     # so the pointer is part of the picture: off to the other monitor.
@@ -404,6 +405,48 @@ def scanout(run):
     run.eventually("fullscreen, its own buffers are on the monitor", drawn_by, "the window")
     run.msg("'[title=simple-egl] fullscreen disable'")
     run.eventually("ri3 draws again afterwards", drawn_by, "ri3")
+    run.stop()
+    vm.monitors[1].plug(0, 0)
+
+
+def fullscreen(run):
+    """Windows in tabs on a 4K monitor at scale 1.5 next to another one: by a binding, and a video in Chromium by a key."""
+    vm = run.vm
+    vm.monitors[1].plug(3840, 2160)
+    run.start(BAR + "bindsym $mod+f fullscreen toggle\ninput * accel_profile flat\n"
+              "output Virtual-1 position 0 0\noutput Virtual-2 scale 1.5 position 1280 0\n", program="ri3-session")
+    run.eventually("the monitors", lambda: [o[:4] for o in run.outputs().values()], [(0, 0, 1280, 800), (1280, 0, 2560, 1440)])
+    run.msg("focus output right")
+    run.color_window("left", "aa0000")
+    run.color_window("one", "00aa00")
+    run.msg("'split v; layout tabbed'")
+    run.color_window("two", "aaaa00")
+    run.eventually("tabs next to a window", lambda: run.shows("aaaa00", 1, 40) and run.shows("aa0000", 1, 40))
+    vm.key("mod-f")
+    run.eventually("a tab has the monitor for itself", lambda: run.shows("aaaa00", 1, 99))
+    vm.key("mod-f")
+    run.eventually("and goes back to its place", lambda: run.shows("aaaa00", 1, 40) and run.shows("aa0000", 1, 40))
+
+    run.sh("mkdir -p /tmp/video && tests/e2e/video-page.sh /tmp/video")
+    run.msg("'exec chromium --no-sandbox --test-type --no-first-run --user-data-dir=/tmp/video/profile file:///tmp/video/page.html >/tmp/chromium.log 2>&1'")
+    page = lambda: next((title.split(" - ")[0] for title in run.windows() if "Chromium" in title), None)
+    run.eventually("a video plays", page, "page playing", timeout=15)
+    # Chromium gives the page its keys after a click on it. The pointer stops at the corner of its monitor first.
+    vm.move(-9000, -9000)
+    vm.move(1280 + 1280 + 900, 900)
+    vm.click()
+    vm.key("f")
+    run.eventually("it is fullscreen", page, "fullscreen 2560x1440 playing")
+
+    def blue():
+        """How much of the monitor has the video's color, which depends a little on who converts it."""
+        return sum(share for color, share in vm.shot(1).colors() if re.fullmatch("[01].[01].a.", color)) > 90
+
+    run.eventually("on the whole monitor", blue)
+    time.sleep(1)
+    run.check("and stays", page() == "fullscreen 2560x1440 playing", page())
+    vm.key("f")
+    run.eventually("until the key is pressed again", page, "page playing")
     run.stop()
     vm.monitors[1].plug(0, 0)
 
@@ -590,7 +633,7 @@ END""", root=True)
     run.stop()
 
 
-SCENARIOS = [desktop, monitors, hotplug, power, vt_switch, lock, scanout, second_gpu, crash, restart,
+SCENARIOS = [desktop, monitors, hotplug, power, vt_switch, lock, scanout, fullscreen, second_gpu, crash, restart,
              display_manager, start_errors]
 
 

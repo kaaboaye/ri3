@@ -276,3 +276,37 @@ fn agents_see_their_own() {
     let items = &snapshot.output("AGENT-1").unwrap().items;
     assert!(matches!(items[..], [Item::Window { rect: Rect { x: 10_000, y: 0, width: 1280, height: 720 }, .. }]), "{items:?}");
 }
+
+/// 100-fullscreen.t and 531-fullscreen-on-given-output.t: windows that ask for it before they are there.
+#[test]
+fn windows_that_open_fullscreen() {
+    let mut f = Fixture::with_two_outputs();
+    f.build("a T[b c*]");
+    let open = |f: &mut Fixture, name: &str, output: Option<&str>| {
+        let mut info = f.window_info(name);
+        (info.fullscreen, info.fullscreen_output) = (true, output.map(String::from));
+        f.tree.manage(info)
+    };
+    open(&mut f, "d", None);
+    assert_covers(&mut f, "OUT-1", "d", OUTPUT);
+    assert_eq!((f.layout().as_str(), f.focused_name().as_str()), ("a T[b c d*]", "d"));
+    // The next one replaces it.
+    let e = open(&mut f, "e", Some("OUT-1"));
+    assert_covers(&mut f, "OUT-1", "e", OUTPUT);
+    f.tree.close(e);
+    assert_eq!(shown(&mut f), "a (a) (b) (c) (d) d");
+    // On another output the focus goes along.
+    open(&mut f, "g", Some("OUT-2"));
+    assert_covers(&mut f, "OUT-2", "g", Rect::new(1000, 0, 1000, 600));
+    assert_eq!(f.focused_name(), "g");
+    open(&mut f, "h", Some("unknown"));
+    assert_covers(&mut f, "OUT-2", "h", Rect::new(1000, 0, 1000, 600));
+
+    // Rules have the last word.
+    let mut tiled = ri3_config::criteria::Criteria::default();
+    tiled.add("title", Some("^tiled$"));
+    f.tree.settings.for_window.push((tiled, "fullscreen disable".into()));
+    f.ok("workspace 5");
+    open(&mut f, "tiled", None);
+    assert_eq!(shown_on(&mut f, "OUT-2"), "tiled (tiled)");
+}

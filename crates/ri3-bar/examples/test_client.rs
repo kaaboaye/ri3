@@ -7,6 +7,9 @@
 //!     test_client power on|off|get   set (or show) every output's power mode, print `power <output> on|off`
 //!     test_client inhibit TITLE      a window with an idle inhibitor, until killed
 //!     test_client activate TITLE     a window that asks to be activated (xdg-activation) after a second
+//!     test_client fullscreen TITLE   a window that enters and leaves fullscreen as told on stdin (`enter`,
+//!                                    `enter OUTPUT`, `leave`) and prints every size it is given, `<w>x<h>` and
+//!                                    `fullscreen`
 //!     test_client wlr-shot N         N frames of the first output through wlr-screencopy (`copy_with_damage`
 //!                                    after the first), printing size, format, top-left pixel and frame times
 
@@ -15,6 +18,7 @@ use std::time::Duration;
 use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::channel;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
@@ -54,7 +58,7 @@ fn say(line: &str) {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | inhibit TITLE | activate TITLE | wlr-shot N");
+    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | inhibit TITLE | activate TITLE | fullscreen TITLE | wlr-shot N");
     std::process::exit(2);
 }
 
@@ -75,6 +79,7 @@ struct App {
     // window
     window: Option<Window>,
     activation: Option<ActivationState>,
+    says_sizes: bool,
     // power
     power: Vec<(ZwlrOutputPowerV1, String)>,
     // wlr-shot
@@ -115,6 +120,7 @@ fn main() {
         lock_surfaces: Vec::new(),
         window: None,
         activation: None,
+        says_sizes: false,
         power: Vec::new(),
         shot: None,
     };
@@ -159,6 +165,11 @@ fn main() {
                     TimeoutAction::Drop
                 })
                 .expect("timer");
+        }
+        (Some("fullscreen"), Some(title)) => {
+            app.says_sizes = true;
+            app.start_window(&globals, &qh, title);
+            app.obey_stdin();
         }
         _ => usage(),
     }
@@ -233,6 +244,25 @@ impl App {
         window.commit();
         self.window = Some(window);
         std::mem::forget(xdg);
+    }
+
+    /// Enters and leaves fullscreen as the lines on stdin say.
+    fn obey_stdin(&mut self) {
+        let (sender, lines) = channel::channel();
+        std::thread::spawn(move || std::io::stdin().lines().map_while(Result::ok).try_for_each(|line| sender.send(line)));
+        let obey = |event: channel::Event<String>, _: &mut (), app: &mut App| {
+            let (channel::Event::Msg(line), Some(window)) = (event, &app.window) else { return };
+            match line.split_once(' ').unwrap_or((&line, "")) {
+                ("enter", "") => window.set_fullscreen(None),
+                ("enter", name) => {
+                    let named = |o: &wl_output::WlOutput| app.outputs.info(o).is_some_and(|i| i.name.as_deref() == Some(name));
+                    window.set_fullscreen(Some(&app.outputs.outputs().find(named).expect("an output with that name")));
+                }
+                ("leave", "") => window.unset_fullscreen(),
+                _ => panic!("cannot {line}"),
+            }
+        };
+        self.loop_handle.insert_source(lines, obey).expect("stdin");
     }
 
     /// Fills `surface` with one ARGB color.
@@ -343,6 +373,9 @@ impl WindowHandler for App {
 
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window, configure: WindowConfigure, _: u32) {
         let (w, h) = (configure.new_size.0.map_or(200, |w| w.get()), configure.new_size.1.map_or(150, |h| h.get()));
+        if self.says_sizes {
+            say(&format!("{w}x{h}{}", if configure.is_fullscreen() { " fullscreen" } else { "" }));
+        }
         let surface = window.wl_surface().clone();
         self.fill(&surface, w, h, 0xff_20_80_20);
     }

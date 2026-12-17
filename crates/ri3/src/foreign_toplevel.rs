@@ -289,19 +289,20 @@ impl Dispatch2<ZwlrForeignToplevelHandleV1, Ri3> for HandleData {
         _data_init: &mut DataInit<'_, Ri3>,
     ) {
         use zwlr_foreign_toplevel_handle_v1::Request;
+        // The window may be gone already.
+        let Some(con) = state.tree.find_window(self.0) else { return };
         let command = match request {
             // Also gets windows out of the scratchpad.
             Request::Activate { .. } | Request::UnsetMinimized => "focus",
             Request::Close => "kill",
-            Request::SetFullscreen { .. } => "fullscreen enable",
-            Request::UnsetFullscreen => "fullscreen disable",
+            Request::SetFullscreen { output } => {
+                return state.fullscreen_request(con, true, output.as_ref().and_then(Output::from_resource).as_ref());
+            }
+            Request::UnsetFullscreen => return state.fullscreen_request(con, false, None),
             Request::SetMinimized => "move scratchpad",
             _ => return,
         };
-        // The window may be gone already.
-        if let Some(con) = state.tree.find_window(self.0) {
-            state.run_on_con(con, command);
-        }
+        state.run_on_con(con, command);
     }
 
     fn destroyed(&self, state: &mut Ri3, _client: ClientId, handle: &ZwlrForeignToplevelHandleV1) {

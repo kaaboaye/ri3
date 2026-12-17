@@ -224,6 +224,14 @@ impl XdgShellHandler for Ri3 {
         self.update_toplevel_info(&surface);
     }
 
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
+        self.toplevel_fullscreen_request(&surface, true, output.as_ref().and_then(Output::from_resource));
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.toplevel_fullscreen_request(&surface, false, None);
+    }
+
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
         self.unconstrain_popup(&surface);
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
@@ -256,22 +264,28 @@ impl XdgShellHandler for Ri3 {
 
 impl XdgDecorationHandler for Ri3 {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        // Like i3, ri3 draws titlebars and borders itself.
-        toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ServerSide));
-        toplevel.send_pending_configure();
+        decorate(&toplevel);
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
-        toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ServerSide));
-        toplevel.send_pending_configure();
+        decorate(&toplevel);
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ServerSide));
-        toplevel.send_pending_configure();
+        decorate(&toplevel);
     }
 
     fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
+}
+
+/// Like i3, ri3 draws titlebars and borders itself.
+fn decorate(toplevel: &ToplevelSurface) {
+    toplevel.with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ServerSide));
+    // A window that is not there yet hears of it along with its place. Anything before that would tell one that comes
+    // back after a restart that it is not fullscreen anymore.
+    if toplevel.is_initial_configure_sent() {
+        toplevel.send_pending_configure();
+    }
 }
 
 /// Sends the initial configure to new popups (toplevels get theirs when they are managed).

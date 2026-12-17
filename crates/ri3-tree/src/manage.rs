@@ -23,8 +23,10 @@ impl Tree {
     /// container left by `open`, or next to the owner's focused container. `assign … output` rules then move
     /// it, dialogs, transient and fixed-size windows float, `for_window` rules run (their effects are queued
     /// for [`Tree::take_effects`]), and it is focused if it opened on the owner's focused output and neither a
-    /// fullscreen window nor `no_focus` prevent it.
-    pub fn manage(&mut self, info: WindowInfo) -> ConId {
+    /// fullscreen window nor `no_focus` prevent it. One that wants to be fullscreen replaces another one that is.
+    pub fn manage(&mut self, mut info: WindowInfo) -> ConId {
+        let wants_fullscreen = std::mem::take(&mut info.fullscreen);
+        let fullscreen_output = info.fullscreen_output.take();
         let owner = info.owner.clone();
         let focused = self.focused(&owner).or_else(|| {
             let o = self.outputs_of(&owner).first().copied()?;
@@ -59,7 +61,15 @@ impl Tree {
         }
 
         let ws = self.workspace_of(nc).expect("new window outside a workspace");
-        let fullscreen = self.fullscreen_covering(ws);
+        let mut fullscreen = self.fullscreen_covering(ws);
+        if wants_fullscreen {
+            let output = fullscreen_output.and_then(|name| self.output_named(&name, &owner));
+            if let Some(output) = output.filter(|&o| self.output_of(nc) != Some(o)) {
+                self.move_con_to_output(nc, output, false, &owner);
+            }
+            self.enable_fullscreen(nc, FullscreenMode::Output, &owner);
+            fullscreen = None;
+        }
         let mut set_focus = false;
         match fullscreen {
             None => {

@@ -290,8 +290,9 @@ keyboard and mouse, modes, scale and rotation, hotplug of monitors and GPUs, DPM
 scanout, the hardware cursor, exit, crashes and startup errors. The GPU there is virtual but draws with the real one.
 
 Only real hardware can show: the AMD driver's framebuffer layouts and memory bandwidth limits with several monitors,
-the hardware cursor's picture, high refresh rates, DisplayPort link problems, docks, suspend and resume. If something is
-wrong there, the log is the most useful thing to bring back, and whether `RI3_PLANES=none` changes it.
+the hardware cursor's picture, browsers whose fullscreen buffers go to the monitor directly, high refresh rates,
+DisplayPort link problems, docks, suspend and resume. If something is wrong there, the log is the most useful thing to
+bring back, and whether `RI3_PLANES=none` changes it.
 
 Pointer lock/confinement, cursor shapes and presentation times have had no client test at all.
 

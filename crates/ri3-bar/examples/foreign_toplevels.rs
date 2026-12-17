@@ -4,6 +4,7 @@
 //!     foreign_toplevels list             the windows as both protocols show them, then exit
 //!     foreign_toplevels watch            a line for everything that changes after the windows were listed, until killed
 //!     foreign_toplevels ACTION TITLE     activate, close, fullscreen, unfullscreen or minimize a window
+//!     foreign_toplevels fullscreen TITLE OUTPUT
 
 use std::collections::HashMap;
 
@@ -32,6 +33,7 @@ struct App {
     manager: Option<ZwlrForeignToplevelManagerV1>,
     list: Option<ExtForeignToplevelListV1>,
     seat: Option<wl_seat::WlSeat>,
+    outputs: Vec<wl_output::WlOutput>,
     output_names: HashMap<u32, String>,
     /// In the order they were announced.
     windows: Vec<(ZwlrForeignToplevelHandleV1, Window)>,
@@ -86,7 +88,12 @@ fn main() {
             match action {
                 "activate" => handle.activate(app.seat.as_ref().expect("a seat")),
                 "close" => handle.close(),
-                "fullscreen" => handle.set_fullscreen(None),
+                "fullscreen" => {
+                    let wanted = args.get(2);
+                    let output = app.outputs.iter().find(|o| app.output_names.get(&o.id().protocol_id()) == wanted);
+                    assert!(wanted.is_none() || output.is_some(), "no output {wanted:?}");
+                    handle.set_fullscreen(output.filter(|_| wanted.is_some()));
+                }
                 "unfullscreen" => handle.unset_fullscreen(),
                 "minimize" => handle.set_minimized(),
                 _ => panic!("unknown action {action}"),
@@ -94,7 +101,7 @@ fn main() {
             queue.roundtrip(&mut app).expect("roundtrip");
         }
         _ => {
-            eprintln!("usage: foreign_toplevels list | watch | activate|close|fullscreen|unfullscreen|minimize TITLE");
+            eprintln!("usage: foreign_toplevels list | watch | activate|close|fullscreen|unfullscreen|minimize TITLE [OUTPUT]");
             std::process::exit(2);
         }
     }
@@ -107,7 +114,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
             "zwlr_foreign_toplevel_manager_v1" => app.manager = Some(registry.bind(name, version.min(3), qh, ())),
             "ext_foreign_toplevel_list_v1" => app.list = Some(registry.bind(name, 1, qh, ())),
             "wl_seat" => app.seat = Some(registry.bind(name, 1, qh, ())),
-            "wl_output" => drop(registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ())),
+            "wl_output" => app.outputs.push(registry.bind(name, version.min(4), qh, ())),
             _ => {}
         }
     }

@@ -35,4 +35,6 @@ To look around by hand, keep a VM running:
   part of the picture. vkms has a usable cursor plane, but cannot see what virgl drew: only planes and positions are
   checked there.
 - The guest cannot suspend: its root file system would not survive.
+- The virtual GPU cannot show Chromium's own buffers (`Failed to add framebuffer` in smithay's trace log), so ri3 always
+  draws them there. `scanout` uses a client where it can.
 - No modifiers, no bandwidth limits, no real vblank: see "What is tested and what is not" in `docs/running.md`.

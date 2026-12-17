@@ -1,11 +1,15 @@
 //! Bridges windows (Wayland toplevels and X11 windows) and the i3 tree: managing new windows, taking closed ones
 //! out, keyboard focus. Their sizes and positions come from [`crate::layout`].
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use ri3_tree::con::FullscreenMode;
 use ri3_tree::{ConId, Owner, WindowId, WindowInfo};
 use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::desktop::Window;
+use smithay::output::Output;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::compositor::with_states;
@@ -18,6 +22,11 @@ use crate::state::Ri3;
 
 /// The tree's id for a window, stored in the smithay `Window`'s user data.
 struct WindowIdData(WindowId);
+
+/// What a toplevel asked for before it is managed, in the smithay `Window`'s user data: to open fullscreen, and on
+/// which output.
+#[derive(Default)]
+struct OpensFullscreen(RefCell<Option<Option<Output>>>);
 
 #[derive(Default)]
 pub struct Windows {
@@ -125,17 +134,60 @@ impl Ri3 {
             let mut info = toplevel_info(&toplevel);
             let parent = toplevel_parent(&toplevel).and_then(|p| self.windows.find_by_surface(&p));
             info.transient_for = parent.and_then(|w| Windows::id_of(&w));
+            // Not for a window that comes back after a restart: the keeper repeats what the client asked for last, but
+            // the user may have decided otherwise since, which the tree knows.
+            if let Some(output) = window.user_data().get::<OpensFullscreen>().and_then(|wish| wish.0.take()) {
+                info.fullscreen = true;
+                info.fullscreen_output = output.map(|o| o.name());
+            }
             self.manage_window(window, info);
         }
     }
 
+    /// `xdg_toplevel.set_fullscreen` and `unset_fullscreen`: F11, the fullscreen button of a video.
+    pub fn toplevel_fullscreen_request(&mut self, surface: &ToplevelSurface, enable: bool, output: Option<Output>) {
+        let Some(window) = self.windows.find_by_surface(surface.wl_surface()) else { return };
+        let Some(con) = Windows::id_of(&window).and_then(|id| self.tree.find_window(id)) else {
+            window.user_data().insert_if_missing(OpensFullscreen::default);
+            let wish = window.user_data().get::<OpensFullscreen>().expect("just inserted");
+            *wish.0.borrow_mut() = enable.then_some(output);
+            return;
+        };
+        let told = surface.with_pending_state(|state| state.states.contains(xdg_toplevel::State::Fullscreen));
+        self.fullscreen_request(con, enable, output.as_ref());
+        // Clients wait for an answer. If the window's state is not what they were told last, the layout brings it,
+        // now or after the one in flight; otherwise there is no other reason to send them anything.
+        if told == (self.tree.get(con).fullscreen != FullscreenMode::None) {
+            surface.send_configure();
+        }
+    }
+
+    /// A managed window, or a taskbar for it, wants to enter or leave fullscreen, on `output` if it names one.
+    pub fn fullscreen_request(&mut self, con: ConId, enable: bool, output: Option<&Output>) {
+        let mut commands = Vec::new();
+        // A window in the scratchpad is on no output, and stays there.
+        if let (true, Some(output), Some(current)) = (enable, output, self.output_of_con(con))
+            && current != *output
+        {
+            commands.push(format!("move container to output \"{}\"", output.name()));
+            if self.tree.focused(&Owner::User) == Some(con) {
+                commands.push("focus".into());
+            }
+        }
+        if (self.tree.get(con).fullscreen != FullscreenMode::None) != enable {
+            commands.push(format!("fullscreen {}", if enable { "enable" } else { "disable" }));
+        }
+        if !commands.is_empty() {
+            self.run_on_con(con, &commands.join(", "));
+        }
+    }
+
     /// Puts a new window (Wayland or X11) into the tree and lays it out.
-    pub fn manage_window(&mut self, window: Window, mut info: WindowInfo) -> ConId {
+    pub fn manage_window(&mut self, window: Window, mut info: WindowInfo) {
         if let Some(id) = self.returning_window(&window, info.class.as_deref())
             && let Some(con) = self.tree.find_window(id)
         {
-            self.take_back_window(window, info, id, con);
-            return con;
+            return self.take_back_window(window, info, id, con);
         }
         self.windows.next_id += 1;
         let id = WindowId(self.windows.next_id);
@@ -147,7 +199,6 @@ impl Ri3 {
         let con = self.tree.manage(info);
         tracing::debug!(?id, ?con, "managed window");
         self.apply_layout();
-        con
     }
 
     /// A window from before a restart: its container is still there.
