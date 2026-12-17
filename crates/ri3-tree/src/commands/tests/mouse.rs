@@ -1,6 +1,7 @@
 //! Clicks and hovering (`mouse.rs`): hit-testing, `route_click` step by step (i3's `click.c`), and
 //! focus_follows_mouse (`293-focus-follows-mouse.t`, `297-scroll-tabbed.t`, `320-mouse-bindings.t`).
 
+use ri3_config::config::{self as cfg, Config};
 use ri3_ipc::EventType;
 
 use super::Fixture;
@@ -445,4 +446,17 @@ fn focus_follows_mouse_across_outputs() {
     assert!(f.tree.focus_follows_mouse(500, 300));
     assert_eq!(f.focused_name(), "a");
     assert!(f.tree.take_effects().is_empty());
+}
+
+#[test]
+fn mouse_settings_from_config() {
+    let config = Config {
+        tiling_drag: cfg::TilingDrag::ModifierOrTitlebar,
+        focus_follows_mouse: false,
+        ..Config::default()
+    };
+    let settings = Settings::from_config(&config, 18);
+    assert_eq!((settings.tiling_drag, settings.focus_follows_mouse), (TilingDrag::ModifierOrTitlebar, false));
+    let defaults = Settings::from_config(&Config::default(), 18);
+    assert_eq!((defaults.tiling_drag, defaults.focus_follows_mouse), (TilingDrag::Modifier, true));
 }

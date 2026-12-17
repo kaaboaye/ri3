@@ -6,7 +6,8 @@
 //! The compositor finds what is under the pointer with [`Tree::click_at`], asks [`Tree::route_click`] what a
 //! button does there and carries out the [`ClickOutcome`]: it delivers or swallows the event, runs bindings,
 //! and runs interactive drags (grabbing the pointer, drawing the resize bar or the drop indicator) while the
-//! tree computes the geometry and applies the result. Coordinates are absolute logical pixels. Only the
+//! tree computes the geometry and applies the result. While a drag holds the pointer, focus does not follow
+//! the mouse (X11 sends no EnterNotify during a grab). Coordinates are absolute logical pixels. Only the
 //! user's outputs are ever hit: agent sessions have their own seat.
 //!
 //! i3 decides where a click landed from its X11 frames: a window's frame covers its whole rectangle (window,

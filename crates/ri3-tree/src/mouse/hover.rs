@@ -9,8 +9,9 @@ impl Tree {
     /// over empty space. `None` outside the user's outputs.
     ///
     /// X11 only reports entering a window, so the compositor calls [`Tree::focus_follows_mouse`] when this
-    /// changes as the pointer moves. When the layout changes under a resting pointer it updates what it
-    /// remembers without calling it (i3 ignores the EnterNotify events its own changes cause).
+    /// changes as the pointer moves. When the layout changes under a resting pointer, or a drag ends, it updates
+    /// what it remembers without calling it (i3 ignores the EnterNotify events its own changes and ungrabs
+    /// cause).
     pub fn hover_target(&self, x: i32, y: i32) -> Option<ConId> {
         let output = self.output_containing(x, y, &Owner::User)?;
         let ws = self.visible_workspace(output)?;
