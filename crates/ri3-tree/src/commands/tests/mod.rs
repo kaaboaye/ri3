@@ -6,12 +6,14 @@
 //! focused container. Floating containers follow as `F[…]`.
 
 mod criteria;
+mod drag;
 mod focus;
 mod gaps;
 mod isolation;
 mod layout;
 mod manage;
 mod marks;
+mod mouse;
 mod movement;
 mod resize;
 mod scratchpad;
