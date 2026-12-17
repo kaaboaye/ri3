@@ -416,6 +416,7 @@ impl Connection {
             ("wl_pointer" | "wl_keyboard", "leave") | ("wl_touch", "up" | "cancel") => {
                 *target.detail.borrow_mut() = Detail::Focus(None);
             }
+            ("wl_data_device", event @ ("enter" | "leave")) => *target.detail.borrow_mut() = Detail::DraggedOver(event == "enter"),
             (_, "cancelled") => self.forget_source(&target),
             ("wl_data_source", "dnd_finished") => self.drag = None,
             ("ext_idle_notification_v1", event) => *target.detail.borrow_mut() = Detail::Idle(event == "idled"),
@@ -622,8 +623,8 @@ impl Connection {
         }
         let focus = match &mut *object.detail.borrow_mut() {
             Detail::Focus(focus) => focus.take(),
-            Detail::Idle(idle @ true) => {
-                *idle = false;
+            Detail::Idle(active @ true) | Detail::DraggedOver(active @ true) => {
+                *active = false;
                 None
             }
             Detail::Buffer { busy: true } => None,
@@ -637,6 +638,7 @@ impl Connection {
                 }
             }
             ("ext_idle_notification_v1", _) => self.event(object, "resumed", &[]),
+            ("wl_data_device", _) => self.event(object, "leave", &[]),
             ("wl_touch", Some(_)) => self.event(object, "cancel", &[]),
             // A client that destroyed the surface itself does not expect to hear of it again.
             (_, Some((surface, serial))) if surface.client_id.get() != 0 => {

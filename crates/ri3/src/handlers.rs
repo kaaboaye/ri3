@@ -4,9 +4,8 @@ use std::os::fd::OwnedFd;
 
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::desktop::{PopupKind, PopupManager, Window};
-use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
 use smithay::input::keyboard::LedState;
-use smithay::input::pointer::{CursorImageStatus, Focus};
+use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
@@ -21,9 +20,7 @@ use smithay::wayland::compositor::{
 use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::seat::WaylandFocus;
-use smithay::wayland::selection::data_device::{
-    DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
-};
+use smithay::wayland::selection::data_device::{DataDeviceHandler, DataDeviceState, set_data_device_focus};
 use smithay::wayland::selection::primary_selection::{
     PrimarySelectionHandler, PrimarySelectionState, clear_primary_selection, set_primary_focus,
 };
@@ -36,6 +33,7 @@ use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::xwayland::XWaylandClientData;
 
 use crate::focus::KeyboardFocusTarget;
+use crate::pointer_focus::PointerFocusTarget;
 use crate::state::{ClientState, Ri3};
 
 impl CompositorHandler for Ri3 {
@@ -73,6 +71,7 @@ impl CompositorHandler for Ri3 {
         }
         handle_xdg_commit(&mut self.popups, surface);
         self.layer_surface_commit(surface);
+        self.drag_icon_committed(surface);
         self.needs_redraw = true;
     }
 
@@ -94,7 +93,7 @@ impl ShmHandler for Ri3 {
 
 impl SeatHandler for Ri3 {
     type KeyboardFocus = KeyboardFocusTarget;
-    type PointerFocus = WlSurface;
+    type PointerFocus = PointerFocusTarget;
     type TouchFocus = WlSurface;
 
     fn seat_state(&mut self) -> &mut SeatState<Ri3> {
@@ -145,29 +144,6 @@ impl PrimarySelectionHandler for Ri3 {
 impl DataDeviceHandler for Ri3 {
     fn data_device_state(&mut self) -> &mut DataDeviceState {
         &mut self.data_device_state
-    }
-}
-
-impl DndGrabHandler for Ri3 {}
-
-impl WaylandDndGrabHandler for Ri3 {
-    fn dnd_requested<S: Source>(
-        &mut self,
-        source: S,
-        _icon: Option<WlSurface>,
-        seat: Seat<Self>,
-        serial: Serial,
-        type_: GrabType,
-    ) {
-        match type_ {
-            GrabType::Pointer => {
-                let pointer = seat.get_pointer().unwrap();
-                let Some(start_data) = pointer.grab_start_data() else { return source.cancel() };
-                let grab = DnDGrab::new_pointer(&self.display_handle, start_data, source, seat);
-                pointer.set_grab(self, grab, serial, Focus::Keep);
-            }
-            GrabType::Touch => source.cancel(),
-        }
     }
 }
 

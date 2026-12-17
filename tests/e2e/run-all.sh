@@ -50,6 +50,7 @@ wrapper=tests/e2e/with-logind.sh
 python3 -c 'import dbusmock' && run move 1280x720 move.config $(agent move)
 wrapper=""
 run keymap 1280x720 input.config
+run drag 1280x720,1280x720 drag.config $(agent drag)
 run mouse 1280x720 mouse.config $(agent mouse)
 printf '# a comment\nfrobnicate everything\n' >target/e2e/nagbar-extra.config
 PAGER=/src/tests/e2e/nagbar-editor.sh VISUAL=/src/tests/e2e/nagbar-editor.sh run nagbar 1280x720 nagbar.config $(agent nagbar)

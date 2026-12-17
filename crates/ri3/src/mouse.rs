@@ -124,7 +124,8 @@ impl Ri3 {
         }
         let under = self.surface_under(current);
         let constraint = self.pointer_constraint(&pointer, under.as_ref());
-        pointer.relative_motion(self, under, &RelativeMotionEvent { delta, delta_unaccel, time });
+        let target_under = under.map(|(surface, origin)| (self.pointer_target(surface), origin));
+        pointer.relative_motion(self, target_under, &RelativeMotionEvent { delta, delta_unaccel, time });
         match constraint {
             ActiveConstraint::Locked => pointer.frame(self),
             ActiveConstraint::Confined(surface, origin, region) => {
@@ -148,7 +149,7 @@ impl Ri3 {
 
     /// Whether moving the pointer changes a picture ri3 draws: the screen itself or a screen cast.
     pub fn draws_pointer(&self) -> bool {
-        self.backend.draws_pointer() || self.screencast.shows_cursor()
+        self.backend.draws_pointer() || self.screencast.shows_cursor() || self.drag.has_icon()
     }
 
     fn pointer_moved(&mut self, location: Point<f64, Logical>, time: InputTime) {
@@ -162,7 +163,7 @@ impl Ri3 {
             self.drag_motion(location);
             return;
         }
-        let under = self.surface_under(location);
+        let under = self.pointer_target_under(location);
         pointer.motion(self, under, &MotionEvent { location, serial, time });
         pointer.frame(self);
         let (x, y) = point(location);
@@ -213,6 +214,14 @@ impl Ri3 {
         pointer.frame(self);
     }
 
+    /// A client that held the pointer may have let go of it: it belongs to what is under it now, also before it moves.
+    fn pointer_let_go(&mut self, location: Point<f64, Logical>) {
+        let pointer = self.seat.get_pointer().unwrap();
+        if !pointer.is_grabbed() && pointer.current_focus().map(|f| f.surface) != self.surface_under(location).map(|(s, _)| s) {
+            self.refresh_pointer_focus();
+        }
+    }
+
     /// A button press or release, routed like i3's `handle_button_press`.
     pub fn pointer_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
         let pressed = state == ButtonState::Pressed;
@@ -253,7 +262,8 @@ impl Ri3 {
         // A client holds the pointer (another button is down in it, or a drag and drop): it gets the event, as
         // X11 gives it to the client with the implicit grab rather than to i3.
         if self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
-            return self.forward_button(button, state, time);
+            self.forward_button(button, state, time);
+            return self.pointer_let_go(location);
         }
         if (pressed && self.layer_click(location)) || self.over_unmanaged(location) {
             return self.forward_button(button, state, time);

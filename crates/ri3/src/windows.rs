@@ -12,7 +12,7 @@ use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::SERIAL_COUNTER;
-use smithay::wayland::compositor::with_states;
+use smithay::wayland::compositor::{get_parent, with_states};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface, XdgToplevelSurfaceData};
 use smithay::xwayland::X11Surface;
@@ -64,6 +64,12 @@ impl Windows {
         self.by_id.values().find(|w| w.x11_surface() == Some(surface)).cloned()
     }
 
+    /// The X11 window, managed or not, that draws into `surface`.
+    pub fn find_x11_by_surface(&self, surface: &WlSurface) -> Option<X11Surface> {
+        let mut x11 = self.by_id.values().chain(&self.unmanaged).filter_map(|w| w.x11_surface());
+        x11.find(|s| s.wl_surface().is_some_and(|s| s == *surface)).cloned()
+    }
+
     /// The number of the last window that got one.
     pub fn last_id(&self) -> u64 {
         self.next_id
@@ -82,6 +88,15 @@ impl Windows {
     pub fn has_content(&self, id: WindowId) -> bool {
         self.with_content.contains(&id)
     }
+}
+
+/// The surface `surface` is part of.
+pub fn root_surface(surface: &WlSurface) -> WlSurface {
+    let mut root = surface.clone();
+    while let Some(parent) = get_parent(&root) {
+        root = parent;
+    }
+    root
 }
 
 fn toplevel_info(toplevel: &ToplevelSurface) -> WindowInfo {

@@ -4,6 +4,7 @@
     png.py FILE              size and the most common colors, e.g. `1280x720 ff00ff:100%`
     png.py FILE X Y          the color of one pixel
     png.py FILE row Y COLOR  the first x in row Y with that color, -1 if there is none
+    png.py FILE box COLOR    the smallest rectangle around everything in that color, as `x,y WxH`, or `none`
 """
 import struct
 import sys
@@ -53,6 +54,16 @@ def read(path):
 
 def main():
     width, height, bpp, rows = read(sys.argv[1])
+    if len(sys.argv) == 4 and sys.argv[2] == "box":
+        color = bytes.fromhex(sys.argv[3])
+        found = [(x, y) for y, row in enumerate(rows) if color in row
+                 for x in range(width) if row[x * bpp : x * bpp + 3] == color]
+        if not found:
+            print("none")
+            return
+        (xs, ys) = zip(*found)
+        print("%d,%d %dx%d" % (min(xs), min(ys), max(xs) - min(xs) + 1, max(ys) - min(ys) + 1))
+        return
     if len(sys.argv) == 4:
         x, y = int(sys.argv[2]), int(sys.argv[3])
         print("%02x%02x%02x" % tuple(rows[y][x * bpp : x * bpp + 3]))

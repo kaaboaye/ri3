@@ -412,6 +412,27 @@ fn the_clipboard_survives() {
 }
 
 #[test]
+fn a_drag_ends() {
+    let mut w = World::new();
+    w.window();
+    w.request(7, "get_data_device", &[new(14), o(6)]);
+    w.request(7, "create_data_source", &[new(15)]);
+    w.request(3, "create_surface", &[new(16)]);
+    w.request(14, "start_drag", &[o(15), o(9), o(16), n(5)]);
+    w.server();
+    w.event(14, "data_offer", &[new(SERVER_IDS)]);
+    w.event(14, "enter", &[n(6), o(9), n(0), n(0), o(SERVER_IDS)]);
+    w.client();
+    let asked = w.restart();
+    assert!(!asked.iter().any(|l| l.contains("start_drag")), "{asked:#?}");
+    let mut heard = w.client();
+    heard.retain(|l| l.starts_with("wl_data"));
+    assert_eq!(heard, ["wl_data_source@15.cancelled()", "wl_data_device@14.leave()"], "both as the source and as the target");
+    w.restart();
+    assert!(!w.client().iter().any(|l| l.starts_with("wl_data")), "only once");
+}
+
+#[test]
 fn ids_stay_apart_after_a_restart() {
     let mut w = World::new();
     // The client has used ids that are free now, so the new compositor's ids differ from here on.

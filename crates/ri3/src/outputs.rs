@@ -53,6 +53,13 @@ pub fn scale(s: OutputScale) -> Scale {
     if s.0.is_multiple_of(120) { Scale::Integer((s.0 / 120) as i32) } else { Scale::Fractional(s.as_f64()) }
 }
 
+/// Tells the client of `surface` to draw it for `output`.
+pub fn tell_scale(output: &Output, surface: &WlSurface, states: &SurfaceData) {
+    let scale = output.current_scale();
+    with_fractional_scale(states, |fs| fs.set_preferred_scale(scale.fractional_scale()));
+    send_surface_state(surface, states, scale.integer_scale(), output.current_transform());
+}
+
 impl Ri3 {
     /// The settings for `output`: the config's `output` lines, then changes made at runtime.
     pub fn output_config_for(&self, output: &Output) -> OutputConfig {
@@ -126,20 +133,15 @@ impl Ri3 {
     /// Tells every window and layer surface the scale of the output it is on, for `wp-fractional-scale-v1` (and
     /// the integer `wl_surface.preferred_buffer_scale`), so clients draw at the right resolution.
     pub fn update_surface_scales(&self) {
-        let tell = |output: &Output, surface: &WlSurface, states: &SurfaceData| {
-            let scale = output.current_scale();
-            with_fractional_scale(states, |fs| fs.set_preferred_scale(scale.fractional_scale()));
-            send_surface_state(surface, states, scale.integer_scale(), output.current_transform());
-        };
         for con in self.tree.all_windows() {
             let c = self.tree.get(con);
             let Some(window) = c.window.as_ref().and_then(|w| w.id).and_then(|id| self.windows.get(id)) else { continue };
             let Some(output) = self.output_of_con(con) else { continue };
-            window.with_surfaces(|surface, states| tell(&output, surface, states));
+            window.with_surfaces(|surface, states| tell_scale(&output, surface, states));
         }
         for output in self.space.outputs() {
             for layer in layer_map_for_output(output).layers() {
-                layer.with_surfaces(|surface, states| tell(output, surface, states));
+                layer.with_surfaces(|surface, states| tell_scale(output, surface, states));
             }
         }
     }

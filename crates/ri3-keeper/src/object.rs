@@ -75,6 +75,8 @@ pub enum Detail {
     },
     /// A pointer, keyboard or touch device: the surface that has it, and since which serial.
     Focus(Option<(Rc<Object>, u32)>),
+    /// `wl_data_device`: something is being dragged over the client.
+    DraggedOver(bool),
     /// `zwp_linux_buffer_params_v1`: the arguments of `create`, until the buffer arrives.
     Params(Option<Vec<Value>>),
     /// `wp_linux_drm_syncobj_surface_v1`: the acquire and release point requests of the last contents.
@@ -121,6 +123,7 @@ impl Object {
             "xdg_surface" | "zwlr_layer_surface_v1" | "ext_session_lock_surface_v1" => Detail::Shell(Shell::default()),
             "wl_buffer" => Detail::Buffer { busy: false },
             "wl_pointer" | "wl_keyboard" | "wl_touch" => Detail::Focus(None),
+            "wl_data_device" => Detail::DraggedOver(false),
             "zwp_linux_buffer_params_v1" => Detail::Params(None),
             "wp_linux_drm_syncobj_surface_v1" => Detail::Sync(Vec::new()),
             "wp_linux_drm_syncobj_timeline_v1" => Detail::Timeline(0),

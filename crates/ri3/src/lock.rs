@@ -242,7 +242,7 @@ impl Ri3 {
     pub fn refresh_pointer_focus(&mut self) {
         let pointer = self.seat.get_pointer().unwrap();
         let location = pointer.current_location();
-        let under = self.surface_under(location);
+        let under = self.pointer_target_under(location);
         let time = smithay::backend::input::InputTime::now();
         let event = smithay::input::pointer::MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time };
         pointer.motion(self, under, &event);

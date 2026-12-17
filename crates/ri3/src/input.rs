@@ -84,6 +84,7 @@ impl Ri3 {
         let owns_seat = matches!(self.backend, Backend::Udev(_));
         let locked = self.lock.locked;
         let dragging = self.mouse_dragging();
+        let mut cancel_drop = false;
         let action = keyboard.input::<Option<KeyAction>, _>(self, keycode, key_state, serial, time, |state, mods, handle| {
             let raw_syms = handle.raw_syms();
             if owns_seat && !release {
@@ -112,6 +113,11 @@ impl Ri3 {
                     (true, false) => FilterResult::Intercept(None),
                 };
             }
+            if state.drag.is_active() && !release && raw_syms.contains(&Keysym::Escape) {
+                cancel_drop = true;
+                // An X11 app has to end its side itself.
+                return if state.drag.is_from_x11() { FilterResult::Forward } else { FilterResult::Intercept(None) };
+            }
             let key = KeyEvent {
                 keycode: handle.raw_code().raw(),
                 raw_syms: &raw_syms,
@@ -127,6 +133,9 @@ impl Ri3 {
             }
         });
         self.update_bar_modifiers();
+        if cancel_drop {
+            self.cancel_drag();
+        }
         match action {
             Some(Some(KeyAction::Binding(binding))) => self.run_binding(&binding, None),
             Some(Some(KeyAction::SwitchVt(vt))) => self.backend.change_vt(vt),

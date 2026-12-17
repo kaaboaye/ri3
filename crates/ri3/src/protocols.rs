@@ -221,6 +221,7 @@ impl Ri3 {
         for layer in layer_map_for_output(output).layers() {
             layer.take_presentation_feedback(&mut feedback, primary, |s, _| flags(s, elements));
         }
+        self.take_drag_icon_feedback(&mut feedback, output, |s| flags(s, elements));
         if let Some(lock) = self.lock_surface(output) {
             smithay::desktop::utils::take_presentation_feedback_surface_tree(
                 lock.wl_surface(),
@@ -265,7 +266,7 @@ pub enum ActiveConstraint {
 
 impl PointerConstraintsHandler for Ri3 {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
-        if pointer.current_focus().as_ref() == Some(surface) {
+        if pointer.current_focus().is_some_and(|f| f.surface == *surface) {
             let under = self.surface_under(pointer.current_location());
             let _ = self.pointer_constraint(pointer, under.as_ref());
         }

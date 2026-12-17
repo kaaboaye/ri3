@@ -6,6 +6,9 @@ End-to-end scenarios: shell scripts that run inside a headless ri3 session, so `
     ./dev tests/e2e/one.sh commands [BACKEND]         one of them
     ./dev env RI3_E2E_BACKEND=headless-gpu tests/e2e/run-all.sh    drawn by the GPU
 
+`drag.sh` (drag and drop between Wayland and X11 apps) needs two outputs; its clients are
+`crates/ri3-bar/examples/drag_client.rs` and, for GTK on either protocol, `drag_gtk.py`.
+
 Scripts check themselves (`ok`/`FAIL` lines) or print what happened, which is compared with `expected/NAME`; after
 an intended change, copy the new output from `target/e2e/out/NAME`. Screenshots and logs land in `target/e2e/`.
 

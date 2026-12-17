@@ -302,6 +302,48 @@ def monitors(run):
     vm.monitors[1].plug(0, 0)
 
 
+def drag(run):
+    """The picture of what is dragged: under the pointer, on either monitor."""
+    vm = run.vm
+    vm.monitors[1].plug(1200, 900)
+    run.start("output Virtual-2 scale 1.5\nworkspace 1 output Virtual-1\nworkspace 2 output Virtual-2\n")
+    run.eventually("two monitors", lambda: len(run.outputs()), 2)
+    run.msg("'workspace 1; exec target/debug/examples/drag_client one 206020'")
+    run.eventually("a window", lambda: run.shows("206020", at_least=90))
+
+    def red(head):
+        """How many red pixels a monitor shows, and the size of the rectangle around them."""
+        shot = vm.shot(head)
+        pixels = memoryview(shot.pixels).cast("I").tolist()
+        found = [divmod(i, shot.width) for i, color in enumerate(pixels) if color & 0xffffff == 0xff0000]
+        if not found:
+            return 0, (0, 0)
+        (ys, xs) = zip(*found)
+        return len(found), (max(xs) - min(xs) + 1, max(ys) - min(ys) + 1)
+
+    vm.move(-3000, -3000)
+    for _ in range(20):
+        vm.move(10, 10)
+    run.check("no picture yet", red(0)[0] == 0)
+    vm.button("left", True)
+    time.sleep(0.3)
+    for _ in range(5):
+        vm.move(10, 10)
+    run.eventually("a picture of 40x30", lambda: red(0)[1], (40, 30))
+    run.check("with the pointer in front of it", 600 < red(0)[0] < 1190, red(0))
+    vm.move(3000, 0)  # One jump ends at the edge of the monitor.
+    run.eventually("between the monitors, each shows its part", lambda: (red(0)[1][0] < 25, 20 < red(1)[1][0] < 35), (True, True))
+    for _ in range(10):
+        vm.move(10, 0)
+    run.eventually("it goes over to the other one, at its scale",
+                   lambda: (red(0)[0], *(abs(a - b) <= 3 for a, b in zip(red(1)[1], (60, 45)))), (0, True, True))
+    vm.key("esc")
+    run.eventually("Escape takes it away", lambda: (red(0)[0], red(1)[0]), (0, 0))
+    vm.button("left", False)
+    run.stop()
+    vm.monitors[1].plug(0, 0)
+
+
 def hotplug(run):
     """Plugging monitors in and out."""
     vm = run.vm
@@ -894,7 +936,7 @@ END""", root=True)
     run.stop()
 
 
-SCENARIOS = [desktop, monitors, hotplug, power, vt_switch, lock, scanout, fullscreen, second_gpu, crash, restart,
+SCENARIOS = [desktop, monitors, drag, hotplug, power, vt_switch, lock, scanout, fullscreen, second_gpu, crash, restart,
              restart_input, restart_plain, restart_away, restart_never, display_manager, start_errors]
 
 

@@ -134,6 +134,8 @@ pub struct Ri3 {
     pub input: crate::input_config::InputState,
     /// Mouse bindings, drags and focus-follows-mouse.
     pub mouse: crate::mouse::Mouse,
+    /// What apps drag and drop.
+    pub drag: crate::drag::Drag,
 }
 
 impl Ri3 {
@@ -282,6 +284,7 @@ impl Ri3 {
             output_power,
             input: Default::default(),
             mouse: Default::default(),
+            drag: Default::default(),
         })
     }
 
@@ -332,6 +335,7 @@ impl Ri3 {
         self.space.refresh();
         self.popups.cleanup();
         self.finish_popup_grab();
+        self.update_drag();
         if self.needs_redraw {
             self.damage_casts();
             match &mut self.backend {
@@ -347,6 +351,7 @@ impl Ri3 {
     }
 
     pub fn scene(&mut self) -> (Scene<'_>, &mut Backend) {
+        let pointer = self.seat.get_pointer().unwrap().current_location();
         (
             Scene {
                 layout: self.layouts.current(),
@@ -359,6 +364,7 @@ impl Ri3 {
                 config: &self.config.config,
                 lock: &self.lock,
                 overlays: &self.overlays,
+                drag_icon: self.drag.icon_at(pointer),
                 picker: self.screencast.picker.as_mut(),
             },
             &mut self.backend,
@@ -422,7 +428,7 @@ impl Ri3 {
     pub fn warp_pointer(&mut self, x: i32, y: i32) {
         let pointer = self.seat.get_pointer().unwrap();
         let location = Point::from((x as f64, y as f64));
-        let under = self.surface_under(location);
+        let under = self.pointer_target_under(location);
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         let time = smithay::backend::input::InputTime::now();
         pointer.motion(self, under, &smithay::input::pointer::MotionEvent { location, serial, time });

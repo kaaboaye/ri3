@@ -650,7 +650,7 @@ impl Ri3 {
             due.iter().map(|(i, _, geometry)| self.shows_pointer(&self.screencast.casts[*i], geometry, location)).collect();
 
         let layout = self.layouts.current();
-        let Ri3 { windows, closing, decorations, colors, text, icons, config, lock, overlays, backend, screencast, .. } = self;
+        let Ri3 { windows, closing, decorations, colors, text, icons, config, lock, overlays, drag, backend, screencast, .. } = self;
         let ScreenCast { casts, cursor_image, cursor_theme, .. } = screencast;
         let pointer = with_cursor.contains(&true).then(|| Pointer {
             location,
@@ -693,6 +693,7 @@ impl Ri3 {
             config: &config.config,
             lock,
             overlays,
+            drag_icon: drag.icon_at(location),
             picker: None,
         };
         let outcomes = match backend.with_renderer(CastJob { scene, pointer, casts: renders }) {

@@ -192,7 +192,8 @@ plus left drag moves floating windows and plus right drag resizes them (tiling o
 dragging borders resizes, `tiling_drag` moves tiled windows by their titlebar or with the modifier (hold
 `tiling_drag swap_modifier` to swap instead), `bindsym button1..9` with `--whole-window`, `--border`,
 `--exclude-titlebar` and `--release` run on the clicked window, and `focus_follows_mouse` and `mouse_warping` behave
-as in i3. A key press during a drag cancels it. Games and 3D apps can lock or confine the pointer.
+as in i3. A key press during a drag cancels it; what an app drags (a file, a link) only Escape cancels, so bindings can
+switch the workspace on the way. Games and 3D apps can lock or confine the pointer.
 
 ## Locking, idle and monitor power
 

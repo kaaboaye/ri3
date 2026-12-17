@@ -15,6 +15,7 @@ use smithay::backend::renderer::element::surface::{WaylandSurfaceRenderElement, 
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
 use smithay::desktop::{PopupManager, Window};
 use smithay::output::Output;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Physical, Point, Rectangle, Scale};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::wlr_layer::Layer;
@@ -165,6 +166,8 @@ pub struct Scene<'a> {
     pub lock: &'a crate::lock::Lock,
     /// Drag indicators, above everything.
     pub overlays: &'a [(Rect, [f32; 4])],
+    /// The picture an app gave for what it drags and where it is (absolute logical), above everything.
+    pub drag_icon: Option<(&'a WlSurface, Point<f64, Logical>)>,
     /// The screen-cast picker, above everything while it is open.
     pub picker: Option<&'a mut crate::screencast::Picker>,
 }
@@ -243,6 +246,10 @@ impl Scene<'_> {
         let Some(shown) = layout.output(&output.name()) else { return Vec::new() };
         let origin = Origin { x: shown.rect.x, y: shown.rect.y, scale: output.current_scale().fractional_scale() };
         let mut elements: Vec<OutputElements<R>> = Vec::new();
+        if let Some((surface, at)) = self.drag_icon {
+            let at = (at - Point::from((f64::from(origin.x), f64::from(origin.y)))).to_physical(origin.scale).to_i32_round();
+            elements.extend(render_elements_from_surface_tree(renderer, surface, at, origin.scale, 1.0, Kind::Unspecified));
+        }
         if let Some(picker) = self.picker.as_deref_mut() {
             let font = self.config.font.as_deref();
             elements.extend(picker.elements(renderer, output, shown.rect, origin, self.text, font));
