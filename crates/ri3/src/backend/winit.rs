@@ -14,6 +14,7 @@ use smithay::utils::{Rectangle, Transform};
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufState};
 
 use super::{CLEAR_COLOR, Screenshot};
+use crate::closing::ClosingWindow;
 use crate::render::Scene;
 use crate::state::Ri3;
 
@@ -73,6 +74,10 @@ impl WinitBackend {
         &self.output
     }
 
+    pub fn contents_of(&mut self, window: &Window) -> Option<ClosingWindow> {
+        ClosingWindow::take(self.backend.renderer(), window)
+    }
+
     pub fn request_redraw(&self) {
         self.backend.window().request_redraw();
     }
@@ -91,8 +96,7 @@ impl WinitBackend {
     }
 
     pub fn screenshot(&mut self, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
-        let transform = output.current_transform();
-        super::capture::<_, smithay::backend::renderer::gles::GlesTexture>(self.backend.renderer(), scene, output, transform)
+        super::capture::<_, smithay::backend::renderer::gles::GlesTexture>(self.backend.renderer(), scene, output)
     }
 
     pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {

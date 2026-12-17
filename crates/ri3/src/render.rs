@@ -1,19 +1,26 @@
-//! What each output shows: windows from the tree in stacking order, plus i3-style borders and titlebars.
+//! Draws what the current layout says each output shows: windows, i3-style borders and titlebars, and the layer
+//! surfaces around them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use ri3_tree::con::{BorderStyle, ConKind, Layout};
-use ri3_tree::{ConId, Owner, Rect, Tree};
+use ri3_config::config::{Config, TitleAlign};
+use ri3_tree::snapshot::{Item, Role, Side, Snapshot, Title};
+use ri3_tree::{ConId, Rect};
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
-use smithay::backend::renderer::element::{AsRenderElements, Kind};
+use smithay::backend::renderer::element::Kind;
+use smithay::backend::renderer::element::texture::TextureRenderElement;
+use smithay::backend::renderer::element::surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree};
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
+use smithay::desktop::{PopupManager, Window};
 use smithay::output::Output;
-use smithay::utils::{Physical, Point, Rectangle, Scale};
-
+use smithay::utils::{Logical, Physical, Point, Rectangle, Scale};
+use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::wlr_layer::Layer;
 
+use crate::closing::ClosingWindows;
+use crate::icons::Icons;
 use crate::layer_shell::push_layer_elements;
 use crate::text::{Text, TextBuffer};
 use crate::windows::Windows;
@@ -23,12 +30,13 @@ smithay::backend::renderer::element::render_elements! {
     Surface=WaylandSurfaceRenderElement<R>,
     Solid=SolidColorRenderElement,
     Text=MemoryRenderBufferRenderElement<R>,
+    Closing=TextureRenderElement<R::TextureId>,
 }
 
 /// A decoration piece before it is turned into a renderer-specific element.
 pub enum Deco {
     Solid(SolidColorRenderElement),
-    /// Text at an output-local physical position, covering a logical size.
+    /// Text or an icon at an output-local physical position, covering a logical size.
     Text(TextBuffer, Point<i32, Physical>, (i32, i32)),
 }
 
@@ -66,33 +74,23 @@ pub struct ColorClass {
     pub child_border: [f32; 4],
 }
 
-fn hex(rgb: u32) -> [f32; 4] {
-    [((rgb >> 16) & 0xff) as f32 / 255.0, ((rgb >> 8) & 0xff) as f32 / 255.0, (rgb & 0xff) as f32 / 255.0, 1.0]
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct Colors {
     pub focused: ColorClass,
+    pub focused_tab_title: ColorClass,
     pub focused_inactive: ColorClass,
     pub unfocused: ColorClass,
     pub urgent: ColorClass,
 }
 
-impl Default for Colors {
-    /// i3's default colors.
-    fn default() -> Colors {
-        let class = |b, bg, t, i, c| ColorClass {
-            border: hex(b),
-            background: hex(bg),
-            text: hex(t),
-            indicator: hex(i),
-            child_border: hex(c),
-        };
-        Colors {
-            focused: class(0x4c7899, 0x285577, 0xffffff, 0x2e9ef4, 0x285577),
-            focused_inactive: class(0x333333, 0x5f676a, 0xffffff, 0x484e50, 0x5f676a),
-            unfocused: class(0x333333, 0x222222, 0x888888, 0x292d2e, 0x222222),
-            urgent: class(0x2f343a, 0x900000, 0xffffff, 0x900000, 0x900000),
+impl Colors {
+    fn of(&self, role: Role) -> ColorClass {
+        match role {
+            Role::Focused => self.focused,
+            Role::FocusedTabTitle => self.focused_tab_title,
+            Role::FocusedInactive => self.focused_inactive,
+            Role::Unfocused => self.unfocused,
+            Role::Urgent => self.urgent,
         }
     }
 }
@@ -100,12 +98,33 @@ impl Default for Colors {
 /// Solid color buffers reused across frames, so damage tracking only repaints what changed.
 #[derive(Default)]
 pub struct Decorations {
-    buffers: HashMap<(ConId, u8), SolidColorBuffer>,
-    used: Vec<(ConId, u8)>,
+    buffers: HashMap<DecoKey, SolidColorBuffer>,
+    used: HashSet<DecoKey>,
+}
+
+/// One rectangle of a container's decoration on one output (a floating window can reach over two, with
+/// different scales).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DecoKey {
+    output: ConId,
+    con: ConId,
+    part: Part,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Part {
+    Border(Side),
+    TitleTop,
+    TitleBottom,
+    TitleLeft,
+    TitleRight,
+    TitleBackground,
+    /// The n-th drag indicator.
+    Overlay(usize),
 }
 
 impl Decorations {
-    fn rect(&mut self, key: (ConId, u8), r: Rect, color: [f32; 4], origin: Origin, out: &mut Vec<Deco>) {
+    fn rect(&mut self, key: DecoKey, r: Rect, color: [f32; 4], origin: Origin, out: &mut Vec<Deco>) {
         if r.width <= 0 || r.height <= 0 {
             return;
         }
@@ -114,7 +133,7 @@ impl Decorations {
         let size = (physical.size.w, physical.size.h);
         let buffer = self.buffers.entry(key).or_insert_with(|| SolidColorBuffer::new(size, color));
         buffer.update(size, color);
-        self.used.push(key);
+        self.used.insert(key);
         out.push(Deco::Solid(SolidColorRenderElement::from_buffer(
             buffer,
             physical.loc,
@@ -133,166 +152,80 @@ impl Decorations {
 
 /// Everything the renderer needs, borrowed from the compositor state.
 pub struct Scene<'a> {
-    pub tree: &'a Tree,
+    /// The layout on screen, which can be older than the tree's (see [`crate::layout`]).
+    pub layout: Rc<Snapshot>,
     pub windows: &'a Windows,
+    pub closing: &'a ClosingWindows,
     pub decorations: &'a mut Decorations,
     pub colors: &'a Colors,
     pub text: &'a mut Text,
-    pub font: Option<&'a str>,
+    pub icons: &'a mut Icons,
+    pub config: &'a Config,
     /// While the session is locked only lock surfaces are drawn.
     pub lock: &'a crate::lock::Lock,
     /// Drag indicators, above everything.
     pub overlays: &'a [(Rect, [f32; 4])],
 }
 
+/// Horizontal space at both ends of a titlebar, like in i3.
+const TITLE_PADDING: i32 = 2;
+
 impl Scene<'_> {
-    fn color_class(&self, con: ConId) -> ColorClass {
-        let tree = self.tree;
-        let c = tree.get(con);
-        let focused = tree.focused(&Owner::User);
-        if c.urgent {
-            self.colors.urgent
-        } else if focused == Some(con) || focused.is_some_and(|f| tree.has_ancestor(f, con)) {
-            self.colors.focused
-        } else if c.parent.is_some_and(|p| tree.get(p).focus.first() == Some(&con)) {
-            self.colors.focused_inactive
-        } else {
-            self.colors.unfocused
-        }
-    }
+    /// A titlebar or tab: background, a 1px border, icon, title and marks, placed like i3 does.
+    fn title(&mut self, t: &Title, output: ConId, origin: Origin, out: &mut Vec<Deco>) {
+        let colors = self.colors.of(t.role);
+        let font = self.config.font.as_deref();
+        let align = self.config.title_align;
+        let r = t.rect;
 
-    /// Borders and the in-frame titlebar of a window container.
-    fn window_decorations(&mut self, con: ConId, origin: Origin, out: &mut Vec<Deco>) {
-        let tree = self.tree;
-        let c = tree.get(con);
-        let style = tree.effective_border_style(con);
-        if style == BorderStyle::None {
-            return;
-        }
-        let colors = self.color_class(con);
-        let r = c.rect;
-        let w = c.window_rect;
-        let only_child = c.parent.is_some_and(|p| {
-            let p = tree.get(p);
-            p.nodes.len() == 1 && p.kind != ConKind::FloatingCon
-        });
-        let parent_layout = c.parent.map(|p| tree.get(p).layout);
-        let indicator_right = only_child && parent_layout == Some(Layout::SplitH);
-        let indicator_bottom = only_child && parent_layout == Some(Layout::SplitV);
-        let deco = &mut *self.decorations;
-
-        // Left, right, bottom, and (pixel style) top border around the window.
-        deco.rect((con, 0), Rect::new(r.x, r.y + w.y, w.x, w.height), colors.child_border, origin, out);
-        let right_color = if indicator_right { colors.indicator } else { colors.child_border };
-        deco.rect(
-            (con, 1),
-            Rect::new(r.x + w.x + w.width, r.y + w.y, r.width - (w.x + w.width), w.height),
-            right_color,
-            origin,
-            out,
-        );
-        let bottom_color = if indicator_bottom { colors.indicator } else { colors.child_border };
-        deco.rect(
-            (con, 2),
-            Rect::new(r.x, r.y + w.y + w.height, r.width, r.height - (w.y + w.height)),
-            bottom_color,
-            origin,
-            out,
-        );
-        if tree.draws_deco_into_frame(con) {
-            let title = Rect::new(r.x, r.y, r.width, tree.settings.deco_height);
-            self.titlebar(con, title, colors, origin, out);
-        } else {
-            self.decorations.rect((con, 3), Rect::new(r.x, r.y, r.width, w.y), colors.child_border, origin, out);
-        }
-    }
-
-    /// A titlebar or tab: background plus a 1px border, like i3 draws it.
-    fn titlebar(&mut self, con: ConId, t: Rect, colors: ColorClass, origin: Origin, out: &mut Vec<Deco>) {
-        // Text first: elements are listed front to back.
-        let title = self.title_of(con);
-        let padding = 2;
-        let size = (t.width - 2 * padding, t.height - 2);
-        if let Some(text) = self.text.render(&title, self.font, colors.text, size.0, size.1, origin.scale) {
-            out.push(Deco::Text(text, origin.point(t.x + padding, t.y + 1), size));
-        }
-        let deco = &mut *self.decorations;
-        deco.rect((con, 4), Rect::new(t.x, t.y, t.width, 1), colors.border, origin, out);
-        deco.rect((con, 5), Rect::new(t.x, t.y + t.height - 1, t.width, 1), colors.border, origin, out);
-        deco.rect((con, 6), Rect::new(t.x, t.y + 1, 1, t.height - 2), colors.border, origin, out);
-        deco.rect((con, 7), Rect::new(t.x + t.width - 1, t.y + 1, 1, t.height - 2), colors.border, origin, out);
-        deco.rect((con, 8), Rect::new(t.x + 1, t.y + 1, t.width - 2, t.height - 2), colors.background, origin, out);
-    }
-
-    /// Tabs or stack titles of a tabbed/stacked container.
-    /// The text of a titlebar: the window title (through `title_format`), or for split containers i3's
-    /// layout summary like `H[foot V[foot foot]]`.
-    fn title_of(&self, con: ConId) -> String {
-        let tree = self.tree;
-        let c = tree.get(con);
-        if let Some(w) = &c.window {
-            let title = w.title.clone().unwrap_or_default();
-            return match &c.title_format {
-                Some(f) => f
-                    .replace("%title", &title)
-                    .replace("%class", w.class.as_deref().unwrap_or(""))
-                    .replace("%instance", w.instance.as_deref().unwrap_or("")),
-                None => title,
-            };
-        }
-        let prefix = match c.layout {
-            Layout::SplitH => "H",
-            Layout::SplitV => "V",
-            Layout::Stacked => "S",
-            Layout::Tabbed => "T",
-            _ => "",
-        };
-        let inner: Vec<String> = c
-            .nodes
-            .iter()
-            .map(|&child| {
-                let ch = tree.get(child);
-                match &ch.window {
-                    Some(w) => w.class.clone().unwrap_or_default(),
-                    None => self.title_of(child),
-                }
-            })
-            .collect();
-        format!("{prefix}[{}]", inner.join(" "))
-    }
-
-    fn container_tabs(&mut self, con: ConId, origin: Origin, out: &mut Vec<Deco>) {
-        let tree = self.tree;
-        let c = tree.get(con);
-        for &child in &c.nodes {
-            let d = tree.get(child).deco_rect;
-            if d.height <= 1 {
-                continue;
+        // Text and icon first: elements are listed front to back.
+        let text_height = r.height - 2;
+        let mut marks_width = 0;
+        if self.config.show_marks && !t.marks.is_empty() {
+            let width = self.text.width(&t.marks, font);
+            let x = if align == TitleAlign::Right { TITLE_PADDING } else { r.width - width - TITLE_PADDING };
+            if let Some(text) = self.text.render(&t.marks, font, colors.text, width, text_height, origin.scale) {
+                out.push(Deco::Text(text, origin.point(r.x + x, r.y + 1), (width, text_height)));
             }
-            let colors = self.color_class(child);
-            let abs = Rect::new(c.rect.x + d.x, c.rect.y + d.y, d.width, d.height);
-            self.titlebar(child, abs, colors, origin, out);
+            marks_width = width + TITLE_PADDING;
         }
-    }
 
-    fn add_window<R>(&mut self, renderer: &mut R, con: ConId, origin: Origin, elements: &mut Vec<OutputElements<R>>)
-    where
-        R: Renderer + ImportAll + ImportMem,
-        R::TextureId: Send + Clone + Texture + 'static,
-    {
-        let tree = self.tree;
-        let c = tree.get(con);
-        let Some(window) = c.window.as_ref().and_then(|w| w.id).and_then(|id| self.windows.get(id)) else {
-            return;
+        let icon_size = (r.height - 2).max(0);
+        let icon = t.icon.as_ref().filter(|(_, padding)| icon_size + 2 * padding < r.width).and_then(|(app, padding)| {
+            let pixels = (f64::from(icon_size) * origin.scale).round() as u32;
+            self.icons.get(app, pixels).map(|icon| (icon, *padding))
+        });
+        let icon_space = icon.as_ref().map_or(0, |(_, padding)| icon_size + 2 * padding);
+        let available = r.width - 2 * TITLE_PADDING - icon_space - marks_width;
+        let title_x = match align {
+            TitleAlign::Left => TITLE_PADDING + icon_space,
+            TitleAlign::Center | TitleAlign::Right => {
+                let text_width = self.text.width(&t.text, font).min(available);
+                let free = r.width - marks_width - icon_space - text_width;
+                let x = if align == TitleAlign::Center { (free / 2).max(TITLE_PADDING) + icon_space } else { free + marks_width - TITLE_PADDING };
+                x.max(TITLE_PADDING)
+            }
         };
-        let abs = (c.rect.x + c.window_rect.x - window.geometry().loc.x, c.rect.y + c.window_rect.y - window.geometry().loc.y);
-        let loc = origin.point(abs.0, abs.1);
-        let surfaces: Vec<WaylandSurfaceRenderElement<R>> =
-            window.render_elements(renderer, loc, Scale::from(origin.scale), 1.0);
-        elements.extend(surfaces.into_iter().map(OutputElements::Surface));
-        let mut decos = Vec::new();
-        self.window_decorations(con, origin, &mut decos);
-        push_decos(renderer, decos, elements);
+        if let Some((icon, padding)) = icon {
+            // The icon comes before the title, and after it when titles are aligned to the right.
+            let x = match align {
+                TitleAlign::Right => r.width - TITLE_PADDING - padding - icon_size,
+                _ => title_x - padding - icon_size,
+            };
+            out.push(Deco::Text(icon, origin.point(r.x + x, r.y + 1), (icon_size, icon_size)));
+        }
+        if let Some(text) = self.text.render(&t.text, font, colors.text, available, text_height, origin.scale) {
+            out.push(Deco::Text(text, origin.point(r.x + title_x, r.y + 1), (available, text_height)));
+        }
+
+        let key = |part| DecoKey { output, con: t.con, part };
+        let deco = &mut *self.decorations;
+        deco.rect(key(Part::TitleTop), Rect::new(r.x, r.y, r.width, 1), colors.border, origin, out);
+        deco.rect(key(Part::TitleBottom), Rect::new(r.x, r.y + r.height - 1, r.width, 1), colors.border, origin, out);
+        deco.rect(key(Part::TitleLeft), Rect::new(r.x, r.y + 1, 1, r.height - 2), colors.border, origin, out);
+        deco.rect(key(Part::TitleRight), Rect::new(r.x + r.width - 1, r.y + 1, 1, r.height - 2), colors.border, origin, out);
+        let inner = Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2);
+        deco.rect(key(Part::TitleBackground), inner, colors.background, origin, out);
     }
 
     /// The elements of `output`, front to back.
@@ -304,65 +237,53 @@ impl Scene<'_> {
         if self.lock.locked {
             return self.lock.output_elements(renderer, output);
         }
-        let tree = self.tree;
-        let Some(out_con) = tree.output_by_name(&output.name()) else { return Vec::new() };
-        let rect = tree.get(out_con).rect;
-        let origin = Origin { x: rect.x, y: rect.y, scale: output.current_scale().fractional_scale() };
-        let Some(ws) = tree.visible_workspace(out_con) else { return Vec::new() };
+        let layout = self.layout.clone();
+        let Some(shown) = layout.output(&output.name()) else { return Vec::new() };
+        let origin = Origin { x: shown.rect.x, y: shown.rect.y, scale: output.current_scale().fractional_scale() };
         let mut elements: Vec<OutputElements<R>> = Vec::new();
-        let fullscreen = tree.fullscreen_covering(ws);
 
         // Drag indicators in front of everything, like i3's override-redirect indicator windows.
-        let mut overlays = Vec::new();
+        let mut decos = Vec::new();
         for (i, &(r, color)) in self.overlays.iter().enumerate() {
-            self.decorations.rect((ConId(u64::MAX - i as u64), 0), r, color, origin, &mut overlays);
+            let key = DecoKey { output: shown.output, con: shown.output, part: Part::Overlay(i) };
+            self.decorations.rect(key, r, color, origin, &mut decos);
         }
-        push_decos(renderer, overlays, &mut elements);
+        push_decos(renderer, &mut decos, &mut elements);
 
         // Layer surfaces in front of windows: overlay ones always, top ones unless a fullscreen window covers them.
         push_layer_elements(renderer, output, Layer::Overlay, &mut elements);
-        if fullscreen.is_none() {
+        if !shown.fullscreen {
             push_layer_elements(renderer, output, Layer::Top, &mut elements);
         }
 
-        // X11 menus and tooltips above everything.
-        let unmanaged = crate::xwayland::unmanaged_elements(self.windows, renderer, tree.get(out_con).rect);
+        // X11 menus and tooltips above all windows.
+        let unmanaged = crate::xwayland::unmanaged_elements(self.windows, renderer, shown.rect);
         elements.extend(unmanaged.into_iter().map(OutputElements::Surface));
 
-        // Floating windows on top, last in the list is topmost.
-        for &f in tree.get(ws).floating_nodes.iter().rev() {
-            if fullscreen.is_some() && !tree.get(f).mapped {
-                continue;
-            }
-            for con in tree.windows_below(f) {
-                if tree.is_window_visible(con) {
-                    self.add_window(renderer, con, origin, &mut elements);
+        for item in &shown.items {
+            match item {
+                Item::Window { window, rect, .. } => {
+                    let at = |offset: Point<i32, Logical>| origin.point(rect.x - offset.x, rect.y - offset.y);
+                    if let Some(window) = self.windows.get(*window) {
+                        let location = at(window.geometry().loc);
+                        push_window(renderer, window, location, origin.scale, shown.fullscreen, &mut elements);
+                    } else if let Some(closed) = self.closing.get(*window) {
+                        let contents = closed.elements::<R>(at(closed.offset), origin.scale);
+                        elements.extend(contents.into_iter().map(OutputElements::Closing));
+                    }
                 }
-            }
-        }
-
-        // Tiling windows and container tabs.
-        let mut stack = vec![ws];
-        while let Some(con) = stack.pop() {
-            let c = tree.get(con);
-            if !c.mapped {
-                continue;
-            }
-            if c.window.is_some() {
-                if tree.is_window_visible(con) {
-                    self.add_window(renderer, con, origin, &mut elements);
+                Item::Border { con, side, rect, role } => {
+                    let colors = self.colors.of(*role);
+                    let color = match side {
+                        Side::IndicatorRight | Side::IndicatorBottom => colors.indicator,
+                        _ => colors.child_border,
+                    };
+                    let key = DecoKey { output: shown.output, con: *con, part: Part::Border(*side) };
+                    self.decorations.rect(key, *rect, color, origin, &mut decos);
                 }
-                continue;
+                Item::Title(title) => self.title(title, shown.output, origin, &mut decos),
             }
-            if matches!(c.layout, Layout::Tabbed | Layout::Stacked) && matches!(c.kind, ConKind::Con | ConKind::Workspace) {
-                let visible = tree.descend_focused(con);
-                if tree.is_window_visible(visible) || !tree.get(visible).is_leaf() {
-                    let mut tabs = Vec::new();
-                    self.container_tabs(con, origin, &mut tabs);
-                    push_decos(renderer, tabs, &mut elements);
-                }
-            }
-            stack.extend(c.nodes.iter().copied());
+            push_decos(renderer, &mut decos, &mut elements);
         }
 
         // Layer surfaces behind the windows.
@@ -377,12 +298,38 @@ impl Scene<'_> {
     }
 }
 
-fn push_decos<R>(renderer: &mut R, decos: Vec<Deco>, elements: &mut Vec<OutputElements<R>>)
+/// A window with its popups. A fullscreen window is offered for direct scanout: when nothing is in front of it,
+/// the display shows its buffer as it is, without the GPU copying it first.
+fn push_window<R>(
+    renderer: &mut R,
+    window: &Window,
+    location: Point<i32, Physical>,
+    scale: f64,
+    fullscreen: bool,
+    elements: &mut Vec<OutputElements<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + Texture + 'static,
+{
+    let Some(surface) = window.wl_surface() else { return };
+    let kind = if fullscreen { Kind::ScanoutCandidate } else { Kind::Unspecified };
+    if window.toplevel().is_some() {
+        for (popup, offset) in PopupManager::popups_for_surface(&surface) {
+            let offset = window.geometry().loc + offset - popup.geometry().loc;
+            let at = location + offset.to_physical_precise_round(scale);
+            elements.extend(render_elements_from_surface_tree(renderer, popup.wl_surface(), at, scale, 1.0, Kind::Unspecified));
+        }
+    }
+    elements.extend(render_elements_from_surface_tree(renderer, &surface, location, scale, 1.0, kind));
+}
+
+/// Moves finished decorations over to `elements`.
+fn push_decos<R>(renderer: &mut R, decos: &mut Vec<Deco>, elements: &mut Vec<OutputElements<R>>)
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + Texture + 'static,
 {
-    for deco in decos {
+    for deco in decos.drain(..) {
         match deco {
             Deco::Solid(e) => elements.push(OutputElements::Solid(e)),
             Deco::Text(text, loc, size) => {

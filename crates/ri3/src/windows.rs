@@ -1,11 +1,11 @@
-//! Bridges windows (Wayland toplevels and X11 windows) and the i3 tree: managing new windows, applying layout
-//! results, keyboard focus.
+//! Bridges windows (Wayland toplevels and X11 windows) and the i3 tree: managing new windows, taking closed ones
+//! out, keyboard focus. Their sizes and positions come from [`crate::layout`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use ri3_tree::{ConId, Owner, Rect, WindowId, WindowInfo};
+use ri3_tree::{ConId, Owner, WindowId, WindowInfo};
+use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::desktop::Window;
-use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::compositor::with_states;
@@ -25,6 +25,8 @@ pub struct Windows {
     next_id: u64,
     /// Toplevels created but not yet managed (they have not done their initial commit).
     pending: Vec<Window>,
+    /// Managed Wayland windows that have drawn something.
+    with_content: HashSet<WindowId>,
     /// Override-redirect X11 windows (menus, tooltips), bottom to top: not in the tree, drawn above everything
     /// at their own position.
     pub unmanaged: Vec<Window>,
@@ -53,6 +55,11 @@ impl Windows {
 
     pub fn all(&self) -> impl Iterator<Item = &Window> {
         self.by_id.values()
+    }
+
+    /// Whether a Wayland window has drawn something.
+    pub fn has_content(&self, id: WindowId) -> bool {
+        self.with_content.contains(&id)
     }
 }
 
@@ -124,13 +131,27 @@ impl Ri3 {
         self.unmanage(&window);
     }
 
+    /// Keeps what a window on screen shows, for as long as the layout on screen has it.
+    pub fn keep_contents(&mut self, window: &Window) {
+        if let Some(id) = Windows::id_of(window)
+            && self.closing.get(id).is_none()
+            && self.layouts.current().placement(id).is_some_and(|p| p.visible)
+            && let Some(contents) = self.backend.contents_of(window)
+        {
+            self.closing.insert(id, contents);
+        }
+    }
+
     /// Takes a closed window out of the tree.
     pub fn unmanage(&mut self, window: &Window) {
         let Some(id) = Windows::id_of(window) else { return };
         if self.windows.by_id.remove(&id).is_none() {
             return;
         }
+        self.windows.with_content.remove(&id);
+        self.keep_contents(window);
         self.space.unmap_elem(window);
+        self.forget_in_layouts(id);
         if let Some(con) = self.tree.find_window(id) {
             self.tree.close(con);
         }
@@ -146,88 +167,19 @@ impl Ri3 {
             w.class = fresh.class;
             w.instance = fresh.instance;
         });
-        self.needs_redraw = true;
+        self.apply_layout();
     }
 
-    /// Recomputes the layout and pushes it to the windows: sizes, positions, visibility, focus.
-    pub fn apply_layout(&mut self) {
-        let usable = self.usable_areas();
-        self.tree.render(&usable);
-        let focused = self.tree.focused(&Owner::User);
-
-        let mut floating: Vec<(ConId, Window, Rect)> = Vec::new();
-        for con in self.tree.all_windows() {
-            let c = self.tree.get(con);
-            let Some(id) = c.window.as_ref().and_then(|w| w.id) else { continue };
-            let Some(window) = self.windows.get(id).cloned() else { continue };
-            let visible = self.tree.is_window_visible(con);
-            let abs = Rect::new(c.rect.x + c.window_rect.x, c.rect.y + c.window_rect.y, c.window_rect.width, c.window_rect.height);
-            let is_floating = self.tree.is_floating(con);
-            let fullscreen = c.fullscreen != ri3_tree::con::FullscreenMode::None;
-
-            if let Some(x11) = window.x11_surface() {
-                crate::xwayland::configure(x11, abs, visible, fullscreen, Some(con) == focused);
-            } else if let Some(toplevel) = window.toplevel() {
-                Self::configure_toplevel(toplevel, abs, is_floating, fullscreen, Some(con) == focused);
-            }
-
-            if visible {
-                if is_floating {
-                    floating.push((con, window, abs));
-                } else {
-                    let loc = (abs.x - window.geometry().loc.x, abs.y - window.geometry().loc.y);
-                    self.space.map_element(window, loc, false);
-                }
-            } else {
-                self.space.unmap_elem(&window);
-            }
-        }
-        // Floating windows above tiling ones, in the tree's stacking order. Activation is set above, not by the
-        // space.
-        for (_, window, abs) in floating {
-            let loc = (abs.x - window.geometry().loc.x, abs.y - window.geometry().loc.y);
-            self.space.map_element(window, loc, false);
-        }
-
-        self.update_keyboard_focus();
-        self.update_surface_scales();
-        self.needs_redraw = true;
-        self.arm_hidden_frames();
-    }
-
-    /// Pushes the tree's layout to a Wayland toplevel.
-    fn configure_toplevel(toplevel: &ToplevelSurface, abs: Rect, is_floating: bool, fullscreen: bool, activated: bool) {
-        toplevel.with_pending_state(|state| {
-            if abs.width > 0 && abs.height > 0 {
-                state.size = Some((abs.width, abs.height).into());
-            }
-            for tiled in [
-                xdg_toplevel::State::TiledLeft,
-                xdg_toplevel::State::TiledRight,
-                xdg_toplevel::State::TiledTop,
-                xdg_toplevel::State::TiledBottom,
-            ] {
-                if is_floating {
-                    state.states.unset(tiled);
-                } else {
-                    state.states.set(tiled);
-                }
-            }
-            if fullscreen {
-                state.states.set(xdg_toplevel::State::Fullscreen);
-            } else {
-                state.states.unset(xdg_toplevel::State::Fullscreen);
-            }
-            if activated {
-                state.states.set(xdg_toplevel::State::Activated);
-            } else {
-                state.states.unset(xdg_toplevel::State::Activated);
-            }
-        });
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
-        } else {
-            toplevel.send_configure();
+    /// Called after a managed toplevel's commit was applied. A client takes a window off the screen by
+    /// committing it without a buffer; it may show it again later, which starts like a new window.
+    pub fn toplevel_committed(&mut self, window: &Window, surface: &WlSurface) {
+        let (Some(id), Some(toplevel)) = (Windows::id_of(window), window.toplevel()) else { return };
+        if with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false) {
+            self.windows.with_content.insert(id);
+        } else if self.windows.with_content.contains(&id) {
+            let hidden = Window::new_wayland_window(toplevel.clone());
+            self.unmanage(window);
+            self.windows.pending.push(hidden);
         }
     }
 

@@ -66,6 +66,14 @@ impl Text {
         ri3_tree::Settings::deco_height_for_font(self.font_height(font))
     }
 
+    /// Logical width of `text` in `font`.
+    pub fn width(&self, text: &str, font: Option<&str>) -> i32 {
+        let Some((_, layout)) = layout_for(&font_description(font)) else { return 0 };
+        layout.set_text(text);
+        layout.set_single_paragraph_mode(true);
+        layout.pixel_size().0
+    }
+
     /// `text` rendered for a `width`×`height` logical area, vertically centred, ellipsized at the end. The
     /// buffer has the area's size in physical pixels at `scale`, so text stays sharp on scaled outputs.
     pub fn render(

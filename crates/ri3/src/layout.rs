@@ -1,0 +1,278 @@
+//! Getting layouts from the tree onto the screen.
+//!
+//! Every change of the tree ends in [`Ri3::apply_layout`]: the new layout becomes a snapshot, its windows are
+//! asked for their new sizes, and it replaces the one on screen once all of them have drawn themselves (see
+//! `ri3_tree::transaction`). Until then the old layout stays, with the old contents: commits of windows that are
+//! ready early are held back, so everything changes in the same frame.
+//!
+//! Keyboard focus does not wait. It follows the tree at once, so typing never goes to the wrong window.
+//!
+//! X11 windows take part without being waited for: X11 has no acknowledgement of a resize.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use ri3_tree::WindowId;
+use ri3_tree::snapshot::{Item, Placement, Snapshot};
+use ri3_tree::transaction::{Commit, Transactions};
+use smithay::reexports::calloop::RegistrationToken;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::utils::Serial;
+use smithay::wayland::compositor::{
+    Barrier, BufferAssignment, CompositorHandler, SurfaceAttributes, add_blocker, with_states,
+};
+use smithay::wayland::shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData};
+
+use crate::state::Ri3;
+use crate::windows::Windows;
+
+/// How long windows may take to draw themselves at a new size before the layout is shown without them.
+const TIMEOUT: Duration = Duration::from_millis(200);
+/// Overrides [`TIMEOUT`] in milliseconds, for tests.
+const TIMEOUT_ENV: &str = "RI3_LAYOUT_TIMEOUT_MS";
+
+pub struct Layouts {
+    transactions: Transactions<Rc<Snapshot>>,
+    /// Commits of windows that drew their new size before the others.
+    held: Vec<HeldCommit>,
+    timer: Option<RegistrationToken>,
+    /// The transaction completes at the end of this event loop iteration.
+    finishing: bool,
+    timeout: Duration,
+}
+
+struct HeldCommit {
+    barrier: Barrier,
+    client: Client,
+}
+
+impl Default for Layouts {
+    fn default() -> Layouts {
+        let timeout = std::env::var(TIMEOUT_ENV).ok().and_then(|v| v.parse().ok()).map(Duration::from_millis);
+        Layouts {
+            transactions: Transactions::new(Rc::default()),
+            held: Vec::new(),
+            timer: None,
+            finishing: false,
+            timeout: timeout.unwrap_or(TIMEOUT),
+        }
+    }
+}
+
+impl Layouts {
+    /// The layout on screen.
+    pub fn current(&self) -> Rc<Snapshot> {
+        self.transactions.current().clone()
+    }
+}
+
+impl Ri3 {
+    /// Computes the layout after a change of the tree and shows it as soon as its windows are ready.
+    pub fn apply_layout(&mut self) {
+        let usable = self.usable_areas();
+        self.tree.render(&usable);
+        self.update_keyboard_focus();
+        // Before the configures, so clients draw their new size at the right resolution.
+        self.update_surface_scales();
+
+        let layout = self.tree.snapshot();
+        if layout != **self.layouts.transactions.latest() {
+            self.layouts.transactions.queue(Rc::new(layout));
+            self.start_layouts();
+        } else if !self.layouts.transactions.is_in_flight() {
+            // Nothing moved, but an X11 client may have changed its own geometry: put it back.
+            self.configure_windows(&layout);
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Starts the queued layout, unless another one is still waiting for its windows.
+    fn start_layouts(&mut self) {
+        while let Some(layout) = self.layouts.transactions.take_next() {
+            let resized = self.configure_windows(&layout);
+            let deadline = Instant::now() + self.layouts.timeout;
+            if !self.layouts.transactions.begin(layout, resized, deadline) {
+                self.arm_layout_timer();
+                return;
+            }
+            self.show_layout();
+        }
+    }
+
+    fn arm_layout_timer(&mut self) {
+        let timer = Timer::from_duration(self.layouts.timeout);
+        let token = self.loop_handle.insert_source(timer, |_, _, state| {
+            state.layouts.timer = None;
+            tracing::debug!(missing = ?state.layouts.transactions.missing(), "layout shown without waiting any longer");
+            state.finish_layout();
+            TimeoutAction::Drop
+        });
+        match token {
+            Ok(token) => self.layouts.timer = Some(token),
+            // Without a timer a hung client could block the layout forever: do not wait at all.
+            Err(_) => self.finish_layout_soon(),
+        }
+    }
+
+    /// Runs before a toplevel's commit is applied: holds it back while other windows of the layout are still
+    /// drawing, and keeps what a window showed before it takes its contents away.
+    pub fn before_toplevel_commit(&mut self, surface: &WlSurface) {
+        let Some(window) = self.windows.find_by_surface(surface) else { return };
+        let Some(id) = Windows::id_of(&window) else { return };
+        let (serial, new_buffer, no_buffer) = with_states(surface, |states| {
+            let role = states.data_map.get::<XdgToplevelSurfaceData>().map(|d| d.lock().unwrap().last_acked.clone());
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            let buffer = &attributes.pending().buffer;
+            let new_buffer = matches!(buffer, Some(BufferAssignment::NewBuffer(_)));
+            (role.flatten().map(|configure| configure.serial), new_buffer, matches!(buffer, Some(BufferAssignment::Removed)))
+        });
+        if no_buffer {
+            self.keep_contents(&window);
+        }
+        if !self.layouts.transactions.is_in_flight() {
+            return;
+        }
+        // A window that has nothing on screen yet is ready with its first buffer. Others may keep theirs, for
+        // example at their minimum size: acknowledging is enough.
+        let Some(serial) = serial.filter(|_| new_buffer || self.windows.has_content(id)) else { return };
+        let commit = self.layouts.transactions.committed(id, serial.into());
+        if commit == Commit::Unrelated {
+            return;
+        }
+        if let Some(client) = surface.client() {
+            let barrier = Barrier::new(false);
+            add_blocker(surface, barrier.clone());
+            self.layouts.held.push(HeldCommit { barrier, client });
+        }
+        if commit == Commit::Complete {
+            self.finish_layout_soon();
+        }
+    }
+
+    /// Stops waiting for a window that is gone.
+    pub fn forget_in_layouts(&mut self, window: WindowId) {
+        if self.layouts.transactions.forget(window) {
+            self.finish_layout_soon();
+        }
+    }
+
+    /// Completes the transaction once the commit being processed is queued with the held ones.
+    fn finish_layout_soon(&mut self) {
+        if !std::mem::replace(&mut self.layouts.finishing, true) {
+            self.loop_handle.insert_idle(|state| state.finish_layout());
+        }
+    }
+
+    /// Applies all held commits and shows the layout they belong to.
+    fn finish_layout(&mut self) {
+        self.layouts.finishing = false;
+        if let Some(timer) = self.layouts.timer.take() {
+            self.loop_handle.remove(timer);
+        }
+        if !self.layouts.transactions.complete() {
+            return;
+        }
+        let held = std::mem::take(&mut self.layouts.held);
+        for commit in &held {
+            commit.barrier.signal();
+        }
+        let dh = self.display_handle.clone();
+        for commit in &held {
+            self.client_compositor_state(&commit.client).blocker_cleared(self, &dh);
+        }
+        self.show_layout();
+        self.start_layouts();
+    }
+
+    /// Puts the windows where the current layout has them.
+    fn show_layout(&mut self) {
+        let layout = self.layouts.current();
+        let placements: HashMap<WindowId, &Placement> = layout.windows.iter().map(|p| (p.window, p)).collect();
+        // Back to front, floating windows above the tiling ones of every output.
+        let mut shown = HashSet::new();
+        for floating in [false, true] {
+            for item in layout.outputs.iter().flat_map(|o| o.items.iter().rev()) {
+                let Item::Window { window: id, rect, .. } = item else { continue };
+                if placements.get(id).is_none_or(|p| p.floating != floating) || !shown.insert(*id) {
+                    continue;
+                }
+                if let Some(window) = self.windows.get(*id).cloned() {
+                    let offset = window.geometry().loc;
+                    self.space.map_element(window, (rect.x - offset.x, rect.y - offset.y), false);
+                }
+            }
+        }
+        for id in placements.keys().filter(|id| !shown.contains(id)) {
+            if let Some(window) = self.windows.get(*id).cloned() {
+                self.space.unmap_elem(&window);
+            }
+        }
+        self.closing.retain(|id| shown.contains(&id));
+        let wants_icons = |item: &Item| matches!(item, Item::Title(title) if title.icon.is_some());
+        if layout.outputs.iter().any(|o| o.items.iter().any(wants_icons)) {
+            self.icons.start(&self.loop_handle);
+        }
+        self.refresh_pointer_focus();
+        self.arm_hidden_frames();
+        self.needs_redraw = true;
+    }
+
+    /// Tells every window its size and state. Returns the visible ones that have to draw a new size first, with
+    /// the serial of the configure that asks for it.
+    fn configure_windows(&self, layout: &Snapshot) -> Vec<(WindowId, u32)> {
+        let mut resized = Vec::new();
+        for p in &layout.windows {
+            let Some(window) = self.windows.get(p.window) else { continue };
+            if let Some(x11) = window.x11_surface() {
+                crate::xwayland::configure(x11, p.rect, p.visible, p.fullscreen, p.focused);
+            } else if let Some(toplevel) = window.toplevel() {
+                let serial = configure_toplevel(toplevel, p);
+                let drawn = toplevel.with_committed_state(|state| state.and_then(|s| s.size));
+                let wanted = Some((p.rect.width, p.rect.height).into());
+                if let Some(serial) = serial
+                    && p.visible
+                    && drawn != wanted
+                {
+                    resized.push((p.window, serial.into()));
+                }
+            }
+        }
+        resized
+    }
+
+    /// Whether a window on screen has not drawn the size the layout gives it.
+    pub fn layout_is_torn(&self) -> bool {
+        self.layouts.transactions.current().windows.iter().filter(|p| p.visible).any(|p| {
+            let toplevel = self.windows.get(p.window).and_then(|w| w.toplevel().cloned());
+            let drawn = toplevel.map(|t| t.with_committed_state(|state| state.and_then(|s| s.size)));
+            drawn.is_some_and(|size| size != Some((p.rect.width, p.rect.height).into()))
+        })
+    }
+}
+
+/// Sends a toplevel its size and state if they changed.
+fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<Serial> {
+    use xdg_toplevel::State;
+    toplevel.with_pending_state(|state| {
+        if p.rect.width > 0 && p.rect.height > 0 {
+            state.size = Some((p.rect.width, p.rect.height).into());
+        }
+        let tiled = [State::TiledLeft, State::TiledRight, State::TiledTop, State::TiledBottom].map(|s| (s, !p.floating));
+        for (flag, on) in tiled.into_iter().chain([(State::Fullscreen, p.fullscreen), (State::Activated, p.focused)]) {
+            if on {
+                state.states.set(flag);
+            } else {
+                state.states.unset(flag);
+            }
+        }
+    });
+    if toplevel.is_initial_configure_sent() {
+        toplevel.send_pending_configure()
+    } else {
+        Some(toplevel.send_configure())
+    }
+}

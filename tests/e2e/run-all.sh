@@ -5,16 +5,25 @@ set -u
 cd /src
 cargo build -q --workspace --bins --examples || exit 1
 mkdir -p target/e2e
+out=target/e2e/out
+rm -rf "$out" && mkdir -p "$out"
+names=""
+# Scenarios run side by side, each with its own runtime directory (sockets, ri3 instances).
 run() { # name outputs config [ri3 options…]
     name=$1 outputs=$2 config=$3
     shift 3
-    echo "===== $name"
-    timeout 180 target/debug/ri3 --backend headless --headless-outputs "$outputs" -c "/src/tests/e2e/$config" \
-        --exec "/src/tests/e2e/$name.sh" "$@" 2>"target/e2e/$name.log" </dev/null | grep --line-buffered -v " INFO "
+    names="$names $name"
+    (
+        export XDG_RUNTIME_DIR="/tmp/ri3-e2e/$name"
+        mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+        timeout 180 target/debug/ri3 --backend headless --headless-outputs "$outputs" -c "/src/tests/e2e/$config" \
+            --exec "/src/tests/e2e/$name.sh" "$@" >"$out/$name" 2>"target/e2e/$name.log" </dev/null
+        echo "ri3 exited with $?" >>"$out/$name"
+    ) &
 }
 # Scenarios that inject input run as an agent session: its socket accepts ri3-agent's input actions.
 agent() { # name
-    echo "--agent $1 --ipc-socket ${XDG_RUNTIME_DIR}/ri3/agent-$1.sock"
+    echo "--agent $1 --ipc-socket /tmp/ri3-e2e/$1/ri3/agent-$1.sock"
 }
 run smoke 1280x720 test.config
 run layout 1280x720 test.config
@@ -29,3 +38,14 @@ run screencopy 1280x720 test.config
 run clipboard 1280x720 test.config
 run input 1280x720 input.config $(agent input)
 run mouse 1280x720 mouse.config $(agent mouse)
+RI3_LAYOUT_TIMEOUT_MS=2000 run transactions 1280x720 test.config
+wait
+
+for name in $names; do
+    echo "===== $name"
+    cat "$out/$name"
+done
+failed=$(grep -lE '^FAIL|exited with [^0]' "$out"/* | xargs -rn1 basename | tr '\n' ' ')
+panicked=$(grep -l 'panicked at' target/e2e/*.log | xargs -rn1 basename | tr '\n' ' ')
+echo "===== ${failed:+failed: $failed}${panicked:+panics: $panicked}"
+[ -z "$failed$panicked" ] && echo "all scenarios passed"

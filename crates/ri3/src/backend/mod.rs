@@ -11,6 +11,7 @@ use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture};
 use ri3_config::config::OutputConfig;
 use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::desktop::Window;
 use smithay::input::keyboard::LedState;
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
@@ -19,6 +20,7 @@ use smithay::backend::renderer::element::RenderElement;
 use smithay::utils::{Buffer, Physical, Rectangle, Size, Transform};
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 
+use crate::closing::ClosingWindow;
 use crate::render::Scene;
 
 /// Background behind all windows.
@@ -47,8 +49,8 @@ impl Backend {
     /// Renders `output` offscreen and returns its pixels.
     pub fn screenshot(&mut self, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
         match self {
-            Backend::Headless(b) => capture(&mut b.renderer, scene, output, Transform::Normal),
-            Backend::Nested(b) => capture(&mut b.renderer, scene, output, Transform::Normal),
+            Backend::Headless(b) => capture(&mut b.renderer, scene, output),
+            Backend::Nested(b) => capture(&mut b.renderer, scene, output),
             Backend::Winit(b) => b.screenshot(scene, output),
             Backend::Udev(b) => b.screenshot(scene, output),
         }
@@ -106,6 +108,16 @@ impl Backend {
         }
     }
 
+    /// The last contents of a window that is closing.
+    pub fn contents_of(&mut self, window: &Window) -> Option<ClosingWindow> {
+        match self {
+            Backend::Headless(b) => ClosingWindow::take(&b.renderer, window),
+            Backend::Nested(b) => ClosingWindow::take(&b.renderer, window),
+            Backend::Winit(b) => b.contents_of(window),
+            Backend::Udev(b) => b.contents_of(window),
+        }
+    }
+
     fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
         match self {
             Backend::Udev(b) => b.import_dmabuf(dmabuf),
@@ -151,7 +163,7 @@ impl Screenshot {
 
 /// Draws `output` into a fresh offscreen buffer of any renderer and reads it back. `transform` is applied
 /// while drawing; `Transform::Normal` gives the picture as the user sees it, whatever the output's rotation.
-pub fn capture<R, T>(renderer: &mut R, scene: &mut Scene, output: &Output, transform: Transform) -> Result<Screenshot, String>
+pub fn capture<R, T>(renderer: &mut R, scene: &mut Scene, output: &Output) -> Result<Screenshot, String>
 where
     R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
     R::TextureId: Send + Clone + Texture + 'static,
@@ -159,7 +171,7 @@ where
     let mode = output.current_mode().ok_or("output has no mode")?;
     let physical = output.current_transform().transform_size(mode.size);
     let elements = scene.output_elements(renderer, output);
-    render_to_image(renderer, &elements, physical, output.current_scale().fractional_scale(), transform)
+    render_to_image(renderer, &elements, physical, output.current_scale().fractional_scale())
 }
 
 /// Renders `elements` into a fresh offscreen buffer of `size` and reads it back as RGBA.
@@ -168,7 +180,6 @@ pub fn render_to_image<R, T, E>(
     elements: &[E],
     size: Size<i32, Physical>,
     scale: f64,
-    transform: Transform,
 ) -> Result<Screenshot, String>
 where
     R: Renderer + Offscreen<T> + Bind<T> + ExportMem,
@@ -178,7 +189,7 @@ where
     let buffer_size: Size<i32, Buffer> = (size.w, size.h).into();
     let mut buffer = renderer.create_buffer(Fourcc::Abgr8888, buffer_size).map_err(|e| format!("{e:?}"))?;
     let mut framebuffer = renderer.bind(&mut buffer).map_err(|e| format!("{e:?}"))?;
-    let mut damage_tracker = OutputDamageTracker::new(size, scale, transform);
+    let mut damage_tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
     damage_tracker
         .render_output(renderer, &mut framebuffer, 0, elements, CLEAR_COLOR)
         .map_err(|e| format!("{e:?}"))?;

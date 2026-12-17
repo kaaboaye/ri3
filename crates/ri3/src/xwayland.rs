@@ -383,7 +383,6 @@ impl Ri3 {
     fn x11_property_changed(&mut self, surface: &X11Surface, property: WmWindowProperty) {
         let Some(con) = self.x11_con(surface) else { return };
         let role = self.xwayland.conn.as_ref().map(|c| c.wm_window_role);
-        let mut relayout = false;
         match property {
             WmWindowProperty::Title => {
                 let title = non_empty(surface.title());
@@ -392,12 +391,10 @@ impl Ri3 {
             WmWindowProperty::Class => {
                 let (class, instance) = (non_empty(surface.class()), non_empty(surface.instance()));
                 self.tree.update_window(con, |w| (w.class, w.instance) = (class, instance));
-                relayout = true;
             }
             WmWindowProperty::WindowType => {
                 let window_type = Some(window_type_name(surface.window_type()).to_string());
                 self.tree.update_window(con, |w| w.window_type = window_type);
-                relayout = true;
             }
             WmWindowProperty::Hints => {
                 let urgent = is_urgent(surface);
@@ -425,10 +422,7 @@ impl Ri3 {
             }
             _ => return,
         }
-        self.needs_redraw = true;
-        if relayout {
-            self.apply_layout();
-        }
+        self.apply_layout();
     }
 
     fn x11_fullscreen_request(&mut self, surface: &X11Surface, enable: bool) {

@@ -59,6 +59,11 @@ pub struct Ri3 {
     pub decorations: Decorations,
     pub colors: Colors,
     pub text: Text,
+    pub icons: crate::icons::Icons,
+    /// The layout on screen, and the one waiting for its windows.
+    pub layouts: crate::layout::Layouts,
+    /// What closed windows showed last, while the layout on screen still has them.
+    pub closing: crate::closing::ClosingWindows,
     /// Something changed since the last frame.
     pub needs_redraw: bool,
     /// Rectangles drawn above everything (drop target and resize indicators while dragging), absolute logical.
@@ -211,6 +216,9 @@ impl Ri3 {
             decorations: Decorations::default(),
             colors,
             text,
+            icons: Default::default(),
+            layouts: Default::default(),
+            closing: Default::default(),
             needs_redraw: true,
             overlays: Vec::new(),
             render_scheduled: false,
@@ -299,12 +307,14 @@ impl Ri3 {
     pub fn scene(&mut self) -> (Scene<'_>, &mut Backend) {
         (
             Scene {
-                tree: &self.tree,
+                layout: self.layouts.current(),
                 windows: &self.windows,
+                closing: &self.closing,
                 decorations: &mut self.decorations,
                 colors: &self.colors,
                 text: &mut self.text,
-                font: self.config.config.font.as_deref(),
+                icons: &mut self.icons,
+                config: &self.config.config,
                 lock: &self.lock,
                 overlays: &self.overlays,
             },
@@ -333,6 +343,9 @@ impl Ri3 {
     /// Renders all outputs and sends frame callbacks.
     pub fn render(&mut self) {
         self.last_render = Instant::now();
+        if tracing::enabled!(target: "ri3::frames", tracing::Level::DEBUG) {
+            tracing::debug!(target: "ri3::frames", torn = self.layout_is_torn(), "frame");
+        }
         let (mut scene, backend) = self.scene();
         backend.render(&mut scene);
         self.needs_redraw = false;

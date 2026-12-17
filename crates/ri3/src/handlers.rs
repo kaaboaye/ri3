@@ -15,7 +15,7 @@ use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState, get_parent, is_sync_subsurface,
+    CompositorClientState, CompositorHandler, CompositorState, add_pre_commit_hook, get_parent, is_sync_subsurface,
 };
 use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
 use smithay::wayland::output::OutputHandler;
@@ -57,6 +57,9 @@ impl CompositorHandler for Ri3 {
             }
             if let Some(window) = self.windows.find_by_surface(&root) {
                 window.on_commit();
+                if root == *surface {
+                    self.toplevel_committed(&window, surface);
+                }
             }
         }
         handle_xdg_commit(&mut self.popups, surface);
@@ -183,6 +186,7 @@ impl XdgShellHandler for Ri3 {
         surface.with_pending_state(|state| {
             state.decoration_mode = Some(DecorationMode::ServerSide);
         });
+        add_pre_commit_hook::<Ri3, _>(surface.wl_surface(), |state, _, surface| state.before_toplevel_commit(surface));
         self.add_toplevel(Window::new_wayland_window(surface));
     }
 

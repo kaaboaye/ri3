@@ -3,6 +3,7 @@
 
     png.py FILE              size and the most common colors, e.g. `1280x720 ff00ff:100%`
     png.py FILE X Y          the color of one pixel
+    png.py FILE row Y COLOR  the first x in row Y with that color, -1 if there is none
 """
 import struct
 import sys
@@ -55,6 +56,10 @@ def main():
     if len(sys.argv) == 4:
         x, y = int(sys.argv[2]), int(sys.argv[3])
         print("%02x%02x%02x" % tuple(rows[y][x * bpp : x * bpp + 3]))
+        return
+    if len(sys.argv) == 5:
+        row, color = rows[int(sys.argv[3])], bytes.fromhex(sys.argv[4])
+        print(next((x for x in range(width) if row[x * bpp : x * bpp + 3] == color), -1))
         return
     counts = Counter()
     for row in rows:

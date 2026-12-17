@@ -66,8 +66,9 @@ pub struct Title {
     pub text: String,
     /// The container's marks as i3 shows them, `[a][b]`, without those starting with `_`.
     pub marks: String,
-    /// The window whose icon to draw, and its horizontal padding, when `title_window_icon` is on.
-    pub icon: Option<(WindowId, i32)>,
+    /// The application whose icon to draw (its class or app id) and the icon's horizontal padding, when
+    /// `title_window_icon` is on.
+    pub icon: Option<(String, i32)>,
 }
 
 /// Which `client.*` color class a container is drawn in.
@@ -224,14 +225,14 @@ impl Tree {
         }
         let c = self.get(con);
         let marks = c.marks.iter().filter(|m| !m.starts_with('_')).map(|m| format!("[{m}]")).collect();
-        let window = c.window.as_ref().and_then(|w| w.id);
+        let app = c.window.as_ref().and_then(|w| w.class.clone());
         items.push(Item::Title(Title {
             con,
             rect,
             role: self.role(con),
             text: self.title(con),
             marks,
-            icon: window.filter(|_| c.window_icon_padding > -1).map(|w| (w, c.window_icon_padding.max(1))),
+            icon: app.filter(|_| c.window_icon_padding > -1).map(|app| (app, c.window_icon_padding.max(1))),
         }));
     }
 
@@ -395,7 +396,7 @@ mod tests {
         let title = s.outputs[0].items.iter().find_map(|i| if let Item::Title(t) = i { Some(t) } else { None }).unwrap();
         assert_eq!(title.text, "w1: w1");
         assert_eq!(title.marks, "[a]");
-        assert_eq!(title.icon, Some((WindowId(1), 3)));
+        assert_eq!(title.icon, Some(("w1".to_string(), 3)));
     }
 
     #[test]

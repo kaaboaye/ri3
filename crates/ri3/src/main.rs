@@ -4,13 +4,16 @@ mod agent;
 mod backend;
 mod bars;
 mod bindings;
+mod closing;
 mod config;
 mod focus;
 mod handlers;
 mod input;
 mod input_config;
+mod icons;
 mod ipc;
 mod layer_shell;
+mod layout;
 mod lock;
 mod mouse;
 mod output_management;
@@ -24,6 +27,7 @@ mod text;
 mod windows;
 mod xwayland;
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
@@ -146,7 +150,8 @@ fn parse_options() -> Options {
 
 fn main() -> std::process::ExitCode {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let colors = std::io::stderr().is_terminal();
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(colors).init();
 
     let options = parse_options();
     match run(&options) {

@@ -41,6 +41,7 @@ use smithay::backend::renderer::{ImportAll, ImportDma, ImportMem, ImportMemWl, R
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu};
+use smithay::desktop::Window;
 use smithay::desktop::utils::send_frames_surface_tree;
 use smithay::input::keyboard::LedState;
 use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
@@ -64,6 +65,7 @@ use ri3_config::config::{AvailableMode, OutputConfig, select_mode};
 
 use super::cursor::CursorTheme;
 use super::{Backend, CLEAR_COLOR, Screenshot};
+use crate::closing::ClosingWindow;
 use crate::render::{OutputElements, Scene};
 use crate::state::Ri3;
 
@@ -244,7 +246,12 @@ impl Udev {
     /// Renders `output` offscreen on the primary GPU.
     pub fn screenshot(&mut self, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
         let mut renderer = self.gpus.single_renderer(&self.primary_gpu).map_err(|err| err.to_string())?;
-        super::capture::<_, GlesTexture>(renderer.as_mut(), scene, output, smithay::utils::Transform::Normal)
+        super::capture::<_, GlesTexture>(renderer.as_mut(), scene, output)
+    }
+
+    pub fn contents_of(&mut self, window: &Window) -> Option<ClosingWindow> {
+        let renderer = self.gpus.single_renderer(&self.primary_gpu).ok()?;
+        ClosingWindow::take(&renderer, window)
     }
 
     /// Turns the monitor behind `output` on with the configured mode, or off. Returns whether it is on.
