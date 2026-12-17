@@ -14,7 +14,6 @@ urgent. Finished things move to the end and are deleted after a while.
 | Agent sessions open as ordinary windows on the workspace the user looks at, without taking the focus; no workspace 11 of their own anymore | branch of the subagent "sesje agentów" | changes decision 4 in README. Hovering must not stop the agent; a desktop size that does not depend on the tile |
 | Agent sessions: `type` loses letters like `ł` in Chromium; a session's private D-Bus starts services that fight with the user's over the shared `XDG_RUNTIME_DIR` (document portal, darkman, keyring); `launch` always says success; no tool for i3 commands in the MCP; Chromium says it crashed after `session stop` | branch of the subagent "sesje agentów" | reported by an agent that used one |
 | Managing windows feels slower than i3: opening, moving, closing | branch `perf-latency-benchmark-vs-i3` | in final tests. Layouts wait 30 ms at most instead of 200, and not for slow apps; also cuts windows off at their tile (Chromium is at least 500 px wide and covered its neighbor); benchmark next to the real i3; `ri3-msg -t timings`. Before merging: drop the committed `tests/perf/__pycache__` |
-| A hot reload leaves the monitor dark for 2 s (1.4 s of it the monitor finding its signal again) | branch `seamless-restart-no-dark-screen` | never lose the signal, no mode set. The part in `ri3-session` works from the next login on |
 | Nothing under the pointer while dragging; text-input and input-method; shortcuts for remote desktops | branch `ri3-dnd-icon-text-input-shortcuts-inhibit` | |
 | Portals: GlobalShortcuts (push-to-talk on a single key), Screenshot, PickColor | branch `portal-global-shortcuts-screenshot` | afterwards install the changed `contrib/ri3.portal` and `ri3-portals.conf` |
 
@@ -35,6 +34,8 @@ tell the developer what to try, remove the worktree.
 ## Waiting for the developer
 
 - Do windows feel as quick as on i3, once the latency work is live?
+- Log out and in once, then restart twice with $mod+Shift+r: the monitor should not go dark anymore. `~/.xsession-errors`
+  says `the monitors go on as they are`, or why not.
 - Try on the real hardware: suspend and wake up (blocked while agents work, the app running them asks for that), the second
   monitor, sharing a window group in a call.
 - One line about ri3 in the global instructions of the developer's agents? (asked, no answer yet)
@@ -49,6 +50,7 @@ tell the developer what to try, remove the worktree.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
   `display_manager` watches for it.
 - `surface missing from known popups` in the log, a few seconds after a restart.
+- `vt_switch` failed once at its first step (Mod+Return opened no terminal), not seen again in 40 runs.
 - Chromium puts its "press Esc" hint off center when a window in tabs goes fullscreen.
 - Every ri3 that starts under `ri3-session` leaves one defunct `Xwayland` child.
 - Programs started after the first login complain that they cannot reach the accessibility bus: it still belongs to the X
@@ -60,6 +62,8 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-17 A restart keeps the picture on the monitors; the next ri3 gets ready while the old one runs. Complete from the
+  next login on, because `ri3-session` holds the seat now.
 - 2026-12-17 Clicks and menus were 10 px off in windows with a margin for their shadow, such as Chromium's.
 - 2026-12-17 Fullscreen of windows in tabs, stacks and splits (black before); apps can make themselves fullscreen (YouTube's
   `f`, F11). Confirmed by the developer.

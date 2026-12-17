@@ -112,7 +112,11 @@ class Monitor:
     unplugged."""
 
     def __init__(self, head):
-        self.sock = connect(f"vnc{head}")
+        self.head = head
+        self.connect()
+
+    def connect(self):
+        self.sock = connect(f"vnc{self.head}")
         self.sock.settimeout(5)
         self.buffer = b""
         # The hardware cursor: (width, height, hotspot, number of visible pixels).
@@ -144,10 +148,22 @@ class Monitor:
 
     def plug(self, width, height):
         """Connects a monitor with this preferred size, or unplugs it (0x0)."""
-        self.sock.sendall(struct.pack(">BxHHBxIHHHHI", 251, width, height, 1, 0, 0, 0, width, height, 0))
+        message = struct.pack(">BxHHBxIHHHHI", 251, width, height, 1, 0, 0, 0, width, height, 0)
+        self.again(lambda: self.sock.sendall(message))
+
+    def again(self, action):
+        """QEMU drops a viewer now and then. Does `action` over a new connection then."""
+        try:
+            return action()
+        except (ConnectionError, BrokenPipeError):
+            self.connect()
+            return action()
 
     def shot(self):
         """What the monitor shows now (the hardware cursor is kept apart, in `cursor`)."""
+        return self.again(self.take_shot)
+
+    def take_shot(self):
         while True:
             # A request for everything is answered at the next refresh; a size change comes first, alone.
             self.sock.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, self.width, self.height))
