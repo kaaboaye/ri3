@@ -181,7 +181,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     if xwayland {
         state.start_xwayland();
     }
-    state.export_session_env();
+    let env_before = state.export_session_env();
 
     state.apply_layout();
     state.run_startup_execs(true);
@@ -193,6 +193,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
 
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;
     state.stop_bars();
+    state::restore_session_env(env_before);
     Ok(())
 }
 

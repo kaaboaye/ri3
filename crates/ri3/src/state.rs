@@ -555,11 +555,14 @@ impl Ri3 {
     /// chooser. Otherwise they open their windows wherever D-Bus itself was started, for an agent session in the
     /// user's ri3. Only for a bus that belongs to this session: an agent's private one, or the user's on real
     /// hardware (where systemd's user services get it too).
-    pub fn export_session_env(&self) {
+    ///
+    /// Returns what the user's services had before, for [`restore_session_env`].
+    pub fn export_session_env(&self) -> SharedEnv {
         let systemd = matches!(self.backend, Backend::Udev(_));
         if !systemd && std::env::var_os(crate::agent::PRIVATE_BUS_ENV).is_none() {
-            return;
+            return Vec::new();
         }
+        let before = if systemd { shared_env(self.session_env().into_iter().map(|(name, _)| name)) } else { Vec::new() };
         let mut cmd = std::process::Command::new("dbus-update-activation-environment");
         cmd.args(systemd.then_some("--systemd"));
         for (name, value) in self.session_env() {
@@ -571,6 +574,7 @@ impl Ri3 {
             Ok(status) if status.success() => {}
             result => tracing::warn!(?result, "could not update D-Bus's environment; portals may not work"),
         }
+        before
     }
 
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
@@ -592,6 +596,35 @@ impl Ri3 {
             })
             .or_else(|| self.layer_surface_under(pos, false))
     }
+}
+
+/// Variables with the values they had, if any.
+pub type SharedEnv = Vec<(&'static str, Option<String>)>;
+
+/// What the user's systemd has for `names`. Another session of the same user, like i3 on the next VT, put it there
+/// and shares it with ri3.
+fn shared_env(names: impl Iterator<Item = &'static str>) -> SharedEnv {
+    let output = std::process::Command::new("systemctl").args(["--user", "show-environment"]).output();
+    let text = output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let value = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('=')).map(str::to_string);
+    names.map(|name| (name, value(name))).collect()
+}
+
+/// Puts back what [`Ri3::export_session_env`] replaced, so services started after ri3 is gone find the session that
+/// is still there.
+pub fn restore_session_env(before: SharedEnv) {
+    let run = |program: &str, args: &[&str], values: Vec<String>| {
+        if !values.is_empty() {
+            let result = std::process::Command::new(program).args(args).args(values).status();
+            if !result.as_ref().is_ok_and(|s| s.success()) {
+                tracing::warn!(?result, "could not restore the environment of the user's services");
+            }
+        }
+    };
+    let (set, unset): (SharedEnv, SharedEnv) = before.into_iter().partition(|(_, value)| value.is_some());
+    let assignments = set.into_iter().map(|(name, value)| format!("{name}={}", value.unwrap_or_default())).collect();
+    run("dbus-update-activation-environment", &["--systemd"], assignments);
+    run("systemctl", &["--user", "unset-environment"], unset.into_iter().map(|(name, _)| name.to_string()).collect());
 }
 
 #[derive(Default)]
