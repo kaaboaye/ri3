@@ -738,30 +738,32 @@ impl Ri3 {
             .open(path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK)
             .map_err(|err| format!("could not open it: {err}"))?;
         let fd = DrmDeviceFd::new(DeviceFd::from(fd));
-        let (drm, notifier) = DrmDevice::new(fd.clone(), true).map_err(|err| format!("DRM: {err}"))?;
+        let (mut drm, notifier) = DrmDevice::new(fd.clone(), true).map_err(|err| format!("DRM: {err}"))?;
         let gbm = GbmDevice::new(fd).map_err(|err| format!("GBM: {err}"))?;
 
-        let render_node = (|| -> Result<DrmNode, String> {
+        let renderer = (|| -> Result<DrmNode, String> {
             let display = unsafe { EGLDisplay::new(gbm.clone()) }.map_err(|err| format!("EGL: {err}"))?;
             let egl_device = EGLDevice::device_for_display(&display).map_err(|err| format!("EGL device: {err}"))?;
             if egl_device.is_software() {
-                return Err("only software rendering is available".into());
+                return Err("it has no driver for 3D acceleration, only software rendering".into());
             }
             let render_node = egl_device.try_get_render_node().ok().flatten().unwrap_or(node);
             udev.gpus.add(render_node, gbm.clone())?;
             Ok(render_node)
-        })()
-        .inspect_err(|err| tracing::warn!(%node, %err, "this GPU cannot render; its monitors are drawn by the primary GPU"))
-        .ok();
-
-        let allocator = match render_node {
-            Some(_) => GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
-            None => udev
-                .devices
-                .values()
-                .find(|d| d.render_node == Some(udev.gpus.primary))
-                .map(|d| d.drm.allocator().clone())
-                .ok_or("it cannot render and the primary GPU is missing")?,
+        })();
+        let primary = udev.devices.values().find(|d| d.render_node == Some(udev.gpus.primary));
+        let (render_node, allocator) = match (renderer, primary) {
+            (Ok(render_node), _) => {
+                (Some(render_node), GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT))
+            }
+            (Err(err), Some(primary)) => {
+                tracing::warn!(%node, %err, "this GPU cannot render; its monitors are drawn by the primary GPU");
+                (None, primary.drm.allocator().clone())
+            }
+            (Err(err), None) => {
+                drm.pause(); // Leaves the console to the kernel, see `Udev::drop`.
+                return Err(format!("ri3 cannot draw with it: {err}"));
+            }
         };
         let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node.into());
         let render_formats = {
