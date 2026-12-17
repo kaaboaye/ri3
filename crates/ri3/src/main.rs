@@ -155,7 +155,17 @@ fn parse_options() -> Options {
     options
 }
 
+/// The file ri3 was started from. After an update that is the new version.
+pub fn program() -> std::io::Result<PathBuf> {
+    let path = std::env::current_exe()?;
+    // What Linux says about a file that was replaced.
+    let replaced = path.to_str().and_then(|p| p.strip_suffix(" (deleted)")).map(PathBuf::from);
+    Ok(replaced.unwrap_or(path))
+}
+
 fn main() -> std::process::ExitCode {
+    // ri3-session may start it under another name.
+    let _ = smithay::reexports::rustix::thread::set_name(c"ri3");
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     let colors = std::io::stderr().is_terminal();
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(colors).init();

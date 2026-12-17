@@ -309,7 +309,7 @@ impl Ri3 {
         criteria.add("title", Some(&format!("^ri3 agent: {}$", regex_escape(name))));
         self.tree.settings.assign.push(Assignment { criteria, target: AssignTarget::Workspace(workspace.clone()) });
 
-        let exe = std::env::current_exe().map_err(|e| format!("cannot find the ri3 binary: {e}"))?;
+        let exe = crate::program().map_err(|e| format!("cannot find the ri3 binary: {e}"))?;
         // A private D-Bus session keeps portals (file chooser) and notifications inside the session. Without it
         // they would show up in the user's, so there is no fallback.
         if !which("dbus-run-session") {

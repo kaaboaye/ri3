@@ -729,7 +729,10 @@ impl Connection {
             });
             let Some(surface) = surface.filter(|_| object.server_id.get() != 0) else { continue };
             if surface.surface(|s| s.committed) == Some(true) {
-                self.send(&surface, surface.request("commit"), &[], None);
+                // Lock screens get their size right away, and must not commit before that.
+                if !object.is("ext_session_lock_surface_v1") {
+                    self.send(&surface, surface.request("commit"), &[], None);
+                }
                 self.unsized_shells.push(object.clone());
             }
         }

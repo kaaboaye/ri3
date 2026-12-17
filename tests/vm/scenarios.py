@@ -68,13 +68,15 @@ class Run:
     def sh(self, command, **options):
         return self.vm.sh(command, **options)[1].strip()
 
-    def start(self, config="", env="", wait=True):
+    def start(self, config="", env="", wait=True, program="ri3"):
         """Starts ri3 from the shell on the first console, like a user would."""
         self.write("/tmp/ri3.config", CONFIG + config)
         self.sh("rm -f /tmp/exit")
-        self.vm.type(f"clear; {env} target/debug/ri3 -c /tmp/ri3.config 2>/tmp/ri3.log; echo $? >/tmp/exit\n")
+        self.vm.type(f"clear; {env} target/debug/{program} -c /tmp/ri3.config 2>/tmp/ri3.log; echo $? >/tmp/exit\n")
         if wait:
-            started = self.wait(lambda: "Xwayland is ready" in self.log() or self.exit_code())
+            # ri3-session starts Xwayland only for the first X11 app.
+            ready = "Xwayland is ready" if program == "ri3" else "ri3 is running"
+            started = self.wait(lambda: ready in self.log() or self.exit_code())
             if not started or self.exit_code():
                 raise Failed(f"ri3 did not start:\n{self.log()}")
 
@@ -463,6 +465,44 @@ def crash(run):
     run.stop()
 
 
+def restart(run):
+    """A new ri3 takes over while apps are open, also when the old one crashed."""
+    vm = run.vm
+    run.start(BAR, program="ri3-session")
+    run.color_window("red", "aa0000", "cat >/tmp/kept")
+    run.color_window("green", "00aa00")
+    run.msg("'[title=red] focus; resize set width 30 ppt'")
+    run.eventually("two windows", lambda: run.shows("00aa00", at_least=60))
+    run.eventually("and a bar", lambda: run.shows("123456", at_least=1))
+
+    def ends_and_returns(what, end, code):
+        before, old = vm.shot(), run.sh("pgrep -x ri3")
+        end()
+        run.eventually(f"{what}: another ri3 runs", lambda: run.sh("pgrep -x ri3") not in ("", old), timeout=8)
+        run.eventually("the picture is the same", lambda: vm.shot().pixels == before.pixels, timeout=8)
+        run.eventually("one bar", lambda: run.sh("pgrep -c -x i3bar"), "1")
+        vm.type(f"{code}\n")
+        run.eventually("typing reaches the window that had the focus", lambda: run.sh("tail -n1 /tmp/kept"), code)
+        time.sleep(0.3)  # for what the terminal shows of it
+
+    ends_and_returns("restart", lambda: run.msg("restart"), "one")
+    ends_and_returns("crash", lambda: run.sh("pkill -ABRT -x ri3"), "two")
+    run.msg(f"exec swaylock -c {LOCK_COLOR} --no-unlock-indicator")
+    run.eventually("locked", lambda: run.shows(LOCK_COLOR, at_least=99))
+    shots = []
+    old = run.sh("pgrep -x ri3")
+    run.sh("pkill -ABRT -x ri3")
+    while run.sh("pgrep -x ri3") in ("", old) or len(shots) < 20:
+        shots.append(vm.shot())
+    run.check("a crash does not show the desktop behind the lock", all(s.share("00aa00") < 1 for s in shots))
+    run.eventually("it is locked again", lambda: run.shows(LOCK_COLOR, at_least=99))
+    vm.key("ret")
+    vm.type("x\n")
+    run.eventually("and can be unlocked", lambda: run.shows("00aa00", at_least=60))
+    run.stop()
+    run.check("the windows are gone with it", run.sh("pgrep foot") == "", run.sh("pgrep -a foot"))
+
+
 def start_errors(run):
     """Starting where ri3 cannot run, or not yet."""
     vm = run.vm
@@ -494,7 +534,7 @@ END""", root=True)
     run.stop()
 
 
-SCENARIOS = [desktop, monitors, hotplug, power, vt_switch, lock, scanout, second_gpu, crash, start_errors]
+SCENARIOS = [desktop, monitors, hotplug, power, vt_switch, lock, scanout, second_gpu, crash, restart, start_errors]
 
 
 def main():

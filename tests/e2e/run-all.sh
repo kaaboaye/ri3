@@ -44,6 +44,8 @@ run mouse 1280x720 mouse.config $(agent mouse)
 RI3_LAYOUT_TIMEOUT_MS=2000 run transactions 1280x720 test.config
 # Under ri3-session, which keeps the apps while ri3 restarts.
 RI3_E2E_PROGRAM=ri3-session run restart 1280x720 test.config
+mkdir -p /tmp/ri3-upgrade && cp target/debug/ri3 /tmp/ri3-upgrade/ri3
+RI3_PROGRAM=/tmp/ri3-upgrade/ri3 RI3_E2E_PROGRAM=ri3-session run upgrade 1280x720 test.config
 # On the GPU, where there is one (any scenario runs there with RI3_E2E_BACKEND=headless-gpu).
 [ -e /dev/dri/renderD128 ] && RI3_E2E_BACKEND=headless-gpu RI3_LAYOUT_TIMEOUT_MS=2000 run fences 1280x720 test.config
 # Screen sharing needs a portal, PipeWire and a session bus around ri3.

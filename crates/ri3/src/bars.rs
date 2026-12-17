@@ -130,7 +130,7 @@ fn bar_command_line(bar: &BarConfig, ri3_bar: &str, socket: &Path) -> String {
 
 /// `ri3-bar` next to the running `ri3` (a build tree or an install prefix), else from `PATH`.
 fn ri3_bar_program() -> String {
-    std::env::current_exe()
+    crate::program()
         .ok()
         .map(|exe| exe.with_file_name("ri3-bar"))
         .filter(|p| p.is_file())
