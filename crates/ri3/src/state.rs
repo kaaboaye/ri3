@@ -12,7 +12,7 @@ use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction};
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Display, DisplayHandle};
+use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
 use smithay::utils::{Logical, Point};
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::output::OutputManagerState;
@@ -25,7 +25,10 @@ use smithay::wayland::socket::ListeningSocketSource;
 use ri3_tree::{Owner, Rect, Settings, Tree};
 
 use crate::backend::Backend;
+use crate::config::LoadedConfig;
+use crate::ipc::IpcClients;
 use crate::render::{Colors, Decorations, Scene};
+use crate::text::Text;
 use crate::windows::Windows;
 use crate::{BackendKind, Options};
 
@@ -46,8 +49,16 @@ pub struct Ri3 {
     pub windows: Windows,
     pub decorations: Decorations,
     pub colors: Colors,
+    pub text: Text,
     /// Something changed since the last frame.
     pub needs_redraw: bool,
+
+    pub config: LoadedConfig,
+    /// The `-c` path, kept for `reload`.
+    pub config_path_override: Option<PathBuf>,
+    /// The active binding mode.
+    pub binding_mode: String,
+    pub ipc_clients: IpcClients,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -102,8 +113,13 @@ impl Ri3 {
             })?;
         }
 
+        let text = Text::default();
+        let config = crate::config::load(options.config.as_deref());
+        let settings = Settings::from_config(&config.config, text.deco_height(config.config.font.as_deref()));
+        let colors = crate::config::colors(&config.config);
+
         // The tree mirrors the backend's outputs.
-        let mut tree = Tree::new(Settings::default());
+        let mut tree = Tree::new(settings);
         for output in backend.outputs() {
             let Some(geo) = space.output_geometry(&output) else { continue };
             tree.add_output(&output.name(), Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h), Owner::User);
@@ -129,8 +145,13 @@ impl Ri3 {
             tree,
             windows: Windows::default(),
             decorations: Decorations::default(),
-            colors: Colors::default(),
+            colors,
+            text,
             needs_redraw: true,
+            config,
+            config_path_override: options.config.clone(),
+            binding_mode: "default".into(),
+            ipc_clients: IpcClients::default(),
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
@@ -163,6 +184,14 @@ impl Ri3 {
 
     /// Runs after every event loop iteration.
     pub fn after_dispatch(&mut self) {
+        let effects = self.tree.take_effects();
+        if !effects.is_empty() {
+            self.apply_effects(effects);
+            self.apply_layout();
+        }
+        for event in self.tree.take_events() {
+            self.broadcast(event.event_type, &event.payload);
+        }
         self.space.refresh();
         self.popups.cleanup();
         if let Err(err) = self.display_handle.flush_clients() {
@@ -172,7 +201,14 @@ impl Ri3 {
 
     pub fn scene(&mut self) -> (Scene<'_>, &mut Backend) {
         (
-            Scene { tree: &self.tree, windows: &self.windows, decorations: &mut self.decorations, colors: &self.colors },
+            Scene {
+                tree: &self.tree,
+                windows: &self.windows,
+                decorations: &mut self.decorations,
+                colors: &self.colors,
+                text: &mut self.text,
+                font: self.config.config.font.as_deref(),
+            },
             &mut self.backend,
         )
     }
@@ -197,6 +233,69 @@ impl Ri3 {
                 }
             }
         }
+    }
+
+    /// Runs an i3 command string for the user (key bindings, `i3-msg`) and returns i3's per-command results.
+    pub fn run_user_command(&mut self, input: &str) -> Vec<ri3_ipc::reply::CommandResult> {
+        let outcome = self.tree.run_command_str(input, &Owner::User);
+        self.apply_effects(outcome.effects);
+        self.apply_layout();
+        outcome.results
+    }
+
+    /// Carries out what commands asked the compositor to do.
+    pub fn apply_effects(&mut self, effects: Vec<ri3_tree::Effect>) {
+        use ri3_tree::Effect;
+        for effect in effects {
+            match effect {
+                Effect::Exec { command, .. } => self.spawn(&command),
+                Effect::Kill { window, mode } => self.kill_window(window, mode),
+                Effect::Mode { name } => {
+                    let pango = self.config.config.mode(&name).is_some_and(|m| m.pango_markup);
+                    if name == "default" || self.config.config.mode(&name).is_some() {
+                        self.binding_mode = name.clone();
+                        self.broadcast(ri3_ipc::EventType::Mode, &serde_json::json!({ "change": name, "pango_markup": pango }));
+                    } else {
+                        tracing::warn!(%name, "no such binding mode");
+                    }
+                }
+                Effect::Exit => {
+                    self.broadcast(ri3_ipc::EventType::Shutdown, &serde_json::json!({ "change": "exit" }));
+                    self.loop_signal.stop();
+                }
+                // On Wayland a restart would end every client's connection; like sway, restart reloads.
+                Effect::Reload | Effect::Restart => self.reload_config(),
+                Effect::Bar { command } => {
+                    tracing::debug!(?command, "bar command");
+                    self.broadcast(ri3_ipc::EventType::BarconfigUpdate, &serde_json::json!({}));
+                }
+                Effect::WarpPointer { x, y } => self.warp_pointer(x, y),
+            }
+        }
+    }
+
+    fn kill_window(&mut self, id: ri3_tree::WindowId, mode: ri3_config::command::KillMode) {
+        let Some(window) = self.windows.get(id).cloned() else { return };
+        let Some(toplevel) = window.toplevel() else { return };
+        match mode {
+            ri3_config::command::KillMode::Window => toplevel.send_close(),
+            ri3_config::command::KillMode::Client => {
+                if let Ok(client) = self.display_handle.get_client(toplevel.wl_surface().id()) {
+                    self.display_handle.backend_handle().kill_client(client.id(), DisconnectReason::ConnectionClosed);
+                }
+            }
+        }
+    }
+
+    fn warp_pointer(&mut self, x: i32, y: i32) {
+        let pointer = self.seat.get_pointer().unwrap();
+        let location = Point::from((x as f64, y as f64));
+        let under = self.surface_under(location);
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        let time = smithay::backend::input::InputTime::now();
+        pointer.motion(self, under, &smithay::input::pointer::MotionEvent { location, serial, time });
+        pointer.frame(self);
+        self.tree.set_pointer_position(&Owner::User, x, y);
     }
 
     /// Starts `command` through `sh -c` in the session environment.

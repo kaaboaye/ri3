@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use ri3_tree::con::{BorderStyle, ConKind, Layout};
 use ri3_tree::{ConId, Owner, Rect, Tree};
+use smithay::backend::renderer::element::memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement};
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::{AsRenderElements, Kind};
@@ -11,12 +12,21 @@ use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
 use smithay::output::Output;
 use smithay::utils::Scale;
 
+use crate::text::Text;
 use crate::windows::Windows;
 
 smithay::backend::renderer::element::render_elements! {
     pub OutputElements<R> where R: ImportAll + ImportMem;
     Surface=WaylandSurfaceRenderElement<R>,
     Solid=SolidColorRenderElement,
+    Text=MemoryRenderBufferRenderElement<R>,
+}
+
+/// A decoration piece before it is turned into a renderer-specific element.
+pub enum Deco {
+    Solid(SolidColorRenderElement),
+    /// Text buffer at an output-local position.
+    Text(MemoryRenderBuffer, (i32, i32)),
 }
 
 /// One i3 `client.*` color class.
@@ -68,20 +78,20 @@ pub struct Decorations {
 }
 
 impl Decorations {
-    fn rect(&mut self, key: (ConId, u8), r: Rect, color: [f32; 4], origin: (i32, i32), out: &mut Vec<SolidColorRenderElement>) {
+    fn rect(&mut self, key: (ConId, u8), r: Rect, color: [f32; 4], origin: (i32, i32), out: &mut Vec<Deco>) {
         if r.width <= 0 || r.height <= 0 {
             return;
         }
         let buffer = self.buffers.entry(key).or_insert_with(|| SolidColorBuffer::new((r.width, r.height), color));
         buffer.update((r.width, r.height), color);
         self.used.push(key);
-        out.push(SolidColorRenderElement::from_buffer(
+        out.push(Deco::Solid(SolidColorRenderElement::from_buffer(
             buffer,
             (r.x - origin.0, r.y - origin.1),
             Scale::from(1.0),
             1.0,
             Kind::Unspecified,
-        ));
+        )));
     }
 
     /// Forgets buffers of containers that were not drawn this frame.
@@ -97,6 +107,8 @@ pub struct Scene<'a> {
     pub windows: &'a Windows,
     pub decorations: &'a mut Decorations,
     pub colors: &'a Colors,
+    pub text: &'a mut Text,
+    pub font: Option<&'a str>,
 }
 
 impl Scene<'_> {
@@ -116,7 +128,7 @@ impl Scene<'_> {
     }
 
     /// Borders and the in-frame titlebar of a window container.
-    fn window_decorations(&mut self, con: ConId, origin: (i32, i32), out: &mut Vec<SolidColorRenderElement>) {
+    fn window_decorations(&mut self, con: ConId, origin: (i32, i32), out: &mut Vec<Deco>) {
         let tree = self.tree;
         let c = tree.get(con);
         let style = tree.effective_border_style(con);
@@ -162,7 +174,13 @@ impl Scene<'_> {
     }
 
     /// A titlebar or tab: background plus a 1px border, like i3 draws it.
-    fn titlebar(&mut self, con: ConId, t: Rect, colors: ColorClass, origin: (i32, i32), out: &mut Vec<SolidColorRenderElement>) {
+    fn titlebar(&mut self, con: ConId, t: Rect, colors: ColorClass, origin: (i32, i32), out: &mut Vec<Deco>) {
+        // Text first: elements are listed front to back.
+        let title = self.title_of(con);
+        let padding = 2;
+        if let Some(buffer) = self.text.render(&title, self.font, colors.text, t.width - 2 * padding, t.height - 2) {
+            out.push(Deco::Text(buffer, (t.x + padding - origin.0, t.y + 1 - origin.1)));
+        }
         let deco = &mut *self.decorations;
         deco.rect((con, 4), Rect::new(t.x, t.y, t.width, 1), colors.border, origin, out);
         deco.rect((con, 5), Rect::new(t.x, t.y + t.height - 1, t.width, 1), colors.border, origin, out);
@@ -172,7 +190,43 @@ impl Scene<'_> {
     }
 
     /// Tabs or stack titles of a tabbed/stacked container.
-    fn container_tabs(&mut self, con: ConId, origin: (i32, i32), out: &mut Vec<SolidColorRenderElement>) {
+    /// The text of a titlebar: the window title (through `title_format`), or for split containers i3's
+    /// layout summary like `H[foot V[foot foot]]`.
+    fn title_of(&self, con: ConId) -> String {
+        let tree = self.tree;
+        let c = tree.get(con);
+        if let Some(w) = &c.window {
+            let title = w.title.clone().unwrap_or_default();
+            return match &c.title_format {
+                Some(f) => f
+                    .replace("%title", &title)
+                    .replace("%class", w.class.as_deref().unwrap_or(""))
+                    .replace("%instance", w.instance.as_deref().unwrap_or("")),
+                None => title,
+            };
+        }
+        let prefix = match c.layout {
+            Layout::SplitH => "H",
+            Layout::SplitV => "V",
+            Layout::Stacked => "S",
+            Layout::Tabbed => "T",
+            _ => "",
+        };
+        let inner: Vec<String> = c
+            .nodes
+            .iter()
+            .map(|&child| {
+                let ch = tree.get(child);
+                match &ch.window {
+                    Some(w) => w.class.clone().unwrap_or_default(),
+                    None => self.title_of(child),
+                }
+            })
+            .collect();
+        format!("{prefix}[{}]", inner.join(" "))
+    }
+
+    fn container_tabs(&mut self, con: ConId, origin: (i32, i32), out: &mut Vec<Deco>) {
         let tree = self.tree;
         let c = tree.get(con);
         for &child in &c.nodes {
@@ -186,32 +240,37 @@ impl Scene<'_> {
         }
     }
 
+    fn add_window<R>(&mut self, renderer: &mut R, con: ConId, origin: (i32, i32), elements: &mut Vec<OutputElements<R>>)
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + Texture + 'static,
+    {
+        let tree = self.tree;
+        let c = tree.get(con);
+        let Some(window) = c.window.as_ref().and_then(|w| w.id).and_then(|id| self.windows.get(id)) else {
+            return;
+        };
+        let abs = (c.rect.x + c.window_rect.x - window.geometry().loc.x, c.rect.y + c.window_rect.y - window.geometry().loc.y);
+        let loc = (abs.0 - origin.0, abs.1 - origin.1);
+        let surfaces: Vec<WaylandSurfaceRenderElement<R>> =
+            window.render_elements(renderer, loc.into(), Scale::from(1.0), 1.0);
+        elements.extend(surfaces.into_iter().map(OutputElements::Surface));
+        let mut decos = Vec::new();
+        self.window_decorations(con, origin, &mut decos);
+        push_decos(renderer, decos, elements);
+    }
+
     /// The elements of `output`, front to back.
     pub fn output_elements<R>(&mut self, renderer: &mut R, output: &Output) -> Vec<OutputElements<R>>
     where
         R: Renderer + ImportAll + ImportMem,
-        R::TextureId: Clone + Texture + 'static,
+        R::TextureId: Send + Clone + Texture + 'static,
     {
         let tree = self.tree;
         let Some(out_con) = tree.output_by_name(&output.name()) else { return Vec::new() };
         let origin = (tree.get(out_con).rect.x, tree.get(out_con).rect.y);
         let Some(ws) = tree.visible_workspace(out_con) else { return Vec::new() };
         let mut elements: Vec<OutputElements<R>> = Vec::new();
-
-        let mut add_window = |scene: &mut Self, con: ConId, elements: &mut Vec<OutputElements<R>>| {
-            let c = tree.get(con);
-            let Some(window) = c.window.as_ref().and_then(|w| w.id).and_then(|id| scene.windows.get(id)) else {
-                return;
-            };
-            let abs = (c.rect.x + c.window_rect.x - window.geometry().loc.x, c.rect.y + c.window_rect.y - window.geometry().loc.y);
-            let loc = (abs.0 - origin.0, abs.1 - origin.1);
-            let surfaces: Vec<WaylandSurfaceRenderElement<R>> =
-                window.render_elements(renderer, loc.into(), Scale::from(1.0), 1.0);
-            elements.extend(surfaces.into_iter().map(OutputElements::Surface));
-            let mut decos = Vec::new();
-            scene.window_decorations(con, origin, &mut decos);
-            elements.extend(decos.into_iter().map(OutputElements::Solid));
-        };
 
         // Floating windows on top, last in the list is topmost.
         let fullscreen = tree.fullscreen_covering(ws);
@@ -221,7 +280,7 @@ impl Scene<'_> {
             }
             for con in tree.windows_below(f) {
                 if tree.is_window_visible(con) {
-                    add_window(self, con, &mut elements);
+                    self.add_window(renderer, con, origin, &mut elements);
                 }
             }
         }
@@ -235,7 +294,7 @@ impl Scene<'_> {
             }
             if c.window.is_some() {
                 if tree.is_window_visible(con) {
-                    add_window(self, con, &mut elements);
+                    self.add_window(renderer, con, origin, &mut elements);
                 }
                 continue;
             }
@@ -244,7 +303,7 @@ impl Scene<'_> {
                 if tree.is_window_visible(visible) || !tree.get(visible).is_leaf() {
                     let mut tabs = Vec::new();
                     self.container_tabs(con, origin, &mut tabs);
-                    elements.extend(tabs.into_iter().map(OutputElements::Solid));
+                    push_decos(renderer, tabs, &mut elements);
                 }
             }
             stack.extend(c.nodes.iter().copied());
@@ -254,5 +313,33 @@ impl Scene<'_> {
 
     pub fn finish_frame(&mut self) {
         self.decorations.finish_frame();
+        self.text.finish_frame();
+    }
+}
+
+fn push_decos<R>(renderer: &mut R, decos: Vec<Deco>, elements: &mut Vec<OutputElements<R>>)
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + Texture + 'static,
+{
+    for deco in decos {
+        match deco {
+            Deco::Solid(e) => elements.push(OutputElements::Solid(e)),
+            Deco::Text(buffer, loc) => {
+                let element = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    (loc.0 as f64, loc.1 as f64),
+                    &buffer,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                );
+                match element {
+                    Ok(e) => elements.push(OutputElements::Text(e)),
+                    Err(err) => tracing::warn!(?err, "failed to upload title text"),
+                }
+            }
+        }
     }
 }

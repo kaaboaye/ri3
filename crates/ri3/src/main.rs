@@ -1,11 +1,14 @@
 //! ri3: an i3-compatible tiling Wayland compositor.
 
 mod backend;
+mod bindings;
+mod config;
 mod handlers;
 mod input;
 mod ipc;
 mod render;
 mod state;
+mod text;
 mod windows;
 
 use std::path::PathBuf;
@@ -88,6 +91,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let display: Display<Ri3> = Display::new()?;
     let mut state = Ri3::new(&mut event_loop, display, &options)?;
 
+    state.apply_layout();
+    state.run_startup_execs(true);
     if let Some(command) = &options.startup_command {
         state.spawn(command);
     }

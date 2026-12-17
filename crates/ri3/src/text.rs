@@ -1,0 +1,108 @@
+//! Titlebar text, drawn with pango and cairo like i3 does, cached between frames.
+
+use std::collections::HashMap;
+
+use pangocairo::cairo;
+use pangocairo::pango;
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
+use smithay::utils::Transform;
+
+/// i3's fallback font when none is configured (its X core default, `fixed`, is about this size).
+const DEFAULT_FONT: &str = "monospace 9";
+
+/// Turns an i3 font spec into a pango description: `pango:DejaVu Sans 10` → `DejaVu Sans 10`. X core
+/// font names (`-misc-fixed-…`) are not available on Wayland and fall back to a monospace font.
+pub fn font_description(spec: Option<&str>) -> pango::FontDescription {
+    let name = match spec {
+        Some(s) if s.starts_with("pango:") => s.trim_start_matches("pango:").trim(),
+        Some(s) if !s.starts_with('-') && !s.is_empty() => s,
+        _ => DEFAULT_FONT,
+    };
+    pango::FontDescription::from_string(name)
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    text: String,
+    font: String,
+    color: [u8; 4],
+    width: i32,
+    height: i32,
+}
+
+#[derive(Default)]
+pub struct Text {
+    cache: HashMap<Key, MemoryRenderBuffer>,
+    used: Vec<Key>,
+}
+
+fn layout_for(font: &pango::FontDescription) -> Option<(cairo::Context, pango::Layout)> {
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok()?;
+    let cr = cairo::Context::new(&surface).ok()?;
+    let layout = pangocairo::functions::create_layout(&cr);
+    layout.set_font_description(Some(font));
+    Some((cr, layout))
+}
+
+impl Text {
+    /// Pixel height of one line in `font` (i3's `font.height`).
+    pub fn font_height(&self, font: Option<&str>) -> i32 {
+        let desc = font_description(font);
+        layout_for(&desc).map(|(_, layout)| layout.pixel_size().1).unwrap_or(13)
+    }
+
+    /// Titlebar height for `font`, like i3's `render_deco_height`.
+    pub fn deco_height(&self, font: Option<&str>) -> i32 {
+        ri3_tree::Settings::deco_height_for_font(self.font_height(font))
+    }
+
+    /// `text` rendered into a `width`×`height` buffer, vertically centred, ellipsized at the end.
+    pub fn render(&mut self, text: &str, font: Option<&str>, color: [f32; 4], width: i32, height: i32) -> Option<MemoryRenderBuffer> {
+        if width <= 0 || height <= 0 || text.is_empty() {
+            return None;
+        }
+        let key = Key {
+            text: text.to_string(),
+            font: font.unwrap_or("").to_string(),
+            color: color.map(|c| (c * 255.0).round() as u8),
+            width,
+            height,
+        };
+        self.used.push(key.clone());
+        if let Some(buffer) = self.cache.get(&key) {
+            return Some(buffer.clone());
+        }
+
+        let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
+        {
+            let cr = cairo::Context::new(&surface).ok()?;
+            let layout = pangocairo::functions::create_layout(&cr);
+            layout.set_font_description(Some(&font_description(font)));
+            layout.set_text(text);
+            layout.set_width(width * pango::SCALE);
+            layout.set_ellipsize(pango::EllipsizeMode::End);
+            layout.set_single_paragraph_mode(true);
+            let (_, text_height) = layout.pixel_size();
+            cr.set_source_rgba(color[0] as f64, color[1] as f64, color[2] as f64, color[3] as f64);
+            cr.move_to(0.0, ((height - text_height) / 2) as f64);
+            pangocairo::functions::show_layout(&cr, &layout);
+        }
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().ok()?;
+        // cairo ARGB32 is premultiplied native-endian ARGB, i.e. DRM Argb8888 on little-endian.
+        let mut packed = Vec::with_capacity(width as usize * height as usize * 4);
+        for row in 0..height as usize {
+            packed.extend_from_slice(&data[row * stride..row * stride + width as usize * 4]);
+        }
+        let buffer = MemoryRenderBuffer::from_slice(&packed, Fourcc::Argb8888, (width, height), 1, Transform::Normal, None);
+        self.cache.insert(key, buffer.clone());
+        Some(buffer)
+    }
+
+    pub fn finish_frame(&mut self) {
+        let used = std::mem::take(&mut self.used);
+        self.cache.retain(|k, _| used.contains(k));
+    }
+}

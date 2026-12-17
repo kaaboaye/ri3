@@ -68,7 +68,7 @@ impl Screenshot {
 pub fn capture<R, T>(renderer: &mut R, scene: &mut Scene, output: &Output) -> Result<Screenshot, String>
 where
     R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
-    R::TextureId: Clone + Texture + 'static,
+    R::TextureId: Send + Clone + Texture + 'static,
 {
     let mode = output.current_mode().ok_or("output has no mode")?;
     let size: Size<i32, Buffer> = (mode.size.w, mode.size.h).into();

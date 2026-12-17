@@ -4,7 +4,11 @@ use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyboardKeyEvent,
     PointerAxisEvent, PointerButtonEvent,
 };
+use ri3_config::config::Binding;
+use smithay::backend::input::KeyState;
 use smithay::input::keyboard::FilterResult;
+
+use crate::bindings::KeyEvent;
 use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
 use smithay::utils::SERIAL_COUNTER;
 
@@ -16,10 +20,27 @@ impl Ri3 {
             InputEvent::Keyboard { event, .. } => {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time(&event);
+                let release = event.state() == KeyState::Released;
                 let keyboard = self.seat.get_keyboard().unwrap();
-                keyboard.input::<(), _>(self, event.key_code(), event.state(), serial, time, |_, _, _| {
-                    FilterResult::Forward
+                let action = keyboard.input::<Option<Binding>, _>(self, event.key_code(), event.state(), serial, time, |state, mods, handle| {
+                    let raw_syms = handle.raw_syms();
+                    let key = KeyEvent {
+                        keycode: handle.raw_code().raw(),
+                        raw_syms: &raw_syms,
+                        modified_sym: handle.modified_sym(),
+                        release,
+                    };
+                    if let Some(binding) = state.match_binding(&key, mods) {
+                        FilterResult::Intercept(Some(binding))
+                    } else if !release && state.has_release_binding(&key, mods) {
+                        FilterResult::Intercept(None)
+                    } else {
+                        FilterResult::Forward
+                    }
                 });
+                if let Some(Some(binding)) = action {
+                    self.run_binding(&binding);
+                }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
                 let Some(output) = self.space.outputs().next().cloned() else { return };
