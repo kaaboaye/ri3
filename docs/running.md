@@ -28,10 +28,12 @@ starts on a VT and neither `WAYLAND_DISPLAY` nor `DISPLAY` is set.
 2. Start ri3 with a log file, and your keyboard layout if it is not US:
 
        cd ~/code/ri3
-       XKB_DEFAULT_LAYOUT=pl target/debug/ri3 2>/tmp/ri3.log
+       target/debug/ri3 2>/tmp/ri3.log
 
    ri3 logs `ri3 is running` with the Wayland socket and the IPC socket, one `enabled` line per monitor, and
-   exits with an error (giving the console back) if it cannot open the seat, the GPU or any monitor.
+   exits with an error (giving the console back) if it cannot open the seat, the GPU or any monitor. The keyboard
+   layout comes from `input` lines in the config (see [Keyboard, mouse and touchpad](#keyboard-mouse-and-touchpad));
+   without them, `XKB_DEFAULT_LAYOUT=pl` in front of the command does the same.
 3. What to expect: the monitors switch mode (they go black for a moment), then you see an empty black desktop
    with a mouse pointer and your `bar {}` blocks drawn by `ri3-bar` (it has to sit next to the `ri3` binary or
    be on `PATH`). Your config's `exec` lines run and your bindings work: `$mod+Return`
@@ -73,7 +75,7 @@ Other knobs, read when ri3 starts:
 
 | variable | effect |
 | --- | --- |
-| `XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_VARIANT`, `XKB_DEFAULT_OPTIONS` | keyboard layout (there is no `input` directive yet) |
+| `XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_VARIANT`, `XKB_DEFAULT_OPTIONS` | keyboard layout where no `input` line sets one |
 | `XCURSOR_THEME`, `XCURSOR_SIZE` | pointer theme and size (default `default`, 24) |
 | `RI3_DRM_DEVICE` | render with this GPU, e.g. `/dev/dri/card1`, instead of the boot GPU |
 | `RUST_LOG` | log level |
@@ -105,6 +107,76 @@ scaled down. Titlebars are drawn at the monitor's resolution.
 
 `wlr-randr` and `kanshi` work through wlr-output-management; what they change lasts until the next `reload`.
 
+## Keyboard, mouse and touchpad
+
+i3 leaves input devices to X (`setxkbmap`, `xset r rate`, `xinput`, `/etc/X11/xorg.conf.d`); ri3 configures them
+itself with sway's `input` directive. i3 would reject it, so to share one config keep the ri3-only lines in
+`~/.config/ri3/config` (read instead of the i3 one) next to `include ~/.config/i3/config`:
+
+    # setxkbmap pl -option caps:escape; xset r rate 250 40
+    input type:keyboard {
+        xkb_layout pl
+        xkb_options caps:escape
+        repeat_delay 250
+        repeat_rate 40
+    }
+    input type:touchpad {
+        tap enabled
+        natural_scroll enabled
+        dwt enabled
+    }
+    input type:pointer accel_profile flat
+
+The identifier is `*`, a type (`type:keyboard`, `type:pointer`, `type:touchpad`, `type:touch`, `type:tablet_tool`,
+`type:switch`) or one device as `vendor:product:name`, which ri3 logs at `input device` when the device appears (like
+`swaymsg -t get_inputs` shows it). The most specific line wins. Options: `xkb_layout`, `xkb_variant`, `xkb_options`,
+`xkb_model`, `xkb_rules`, `repeat_delay` (ms), `repeat_rate` (per second), `natural_scroll`, `tap`,
+`tap_button_map lrm|lmr`, `accel_profile flat|adaptive`, `pointer_accel -1..1`, `left_handed`, `middle_emulation`,
+`dwt`, `scroll_method two_finger|edge|on_button_down|none`, `scroll_factor`, `click_method button_areas|clickfinger`;
+on/off options take `enabled`/`disabled`. They apply at startup, on `reload` and when a device is plugged in. A
+keyboard with its own `xkb_*` lines switches the layout while it is typed on. Agent sessions always use the layout of
+the keyboard you type with.
+
+The mouse works like in i3: clicking a titlebar or tab focuses it, scrolling on tabs switches tabs, `floating_modifier`
+plus left drag moves floating windows and plus right drag resizes them (tiling ones too, at the nearest border),
+dragging borders resizes, `tiling_drag` moves tiled windows by their titlebar or with the modifier (hold
+`tiling_drag swap_modifier` to swap instead), `bindsym button1..9` with `--whole-window`, `--border`,
+`--exclude-titlebar` and `--release` run on the clicked window, and `focus_follows_mouse` and `mouse_warping` behave
+as in i3. A key press during a drag cancels it. Games and 3D apps can lock or confine the pointer.
+
+## Locking, idle and monitor power
+
+i3 setups lock with `xss-lock`/`i3lock` and blank the screen with `xset dpms`; on Wayland the compositor provides
+the hooks and swayidle/swaylock use them (`pacman -S swaylock swayidle`). Monitors are turned off with sway's
+command `output <name|*> power off|on|toggle` (a ri3 extension) or any wlr-output-power-management tool (`wlopm`).
+For example:
+
+    # i3:  exec --no-startup-id xss-lock --transfer-sleep-lock -- i3lock --nofork -c 000000
+    #      exec --no-startup-id xset dpms 600
+    #      bindsym $mod+Escape exec loginctl lock-session
+    exec swayidle -w \
+        timeout 300 'swaylock -f -c 000000' \
+        timeout 600 'ri3-msg "output * power off"' resume 'ri3-msg "output * power on"' \
+        before-sleep 'swaylock -f -c 000000' \
+        lock 'swaylock -f -c 000000'
+    bindsym $mod+Escape exec loginctl lock-session
+
+`-w` makes suspend wait until the screen is locked, like `--transfer-sleep-lock`; `lock` handles `loginctl
+lock-session` like xss-lock does. Windows that play video (mpv, Firefox, Chromium) inhibit idle while they are visible.
+
+While the session is locked nothing but the lock screen is drawn (screenshots and screen recorders see it too), keys
+and clicks only reach the locker, and no binding runs (Ctrl+Alt+BackSpace does not quit; VT switching works). If the
+locker crashes the session stays locked and black; start a new one, e.g. from another VT or over ssh:
+`I3SOCK=$(ls $XDG_RUNTIME_DIR/ri3/ipc-socket.*) ri3-msg exec swaylock`.
+
+## Screenshots, recording and the clipboard
+
+`grim` (whole screen, `grim -o DP-1`, or a region with `grim -g "$(slurp)"`) and screen recorders like `wf-recorder`
+work through wlr-screencopy and ext-image-copy-capture. The pointer is not included. Clipboard tools work without a
+focused window: `wl-copy`/`wl-paste` (also `--primary`), clipboard managers (`cliphist`, `clipman`, `wl-paste
+--watch`). X11 apps share the clipboard and the primary selection with Wayland apps. Agent sessions are separate
+displays: nothing in them can capture your screen or read your clipboard.
+
 ## Not tested yet
 
 Everything that needs the GPU's display side or real input devices has only been compiled, not run: the
@@ -114,5 +186,8 @@ outputs, wlr-output-management with `wlr-randr`, GLES offscreen rendering for sc
 node, and the error path when no seat is available. Expect the first run on hardware to find problems; the log
 is the most useful thing to bring back.
 
-Not there yet: Xwayland, a bar, input settings (tap-to-click, pointer speed, per-device layouts), custom modes
-(`mode --custom`), adaptive sync, screencopy (so `grim` does not work yet), session lock and idle protocols.
+Input settings, DPMS and per-keyboard layouts are only compiled for real devices; in the container they were tested
+with the headless backend (layouts, lock, idle, output power, screencopy, clipboard, mouse handling through injected
+pointer events).
+
+Not there yet: custom modes (`mode --custom`), adaptive sync, the pointer in screenshots, dmabuf screencopy.

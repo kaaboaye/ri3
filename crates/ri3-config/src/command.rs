@@ -165,6 +165,9 @@ pub enum Command {
     MoveWindowToPosition { x: i64, x_unit: Unit, y: i64, y_unit: Unit },
     /// `nop [<comment>]`: does nothing.
     Nop { comment: Option<String> },
+    /// `output <name|*> power on|off|toggle` (ri3 extension, sway's syntax; `dpms` is accepted for `power`):
+    /// turns monitors off or on without changing the layout.
+    OutputPower { output: String, power: ToggleAction },
     /// `open`: opens an empty placeholder container.
     Open,
     /// `reload`: reloads the config.
@@ -557,6 +560,7 @@ impl Command {
             },
             "cmd_nop" => Command::Nop { comment: optional(0) },
             "cmd_open" => Command::Open,
+            "cmd_output_power" => Command::OutputPower { output: text(0), power: toggle_action(1) },
             "cmd_reload" => Command::Reload,
             "cmd_rename_workspace" => Command::RenameWorkspace { old_name: optional(0), new_name: text(1) },
             "cmd_resize" => Command::Resize {

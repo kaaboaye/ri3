@@ -57,6 +57,11 @@ pub enum Effect {
         x: i32,
         y: i32,
     },
+    /// Turn monitors off or on (`output <name|*> power …`).
+    OutputPower {
+        output: String,
+        power: ri3_config::command::ToggleAction,
+    },
 }
 
 /// The outcome of a command string: one IPC result per operation, plus effects.
@@ -206,6 +211,9 @@ impl Tree {
                 self.cmd_move_window_to_position(ctx, (*x, *x_unit), (*y, *y_unit), out)
             }
             Command::Nop { .. } => out.ok(),
+            Command::OutputPower { output, power } => {
+                self.effect(Effect::OutputPower { output: output.clone(), power: *power }, out)
+            }
             Command::Open => self.cmd_open(ctx, out),
             Command::Reload => self.effect(Effect::Reload, out),
             Command::RenameWorkspace { old_name, new_name } => {

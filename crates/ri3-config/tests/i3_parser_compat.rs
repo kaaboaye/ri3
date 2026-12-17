@@ -58,6 +58,9 @@ fn config_trace(input: &str) -> String {
 /// state, so i3's error messages for unknown directives list them too.
 const RI3_TOP_LEVEL_TOKENS: &str = ", 'output', 'input'";
 
+/// ri3's command extensions (see the end of `INITIAL` in `specs/commands.spec`).
+const RI3_COMMAND_TOKENS: &str = ", 'output'";
+
 /// i3's expected output, adjusted for ri3's config extensions.
 fn with_ri3_extensions(expected: &str) -> String {
     let last_i3_token = "'client.placeholder'\n";
@@ -70,7 +73,11 @@ fn run(file: &str, trace: fn(&str) -> String) {
     let mut failures = Vec::new();
     for case in &cases {
         let got = trace(&case.input);
-        let expected = if file.contains("config") { with_ri3_extensions(&case.expected) } else { case.expected.clone() };
+        let expected = if file.contains("config") {
+            with_ri3_extensions(&case.expected)
+        } else {
+            case.expected.replace("'bar', 'gaps'", &format!("'bar', 'gaps'{RI3_COMMAND_TOKENS}"))
+        };
         if got != expected {
             failures.push(format!(
                 "--- {}\ninput:\n{}\nexpected:\n{}\ngot:\n{}\n",

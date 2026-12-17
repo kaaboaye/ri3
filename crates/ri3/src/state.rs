@@ -364,6 +364,7 @@ impl Ri3 {
                 Effect::Reload | Effect::Restart => self.reload_config(),
                 Effect::Bar { command } => self.bar_command(&command),
                 Effect::WarpPointer { x, y } => self.warp_pointer(x, y),
+                Effect::OutputPower { output, power } => self.output_power_command(&output, power),
             }
         }
     }

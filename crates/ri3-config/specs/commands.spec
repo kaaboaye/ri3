@@ -44,6 +44,8 @@ state INITIAL:
   'mode' -> MODE
   'bar' -> BAR
   'gaps' -> GAPS
+  # ri3 extensions (not in i3) come last, so i3's tokens keep their order in error messages.
+  'output' -> OUTPUT
 
 state CRITERIA:
   ctype = 'class'       -> CRITERION
@@ -552,3 +554,17 @@ state BAR_MODE_ID:
       ->
   end
       -> call cmd_bar_mode($bar_value, $bar_id)
+
+# ri3 extension (not in i3), sway's syntax: turn monitors off and on without changing the layout (DPMS).
+# output <name|*> power|dpms on|off|toggle
+state OUTPUT:
+  output = word
+      -> OUTPUT_OPTION
+
+state OUTPUT_OPTION:
+  'power', 'dpms'
+      -> OUTPUT_POWER
+
+state OUTPUT_POWER:
+  power = 'on', 'off', 'toggle'
+      -> call cmd_output_power($output, $power)

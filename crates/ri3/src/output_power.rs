@@ -61,6 +61,28 @@ impl Ri3 {
         self.needs_redraw = true;
     }
 
+    /// `output <name|*> power on|off|toggle`.
+    pub fn output_power_command(&mut self, name: &str, power: ri3_config::command::ToggleAction) {
+        use ri3_config::command::ToggleAction;
+        let outputs: Vec<Output> = self
+            .backend
+            .outputs()
+            .into_iter()
+            .filter(|o| name == "*" || o.name() == name || crate::outputs::identifier(o) == name)
+            .collect();
+        if outputs.is_empty() {
+            tracing::warn!(output = %name, "output power: no such output");
+        }
+        for output in outputs {
+            let on = match power {
+                ToggleAction::Enable => true,
+                ToggleAction::Disable => false,
+                ToggleAction::Toggle => self.output_power.is_off(&output),
+            };
+            self.set_output_power(&output, on);
+        }
+    }
+
     /// Forgets outputs that went away: their power objects fail, as the protocol asks.
     pub fn output_power_outputs_changed(&mut self) {
         let outputs = self.backend.outputs();

@@ -145,6 +145,7 @@ fn examples() -> Vec<(&'static str, Command)> {
         ("title_window_icon padding 3px", C::TitleWindowIcon { icon: TitleWindowIcon::On { padding: 3 } }),
         ("title_window_icon no", C::TitleWindowIcon { icon: TitleWindowIcon::Off }),
         ("title_window_icon toggle 2", C::TitleWindowIcon { icon: TitleWindowIcon::Toggle { padding: 2 } }),
+        ("output * power off", C::OutputPower { output: "*".into(), power: ToggleAction::Disable }),
         ("unmark", C::Unmark { mark: None }),
         ("unmark foo", C::Unmark { mark: Some("foo".into()) }),
         ("workspace prev_on_output", C::Workspace { workspace: RelativeWorkspace::PrevOnOutput }),
@@ -179,7 +180,7 @@ fn examples_cover_every_function_of_the_spec() {
         .filter(|func| !func.starts_with("cmd_criteria_"))
         .collect();
     assert_eq!(spec.difference(&covered).collect::<Vec<_>>(), Vec::<&&str>::new());
-    assert_eq!(spec.len(), 51);
+    assert_eq!(spec.len(), 52);
 }
 
 #[test]
@@ -248,4 +249,16 @@ fn chained_operations_keep_their_own_output_lists() {
 fn empty_and_blank_input() {
     assert_eq!(CommandList::parse(""), CommandList::default());
     assert_eq!(CommandList::parse("  ;  "), CommandList::default());
+}
+
+#[test]
+fn output_power_extension() {
+    assert_eq!(ops("output * power off"), [Command::OutputPower { output: "*".into(), power: ToggleAction::Disable }]);
+    assert_eq!(ops("output DP-1 dpms on"), [Command::OutputPower { output: "DP-1".into(), power: ToggleAction::Enable }]);
+    assert_eq!(
+        ops("output HDMI-A-1 power toggle"),
+        [Command::OutputPower { output: "HDMI-A-1".into(), power: ToggleAction::Toggle }]
+    );
+    assert!(CommandList::parse("output * power sideways").error.is_some());
+    assert!(CommandList::parse("output * mode 1920x1080").error.is_some(), "only power is a runtime command");
 }
