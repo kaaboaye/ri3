@@ -54,16 +54,27 @@ fn config_trace(input: &str) -> String {
     lines.join("\n") + "\n"
 }
 
+/// ri3's config extensions (see the end of `INITIAL` in `specs/config.spec`) add these tokens to the top-level
+/// state, so i3's error messages for unknown directives list them too.
+const RI3_TOP_LEVEL_TOKENS: &str = ", 'output'";
+
+/// i3's expected output, adjusted for ri3's config extensions.
+fn with_ri3_extensions(expected: &str) -> String {
+    let last_i3_token = "'client.placeholder'\n";
+    expected.replace(last_i3_token, &format!("'client.placeholder'{RI3_TOP_LEVEL_TOKENS}\n"))
+}
+
 fn run(file: &str, trace: fn(&str) -> String) {
     let cases = load(file);
     assert!(cases.len() > 20, "fixture {file} looks truncated");
     let mut failures = Vec::new();
     for case in &cases {
         let got = trace(&case.input);
-        if got != case.expected {
+        let expected = if file.contains("config") { with_ri3_extensions(&case.expected) } else { case.expected.clone() };
+        if got != expected {
             failures.push(format!(
                 "--- {}\ninput:\n{}\nexpected:\n{}\ngot:\n{}\n",
-                case.name, case.input, case.expected, got
+                case.name, case.input, expected, got
             ));
         }
     }

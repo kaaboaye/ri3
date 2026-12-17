@@ -11,7 +11,7 @@ RUN pacman -Syu --noconfirm --needed \
         cairo pango fontconfig ttf-dejavu \
         dbus pipewire wireplumber xdg-desktop-portal xdg-desktop-portal-gtk \
         foot weston xterm gtk3 gtk3-demos chromium i3status \
-        jq python wayland-utils \
+        jq python wayland-utils wlr-randr \
     && pacman -Scc --noconfirm
 
 ARG UID=1000

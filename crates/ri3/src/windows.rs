@@ -190,6 +190,7 @@ impl Ri3 {
         }
 
         self.update_keyboard_focus();
+        self.update_surface_scales();
         self.needs_redraw = true;
     }
 

@@ -37,9 +37,38 @@ pub struct Session {
     child: Child,
 }
 
+impl Session {
+    /// Ends the session and everything started in it (its ri3, Xwayland, D-Bus daemon and apps share one
+    /// process group): SIGTERM now, SIGKILL for whatever is left a moment later.
+    fn stop(mut self) {
+        use smithay::reexports::rustix::process::{Pid, Signal, kill_process_group};
+        let pid = Pid::from_raw(self.child.id() as i32);
+        if let Some(pid) = pid {
+            let _ = kill_process_group(pid, Signal::TERM);
+        }
+        let _ = std::fs::remove_file(&self.socket);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if let Some(pid) = pid {
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
+            let _ = self.child.wait();
+        });
+    }
+}
+
 #[derive(Default)]
 pub struct Sessions {
     sessions: HashMap<String, Session>,
+}
+
+impl Sessions {
+    /// Stops every session (when ri3 exits).
+    pub fn stop_all(&mut self) {
+        for (_, session) in self.sessions.drain() {
+            session.stop();
+        }
+    }
 }
 
 fn error(message: impl Into<String>) -> Value {
@@ -199,10 +228,8 @@ impl Ri3 {
             "session_stop" => {
                 let name = request["name"].as_str().unwrap_or("");
                 match self.sessions.sessions.remove(name) {
-                    Some(mut s) => {
-                        let _ = s.child.kill();
-                        let _ = s.child.wait();
-                        let _ = std::fs::remove_file(&s.socket);
+                    Some(s) => {
+                        s.stop();
                         json!({ "success": true })
                     }
                     None => error(format!("no session called {name:?}")),
@@ -243,6 +270,8 @@ impl Ri3 {
         } else {
             Command::new(&exe)
         };
+        // Its own process group, so stopping the session reaches everything started in it.
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         cmd.arg("--agent")
             .arg(name)
             .arg("--ipc-socket")

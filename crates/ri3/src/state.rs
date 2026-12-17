@@ -15,6 +15,8 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
 use smithay::utils::{Logical, Point};
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
+use smithay::wayland::dmabuf::DmabufState;
+use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
@@ -22,6 +24,7 @@ use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::socket::ListeningSocketSource;
+use smithay::wayland::viewporter::ViewporterState;
 
 use ri3_tree::{Owner, Rect, Settings, Tree};
 
@@ -83,6 +86,13 @@ pub struct Ri3 {
     pub primary_selection_state: PrimarySelectionState,
     pub seat: Seat<Ri3>,
     pub xwayland: crate::xwayland::XwaylandState,
+    /// linux-dmabuf; the backend creates the global when its renderer can import dmabufs.
+    pub dmabuf_state: DmabufState,
+    #[expect(dead_code, reason = "owns the protocol global")]
+    pub viewporter_state: ViewporterState,
+    #[expect(dead_code, reason = "owns the protocol global")]
+    pub fractional_scale_state: FractionalScaleManagerState,
+    pub output_management: crate::output_management::OutputManagementState,
 }
 
 impl Ri3 {
@@ -103,6 +113,10 @@ impl Ri3 {
         let data_device_state = DataDeviceState::new::<Ri3>(&dh);
         let primary_selection_state = PrimarySelectionState::new::<Ri3>(&dh);
         let xwayland = crate::xwayland::XwaylandState::new(&dh);
+        let mut dmabuf_state = DmabufState::new();
+        let viewporter_state = ViewporterState::new::<Ri3>(&dh);
+        let fractional_scale_state = FractionalScaleManagerState::new::<Ri3>(&dh);
+        let output_management = crate::output_management::OutputManagementState::new(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(Default::default(), 600, 25)?;
@@ -118,13 +132,16 @@ impl Ri3 {
                 &mut space,
                 &options.headless_outputs,
             )?),
-            BackendKind::Winit => Backend::Winit(crate::backend::winit::init(&dh, &loop_handle, &mut space)?),
+            BackendKind::Winit => {
+                Backend::Winit(Box::new(crate::backend::winit::init(&dh, &loop_handle, &mut space, &mut dmabuf_state)?))
+            }
+            BackendKind::Udev => Backend::Udev(Box::new(crate::backend::udev::Udev::new(&dh, &loop_handle)?)),
             BackendKind::Nested => {
                 let title = match &options.agent {
                     Some(name) => format!("ri3 agent: {name}"),
                     None => "ri3".to_string(),
                 };
-                Backend::Nested(crate::backend::nested::Nested::new(&dh, &loop_handle, &mut space, &title)?)
+                Backend::Nested(Box::new(crate::backend::nested::Nested::new(&dh, &loop_handle, &mut space, &title)?))
             }
         };
 
@@ -193,6 +210,10 @@ impl Ri3 {
             primary_selection_state,
             seat,
             xwayland,
+            dmabuf_state,
+            viewporter_state,
+            fractional_scale_state,
+            output_management,
         })
     }
 
@@ -230,6 +251,9 @@ impl Ri3 {
         }
         self.space.refresh();
         self.popups.cleanup();
+        if matches!(self.backend, Backend::Udev(_)) {
+            self.udev_render_pending();
+        }
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!(?err, "failed to flush clients");
         }
@@ -298,6 +322,7 @@ impl Ri3 {
                 }
                 Effect::Exit => {
                     self.broadcast(ri3_ipc::EventType::Shutdown, &serde_json::json!({ "change": "exit" }));
+                    self.sessions.stop_all();
                     self.loop_signal.stop();
                 }
                 // On Wayland a restart would end every client's connection; like sway, restart reloads.

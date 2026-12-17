@@ -10,6 +10,8 @@ mod handlers;
 mod input;
 mod ipc;
 mod layer_shell;
+mod output_management;
+mod outputs;
 mod render;
 mod state;
 mod text;
@@ -43,11 +45,13 @@ pub enum BackendKind {
     Headless,
     Nested,
     Winit,
+    /// Real hardware: DRM/KMS, libinput, a libseat session.
+    Udev,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ri3 [--backend headless|nested|winit] [--headless-outputs WxH[,WxH…]] [-c CONFIG] [--exec COMMAND]\n\
+        "usage: ri3 [--backend udev|headless|nested|winit] [--headless-outputs WxH[,WxH…]] [-c CONFIG] [--exec COMMAND]\n\
          \x20          [--agent NAME] [--ipc-socket PATH] [--no-xwayland]"
     );
     std::process::exit(2);
@@ -58,13 +62,39 @@ fn parse_size(s: &str) -> Option<(i32, i32)> {
     Some((w.parse().ok()?, h.parse().ok()?))
 }
 
+/// Whether ri3 was started on a virtual terminal (from a text console or a display manager), where it should
+/// take over the seat.
+fn on_vt() -> bool {
+    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    let stdin = std::fs::read_link("/proc/self/fd/0").ok();
+    is_vt_session(session_type.as_deref(), std::env::var_os("XDG_VTNR").is_some(), stdin.as_deref())
+}
+
+/// A logind session on a VT (SSH logins are tty sessions too, but only VT sessions get `XDG_VTNR`), or a
+/// console login whose stdin is `/dev/ttyN`.
+fn is_vt_session(session_type: Option<&str>, has_vtnr: bool, stdin: Option<&std::path::Path>) -> bool {
+    let vt_session = matches!(session_type, Some("tty" | "wayland")) && has_vtnr;
+    let vt_stdin = stdin
+        .and_then(|p| p.to_str())
+        .and_then(|p| p.strip_prefix("/dev/tty"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    vt_session || vt_stdin
+}
+
+/// The backend when none is given: a window inside a running session, the hardware on a VT, else headless.
+fn default_backend() -> BackendKind {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
+        BackendKind::Winit
+    } else if on_vt() {
+        BackendKind::Udev
+    } else {
+        BackendKind::Headless
+    }
+}
+
 fn parse_options() -> Options {
     let mut options = Options {
-        backend: if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
-            BackendKind::Winit
-        } else {
-            BackendKind::Headless
-        },
+        backend: default_backend(),
         headless_outputs: vec![(1920, 1080)],
         config: None,
         startup_command: None,
@@ -82,6 +112,7 @@ fn parse_options() -> Options {
                     Some("headless") => BackendKind::Headless,
                     Some("nested") => BackendKind::Nested,
                     Some("winit") => BackendKind::Winit,
+                    Some("udev") => BackendKind::Udev,
                     _ => usage(),
                 }
             }
@@ -107,15 +138,29 @@ fn parse_options() -> Options {
     options
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let options = parse_options();
+    match run(&options) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // Everything (including the seat session, which gives the VT back) is dropped by now.
+        Err(err) => {
+            tracing::error!("{err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let mut event_loop: EventLoop<Ri3> = EventLoop::try_new()?;
     let display: Display<Ri3> = Display::new()?;
-    let mut state = Ri3::new(&mut event_loop, display, &options)?;
-    if options.xwayland {
+    let xwayland = options.xwayland;
+    let mut state = Ri3::new(&mut event_loop, display, options)?;
+    state.start_udev()?;
+    state.configure_outputs();
+    if xwayland {
         state.start_xwayland();
     }
 
@@ -129,4 +174,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;
     state.stop_bars();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_vt_session;
+    use std::path::Path;
+
+    #[test]
+    fn vt_detection() {
+        assert!(is_vt_session(Some("tty"), true, None), "console login");
+        assert!(is_vt_session(Some("wayland"), true, None), "display manager");
+        assert!(!is_vt_session(Some("tty"), false, Some(Path::new("/dev/pts/3"))), "ssh");
+        assert!(is_vt_session(None, false, Some(Path::new("/dev/tty2"))), "plain console");
+        assert!(!is_vt_session(None, false, Some(Path::new("/dev/tty"))));
+        assert!(!is_vt_session(None, false, Some(Path::new("/dev/ttyS0"))), "serial console");
+        assert!(!is_vt_session(Some("x11"), true, None));
+        assert!(!is_vt_session(None, false, None), "container / CI");
+    }
 }

@@ -135,6 +135,9 @@ impl Ri3 {
         let explicit = self.config_path_override.clone();
         let loaded = if self.agent_name.is_some() && explicit.is_none() { load_agent() } else { load(explicit.as_deref()) };
         self.apply_config(loaded);
+        // Like sway, a reload drops output changes made at runtime and applies the config again.
+        self.output_management.changes.clear();
+        self.configure_outputs();
         self.run_startup_execs(false);
         self.apply_layout();
         self.broadcast(ri3_ipc::EventType::Workspace, &serde_json::json!({ "change": "reload" }));
