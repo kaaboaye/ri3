@@ -94,19 +94,18 @@ impl WlrLayerShellHandler for Ri3 {
     }
 }
 
-/// Appends the surfaces of `layer` on `output` to `elements`, front to back, in output coordinates.
+/// Appends the surfaces of `layer` on `output` (with their popups) to `elements`, front to back.
 pub fn push_layer_elements<R>(renderer: &mut R, output: &Output, layer: Layer, elements: &mut Vec<OutputElements<R>>)
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Clone + 'static,
 {
+    let scale = Scale::from(output.current_scale().fractional_scale());
     let map = layer_map_for_output(output);
-    let scale = output.current_scale().fractional_scale();
     for surface in map.layers_on(layer).rev() {
         let Some(geo) = map.layer_geometry(surface) else { continue };
         let location = geo.loc.to_physical_precise_round(scale);
-        let surfaces: Vec<WaylandSurfaceRenderElement<R>> =
-            surface.render_elements(renderer, location, Scale::from(scale), 1.0);
+        let surfaces: Vec<WaylandSurfaceRenderElement<R>> = surface.render_elements(renderer, location, scale, 1.0);
         elements.extend(surfaces.into_iter().map(OutputElements::Surface));
     }
 }

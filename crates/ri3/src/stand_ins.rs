@@ -26,7 +26,7 @@ const STAND_INS: [(&str, &str); 10] = [
 
 /// A program of ri3's own: next to the running `ri3` (a build tree or an install prefix), else from `PATH`.
 pub fn find_program(name: &str) -> Option<PathBuf> {
-    let sibling = std::env::current_exe().ok().map(|exe| exe.with_file_name(name));
+    let sibling = crate::program().ok().map(|exe| exe.with_file_name(name));
     let path = std::env::var_os("PATH").unwrap_or_default();
     sibling.into_iter().chain(std::env::split_paths(&path).map(|dir| dir.join(name))).find(|p| p.is_file())
 }

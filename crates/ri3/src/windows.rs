@@ -55,6 +55,16 @@ impl Windows {
         self.by_id.values().find(|w| w.x11_surface() == Some(surface)).cloned()
     }
 
+    /// The number of the last window that got one.
+    pub fn last_id(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Numbers new windows after those of the previous ri3.
+    pub fn continue_after(&mut self, last: u64) {
+        self.next_id = last;
+    }
+
     pub fn all(&self) -> impl Iterator<Item = &Window> {
         self.by_id.values()
     }
@@ -121,6 +131,12 @@ impl Ri3 {
 
     /// Puts a new window (Wayland or X11) into the tree and lays it out.
     pub fn manage_window(&mut self, window: Window, mut info: WindowInfo) -> ConId {
+        if let Some(id) = self.returning_window(&window, info.class.as_deref())
+            && let Some(con) = self.tree.find_window(id)
+        {
+            self.take_back_window(window, info, id, con);
+            return con;
+        }
         self.windows.next_id += 1;
         let id = WindowId(self.windows.next_id);
         window.user_data().insert_if_missing(|| WindowIdData(id));
@@ -132,6 +148,19 @@ impl Ri3 {
         tracing::debug!(?id, ?con, "managed window");
         self.apply_layout();
         con
+    }
+
+    /// A window from before a restart: its container is still there.
+    fn take_back_window(&mut self, window: Window, info: WindowInfo, id: WindowId, con: ConId) {
+        window.user_data().insert_if_missing(|| WindowIdData(id));
+        self.windows.by_id.insert(id, window);
+        self.tree.update_window(con, |w| {
+            w.title = info.title;
+            (w.min_size, w.max_size) = (info.min_size, info.max_size);
+        });
+        self.apply_layout();
+        // The layout already has the window, it just was not there yet.
+        self.show_layout();
     }
 
     pub fn remove_toplevel(&mut self, surface: &ToplevelSurface) {

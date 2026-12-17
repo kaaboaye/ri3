@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+"""Runs ri3 from a console login in the virtual machine (vm.py) and checks what the virtual monitors show and what
+keyboard and mouse do. Started by run.sh; prints `ok`/`FAIL` lines. Screenshots and logs go to target/vm/.
+"""
+import json
+import os
+import re
+import sys
+import time
+import traceback
+
+from vm import DIR, Vm
+
+OUT = "/src/target/vm"
+CONFIG = """
+set $mod Mod4
+font pango:DejaVu Sans Mono 10
+default_border pixel 2
+bindsym $mod+Return exec foot
+bindsym $mod+Shift+q kill
+"""
+BAR = """
+bar {
+    position bottom
+    colors {
+        background #123456
+    }
+}
+"""
+LOCK_COLOR = "4050a0"
+# Harmless messages of smithay: ri3's GPU access comes from logind, and modes are released twice.
+EXPECTED_LOG = [
+    "Unable to become drm master", "Failed to destroy old mode property blob",
+    # About vkms.
+    "failed to create signaled syncobj", "this GPU cannot render; its monitors are drawn by the primary GPU",
+]
+
+
+class Failed(Exception):
+    pass
+
+
+class Run:
+    """The checks of one run, and ri3 in the guest."""
+
+    def __init__(self, vm):
+        self.vm, self.failures, self.scenario = vm, 0, ""
+
+    # ----- checks -----
+
+    def check(self, what, passed, details=""):
+        print(f"{'ok  ' if passed else 'FAIL'} {what}" + ("" if passed or details == "" else f": {details}"), flush=True)
+        if not passed:
+            self.failures += 1
+            for head in (0, 1):
+                self.vm.shot(head, f"{OUT}/{self.scenario}-fail{self.failures}-{head}.png")
+        return passed
+
+    def eventually(self, what, probe, want=True, timeout=4):
+        """Checks that `probe()` gives `want` before long."""
+        deadline = time.monotonic() + timeout
+        while (got := probe()) != want and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return self.check(what, got == want, f"got {got!r}, want {want!r}")
+
+    # ----- the guest -----
+
+    def sh(self, command, **options):
+        return self.vm.sh(command, **options)[1].strip()
+
+    def start(self, config="", env="", wait=True, program="ri3"):
+        """Starts ri3 from the shell on the first console, like a user would."""
+        self.write("/tmp/ri3.config", CONFIG + config)
+        self.sh("rm -f /tmp/exit")
+        self.vm.type(f"clear; {env} target/debug/{program} -c /tmp/ri3.config 2>/tmp/ri3.log; echo $? >/tmp/exit\n")
+        if wait:
+            # ri3-session starts Xwayland only for the first X11 app.
+            ready = "Xwayland is ready" if program == "ri3" else "ri3 is running"
+            started = self.wait(lambda: ready in self.log() or self.exit_code())
+            if not started or self.exit_code():
+                raise Failed(f"ri3 did not start:\n{self.log()}")
+
+    def stop(self):
+        """Leaves ri3 and checks that it had nothing to complain about."""
+        if self.exit_code():
+            return
+        self.vm.key("ctrl-alt-backspace")
+        self.eventually("ri3 exits", self.exit_code, "0")
+        lines = [re.sub(r"\S*Z +", "", line) for line in self.log().splitlines() if re.search(r"WARN|ERROR|panicked", line)]
+        unexpected = [line for line in lines if not any(known in line for known in EXPECTED_LOG)]
+        self.check("no warnings in ri3's log", not unexpected, "\n".join(unexpected))
+
+    def exit_code(self):
+        return self.sh("cat /tmp/exit 2>/dev/null")
+
+    def log(self):
+        return self.sh("cat /tmp/ri3.log")
+
+    def write(self, path, text):
+        self.sh(f"cat >{path} <<'END'\n{text}\nEND")
+
+    def wait(self, probe, timeout=10):
+        deadline = time.monotonic() + timeout
+        while not (value := probe()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return value
+
+    def msg(self, command):
+        return self.sh(f"I3SOCK=$(ls /run/user/1000/ri3/ipc-socket.*) target/debug/ri3-msg {command}")
+
+    def get(self, what):
+        return json.loads(self.msg(f"-t get_{what}"))
+
+    def reload(self, config=""):
+        self.write("/tmp/ri3.config", CONFIG + config)
+        self.msg("reload")
+
+    def outputs(self):
+        """Monitor name: (x, y, width, height, workspace)."""
+        return {o["name"]: (*(o["rect"][k] for k in ("x", "y", "width", "height")), o["current_workspace"])
+                for o in self.get("outputs") if o["active"]}
+
+    def windows(self):
+        """Titles of the windows on screen and on hidden workspaces: {title: (workspace, focused)}."""
+        found = {}
+
+        def visit(node, workspace):
+            if node["type"] == "workspace":
+                workspace = node["name"]
+            if node.get("window_properties") or node.get("app_id"):
+                found[node["name"]] = (workspace, node["focused"])
+            for child in node["nodes"] + node["floating_nodes"]:
+                visit(child, workspace)
+
+        visit(self.get("tree"), None)
+        return found
+
+    def focused(self):
+        return next((title for title, (_, focused) in self.windows().items() if focused), None)
+
+    def color_window(self, title, color, command="sleep infinity"):
+        """A terminal filled with a color."""
+        self.msg(f"""'exec foot -T {title} -o colors-dark.background={color} sh -c "{command}"'""")
+        if not self.wait(lambda: title in self.windows()):
+            raise Failed(f"window {title} did not open")
+
+    def shows(self, color, head=0, at_least=50):
+        return self.vm.shot(head).share(color) > at_least
+
+    def crtcs(self):
+        """Whether each display controller is on, as the kernel sees it."""
+        state = self.sh("grep -A2 '^crtc\\[' /sys/kernel/debug/dri/0/state", root=True)
+        return [active == "1" for active in re.findall(r"active=(\d)", state)]
+
+    def primary_plane_owner(self):
+        """Which program made the picture the first monitor shows."""
+        state = self.sh("cat /sys/kernel/debug/dri/0/state", root=True)
+        shown = re.search(r"crtc=crtc-0\n\tfb=\d+\n\t\tallocated by = (.*)", state)
+        return shown and shown.group(1)
+
+    def typed(self, text):
+        """Types a command into the focused terminal and returns whether a shell ran it."""
+        self.sh("rm -f /tmp/typed")
+        self.vm.type(f"echo {text} >/tmp/typed\n")
+        return bool(self.wait(lambda: self.sh("cat /tmp/typed 2>/dev/null") == text, timeout=2))
+
+    def wait_shell(self, tty):
+        """Waits until the console's automatic login is through."""
+        self.wait(lambda: "bash" in self.sh(f"ps -o comm= -t {tty}"))
+
+    def active_vt(self):
+        return self.sh("cat /sys/class/tty/tty0/active")
+
+
+# ----- scenarios, each starting on the console and leaving it usable -----
+
+
+def desktop(run):
+    """The way from a console to a working terminal: picture, keyboard, mouse, exit."""
+    vm = run.vm
+    env = "systemctl --user show-environment | grep -E 'DISPLAY|DESKTOP|SOCK'"
+    run.sh("systemctl --user set-environment DISPLAY=:7 XDG_CURRENT_DESKTOP=i3")
+    run.start()
+    during = run.sh(env)
+    run.check("services are told about the session", "WAYLAND_DISPLAY=wayland-1" in during and "DISPLAY=:0" in during, during)
+    run.check("ri3 drives the monitor", run.primary_plane_owner() == "ri3", run.primary_plane_owner())
+    run.eventually("the desktop is empty", lambda: vm.shot().share("000000") > 99)
+    vm.key("mod-ret")
+    run.eventually("Mod+Return opens a terminal", lambda: len(run.windows()), 1)
+    run.eventually("it is on the monitor", lambda: run.shows("242424"))
+    run.check("typing reaches it", run.typed("hello"))
+
+    run.color_window("red", "aa0000")
+    run.eventually("windows share the screen", lambda: run.shows("aa0000", at_least=45))
+    run.check("a new window has the focus", run.focused() == "red", run.focused())
+    vm.move(1000, 300)  # Into the red window.
+    time.sleep(0.3)
+    before = vm.shot()
+    vm.move(-30, 100)
+    time.sleep(0.3)
+    after = vm.shot()
+    changed = sum(a != b for a, b in zip(before.pixels[::4], after.pixels[::4]))
+    run.check("the mouse moves a visible pointer", 20 < changed < 2000, f"{changed} pixels changed")
+    vm.move(-3000, -3000)
+    vm.move(0, 200)
+    run.eventually("windows under the pointer get the focus", lambda: run.focused() != "red")
+    vm.move(3000, 0)
+    run.eventually("it stops at the edges of the monitor", run.focused, "red")
+    vm.key("mod-shift-q")
+    run.eventually("Mod+Shift+q closes a window", lambda: "red" in run.windows(), False)
+    run.stop()
+    run.check("the console is back", run.primary_plane_owner() == "[fbcon]", run.primary_plane_owner())
+    run.check("its shell works", run.typed("console"))
+    after = run.sh(env)
+    run.check("services get the other session's environment back", after == "DISPLAY=:7\nXDG_CURRENT_DESKTOP=i3", after)
+    run.check("no socket is left behind", run.sh("ls /run/user/1000/ri3") == "", run.sh("ls /run/user/1000/ri3"))
+
+
+def monitors(run):
+    """Mode, scale, rotation and position from `output` lines, changed by a reload."""
+    vm = run.vm
+    vm.monitors[1].plug(1024, 768)
+    run.start(BAR + "output Virtual-1 mode 1920x1080@60Hz scale 1.5 position 0 0\noutput Virtual-2 transform 90\n")
+    run.eventually("mode, scale and rotation", run.outputs, {"Virtual-1": (0, 0, 1280, 720, "1"), "Virtual-2": (1280, 0, 768, 1024, "2")})
+    run.eventually("the monitors got these modes", lambda: [(shot.width, shot.height) for shot in map(vm.shot, (0, 1))], [(1920, 1080), (1024, 768)])
+    def bar_rows():
+        """The first and the last row of the first monitor with the bar's background, in its middle."""
+        shot = vm.shot()
+        rows = [y for y in range(shot.height) if shot.pixel(shot.width // 2, y) == "123456"]
+        return rows and (rows[0], rows[-1])
+
+    run.eventually("the bar is at the bottom, 1.5 times as high", lambda: bar_rows() and bar_rows()[1] == 1079 and 1080 - bar_rows()[0] > 25)
+    run.msg("workspace 2")
+    run.color_window("green", "00aa00")
+    # Its titlebar is at the top; rotated clockwise that is the right edge of the panel.
+    run.msg("border normal")
+    run.eventually("a rotation is clockwise", lambda: vm.shot(1).pixel(1018, 700), "285577")
+
+    run.reload("output Virtual-1 position 1024 0\noutput Virtual-2 position 0 0\n")
+    run.eventually("a reload changes everything back", run.outputs, {"Virtual-1": (1024, 0, 1280, 800, "1"), "Virtual-2": (0, 0, 1024, 768, "2")})
+    run.eventually("with the preferred mode", lambda: (vm.shot().width, vm.shot().height), (1280, 800))
+    run.reload("output Virtual-2 disable\n")
+    run.eventually("a disabled monitor is off", run.crtcs, [True, False])
+    run.eventually("and its windows move", lambda: (run.outputs(), run.windows()["green"]), ({"Virtual-1": (0, 0, 1280, 800, "2")}, ("2", True)))
+    run.reload()
+    run.eventually("enabled again, it gets them back", lambda: (run.crtcs(), run.outputs().get("Virtual-2", ())[4:]), ([True, True], ("2",)))
+    run.stop()
+    vm.monitors[1].plug(0, 0)
+
+
+def hotplug(run):
+    """Plugging monitors in and out."""
+    vm = run.vm
+    run.start(BAR)
+    run.color_window("red", "aa0000")
+    vm.monitors[1].plug(1024, 768)
+    run.eventually("a new monitor gets a workspace", run.outputs, {"Virtual-1": (0, 0, 1280, 800, "1"), "Virtual-2": (1280, 0, 1024, 768, "2")})
+    run.msg("workspace 2")
+    run.color_window("green", "00aa00")
+    run.eventually("and shows windows", lambda: run.shows("00aa00", head=1))
+    run.eventually("and a bar", lambda: vm.shot(1).pixel(500, 766), "123456")
+    vm.monitors[1].plug(1280, 1024)
+    run.eventually("it follows a new preferred mode", lambda: run.outputs()["Virtual-2"][2:4], (1280, 1024))
+    run.eventually("with the window", lambda: run.shows("00aa00", head=1))
+
+    vm.monitors[1].plug(0, 0)
+    run.eventually("unplugged, its window is on the other one", lambda: run.shows("00aa00"))
+    run.check("still focused", run.focused() == "green", run.windows())
+    vm.monitors[1].plug(1024, 768)
+    run.eventually("plugged in, it gets its window back", lambda: run.shows("00aa00", head=1))
+    run.eventually("and the other shows its own", lambda: run.shows("aa0000"))
+
+    run.reload("output Virtual-1 disable\n")
+    run.eventually("with one monitor left", lambda: list(run.outputs()), ["Virtual-2"])
+    vm.monitors[1].plug(0, 0)
+    time.sleep(0.5)
+    vm.monitors[1].plug(1024, 768)
+    run.eventually("losing the only monitor is survived", lambda: run.shows("00aa00", head=1))
+    vm.click()
+    vm.key("mod-ret")
+    run.eventually("and ri3 still takes keys", lambda: len(run.windows()), 3)
+    run.stop()
+    vm.monitors[1].plug(0, 0)
+
+
+def power(run):
+    """Monitors turned off and on (DPMS)."""
+    vm = run.vm
+    vm.monitors[1].plug(1024, 768)
+    run.start()
+    run.color_window("red", "aa0000")
+    run.msg("output Virtual-2 power off")
+    run.eventually("one monitor is off", run.crtcs, [True, False])
+    run.msg("'output * power off'")
+    run.eventually("all are off", run.crtcs, [False, False])
+    vm.monitors[1].plug(0, 0)
+    run.eventually("one falls asleep and disconnects", lambda: list(run.outputs()), ["Virtual-1"])
+    vm.monitors[1].plug(1024, 768)
+    run.eventually("it comes back", lambda: list(run.outputs()), ["Virtual-1", "Virtual-2"])
+    run.check("without lighting up", run.crtcs() == [False, False], run.crtcs())
+    vm.move(5, 5)
+    run.eventually("the mouse turns them on", run.crtcs, [True, True])
+    run.eventually("with their picture", lambda: run.shows("aa0000"))
+    run.msg("'output * power off'")
+    run.eventually("off again", run.crtcs, [False, False])
+    vm.key("a")
+    run.eventually("a key turns them on too", run.crtcs, [True, True])
+    run.stop()
+    vm.monitors[1].plug(0, 0)
+
+
+def vt_switch(run):
+    """Leaving for another console and coming back."""
+    vm = run.vm
+    vm.monitors[1].plug(1920, 1080)  # Larger than the console's framebuffer.
+    run.start()
+    vm.key("mod-ret")
+    run.eventually("a terminal", lambda: run.shows("242424"))
+    for round in (1, 2):
+        vm.key("ctrl-alt-f2")
+        run.eventually(f"Ctrl+Alt+F2 leaves ({round})", run.active_vt, "tty2")
+        run.eventually("the console shows", run.primary_plane_owner, "[fbcon]")
+        run.wait_shell("tty2")
+        run.check("and takes input", run.typed("tty2"))
+        vm.key("ctrl-alt-f1")
+        run.eventually("Ctrl+Alt+F1 returns", lambda: (run.active_vt(), run.primary_plane_owner()), ("tty1", "ri3"))
+        run.eventually("with the picture", lambda: run.shows("242424"))
+        run.check("and the keyboard", run.typed("returned"))
+
+    # There and back within some 50 ms logind takes the devices away and returns them without saying so.
+    for attempt in range(4):
+        for _ in range(2):
+            vm.key("ctrl-alt-f2")
+            vm.key("ctrl-alt-f1")
+        time.sleep(0.2)
+        vm.key("ctrl-alt-f1")
+        run.eventually("hasty switching ends at ri3", lambda: (run.active_vt(), run.primary_plane_owner()), ("tty1", "ri3"))
+        run.eventually("with the picture", lambda: run.shows("242424"))
+        run.check("and the keyboard", run.typed(f"hasty{attempt}"))
+    print(f"      (ri3 had to notice by itself {run.log().count('away for a moment')} times)")
+
+    vm.key("ctrl-alt-f2")
+    run.eventually("away", run.active_vt, "tty2")
+    vm.monitors[1].plug(0, 0)
+    time.sleep(0.3)
+    run.msg("'output * power off'")
+    vm.key("ctrl-alt-f1")
+    run.eventually("what was unplugged meanwhile is gone", lambda: list(run.outputs()), ["Virtual-1"])
+    run.eventually("monitors blanked meanwhile turn on", lambda: run.shows("242424"))
+    run.stop()
+
+
+def lock(run):
+    """The lock screen."""
+    vm = run.vm
+    run.start()
+    run.color_window("secret", "aa0000", "cat >/tmp/leaked")
+    run.msg(f"exec swaylock -c {LOCK_COLOR} --no-unlock-indicator")
+    run.eventually("locked", lambda: run.shows(LOCK_COLOR, at_least=99))
+    vm.type("typed while locked")
+    vm.key("ctrl-alt-backspace")
+    vm.monitors[1].plug(1024, 768)
+    run.eventually("a monitor plugged in now is locked too", lambda: run.shows(LOCK_COLOR, head=1, at_least=99))
+    vm.key("ctrl-alt-f2")
+    run.eventually("another console can be used", run.active_vt, "tty2")
+    vm.key("ctrl-alt-f1")
+    run.eventually("back, it is still locked", lambda: (run.primary_plane_owner(), run.shows(LOCK_COLOR, at_least=99)), ("ri3", True))
+    run.sh("pkill -9 swaylock")
+    run.eventually("a dead locker leaves black monitors", lambda: vm.shot().is_black() and vm.shot(1).is_black())
+    run.msg(f"exec swaylock -c {LOCK_COLOR} --no-unlock-indicator")
+    run.eventually("a new one takes over", lambda: run.shows(LOCK_COLOR, at_least=99))
+    vm.key("ret")  # The test user has no password.
+    vm.type("x\n")
+    run.eventually("unlocked", lambda: run.shows("aa0000"))
+    run.check("nothing typed leaked", run.sh("cat /tmp/leaked") == "", run.sh("cat /tmp/leaked"))
+    run.stop()
+    vm.monitors[1].plug(0, 0)
+
+
+def scanout(run):
+    """A fullscreen window's own buffers on the monitor."""
+    vm = run.vm
+    vm.monitors[1].plug(1024, 768)
+    run.start(env="RUST_LOG=info,smithay::backend::drm::compositor=trace")
+
+    def drawn_by():
+        """Whose buffer the last frame of the first monitor was."""
+        last = run.sh("grep -aoE '(assigned element|elements on the primary).*Handle\\(35\\)' /tmp/ri3.log | grep -v failed | tail -n 1")
+        return "the window" if last.startswith("assigned") else "ri3"
+
+    run.msg("exec weston-simple-egl")
+    run.eventually("a GPU window", lambda: len(run.windows()), 1)
+    time.sleep(0.5)
+    run.check("is drawn by ri3", drawn_by() == "ri3")
+    run.msg("fullscreen enable")
+    # The kernel does not let ri3 use this GPU's cursor plane (a VM's pointer has to stay in step with the host's),
+    # so the pointer is part of the picture: off to the other monitor.
+    run.msg("focus output right")
+    run.eventually("fullscreen, its own buffers are on the monitor", drawn_by, "the window")
+    run.msg("'[title=simple-egl] fullscreen disable'")
+    run.eventually("ri3 draws again afterwards", drawn_by, "ri3")
+    run.stop()
+    vm.monitors[1].plug(0, 0)
+
+
+def second_gpu(run):
+    """A GPU that can only display (the kernel's vkms): monitors drawn by the first GPU, a cursor plane, hotplug."""
+    vm = run.vm
+    gpu = "/sys/kernel/config/vkms/gpu"
+    run.sh(f"""set -e; modprobe vkms create_default_dev=0; mkdir {gpu}; cd {gpu}
+        mkdir planes/primary planes/cursor crtcs/crtc encoders/encoder connectors/connector
+        echo 1 >planes/primary/type; echo 2 >planes/cursor/type
+        ln -s $PWD/crtcs/crtc planes/primary/possible_crtcs/; ln -s $PWD/crtcs/crtc planes/cursor/possible_crtcs/
+        ln -s $PWD/crtcs/crtc encoders/encoder/possible_crtcs/
+        ln -s $PWD/encoders/encoder connectors/connector/possible_encoders/
+        echo 1 >enabled""", root=True)
+    run.start(env="")
+    run.eventually("its monitor is used", lambda: list(run.outputs()), ["Virtual-1", "Virtual-3"])
+
+    def cursor():
+        """Position of the cursor plane's image, if it is on."""
+        state = run.sh("cat /sys/kernel/debug/dri/1/state", root=True)
+        position = re.search(r"plane-1\n\tcrtc=crtc-0\n(?:.*\n)*?\tcrtc-pos=\d+x\d+\+(-?\d+)\+(-?\d+)", state)
+        return position and tuple(map(int, position.groups()))
+
+    run.msg("focus output right")
+    run.eventually("the display controller draws the pointer there", lambda: cursor() is not None)
+    before = cursor()
+    vm.move(10, 0)
+    run.eventually("and moves it", lambda: cursor()[0] > before[0] and cursor()[1] == before[1])
+    run.msg("focus output left")
+    run.eventually("not while it is on the other monitor", cursor, None)
+
+    run.msg("workspace 2")
+    run.color_window("green", "00aa00")
+    run.sh(f"echo 2 >{gpu}/connectors/connector/status", root=True)
+    run.eventually("its monitor is unplugged", lambda: list(run.outputs()), ["Virtual-1"])
+    run.sh(f"echo 1 >{gpu}/connectors/connector/status", root=True)
+    run.eventually("and plugged in", lambda: list(run.outputs()), ["Virtual-1", "Virtual-3"])
+    run.sh(f"echo 0 >{gpu}/enabled", root=True)
+    run.eventually("the whole GPU is gone", lambda: list(run.outputs()), ["Virtual-1"])
+    run.eventually("its windows are not", lambda: run.shows("00aa00"))
+    run.sh(f"echo 1 >{gpu}/enabled", root=True)
+    run.eventually("a new GPU is used at once", lambda: len(run.outputs()), 2)
+    run.stop()
+    run.sh(f"echo 0 >{gpu}/enabled", root=True)
+
+
+def crash(run):
+    """ri3 dies without a chance to clean up."""
+    run.start()
+    run.color_window("red", "aa0000")
+    run.sh("pkill -9 -x ri3")
+    run.eventually("killed", run.exit_code, "137")
+    run.eventually("the console is back", run.primary_plane_owner, "[fbcon]")
+    run.check("its keyboard works", run.typed("alive"))
+    run.vm.key("ctrl-alt-f2")
+    run.eventually("consoles can be switched", run.active_vt, "tty2")
+    run.vm.key("ctrl-alt-f1")
+    run.eventually("and back", run.active_vt, "tty1")
+    run.start()
+    run.check("ri3 starts again", run.primary_plane_owner() == "ri3")
+    sockets = run.sh("ls /run/user/1000/ri3").split()
+    run.check("the dead one's socket is cleaned up", len(sockets) == 1, sockets)
+    run.stop()
+
+
+def restart(run):
+    """A new ri3 takes over while apps are open, also when the old one crashed."""
+    vm = run.vm
+    run.start(BAR, program="ri3-session")
+    run.color_window("red", "aa0000", "cat >/tmp/kept")
+    run.color_window("green", "00aa00")
+    run.msg("'[title=red] focus; resize set width 30 ppt'")
+    run.eventually("two windows", lambda: run.shows("00aa00", at_least=60))
+    run.eventually("and a bar", lambda: run.shows("123456", at_least=1))
+
+    def ends_and_returns(what, end, code):
+        before, old = vm.shot(), run.sh("pgrep -x ri3")
+        end()
+        run.eventually(f"{what}: another ri3 runs", lambda: run.sh("pgrep -x ri3") not in ("", old), timeout=8)
+        run.eventually("the picture is the same", lambda: vm.shot().pixels == before.pixels, timeout=8)
+        run.eventually("one bar", lambda: run.sh("pgrep -c -x i3bar"), "1")
+        vm.type(f"{code}\n")
+        run.eventually("typing reaches the window that had the focus", lambda: run.sh("tail -n1 /tmp/kept"), code)
+        time.sleep(0.3)  # for what the terminal shows of it
+
+    ends_and_returns("restart", lambda: run.msg("restart"), "one")
+    ends_and_returns("crash", lambda: run.sh("pkill -ABRT -x ri3"), "two")
+    run.msg(f"exec swaylock -c {LOCK_COLOR} --no-unlock-indicator")
+    run.eventually("locked", lambda: run.shows(LOCK_COLOR, at_least=99))
+    shots = []
+    old = run.sh("pgrep -x ri3")
+    run.sh("pkill -ABRT -x ri3")
+    while run.sh("pgrep -x ri3") in ("", old) or len(shots) < 20:
+        shots.append(vm.shot())
+    run.check("a crash does not show the desktop behind the lock", all(s.share("00aa00") < 1 for s in shots))
+    run.eventually("it is locked again", lambda: run.shows(LOCK_COLOR, at_least=99))
+    vm.key("ret")
+    vm.type("x\n")
+    run.eventually("and can be unlocked", lambda: run.shows("00aa00", at_least=60))
+    run.stop()
+    run.check("the windows are gone with it", run.sh("pgrep foot") == "", run.sh("pgrep -a foot"))
+
+
+def start_errors(run):
+    """Starting where ri3 cannot run, or not yet."""
+    vm = run.vm
+    code, output = vm.sh("timeout 10 target/debug/ri3 --backend udev 2>&1")
+    run.check("without a seat it explains", code == 1 and "Run ri3 from a text console" in output, output)
+
+    run.sh("""cat >/tmp/busy.py <<'END'
+import fcntl, os, time
+fcntl.ioctl(os.open('/dev/dri/card0', os.O_RDWR), 0x641e)  # DRM_IOCTL_SET_MASTER
+open('/tmp/busy', 'w')
+time.sleep(60)
+END""", root=True)
+    run.sh("setsid python3 /tmp/busy.py >/dev/null 2>&1 </dev/null &", root=True)
+    run.wait(lambda: run.sh("ls /tmp/busy"))
+    run.start(wait=False)
+    run.eventually("with the GPU taken it exits", run.exit_code, "1")
+    run.check("and says so", "could not use the GPU /dev/dri/card0" in run.log() and "busy" in run.log(), run.log())
+    run.sh("pkill -f busy.py", root=True)
+
+    run.vm.type("sleep 1; ")
+    run.start(wait=False)
+    vm.key("ctrl-alt-f2")
+    run.eventually("started in the background it waits", lambda: "waiting for this virtual terminal" in run.log())
+    run.check("without exiting", run.exit_code() == "", run.log())
+    vm.key("ctrl-alt-f1")
+    run.eventually("and starts when its console is shown", run.primary_plane_owner, "ri3")
+    vm.key("mod-ret")
+    run.eventually("with a working keyboard", lambda: run.shows("242424"))
+    run.stop()
+
+
+SCENARIOS = [desktop, monitors, hotplug, power, vt_switch, lock, scanout, second_gpu, crash, restart, start_errors]
+
+
+def main():
+    names = [scenario.__name__ for scenario in SCENARIOS]
+    wanted = sys.argv[1:] or names
+    if unknown := set(wanted) - set(names):
+        sys.exit(f"no such scenario: {', '.join(unknown)} (there are: {', '.join(names)})")
+    started = time.monotonic()
+    qemu = Vm.start()
+    run = None
+    try:
+        run = Run(Vm())
+        run.vm.wait_boot()
+        run.wait_shell("tty1")
+        run.vm.type("cd /src\n")
+        print(f"booted after {time.monotonic() - started:.1f} s")
+        for scenario in SCENARIOS:
+            if scenario.__name__ not in wanted:
+                continue
+            run.scenario, began = scenario.__name__, time.monotonic()
+            print(f"===== {run.scenario}: {scenario.__doc__.strip()}", flush=True)
+            try:
+                scenario(run)
+            except Exception as err:
+                run.check("the scenario ran to its end", False, err if isinstance(err, Failed) else traceback.format_exc())
+                run.sh("pkill -9 -x ri3")
+                run.wait(run.exit_code)
+                run.vm.monitors[1].plug(0, 0)
+            with open(f"{OUT}/{run.scenario}.log", "w") as file:
+                file.write(run.log() + "\n")
+            print(f"      ({time.monotonic() - began:.1f} s)")
+    finally:
+        qemu.kill()
+        if run is None:
+            print(open(f"{DIR}/qemu.log").read() + open(f"{DIR}/serial.log").read())
+        # The container's root user wrote them for the one who owns the repository.
+        owner = os.stat("/src")
+        for entry in os.scandir(OUT):
+            os.chown(entry, owner.st_uid, owner.st_gid)
+    print(f"{run.failures} failure(s), {time.monotonic() - started:.0f} s")
+    sys.exit(run.failures > 0)
+
+
+if __name__ == "__main__":
+    main()

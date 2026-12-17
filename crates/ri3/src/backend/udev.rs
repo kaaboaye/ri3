@@ -21,7 +21,7 @@ use smithay::backend::allocator::Modifier;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::SwapBuffersError;
-use smithay::backend::drm::compositor::{FrameFlags, RenderFrameError};
+use smithay::backend::drm::compositor::{FrameFlags, PrimaryPlaneElement, RenderFrameError};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
 use smithay::backend::drm::{
@@ -44,9 +44,10 @@ use smithay::input::keyboard::LedState;
 use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
 use smithay::output::{Mode as WlMode, Output, PhysicalProperties};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay::reexports::calloop::{LoopHandle, RegistrationToken};
+use smithay::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay::reexports::drm::Device as _;
-use smithay::reexports::drm::control::{Device as _, ModeFlags, ModeTypeFlags, connector, crtc};
+use smithay::reexports::drm::control::atomic::AtomicModeReq;
+use smithay::reexports::drm::control::{AtomicCommitFlags, Device as _, ModeFlags, ModeTypeFlags, connector, crtc};
 use smithay::reexports::input::{self as libinput, DeviceCapability, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::DisplayHandle;
@@ -62,12 +63,16 @@ use ri3_config::config::{AvailableMode, OutputConfig, select_mode};
 use super::cursor::CursorTheme;
 use super::gpu::{BufferHints, GpuRenderer, Gpus};
 use super::{Backend, CLEAR_COLOR};
+use crate::outputs::{identifier, monitor_identifier};
 use crate::render::{OutputElements, Scene};
-use crate::state::Ri3;
+use crate::state::{Ri3, frame_time};
 
 /// Formats for the monitors' framebuffers, in order of preference. 8 bits per channel is what every driver
 /// scans out well.
 const COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Abgr8888];
+
+/// How long a pause event may take after the first signs of it, see [`Ri3::check_session_soon`].
+const SESSION_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 type GbmDrmOutputManager =
     DrmOutputManager<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
@@ -92,8 +97,15 @@ pub struct Udev {
     keyboards: Vec<libinput::Device>,
     /// Every input device, to apply `input` settings again on reload.
     input_devices: Vec<libinput::Device>,
+    /// [`Ri3::check_session`] is scheduled.
+    session_check: bool,
+    /// Input devices (`event4`) that went away since the last check.
+    removed_inputs: Vec<String>,
+    /// The session is active as far as ri3 was told, but another VT has the GPU.
+    interrupted: bool,
     pub cursor_status: CursorImageStatus,
     cursor_theme: CursorTheme,
+    planes: PlaneUse,
     /// Connectors that rendered since decoration buffers were last cleaned up (see [`Scene::finish_frame`]).
     rendered_since_cleanup: HashSet<OutputId>,
     libinput: Libinput,
@@ -139,6 +151,44 @@ enum FrameState {
     Queued,
     /// The last frame had no damage; wait about one refresh period before trying again.
     Throttled(RegistrationToken),
+}
+
+/// What may be shown by the display controller itself instead of being drawn into the monitor's framebuffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaneUse {
+    /// Nothing, not even the pointer.
+    None,
+    /// The pointer, and a window covering the whole monitor.
+    Default,
+    /// Also other windows, on overlay planes. Saves power for videos, but drivers are known to drop frames when
+    /// such planes come and go, so (like in most compositors) it has to be asked for.
+    Overlays,
+}
+
+impl PlaneUse {
+    /// `RI3_PLANES=none|default|overlays`, for telling ri3's problems from the driver's.
+    fn from_env() -> PlaneUse {
+        match std::env::var("RI3_PLANES").as_deref() {
+            Err(_) | Ok("default" | "") => PlaneUse::Default,
+            Ok("none") => PlaneUse::None,
+            Ok("overlays") => PlaneUse::Overlays,
+            Ok(other) => {
+                tracing::warn!("RI3_PLANES={other} is not one of none, default and overlays");
+                PlaneUse::Default
+            }
+        }
+    }
+
+    fn frame_flags(self) -> FrameFlags {
+        // `ANY`: windows rarely choose exactly the format and layout in memory ri3 draws in. The kernel checks
+        // every such change first.
+        let default = FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
+        match self {
+            PlaneUse::None => FrameFlags::empty(),
+            PlaneUse::Default => default,
+            PlaneUse::Overlays => default | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT,
+        }
+    }
 }
 
 /// Identifies the connector behind an `Output`, stored in its user data.
@@ -194,8 +244,12 @@ impl Udev {
             outputs: Vec::new(),
             keyboards: Vec::new(),
             input_devices: Vec::new(),
+            session_check: false,
+            removed_inputs: Vec::new(),
+            interrupted: false,
             cursor_status: CursorImageStatus::default_named(),
             cursor_theme: CursorTheme::load(),
+            planes: PlaneUse::from_env(),
             rendered_since_cleanup: HashSet::new(),
         })
     }
@@ -235,14 +289,15 @@ impl Udev {
         let name = output.name();
 
         if config.enabled == Some(false) {
-            if conn.surface.take().is_some() {
-                tracing::info!(output = %name, "disabled");
-            }
             if let Some(global) = conn.global.take() {
                 remove_global_later(&self.dh, &self.loop_handle, global);
             }
             if let FrameState::Throttled(token) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
                 self.loop_handle.remove(token);
+            }
+            if conn.surface.take().is_some() {
+                tracing::info!(output = %name, "disabled");
+                self.restore_modifiers(id.node);
             }
             return false;
         }
@@ -283,6 +338,11 @@ impl Udev {
                     }
                 }
             }
+            // Plugged in while the monitors are off: it is set up when they are turned on.
+            None if conn.powered_off => {
+                output.change_current_state(Some(wl_mode), None, None, None);
+                conn.global.get_or_insert_with(|| output.create_global::<Ri3>(&self.dh));
+            }
             None => {
                 output.change_current_state(Some(wl_mode), None, None, None);
                 let drm = device.drm.device();
@@ -298,7 +358,8 @@ impl Udev {
                     driver.name().to_string_lossy().to_lowercase().contains("nvidia")
                         || driver.description().to_string_lossy().to_lowercase().contains("nvidia")
                 });
-                if nvidia {
+                let overlays = self.planes == PlaneUse::Overlays && !nvidia;
+                if !overlays {
                     planes.overlay.clear();
                 }
                 let result = device.drm.lock().initialize_output::<_, UdevElements<GpuRenderer<'_>>>(
@@ -315,11 +376,11 @@ impl Udev {
                         tracing::info!(output = %name, mode = ?drm_mode, "enabled");
                         drop(renderer);
                         conn.hints = surface
-                            .with_compositor(|c| self.gpus.buffer_hints(render_node, id.node, c.surface()))
+                            .with_compositor(|c| self.gpus.buffer_hints(render_node, id.node, c.surface(), overlays))
                             .inspect_err(|err| tracing::warn!(output = %name, err, "no direct scanout"))
                             .ok();
                         conn.surface = Some(surface);
-                        conn.global = Some(output.create_global::<Ri3>(&self.dh));
+                        conn.global.get_or_insert_with(|| output.create_global::<Ri3>(&self.dh));
                         conn.frame = FrameState::Idle;
                         conn.redraw = true;
                     }
@@ -334,11 +395,16 @@ impl Udev {
     }
 
     /// DPMS: an output that is off keeps its mode and place, but its CRTC is disabled until it draws again.
-    pub fn set_output_power(&mut self, output: &Output, on: bool) {
-        let Some(id) = output.user_data().get::<OutputId>().copied() else { return };
-        let Some(conn) = self.connector(id) else { return };
+    /// Returns whether the output still has to be set up, by [`Ri3::configure_outputs`].
+    pub fn set_output_power(&mut self, output: &Output, on: bool) -> bool {
+        let Some(id) = output.user_data().get::<OutputId>().copied() else { return false };
+        let active = self.session.is_active();
+        let Some(conn) = self.connector(id) else { return false };
         conn.powered_off = !on;
-        let Some(surface) = conn.surface.as_mut() else { return };
+        let Some(surface) = conn.surface.as_mut() else { return on };
+        if !active {
+            return false; // Resuming starts with every monitor off and draws on those that should be on.
+        }
         if on {
             // The next frame is drawn in full and turns the CRTC back on.
             surface.reset_buffers();
@@ -349,11 +415,27 @@ impl Udev {
         if let FrameState::Throttled(token) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
             self.loop_handle.remove(token);
         }
+        false
     }
 
     /// Whether any monitor is lit.
     pub fn any_enabled(&self) -> bool {
         self.devices.values().flat_map(|d| d.connectors.values()).any(|c| c.surface.is_some())
+    }
+
+    /// After a monitor is gone: the others may have had to do with simpler framebuffers to fit it into the memory
+    /// bandwidth, and can have better ones again.
+    fn restore_modifiers(&mut self, node: DrmNode) {
+        let Some(device) = self.devices.get_mut(&node) else { return };
+        // It draws on all of them, which would turn on those that are off.
+        if !device.drm.device().is_active() || device.connectors.values().any(|c| c.powered_off) {
+            return;
+        }
+        let Ok(mut renderer) = self.gpus.renderer(device.render_node.unwrap_or(self.gpus.primary)) else { return };
+        let black = DrmOutputRenderElements::<GpuRenderer<'_>, UdevElements<GpuRenderer<'_>>>::default();
+        if let Err(err) = device.drm.lock().try_to_restore_modifiers(&mut renderer, &black) {
+            tracing::warn!(%node, ?err, "could not restore the framebuffer formats");
+        }
     }
 
     fn connector(&mut self, id: OutputId) -> Option<&mut Connector> {
@@ -368,10 +450,10 @@ impl Udev {
         geometry: Rectangle<i32, Logical>,
         pointer: Point<f64, Logical>,
     ) -> RenderOutcome {
-        if !self.session.is_active() {
+        if !self.session.is_active() || self.interrupted {
             return RenderOutcome::Skipped;
         }
-        let Udev { devices, gpus, cursor_status, cursor_theme, .. } = self;
+        let Udev { devices, gpus, cursor_status, cursor_theme, planes, .. } = self;
         let Some(device) = devices.get_mut(&id.node) else { return RenderOutcome::Skipped };
         let render_node = device.render_node.unwrap_or(gpus.primary);
         let Some(conn) = device.connectors.get_mut(&id.crtc) else { return RenderOutcome::Skipped };
@@ -399,16 +481,29 @@ impl Udev {
         elements.extend(scene.output_elements(&mut renderer, &output).into_iter().map(UdevElements::Scene));
 
         let (mut reset, mut failed) = (false, false);
-        let outcome = match surface.render_frame(&mut renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT) {
-            Ok(result) if !result.is_empty => match surface.queue_frame(()) {
-                Ok(()) => RenderOutcome::Queued(result.states),
-                Err(err) => {
-                    let err = SwapBuffersError::from(err);
-                    (reset, failed) = (test_failed(&err), true);
-                    tracing::warn!(output = %output.name(), ?err, "could not queue the frame");
-                    RenderOutcome::NoDamage
+        let outcome = match surface.render_frame(&mut renderer, &elements, CLEAR_COLOR, planes.frame_flags()) {
+            Ok(result) if !result.is_empty => {
+                // Where the kernel cannot wait for the GPU to finish the picture, ri3 has to.
+                if result.needs_sync()
+                    && let PrimaryPlaneElement::Swapchain(element) = &result.primary_element
+                    && let Err(err) = element.sync.wait()
+                {
+                    tracing::debug!(?err, "could not wait for the GPU");
                 }
-            },
+                match surface.queue_frame(()) {
+                    Ok(()) => RenderOutcome::Queued(result.states),
+                    Err(err) => {
+                        let err = SwapBuffersError::from(err);
+                        (reset, failed) = (test_failed(&err), true);
+                        if not_permitted(&err) {
+                            tracing::debug!(output = %output.name(), "another VT took over during this frame");
+                        } else {
+                            tracing::warn!(output = %output.name(), ?err, "could not queue the frame");
+                        }
+                        RenderOutcome::NoDamage
+                    }
+                }
+            }
             Ok(_) => RenderOutcome::NoDamage,
             Err(err) => {
                 let err = match err {
@@ -443,6 +538,37 @@ impl Udev {
     }
 }
 
+impl Drop for Udev {
+    /// Lets go of the monitors without touching them: the kernel shows the console again once the GPUs are closed.
+    /// smithay would try to restore what it found, which the kernel refuses (it includes read-only properties).
+    fn drop(&mut self) {
+        for device in self.devices.values_mut() {
+            device.drm.pause();
+        }
+    }
+}
+
+/// Whether the kernel lets ri3 control the GPU's monitors. That ends the moment another VT becomes active, before
+/// libseat tells.
+fn is_master(drm: &DrmDevice) -> bool {
+    let nothing = drm.atomic_commit(AtomicCommitFlags::TEST_ONLY, AtomicModeReq::new());
+    nothing.map_err(|err| err.kind()) != Err(std::io::ErrorKind::PermissionDenied)
+}
+
+/// A monitor's size, make, model and serial number.
+fn physical_properties(drm: &DrmDevice, info: &connector::Info) -> PhysicalProperties {
+    let display = display_info::for_connector(drm, info.handle());
+    let field = |value: Option<String>| value.filter(|v| !v.is_empty()).unwrap_or_else(|| "Unknown".into());
+    let (width, height) = info.size().unwrap_or((0, 0));
+    PhysicalProperties {
+        size: (width as i32, height as i32).into(),
+        subpixel: info.subpixel().into(),
+        make: field(display.as_ref().and_then(|d| d.make())),
+        model: field(display.as_ref().and_then(|d| d.model())),
+        serial_number: field(display.as_ref().and_then(|d| d.serial())),
+    }
+}
+
 /// Withdraws a `wl_output` global now and destroys it a bit later, so clients binding it at this moment are not
 /// disconnected for binding a dead global.
 fn remove_global_later(dh: &DisplayHandle, loop_handle: &LoopHandle<'static, Ri3>, global: GlobalId) {
@@ -461,6 +587,14 @@ fn remove_global_later(dh: &DisplayHandle, loop_handle: &LoopHandle<'static, Ri3
 /// Whether a frame failed because the kernel rejected the display state.
 fn test_failed(err: &SwapBuffersError) -> bool {
     matches!(err, SwapBuffersError::ContextLost(err) if matches!(err.downcast_ref::<DrmError>(), Some(DrmError::TestFailed(_))))
+}
+
+/// Whether a frame failed because the kernel gave the GPU to another VT; the pause event is on its way.
+fn not_permitted(err: &SwapBuffersError) -> bool {
+    matches!(err, SwapBuffersError::TemporaryFailure(err) if matches!(
+        err.downcast_ref::<DrmError>(),
+        Some(DrmError::Access(err)) if err.source.kind() == std::io::ErrorKind::PermissionDenied
+    ))
 }
 
 /// The primary GPU's render node: `RI3_DRM_DEVICE` (e.g. `/dev/dri/card1`) if set, else the seat's boot GPU,
@@ -547,6 +681,22 @@ where
 }
 
 impl Ri3 {
+    /// Waits until the session is active. It may not be when ri3 starts: a display manager can switch to the VT a
+    /// moment later, or the user switched away. Without it ri3 may not use the GPU.
+    pub fn wait_for_session(&mut self, event_loop: &mut EventLoop<'static, Ri3>) -> Result<(), BoxError> {
+        if let Backend::Udev(udev) = &mut self.backend
+            && !udev.session.is_active()
+        {
+            tracing::info!("waiting for this virtual terminal to become active");
+            // Opened without permission, the input devices are useless; resuming opens them again.
+            udev.libinput.suspend();
+        }
+        while !self.backend.is_active() {
+            event_loop.dispatch(None, self)?;
+        }
+        Ok(())
+    }
+
     /// Opens the GPUs found at startup, sets up dmabuf and lights up the monitors. Fails (so ri3 exits and the
     /// session gives the VT back) when no GPU or no monitor works.
     pub fn start_udev(&mut self) -> Result<(), BoxError> {
@@ -588,30 +738,32 @@ impl Ri3 {
             .open(path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK)
             .map_err(|err| format!("could not open it: {err}"))?;
         let fd = DrmDeviceFd::new(DeviceFd::from(fd));
-        let (drm, notifier) = DrmDevice::new(fd.clone(), true).map_err(|err| format!("DRM: {err}"))?;
+        let (mut drm, notifier) = DrmDevice::new(fd.clone(), true).map_err(|err| format!("DRM: {err}"))?;
         let gbm = GbmDevice::new(fd).map_err(|err| format!("GBM: {err}"))?;
 
-        let render_node = (|| -> Result<DrmNode, String> {
+        let renderer = (|| -> Result<DrmNode, String> {
             let display = unsafe { EGLDisplay::new(gbm.clone()) }.map_err(|err| format!("EGL: {err}"))?;
             let egl_device = EGLDevice::device_for_display(&display).map_err(|err| format!("EGL device: {err}"))?;
             if egl_device.is_software() {
-                return Err("only software rendering is available".into());
+                return Err("it has no driver for 3D acceleration, only software rendering".into());
             }
             let render_node = egl_device.try_get_render_node().ok().flatten().unwrap_or(node);
             udev.gpus.add(render_node, gbm.clone())?;
             Ok(render_node)
-        })()
-        .inspect_err(|err| tracing::warn!(%node, %err, "this GPU cannot render; its monitors are drawn by the primary GPU"))
-        .ok();
-
-        let allocator = match render_node {
-            Some(_) => GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
-            None => udev
-                .devices
-                .values()
-                .find(|d| d.render_node == Some(udev.gpus.primary))
-                .map(|d| d.drm.allocator().clone())
-                .ok_or("it cannot render and the primary GPU is missing")?,
+        })();
+        let primary = udev.devices.values().find(|d| d.render_node == Some(udev.gpus.primary));
+        let (render_node, allocator) = match (renderer, primary) {
+            (Ok(render_node), _) => {
+                (Some(render_node), GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT))
+            }
+            (Err(err), Some(primary)) => {
+                tracing::warn!(%node, %err, "this GPU cannot render; its monitors are drawn by the primary GPU");
+                (None, primary.drm.allocator().clone())
+            }
+            (Err(err), None) => {
+                drm.pause(); // Leaves the console to the kernel, see `Udev::drop`.
+                return Err(format!("ri3 cannot draw with it: {err}"));
+            }
         };
         let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node.into());
         let render_formats = {
@@ -646,6 +798,11 @@ impl Ri3 {
     fn device_changed(&mut self, node: DrmNode) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let Some(device) = udev.devices.get_mut(&node) else { return };
+        // Another VT is active. Nothing could be changed now, and the kernel only tells what the console makes of
+        // the monitors (modes that fit its framebuffer). Resuming scans again.
+        if !is_master(device.drm.device()) {
+            return;
+        }
         let events = match device.scanner.scan_connectors(device.drm.device()) {
             Ok(events) => events,
             Err(err) => {
@@ -665,10 +822,19 @@ impl Ri3 {
                     changed = true;
                 }
                 DrmScanEvent::Changed { connector, crtc: Some(crtc) } => {
-                    // E.g. the EDID arrived after the first probe: take the new mode list.
                     if let Backend::Udev(udev) = &mut self.backend
-                        && let Some(conn) = udev.devices.get_mut(&node).and_then(|d| d.connectors.get_mut(&crtc))
+                        && let Some(device) = udev.devices.get_mut(&node)
+                        && let Some(conn) = device.connectors.get_mut(&crtc)
                     {
+                        // Another monitor on the same connector (swapped while ri3 was not looking), or the first
+                        // probe came too early to tell which one it is.
+                        let monitor = physical_properties(device.drm.device(), &connector);
+                        if monitor_identifier(&monitor) != identifier(&conn.output) {
+                            self.connector_disconnected(node, &connector, crtc);
+                            self.connector_connected(node, connector, crtc);
+                            changed = true;
+                            continue;
+                        }
                         for mode in connector.modes() {
                             conn.output.add_mode(WlMode::from(*mode));
                         }
@@ -715,22 +881,7 @@ impl Ri3 {
             return;
         }
 
-        let display = display_info::for_connector(drm, info.handle());
-        let field = |value: Option<String>| value.filter(|v| !v.is_empty()).unwrap_or_else(|| "Unknown".into());
-        let make = field(display.as_ref().and_then(|d| d.make()));
-        let model = field(display.as_ref().and_then(|d| d.model()));
-        let serial_number = field(display.as_ref().and_then(|d| d.serial()));
-        let (width_mm, height_mm) = info.size().unwrap_or((0, 0));
-        let output = Output::new(
-            name.clone(),
-            PhysicalProperties {
-                size: (width_mm as i32, height_mm as i32).into(),
-                subpixel: info.subpixel().into(),
-                make,
-                model,
-                serial_number,
-            },
-        );
+        let output = Output::new(name.clone(), physical_properties(drm, &info));
         for mode in info.modes() {
             output.add_mode(WlMode::from(*mode));
         }
@@ -738,7 +889,8 @@ impl Ri3 {
             output.set_preferred(WlMode::from(*preferred));
         }
         output.user_data().insert_if_missing(|| OutputId { node, crtc });
-        tracing::info!(output = %name, identifier = %crate::outputs::identifier(&output), "monitor connected");
+        tracing::info!(output = %name, identifier = %identifier(&output), "monitor connected");
+        let asleep = self.output_power.was_asleep(&name);
         let conn = Connector {
             info,
             output: output.clone(),
@@ -747,12 +899,16 @@ impl Ri3 {
             hints: None,
             frame: FrameState::Idle,
             redraw: true,
-            powered_off: false,
+            powered_off: asleep,
             feedback: None,
             locked_frame: false,
         };
         device.connectors.insert(crtc, conn);
-        udev.outputs.push(output);
+        udev.outputs.push(output.clone());
+        if asleep {
+            tracing::info!(output = %name, "stays off like the other monitors");
+            self.output_power.plugged_in_asleep(output);
+        }
     }
 
     fn connector_disconnected(&mut self, node: DrmNode, info: &connector::Info, crtc: crtc::Handle) {
@@ -770,11 +926,15 @@ impl Ri3 {
         udev.rendered_since_cleanup.remove(&OutputId { node, crtc });
         conn.output.leave_all();
         self.space.unmap_output(&conn.output);
+        drop(conn.surface);
+        udev.restore_modifiers(node);
     }
 
     fn device_removed(&mut self, node: DrmNode) {
         let Backend::Udev(udev) = &mut self.backend else { return };
-        let Some(device) = udev.devices.get(&node) else { return };
+        let Some(device) = udev.devices.get_mut(&node) else { return };
+        // It is gone: nothing can be turned off or restored anymore.
+        device.drm.pause();
         let connectors: Vec<(connector::Info, crtc::Handle)> =
             device.scanner.crtcs().map(|(info, crtc)| (info.clone(), crtc)).collect();
         for (info, crtc) in connectors {
@@ -800,16 +960,22 @@ impl Ri3 {
                 }
             }
             UdevEvent::Changed { device_id } => {
-                if let Ok(node) = DrmNode::from_dev_id(device_id) {
+                if let Some(node) = self.device_node(device_id) {
                     self.device_changed(node);
                 }
             }
             UdevEvent::Removed { device_id } => {
-                if let Ok(node) = DrmNode::from_dev_id(device_id) {
+                if let Some(node) = self.device_node(device_id) {
                     self.device_removed(node);
                 }
             }
         }
+    }
+
+    /// The open GPU with this device number. (`DrmNode::from_dev_id` cannot find one that was just removed.)
+    fn device_node(&self, device_id: u64) -> Option<DrmNode> {
+        let Backend::Udev(udev) = &self.backend else { return None };
+        udev.devices.keys().copied().find(|node| node.dev_id() == device_id)
     }
 
     fn handle_libinput_event(&mut self, mut event: InputEvent<LibinputInputBackend>) {
@@ -829,6 +995,8 @@ impl Ri3 {
             InputEvent::DeviceRemoved { device } => {
                 udev.keyboards.retain(|k| k != device);
                 udev.input_devices.retain(|k| k != device);
+                udev.removed_inputs.push(device.sysname().to_string());
+                self.check_session_soon();
             }
             InputEvent::Keyboard { event } => {
                 use smithay::backend::input::Event;
@@ -840,11 +1008,47 @@ impl Ri3 {
         self.process_input_event(event);
     }
 
+    /// Looks a moment later whether the session is still what ri3 thinks it is. logind takes devices away before it
+    /// announces a pause, and says nothing at all when the user is back within moments. ri3 would stay without
+    /// input (not even VT switching) and behind the console's picture.
+    fn check_session_soon(&mut self) {
+        let Backend::Udev(udev) = &mut self.backend else { return };
+        if udev.session_check || !udev.session.is_active() {
+            return;
+        }
+        let timer = Timer::from_duration(SESSION_CHECK_INTERVAL);
+        udev.session_check = self.loop_handle.insert_source(timer, |_, _, state| state.check_session()).is_ok();
+    }
+
+    fn check_session(&mut self) -> TimeoutAction {
+        let Backend::Udev(udev) = &mut self.backend else { return TimeoutAction::Drop };
+        let removed = std::mem::take(&mut udev.removed_inputs);
+        if udev.session.is_active() {
+            if udev.devices.values().any(|d| !is_master(d.drm.device())) {
+                // Another VT has the GPU after all.
+                udev.interrupted = true;
+                udev.removed_inputs = removed;
+                return TimeoutAction::ToDuration(SESSION_CHECK_INTERVAL);
+            }
+            // Unplugged devices are gone from /dev, and some are left.
+            let revoked = removed.iter().any(|name| Path::new("/dev/input").join(name).exists());
+            if udev.interrupted || (revoked && udev.input_devices.is_empty()) {
+                tracing::info!("the session was away for a moment, taking the devices back");
+                self.handle_session_event(SessionEvent::PauseSession);
+                self.handle_session_event(SessionEvent::ActivateSession);
+            }
+        }
+        let Backend::Udev(udev) = &mut self.backend else { return TimeoutAction::Drop };
+        udev.session_check = false;
+        TimeoutAction::Drop
+    }
+
     fn handle_session_event(&mut self, event: SessionEvent) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         match event {
             SessionEvent::PauseSession => {
                 tracing::info!("session paused (another VT is active)");
+                udev.interrupted = false;
                 udev.libinput.suspend();
                 for device in udev.devices.values_mut() {
                     device.drm.pause();
@@ -865,8 +1069,13 @@ impl Ri3 {
                 for (node, device) in &mut udev.devices {
                     // Start from a clean state: the other DRM master (X, another compositor, the console) may have
                     // left any CRTC set up, including ones ri3 does not drive. Costs one modeset.
-                    if let Err(err) = device.drm.lock().activate(true) {
-                        tracing::error!(%node, %err, "could not reactivate the GPU");
+                    let activated = device.drm.lock().activate(true);
+                    if let Err(err) = activated {
+                        if is_master(device.drm.device()) {
+                            tracing::error!(%node, %err, "could not reactivate the GPU");
+                        } else {
+                            udev.interrupted = true; // Away again already.
+                        }
                     }
                     for conn in device.connectors.values_mut() {
                         conn.frame = FrameState::Idle;
@@ -883,7 +1092,10 @@ impl Ri3 {
                     self.device_changed(node);
                 }
                 self.configure_outputs();
+                // The user came back; do not show them black monitors.
+                self.user_activity(true);
                 self.needs_redraw = true;
+                self.check_session_soon();
             }
         }
     }
@@ -892,11 +1104,14 @@ impl Ri3 {
     pub fn udev_render_pending(&mut self) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let mark_all = std::mem::take(&mut self.needs_redraw);
+        if !udev.session.is_active() || udev.interrupted {
+            return; // Resuming redraws everything.
+        }
         let mut ready = Vec::new();
         for (&node, device) in &mut udev.devices {
             for (&crtc, conn) in &mut device.connectors {
                 conn.redraw |= mark_all;
-                if conn.redraw && conn.surface.is_some() && matches!(conn.frame, FrameState::Idle) {
+                if conn.redraw && conn.surface.is_some() && !conn.powered_off && matches!(conn.frame, FrameState::Idle) {
                     ready.push(OutputId { node, crtc });
                 }
             }
@@ -1024,7 +1239,7 @@ impl Ri3 {
     /// Frame callbacks for what is on `output`, plus hidden windows (on the first output's pace) and the
     /// client's cursor.
     fn send_frame_callbacks(&mut self, output: &Output) {
-        let time = self.start_time.elapsed();
+        let time = frame_time();
         let throttle = Some(Duration::ZERO);
         self.send_output_frames(output);
         if self.space.outputs().next() == Some(output) {

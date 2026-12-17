@@ -17,7 +17,7 @@ run() { # name outputs config [ri3 options…]
     (
         export XDG_RUNTIME_DIR="/tmp/ri3-e2e/$name"
         mkdir -p -m 700 "$XDG_RUNTIME_DIR"
-        timeout 180 ${WRAPPER:-} target/debug/ri3 --backend "${RI3_E2E_BACKEND:-headless}" --headless-outputs "$outputs" -c "/src/tests/e2e/$config" \
+        timeout 180 ${WRAPPER:-} "target/debug/${RI3_E2E_PROGRAM:-ri3}" --backend "${RI3_E2E_BACKEND:-headless}" --headless-outputs "$outputs" -c "/src/tests/e2e/$config" \
             --exec "/src/tests/e2e/$name.sh" "$@" >"$out/$name" 2>"target/e2e/$name.log" </dev/null
         echo "ri3 exited with $?" >>"$out/$name"
     ) &
@@ -48,6 +48,10 @@ run mouse 1280x720 mouse.config $(agent mouse)
 printf '# a comment\nfrobnicate everything\n' >target/e2e/nagbar-extra.config
 PAGER=/src/tests/e2e/nagbar-editor.sh VISUAL=/src/tests/e2e/nagbar-editor.sh run nagbar 1280x720 nagbar.config $(agent nagbar)
 RI3_LAYOUT_TIMEOUT_MS=2000 run transactions 1280x720 test.config
+# Under ri3-session, which keeps the apps while ri3 restarts.
+RI3_E2E_PROGRAM=ri3-session run restart 1280x720 test.config
+mkdir -p /tmp/ri3-upgrade && cp target/debug/ri3 /tmp/ri3-upgrade/ri3
+RI3_PROGRAM=/tmp/ri3-upgrade/ri3 RI3_E2E_PROGRAM=ri3-session run upgrade 1280x720 test.config
 # On the GPU, where there is one (any scenario runs there with RI3_E2E_BACKEND=headless-gpu).
 [ -e /dev/dri/renderD128 ] && RI3_E2E_BACKEND=headless-gpu RI3_LAYOUT_TIMEOUT_MS=2000 run fences 1280x720 test.config
 # Screen sharing needs a portal, PipeWire and a session bus around ri3.

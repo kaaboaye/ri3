@@ -75,6 +75,11 @@ impl CompositorHandler for Ri3 {
         self.layer_surface_commit(surface);
         self.needs_redraw = true;
     }
+
+    /// Menus, pointer images and lock screens may go away without any other commit.
+    fn destroyed(&mut self, _surface: &WlSurface) {
+        self.needs_redraw = true;
+    }
 }
 
 impl BufferHandler for Ri3 {

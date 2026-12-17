@@ -4,7 +4,7 @@
 use ri3_config::config::{OutputConfig, OutputScale, OutputTransform, Placement, arrange_outputs, logical_size};
 use ri3_tree::{Owner, Rect};
 use smithay::desktop::{WindowSurfaceType, find_popup_root_surface, layer_map_for_output};
-use smithay::output::{Output, Scale};
+use smithay::output::{Output, PhysicalProperties, Scale};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Transform;
 use smithay::wayland::compositor::{SurfaceData, get_parent, send_surface_state};
@@ -16,33 +16,37 @@ use crate::windows::Windows;
 
 /// How sway names a monitor in `output "…"` lines and `get_outputs`: `make model serial`.
 pub fn identifier(output: &Output) -> String {
-    let p = output.physical_properties();
+    monitor_identifier(&output.physical_properties())
+}
+
+pub fn monitor_identifier(p: &PhysicalProperties) -> String {
     format!("{} {} {}", p.make, p.model, p.serial_number)
 }
 
+/// The config's clockwise transforms in the protocol's counter-clockwise terms.
 pub fn transform(t: OutputTransform) -> Transform {
     match t {
         OutputTransform::Normal => Transform::Normal,
-        OutputTransform::Rotate90 => Transform::_90,
+        OutputTransform::Rotate90 => Transform::_270,
         OutputTransform::Rotate180 => Transform::_180,
-        OutputTransform::Rotate270 => Transform::_270,
+        OutputTransform::Rotate270 => Transform::_90,
         OutputTransform::Flipped => Transform::Flipped,
-        OutputTransform::Flipped90 => Transform::Flipped90,
+        OutputTransform::Flipped90 => Transform::Flipped270,
         OutputTransform::Flipped180 => Transform::Flipped180,
-        OutputTransform::Flipped270 => Transform::Flipped270,
+        OutputTransform::Flipped270 => Transform::Flipped90,
     }
 }
 
 pub fn config_transform(t: Transform) -> OutputTransform {
     match t {
         Transform::Normal => OutputTransform::Normal,
-        Transform::_90 => OutputTransform::Rotate90,
+        Transform::_90 => OutputTransform::Rotate270,
         Transform::_180 => OutputTransform::Rotate180,
-        Transform::_270 => OutputTransform::Rotate270,
+        Transform::_270 => OutputTransform::Rotate90,
         Transform::Flipped => OutputTransform::Flipped,
-        Transform::Flipped90 => OutputTransform::Flipped90,
+        Transform::Flipped90 => OutputTransform::Flipped270,
         Transform::Flipped180 => OutputTransform::Flipped180,
-        Transform::Flipped270 => OutputTransform::Flipped270,
+        Transform::Flipped270 => OutputTransform::Flipped90,
     }
 }
 
@@ -99,10 +103,25 @@ impl Ri3 {
             }
         }
         self.apply_layout();
+        self.keep_pointer_on_screen();
+        // Setting up one monitor can blank the others for a moment.
+        self.needs_redraw = true;
         self.output_management_changed();
         self.output_power_outputs_changed();
         self.screencopy_outputs_changed();
         self.confirm_lock();
+    }
+
+    /// Moves the pointer to the middle of the focused output if the one it was on is gone.
+    fn keep_pointer_on_screen(&mut self) {
+        let Some(location) = self.seat.get_pointer().map(|p| p.current_location()) else { return };
+        if self.space.output_under(location).next().is_some() {
+            return;
+        }
+        let output = self.focused_output().or_else(|| self.space.outputs().next().cloned());
+        if let Some(geometry) = output.and_then(|o| self.space.output_geometry(&o)) {
+            self.warp_pointer(geometry.loc.x + geometry.size.w / 2, geometry.loc.y + geometry.size.h / 2);
+        }
     }
 
     /// Tells every window and layer surface the scale of the output it is on, for `wp-fractional-scale-v1` (and the

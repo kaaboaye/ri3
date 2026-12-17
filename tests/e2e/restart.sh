@@ -1,0 +1,105 @@
+#!/bin/sh
+# ri3 is restarted and killed while apps are open, Wayland and X11 ones: they keep running and find their places
+# again. Runs under ri3-session.
+M=/src/target/debug/ri3-msg
+E=/src/target/e2e
+fails=0
+work=$(mktemp -d /dev/shm/ri3-restart.XXXXXX)
+check() { # description got want
+    if [ "$2" = "$3" ]; then echo "ok   $1: $2"; else echo "FAIL $1: got '$2', want '$3'"; fails=$((fails + 1)); fi
+}
+# ri3-session is the parent of the ri3 this script was started by; other scenarios run theirs next to it.
+SESSION=$(awk '{ print $4 }' "/proc/$PPID/stat")
+[ "$(cat "/proc/$SESSION/comm")" = ri3-session ] || SESSION=$(pgrep -o -x ri3-session)
+ri3_pid() { pgrep -x ri3 -P "$SESSION"; }
+shot() { /src/target/debug/ri3-agent user-screenshot -o "$E/restart-$1.png" >/dev/null; }
+# The whole tree without what may change: the layout as i3 clients see it.
+tree() { $M -t get_tree | python3 -c "
+import json, sys
+def show(n, d=0):
+    r = n['rect']
+    print('  ' * d + ' '.join(str(x) for x in (n['id'], n['type'], n['name'], n['layout'], n['floating'], n['marks'],
+          'focused' if n['focused'] else '', r['x'], r['y'], r['width'], r['height'])))
+    for c in n['nodes'] + n['floating_nodes']: show(c, d + 1)
+show(json.load(sys.stdin))"; }
+wait_restart() { # old pid
+    for _ in $(seq 100); do
+        new=$(ri3_pid)
+        [ -n "$new" ] && [ "$new" != "$1" ] && $M -t get_version >/dev/null 2>&1 && break
+        sleep 0.1
+    done
+    check "another ri3 runs" "$([ -n "$new" ] && [ "$new" != "$1" ] && echo yes)" yes
+    sleep 1
+}
+open() { # title command: a terminal window
+    foot -T "$1" -o colors-dark.background="$3" sh -c "$2" &
+    sleep 0.6
+}
+goes_on() { # description file: whether a counter counts
+    cp "$2" "$2.before"; sleep 0.5 # it may be just being written
+    check "$1" "$(cmp -s "$2" "$2.before" || echo yes)" yes
+}
+same_picture() { # description workspace file file
+    $M "workspace $2" >/dev/null; sleep 0.4; shot "$4"
+    check "$1" "$(cmp "$E/restart-$3.png" "$E/restart-$4.png" && echo same)" same
+}
+changes() { # description workspace
+    $M "workspace $2" >/dev/null; sleep 0.3; shot a; sleep 0.4; shot b
+    check "$1" "$(cmp -s "$E/restart-a.png" "$E/restart-b.png" || echo yes)" yes
+}
+count="i=0; while :; do i=\$((i + 1)); echo \$i; echo \$i >"
+
+open counter "$count$work/counter; sleep 0.1; done" 242424
+open two "sleep 100" 802020
+$M 'split v; layout tabbed; mark here' >/dev/null
+open three "sleep 100" 208020
+$M 'workspace 4' >/dev/null
+open hidden "sleep 100" 202080
+open floating "sleep 100" 808020
+$M 'floating enable; move position 100 100' >/dev/null
+check "no X11 app, no Xwayland" "$(pgrep -c -x Xwayland -P "$SESSION")" 0
+$M 'workspace 6' >/dev/null
+xterm -T x11 -e sh -c "$count$work/xcounter; sleep 0.1; done" &
+XTERM=$!
+sleep 1.5
+$M 'workspace 4' >/dev/null; sleep 0.3; shot 1
+$M 'workspace 1; mode resize' >/dev/null
+weston-simple-shm >/dev/null 2>&1 &
+echo copied | wl-copy
+sleep 0.5
+tree >"$E/restart-tree-1"
+old=$(ri3_pid)
+
+$M restart >/dev/null
+wait_restart "$old"
+tree >"$E/restart-tree-2"
+check "the same tree" "$(diff "$E/restart-tree-1" "$E/restart-tree-2" && echo same)" same
+check "the same binding mode" "$($M -t get_binding_state | python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])')" resize
+check "the clipboard is still there" "$(timeout 2 wl-paste 2>/dev/null)" copied
+changes "animations go on" 1
+same_picture "still windows look the same" 4 1 2
+goes_on "apps went on" "$work/counter"
+goes_on "X11 apps went on" "$work/xcounter"
+changes "X11 apps still draw" 6
+
+# Windows react: a new size, a closed window, a new one.
+$M 'mode default; [title="^floating$"] kill; workspace 1' >/dev/null
+open new "sleep 100" 208080
+check "windows open and close" "$(tree | grep -oE ' (counter|two|three|hidden|floating|x11|new) ' | tr -d '\n')" \
+    " counter  two  three  new  hidden  x11 "
+
+# A crash.
+tree >"$E/restart-tree-3"
+sleep 0.7
+old=$(ri3_pid)
+kill -ABRT "$old"
+wait_restart "$old"
+tree >"$E/restart-tree-4"
+check "the same tree after a crash" "$(diff "$E/restart-tree-3" "$E/restart-tree-4" && echo same)" same
+changes "X11 apps still draw after a crash" 6
+$M 'kill' >/dev/null; sleep 0.5
+check "and can be closed" "$(kill -0 $XTERM 2>/dev/null || echo closed)" closed
+
+echo "== $fails failures"
+rm -rf "$work"
+$M exit >/dev/null

@@ -40,8 +40,8 @@ pub struct OutputMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OutputScale(pub u32);
 
-/// `wl_output` transforms, by sway's names: rotations are counter-clockwise like in the Wayland protocol, the
-/// flipped variants mirror around the vertical axis first.
+/// Output transforms as sway's config has them: rotations turn the picture clockwise (the Wayland protocol's are
+/// counter-clockwise), the flipped variants mirror around the vertical axis first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OutputTransform {
     Normal,

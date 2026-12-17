@@ -6,6 +6,7 @@ mod bars;
 mod bindings;
 mod closing;
 mod config;
+mod crash;
 mod fences;
 mod focus;
 mod foreign_toplevel;
@@ -24,6 +25,7 @@ mod output_power;
 mod outputs;
 mod protocols;
 mod render;
+mod restart;
 mod screencast;
 mod screencopy;
 mod stand_ins;
@@ -162,7 +164,17 @@ fn parse_options() -> Options {
     options
 }
 
+/// The file ri3 was started from. After an update that is the new version.
+pub fn program() -> std::io::Result<PathBuf> {
+    let path = std::env::current_exe()?;
+    // What Linux says about a file that was replaced.
+    let replaced = path.to_str().and_then(|p| p.strip_suffix(" (deleted)")).map(PathBuf::from);
+    Ok(replaced.unwrap_or(path))
+}
+
 fn main() -> ExitCode {
+    // ri3-session may start it under another name.
+    let _ = smithay::reexports::rustix::thread::set_name(c"ri3");
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     let colors = std::io::stderr().is_terminal();
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(colors).init();
@@ -186,7 +198,9 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let display: Display<Ri3> = Display::new()?;
     let xwayland = options.xwayland;
     let mut state = Ri3::new(&mut event_loop, display, options)?;
+    let restored = state.restore();
     state.apply_input_config();
+    state.wait_for_session(&mut event_loop)?;
     state.start_backend()?;
     state.configure_outputs();
     if xwayland {
@@ -195,17 +209,21 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.export_session_env();
 
     state.apply_layout();
-    state.run_startup_execs(true);
+    state.run_startup_execs(!restored);
     state.start_bars();
     state.start_screencast();
     state.show_config_errors();
-    if let Some(command) = &options.startup_command {
+    if let Some(command) = options.startup_command.as_ref().filter(|_| !restored) {
         state.spawn(command);
     }
+    state.listen_to_keeper()?;
 
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;
     state.stop_bars();
     state.stop_nagbars();
+    if !state.restarting {
+        state::restore_session_env(std::mem::take(&mut state.env_before));
+    }
     Ok(())
 }
 

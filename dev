@@ -17,6 +17,8 @@ args=(
     -v "${PWD}:/src" -w /src
     -v ri3-cargo-registry:/home/dev/.cargo/registry
     -v ri3-cargo-git:/home/dev/.cargo/git
+    # A crash in here must not go to the host's systemd-coredump (the kernel skips dumps at exactly this limit).
+    --ulimit core=1
     -e CARGO_TERM_COLOR=always
     -e RUST_LOG
     -e RUST_BACKTRACE

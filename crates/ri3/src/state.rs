@@ -16,7 +16,7 @@ use smithay::reexports::calloop::{EventLoop, Interest, LoopHandle, LoopSignal, M
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
-use smithay::utils::{Logical, Point};
+use smithay::utils::{Clock, Logical, Monotonic, Point};
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::dmabuf::DmabufState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
@@ -45,7 +45,6 @@ const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 pub const HIDDEN_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Ri3 {
-    pub start_time: Instant,
     pub display_handle: DisplayHandle,
     pub loop_handle: LoopHandle<'static, Ri3>,
     pub loop_signal: LoopSignal,
@@ -67,6 +66,12 @@ pub struct Ri3 {
     pub icons: crate::icons::Icons,
     /// The layout on screen, and the one waiting for its windows.
     pub layouts: crate::layout::Layouts,
+    /// `ri3-session`, if it started this ri3: apps survive a restart then.
+    pub keeper: Option<crate::restart::Keeper>,
+    /// What the user's services had in their environment before ri3, to put it back at the end.
+    pub env_before: SharedEnv,
+    /// This ri3 ends to make room for the next one.
+    pub restarting: bool,
     /// Commits waiting for a GPU to finish drawing.
     pub fences: crate::fences::Fences,
     /// What closed windows showed last, while the layout on screen still has them.
@@ -137,6 +142,12 @@ pub struct Ri3 {
     pub mouse: crate::mouse::Mouse,
 }
 
+/// The time in frame callbacks: the system's monotonic clock, like in other compositors, so it also goes on over
+/// a restart.
+pub fn frame_time() -> Duration {
+    Clock::<Monotonic>::new().now().into()
+}
+
 impl Ri3 {
     pub fn new(
         event_loop: &mut EventLoop<'static, Ri3>,
@@ -172,8 +183,14 @@ impl Ri3 {
         seat.add_keyboard(Default::default(), 600, 25)?;
         seat.add_pointer();
 
-        let socket_name = Self::listen_wayland(display, &loop_handle)?;
-        let ipc_socket = crate::ipc::listen(&loop_handle, options.ipc_socket.as_deref())?;
+        let keeper = crate::restart::Keeper::from_environment();
+        if keeper.is_some() {
+            crate::crash::end_quickly();
+        }
+        let socket_name = Self::listen_wayland(display, &loop_handle, keeper.as_ref())?;
+        // The keeper's process id stays, so scripts find the next ri3 at the same place.
+        let process = if keeper.is_some() { std::os::unix::process::parent_id() } else { std::process::id() };
+        let ipc_socket = crate::ipc::listen(&loop_handle, options.ipc_socket.as_deref(), process)?;
         let stand_ins = crate::stand_ins::install(&socket_name);
 
         let mut space = Space::default();
@@ -221,7 +238,6 @@ impl Ri3 {
         );
 
         Ok(Ri3 {
-            start_time: Instant::now(),
             display_handle: dh,
             loop_handle,
             loop_signal: event_loop.get_signal(),
@@ -238,6 +254,9 @@ impl Ri3 {
             text,
             icons: Default::default(),
             layouts: Default::default(),
+            keeper,
+            env_before: Vec::new(),
+            restarting: false,
             fences: Default::default(),
             closing: Default::default(),
             needs_redraw: true,
@@ -283,14 +302,22 @@ impl Ri3 {
     fn listen_wayland(
         display: Display<Ri3>,
         loop_handle: &LoopHandle<'static, Ri3>,
+        keeper: Option<&crate::restart::Keeper>,
     ) -> Result<OsString, Box<dyn std::error::Error>> {
-        let socket = ListeningSocketSource::new_auto()?;
-        let name = socket.socket_name().to_os_string();
-        loop_handle.insert_source(socket, |stream, _, state| {
-            if let Err(err) = state.display_handle.insert_client(stream, Arc::new(ClientState::default())) {
-                tracing::warn!(?err, "failed to add Wayland client");
+        let name = match keeper {
+            // It brings the clients, see `Ri3::listen_to_keeper`.
+            Some(keeper) => OsString::from(&keeper.display),
+            None => {
+                let socket = ListeningSocketSource::new_auto()?;
+                let name = socket.socket_name().to_os_string();
+                loop_handle.insert_source(socket, |stream, _, state| {
+                    if let Err(err) = state.display_handle.insert_client(stream, Arc::new(ClientState::default())) {
+                        tracing::warn!(?err, "failed to add Wayland client");
+                    }
+                })?;
+                name
             }
-        })?;
+        };
         loop_handle.insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, state| {
             // Safety: the display is never dropped while the loop runs.
             unsafe { display.get_mut().dispatch_clients(state)? };
@@ -320,11 +347,12 @@ impl Ri3 {
         if self.needs_redraw {
             self.damage_casts();
             match &mut self.backend {
-                Backend::Udev(_) => self.udev_render_pending(),
+                Backend::Udev(_) => {}
                 Backend::Winit(b) => b.request_redraw(),
                 Backend::Headless(_) | Backend::Nested(_) => self.schedule_render(),
             }
         }
+        self.udev_render_pending();
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!(?err, "failed to flush clients");
         }
@@ -389,7 +417,7 @@ impl Ri3 {
     /// Frame callbacks after `output` drew a frame, for everything visible on it: the lock surface while locked,
     /// else its windows and layer surfaces.
     pub fn send_output_frames(&self, output: &Output) {
-        let elapsed = self.start_time.elapsed();
+        let elapsed = frame_time();
         let now = Some(Duration::ZERO);
         if self.lock.locked {
             if let Some(lock) = self.lock.surface(output) {
@@ -426,7 +454,7 @@ impl Ri3 {
     /// clients waiting for one never hang, rarely enough that hidden animations cost (almost) nothing.
     pub fn send_hidden_frames(&self) {
         let Some(output) = self.space.outputs().next() else { return };
-        let elapsed = self.start_time.elapsed();
+        let elapsed = frame_time();
         let throttle = Some(HIDDEN_FRAME_INTERVAL);
         for window in self.windows.all().filter(|w| self.is_hidden(w)) {
             window.send_frame(output, elapsed, throttle, |_, _| None);
@@ -492,8 +520,8 @@ impl Ri3 {
                     self.sessions.stop_all();
                     self.loop_signal.stop();
                 }
-                // On Wayland a restart would end every client's connection; like sway, restart reloads.
-                Effect::Reload | Effect::Restart => self.reload_config(),
+                Effect::Reload => self.reload_config(),
+                Effect::Restart => self.restart(),
                 Effect::Bar { command } => self.bar_command(&command),
                 Effect::WarpPointer { x, y } => self.warp_pointer(x, y),
                 Effect::OutputPower { output, power } => self.output_power_command(&output, power),
@@ -517,7 +545,7 @@ impl Ri3 {
         }
     }
 
-    fn warp_pointer(&mut self, x: i32, y: i32) {
+    pub fn warp_pointer(&mut self, x: i32, y: i32) {
         let pointer = self.seat.get_pointer().unwrap();
         let location = Point::from((x as f64, y as f64));
         let under = self.surface_under(location);
@@ -582,10 +610,16 @@ impl Ri3 {
     /// chooser. Otherwise they open their windows wherever D-Bus itself was started, for an agent session in the
     /// user's ri3. Only for a bus that belongs to this session: an agent's private one, or the user's on real
     /// hardware (where systemd's user services get it too).
-    pub fn export_session_env(&self) {
+    ///
+    /// Remembers what the user's services had before, for [`restore_session_env`].
+    pub fn export_session_env(&mut self) {
         let systemd = matches!(self.backend, Backend::Udev(_));
         if !systemd && std::env::var_os(crate::agent::PRIVATE_BUS_ENV).is_none() {
             return;
+        }
+        // After a restart that is already known: the services have what the previous ri3 gave them.
+        if systemd && self.env_before.is_empty() {
+            self.env_before = shared_env(self.session_env().into_iter().map(|(name, _)| name));
         }
         let mut cmd = std::process::Command::new("dbus-update-activation-environment");
         cmd.args(systemd.then_some("--systemd"));
@@ -621,9 +655,40 @@ impl Ri3 {
     }
 }
 
+/// Variables with the values they had, if any.
+pub type SharedEnv = Vec<(String, Option<String>)>;
+
+/// What the user's systemd has for `names`. Another session of the same user, like i3 on the next VT, put it there
+/// and shares it with ri3.
+fn shared_env(names: impl Iterator<Item = &'static str>) -> SharedEnv {
+    let output = std::process::Command::new("systemctl").args(["--user", "show-environment"]).output();
+    let text = output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let value = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('=')).map(str::to_string);
+    names.map(|name| (name.to_string(), value(name))).collect()
+}
+
+/// Puts back what [`Ri3::export_session_env`] replaced, so services started after ri3 is gone find the session that
+/// is still there.
+pub fn restore_session_env(before: SharedEnv) {
+    let run = |program: &str, args: &[&str], values: Vec<String>| {
+        if !values.is_empty() {
+            let result = std::process::Command::new(program).args(args).args(values).status();
+            if !result.as_ref().is_ok_and(|s| s.success()) {
+                tracing::warn!(?result, "could not restore the environment of the user's services");
+            }
+        }
+    };
+    let (set, unset): (SharedEnv, SharedEnv) = before.into_iter().partition(|(_, value)| value.is_some());
+    let assignments = set.into_iter().map(|(name, value)| format!("{name}={}", value.unwrap_or_default())).collect();
+    run("dbus-update-activation-environment", &["--systemd"], assignments);
+    run("systemctl", &["--user", "unset-environment"], unset.into_iter().map(|(name, _)| name).collect());
+}
+
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    /// The connection's number at `ri3-session`, which outlives this ri3.
+    pub keeper_id: Option<u64>,
 }
 
 impl ClientData for ClientState {

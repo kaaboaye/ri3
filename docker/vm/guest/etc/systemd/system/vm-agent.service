@@ -1,0 +1,12 @@
+[Unit]
+Description=Runs the test driver's commands
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/bin/vm-agent /dev/virtio-ports/vm-agent
+Restart=on-failure
+# The commands' children (ri3's clients, for example) must not die with the agent or be counted against it.
+KillMode=process
+TasksMax=infinity
+
+[Install]
+WantedBy=multi-user.target

@@ -50,7 +50,7 @@ use self::target::{Kind, OutputInfo, Target};
 use crate::backend::{AnyRenderer, RendererJob};
 use crate::backend::cursor::CursorTheme;
 use crate::render::Scene;
-use crate::state::Ri3;
+use crate::state::{Ri3, frame_time};
 
 /// How long a new stream may take to show up in PipeWire.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -529,6 +529,13 @@ impl Ri3 {
         }
     }
 
+    /// Stops all casts and tells the apps.
+    pub fn end_casts(&mut self, reason: &str) {
+        for id in self.screencast.casts.iter().map(|c| c.id).collect::<Vec<_>>() {
+            self.end_cast(id, Some(reason));
+        }
+    }
+
     /// Stops a cast. With a reason (not asked by the app), the app is told its session ended.
     fn end_cast(&mut self, id: u64, reason: Option<&str>) {
         let Some(i) = self.screencast.casts.iter().position(|c| c.id == id) else { return };
@@ -713,7 +720,7 @@ impl Ri3 {
 
         // Frame callbacks at the cast's rate instead of the 1 Hz of other hidden windows.
         if let Some(output) = self.space.outputs().next().cloned() {
-            let elapsed = self.start_time.elapsed();
+            let elapsed = frame_time();
             for window in hidden {
                 window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| None);
             }

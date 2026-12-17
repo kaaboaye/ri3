@@ -146,16 +146,24 @@ impl Tree {
         outputs.into_iter().find(|&o| self.get(o).name().eq_ignore_ascii_case(name))
     }
 
-    /// The output `workspace <name> output <outputs…>` puts the workspace on: the first of the list that exists.
-    /// An assignment of the exact name comes before one of the number `num` (i3's `get_assigned_output`).
-    pub(crate) fn workspace_output(&self, name: &str, num: i32, owner: &Owner) -> Option<ConId> {
-        let first_existing = |outputs: &Vec<String>| outputs.iter().find_map(|o| self.output_named(o, owner));
-        let assignments = || self.settings.workspace_outputs.iter();
-        let by_name = assignments().find(|(ws, _)| ws == name).and_then(|(_, outputs)| first_existing(outputs));
-        by_name.or_else(|| {
-            let same_number = |ws: &str| num >= 0 && ws.bytes().all(|b| b.is_ascii_digit()) && workspace_number(ws) == num;
-            assignments().filter(|(ws, _)| ws != name && same_number(ws)).find_map(|(_, outputs)| first_existing(outputs))
-        })
+    /// The output a workspace is assigned to, by its exact name, else by its number (i3's `get_assigned_output`).
+    /// Only outputs that are there count: the first such one of `workspace 1 output DP-1 HDMI-A-1`. A workspace
+    /// whose outputs are all missing opens anywhere, as if it was not assigned.
+    pub(crate) fn output_assigned_to(&self, name: &str, num: i32, owner: &Owner) -> Option<ConId> {
+        let mut by_number = None;
+        for (workspace, outputs) in &self.settings.workspace_outputs {
+            let exact = workspace == name;
+            let same_number = num >= 0 && workspace.parse() == Ok(num);
+            if !exact && !(same_number && by_number.is_none()) {
+                continue;
+            }
+            let output = outputs.iter().find_map(|o| self.output_named(o, owner));
+            if exact && output.is_some() {
+                return output;
+            }
+            by_number = by_number.or(output);
+        }
+        by_number
     }
 
     /// Picks the output after `current` from a user-given list (i3's `user_output_names_find_next`): the

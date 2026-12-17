@@ -1,26 +1,27 @@
 //! Containers: the nodes of the tree.
 
 use ri3_config::criteria::Criteria;
+use serde::{Deserialize, Serialize};
 
 use crate::rect::Rect;
 
 /// Stable container id; also the `id` field in IPC replies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ConId(pub u64);
 
 /// Identifies a window to the compositor (the tree never looks inside it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WindowId(pub u64);
 
 /// Who a seat, output or window belongs to: the human user or an agent session.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Owner {
     #[default]
     User,
     Agent(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConKind {
     Root,
     Output,
@@ -44,7 +45,7 @@ impl ConKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Layout {
     /// Only as a `workspace_layout`: no wrapping container.
     Default,
@@ -115,7 +116,7 @@ impl Orientation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BorderStyle {
     Normal,
     Pixel,
@@ -141,7 +142,7 @@ impl BorderStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FullscreenMode {
     None,
     /// Fullscreen on its output.
@@ -160,7 +161,7 @@ impl FullscreenMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FloatingState {
     AutoOff,
     UserOff,
@@ -183,7 +184,7 @@ impl FloatingState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScratchpadState {
     None,
     Fresh,
@@ -201,7 +202,8 @@ impl ScratchpadState {
 }
 
 /// What the tree knows about a window. The compositor keeps it up to date.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WindowInfo {
     pub id: Option<WindowId>,
     /// Wayland `app_id` or X11 `WM_CLASS` class.
@@ -227,7 +229,7 @@ pub struct WindowInfo {
     pub x11_id: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gaps {
     pub inner: i32,
     pub top: i32,
@@ -236,7 +238,18 @@ pub struct Gaps {
     pub left: i32,
 }
 
-#[derive(Debug, Clone)]
+/// Where a workspace was before its output went away.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Displaced {
+    /// The output's name.
+    pub output: String,
+    /// It was the workspace the output showed.
+    pub visible: bool,
+}
+
+// Saved for the next ri3 (see `crate::saved`), which may be older or newer: fields it misses get their defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Con {
     pub id: ConId,
     pub kind: ConKind,
@@ -272,8 +285,11 @@ pub struct Con {
     pub window: Option<WindowInfo>,
     /// Per-workspace gaps (added to the global ones).
     pub gaps: Gaps,
+    /// A workspace whose output went away, until it returns (see [`crate::Tree::remove_output`]).
+    pub displaced: Option<Displaced>,
     pub owner: Owner,
     /// The `for_window` rules that already ran for this window; i3 runs each rule at most once per window.
+    #[serde(skip)]
     pub ran_for_window: Vec<(Criteria, String)>,
 
     /// Computed by layout: outer rectangle.
@@ -290,6 +306,12 @@ pub struct Con {
     pub natural_size: bool,
     /// Whether layout placed this container on screen.
     pub mapped: bool,
+}
+
+impl Default for Con {
+    fn default() -> Con {
+        Con::new(ConId(0), ConKind::Con)
+    }
 }
 
 impl Con {
@@ -321,6 +343,7 @@ impl Con {
             window_icon_padding: -1,
             window: None,
             gaps: Gaps::default(),
+            displaced: None,
             owner: Owner::User,
             ran_for_window: Vec::new(),
             rect: Rect::default(),

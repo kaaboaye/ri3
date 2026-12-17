@@ -1,0 +1,195 @@
+//! The tree as text, for the ri3 that takes over when this one restarts: containers keep their ids, places,
+//! marks and focus, windows the ids they had.
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::con::{Con, ConId, ConKind, Owner, WindowId};
+use crate::tree::Tree;
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    cons: Vec<Con>,
+    next_id: u64,
+    root: ConId,
+    scratch_workspace: ConId,
+    focused: Vec<(Owner, ConId)>,
+    previous_workspace: Vec<(Owner, String)>,
+    urgency_clock: u64,
+}
+
+impl Saved {
+    /// Whether every container is where its parent says, so the tree can be walked without surprises.
+    fn is_sound(&self) -> bool {
+        let cons: HashMap<ConId, &Con> = self.cons.iter().map(|c| (c.id, c)).collect();
+        let (Some(root), Some(scratch)) = (cons.get(&self.root), cons.get(&self.scratch_workspace)) else { return false };
+        let mut seen = HashSet::new();
+        let mut stack = vec![self.root];
+        while let Some(id) = stack.pop() {
+            let Some(con) = cons.get(&id).filter(|_| seen.insert(id)) else { return false };
+            let children: HashSet<ConId> = con.nodes.iter().chain(&con.floating_nodes).copied().collect();
+            let focusable: HashSet<ConId> = con.focus.iter().copied().collect();
+            let belongs = |child: &ConId| cons.get(child).is_some_and(|c| c.parent == Some(id));
+            if children != focusable || !children.iter().all(belongs) {
+                return false;
+            }
+            stack.extend(children);
+        }
+        root.kind == ConKind::Root
+            && root.parent.is_none()
+            && scratch.kind == ConKind::Workspace
+            && seen.len() == cons.len()
+            && cons.len() == self.cons.len()
+            && self.cons.iter().all(|c| c.id.0 < self.next_id)
+            && self.focused.iter().all(|(_, con)| cons.contains_key(con))
+    }
+}
+
+impl Tree {
+    pub fn save(&self) -> Value {
+        let mut cons: Vec<Con> = self.all().cloned().collect();
+        cons.sort_by_key(|c| c.id);
+        let saved = Saved {
+            cons,
+            next_id: self.next_id,
+            root: self.root,
+            scratch_workspace: self.scratch_workspace,
+            focused: self.focused.iter().map(|(owner, con)| (owner.clone(), *con)).collect(),
+            previous_workspace: self.previous_workspace.iter().map(|(o, name)| (o.clone(), name.clone())).collect(),
+            urgency_clock: self.urgency_clock,
+        };
+        serde_json::to_value(saved).expect("containers are plain data")
+    }
+
+    /// Takes over a saved tree. Outputs have to be added and removed as usual afterwards. On an error this tree
+    /// stays as it is.
+    pub fn restore(&mut self, saved: Value) -> Result<(), String> {
+        let saved: Saved = serde_json::from_value(saved).map_err(|err| err.to_string())?;
+        if !saved.is_sound() {
+            return Err("the containers do not fit together".into());
+        }
+        self.cons = saved.cons.into_iter().map(|c| (c.id, c)).collect();
+        self.next_id = saved.next_id;
+        self.root = saved.root;
+        self.scratch_workspace = saved.scratch_workspace;
+        self.focused = saved.focused.into_iter().collect();
+        self.previous_workspace = saved.previous_workspace.into_iter().collect();
+        self.urgency_clock = saved.urgency_clock;
+        for window in self.all_windows() {
+            self.skip_matching_rules(window);
+        }
+        Ok(())
+    }
+
+    /// Closes the containers of windows that did not come back after a restart.
+    pub fn close_missing(&mut self, exists: impl Fn(WindowId) -> bool) {
+        for con in self.all_windows() {
+            let id = self.get(con).window.as_ref().and_then(|w| w.id);
+            if !id.is_some_and(&exists) {
+                self.close(con);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ri3_config::command::CommandList;
+    use ri3_config::criteria::{Criteria, Pattern};
+
+    use super::*;
+    use crate::Rect;
+    use crate::settings::Settings;
+    use crate::{Layout, WindowInfo};
+
+    /// Two outputs, two workspaces, a tabbed container, a mark, a floating and a scratchpad window.
+    fn busy_tree() -> Tree {
+        let mut tree = Tree::new(Settings::default());
+        tree.add_output("A", Rect::new(0, 0, 1000, 600), Owner::User);
+        tree.add_output("B", Rect::new(1000, 0, 1000, 600), Owner::User);
+        let run = |tree: &mut Tree, n: u64, commands: &str| {
+            tree.manage(WindowInfo { id: Some(WindowId(n)), title: Some(format!("w{n}")), ..Default::default() });
+            tree.run_commands(&CommandList::parse(commands), &Owner::User);
+        };
+        run(&mut tree, 1, "split v; layout tabbed");
+        run(&mut tree, 2, "mark here; title_format <b>%title</b>");
+        run(&mut tree, 3, "focus parent; focus right; floating enable");
+        run(&mut tree, 4, "move scratchpad");
+        run(&mut tree, 5, "move container to workspace 7; workspace 7");
+        tree.render(&[]);
+        tree.take_events();
+        tree
+    }
+
+    #[test]
+    fn a_restored_tree_is_the_same() {
+        let tree = busy_tree();
+        let text = tree.save().to_string();
+        let mut other = Tree::new(Settings::default());
+        other.add_output("C", Rect::new(0, 0, 100, 100), Owner::User);
+        other.restore(serde_json::from_str(&text).unwrap()).unwrap();
+        assert_eq!(other.dump_node(other.root), tree.dump_node(tree.root));
+        other.render(&[]);
+        assert_eq!(other.snapshot(&[]), tree.snapshot(&[]));
+        // New containers do not clash with old ones.
+        let con = other.manage(WindowInfo { id: Some(WindowId(9)), ..Default::default() });
+        assert!(tree.try_get(con).is_none());
+    }
+
+    #[test]
+    fn windows_that_did_not_come_back_leave_no_holes() {
+        let mut tree = busy_tree();
+        tree.close_missing(|id| id == WindowId(2));
+        assert_eq!(tree.all_windows().len(), 1);
+        tree.render(&[]);
+        let con = tree.find_window(WindowId(2)).unwrap();
+        assert_eq!(tree.get(tree.parent(con).unwrap()).layout, Layout::Tabbed);
+    }
+
+    #[test]
+    fn another_version_may_know_other_fields() {
+        let tree = busy_tree();
+        let mut saved = tree.save();
+        for con in saved["cons"].as_array_mut().unwrap() {
+            con.as_object_mut().unwrap().remove("sticky");
+            con["from_the_future"] = serde_json::json!(1);
+        }
+        let mut other = Tree::new(Settings::default());
+        other.restore(saved).unwrap();
+        assert_eq!(other.all_windows().len(), tree.all_windows().len());
+    }
+
+    #[test]
+    fn rules_do_not_run_again() {
+        let title = Some(Pattern::Regex("w1".into()));
+        let rule = (Criteria { title, ..Criteria::default() }, "floating enable".to_string());
+        let settings = Settings { for_window: vec![rule], ..Settings::default() };
+        let mut tree = Tree::new(settings.clone());
+        tree.add_output("A", Rect::new(0, 0, 1000, 600), Owner::User);
+        let con = tree.manage(WindowInfo { id: Some(WindowId(1)), title: Some("w1".into()), ..Default::default() });
+        assert!(tree.is_floating(con));
+        tree.run_commands(&CommandList::parse("floating disable"), &Owner::User);
+        let mut other = Tree::new(settings);
+        other.restore(tree.save()).unwrap();
+        other.update_window(con, |w| w.title = Some("w1 changed".into()));
+        assert!(!other.is_floating(con), "the user took it back");
+    }
+
+    #[test]
+    fn a_damaged_tree_is_refused() {
+        let good = busy_tree().save();
+        let mut tree = Tree::new(Settings::default());
+        let before = tree.dump_node(tree.root);
+        let mut without_a_child = good.clone();
+        without_a_child["cons"].as_array_mut().unwrap().pop();
+        assert!(tree.restore(without_a_child).is_err());
+        let mut unfocusable = good.clone();
+        unfocusable["cons"][0]["focus"] = serde_json::json!([]);
+        assert!(tree.restore(unfocusable).is_err());
+        assert!(tree.restore(serde_json::json!({ "cons": 5 })).is_err());
+        assert_eq!(tree.dump_node(tree.root), before);
+        assert!(tree.restore(good).is_ok());
+    }
+}

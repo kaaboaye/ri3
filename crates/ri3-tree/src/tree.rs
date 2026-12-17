@@ -14,8 +14,8 @@ pub const INTERNAL_OUTPUT: &str = "__i3";
 pub const SCRATCH_WORKSPACE: &str = "__i3_scratch";
 
 pub struct Tree {
-    cons: HashMap<ConId, Con>,
-    next_id: u64,
+    pub(crate) cons: HashMap<ConId, Con>,
+    pub(crate) next_id: u64,
     pub root: ConId,
     pub settings: Settings,
     /// The focused container of each owner (user, agents).
@@ -30,7 +30,7 @@ pub struct Tree {
     /// Pointer position per owner (each agent has its own seat), for `move position mouse`.
     pub(crate) pointers: HashMap<Owner, (i32, i32)>,
     /// Sequence number handed out when a window becomes urgent.
-    urgency_clock: u64,
+    pub(crate) urgency_clock: u64,
     pub scratch_workspace: ConId,
 }
 
@@ -514,7 +514,8 @@ impl Tree {
         self.workspaces().into_iter().find(|&w| self.get(w).num == num)
     }
 
-    /// Adds an output and gives it a workspace (i3's `init_ws_for_output`).
+    /// Adds an output and gives it a workspace (i3's `init_ws_for_output`): the ones assigned to it, the ones it
+    /// had when it was last removed, else a new one.
     pub fn add_output(&mut self, name: &str, rect: Rect, owner: Owner) -> ConId {
         if let Some(existing) = self.output_by_name(name) {
             self.set_output_rect(existing, rect);
@@ -522,15 +523,27 @@ impl Tree {
         }
         let output = self.new_output_con(name, rect, owner.clone());
 
-        // Move workspaces assigned to this output over from other outputs.
+        let focused_ws = self.focused(&owner).and_then(|f| self.workspace_of(f));
+        let mut shown = None;
         for ws in self.workspaces() {
-            let current_output = self.output_of(ws).unwrap();
-            if current_output != output
-                && self.get(current_output).owner == owner
-                && self.workspace_output(self.get(ws).name(), self.get(ws).num, &owner) == Some(output)
-            {
-                self.move_workspace_to_output(ws, output);
+            let old_output = self.output_of(ws).unwrap();
+            if old_output == output || self.get(old_output).owner != owner {
+                continue;
             }
+            let displaced = self.get(ws).displaced.as_ref().filter(|d| d.output == name);
+            let was_visible = displaced.is_some_and(|d| d.visible);
+            let assigned = self.output_assigned_to(self.get(ws).name(), self.get(ws).num, &owner);
+            if displaced.is_none() && assigned != Some(output) {
+                continue;
+            }
+            self.move_workspace_to_output(ws, output);
+            self.get_mut(ws).displaced = None;
+            if focused_ws == Some(ws) || (was_visible && shown != focused_ws) {
+                shown = Some(ws);
+            }
+        }
+        if let Some(ws) = shown {
+            self.show_workspace_on_output(ws);
         }
 
         if self.visible_workspace(output).is_none() {
@@ -547,30 +560,50 @@ impl Tree {
         output
     }
 
+    /// Moves or resizes an output; floating windows keep their relative position (i3's `output_change_mode`).
     pub fn set_output_rect(&mut self, output: ConId, rect: Rect) {
-        if self.get(output).rect != rect {
-            self.get_mut(output).rect = rect;
+        let old = self.get(output).rect;
+        if old == rect {
+            return;
+        }
+        self.get_mut(output).rect = rect;
+        for ws in self.get(self.output_content(output)).nodes.clone() {
+            self.fix_floating_coordinates(ws, old, rect);
         }
     }
 
-    /// Removes an output, moving its workspaces to another output of the same owner (if any).
+    /// Removes an output. Its workspaces move to another output of the same owner like in i3's `move_content`
+    /// (empty ones close unless the owner is on them), and what was focused stays focused and visible.
+    ///
+    /// On X11 a monitor that is switched off stays part of the layout until a tool like xrandr removes it. Here
+    /// it is gone at once, also when a DisplayPort monitor merely goes to sleep, so (unlike in i3) the
+    /// workspaces return when the output does.
     pub fn remove_output(&mut self, output: ConId) {
         let owner = self.get(output).owner.clone();
         let Some(target) = self.outputs_of(&owner).into_iter().find(|&o| o != output) else {
             // Last output: keep everything until a new output appears.
             return;
         };
-        let content = self.output_content(output);
-        let workspaces = self.get(content).nodes.clone();
-        for ws in workspaces {
-            self.move_workspace_to_output(ws, target);
+        let name = self.get(output).name().to_string();
+        let visible = self.visible_workspace(output);
+        let focused_ws = self.focused(&owner).and_then(|f| self.workspace_of(f));
+        for ws in self.get(self.output_content(output)).nodes.clone() {
+            if self.get(ws).focus.is_empty() && focused_ws != Some(ws) {
+                self.close_workspace(ws);
+                continue;
+            }
+            let here = Displaced { output: name.clone(), visible: visible == Some(ws) };
+            let displaced = self.get_mut(ws).displaced.take().unwrap_or(here);
+            self.transfer_workspace(ws, target);
+            self.get_mut(ws).displaced = Some(displaced);
         }
-        let focused_here = self.focused(&owner).is_some_and(|f| self.output_of(f) == Some(output));
         self.close_recursive(output);
-        if focused_here {
-            let ws = self.visible_workspace(target).unwrap();
-            let next = self.descend_focused(ws);
-            self.focus(next, &owner);
+        if let Some(ws) = focused_ws.filter(|&ws| self.output_of(ws) == Some(target)) {
+            let previous = self.visible_workspace(target);
+            self.show_workspace_on_output(ws);
+            if let Some(previous) = previous {
+                self.on_remove_child(previous);
+            }
         }
         self.push_event(Event::output_change());
     }
@@ -594,20 +627,20 @@ impl Tree {
     pub(crate) fn free_workspace_name_for(&self, output: ConId) -> String {
         let owner = &self.get(output).owner;
         for (ws_name, _) in &self.settings.workspace_outputs {
-            if self.workspace_output(ws_name, -1, owner) == Some(output) && self.workspace_by_name(ws_name).is_none() {
+            if self.output_assigned_to(ws_name, -1, owner) == Some(output) && self.workspace_by_name(ws_name).is_none() {
                 return ws_name.clone();
             }
         }
         // Agent outputs number their workspaces from 11 so they never shadow the user's 1-10.
-        let start = if owner == &Owner::User { 1 } else { 11 };
+        let start = if *owner == Owner::User { 1 } else { 11 };
         (start..)
-            .map(|n| n.to_string())
-            .find(|n| {
-                self.workspace_by_name(n).is_none()
-                    && self.workspace_by_number(n.parse().unwrap()).is_none()
-                    && self.workspace_output(n, n.parse().unwrap(), owner).is_none_or(|o| o == output)
+            .find(|&n| {
+                self.workspace_by_name(&n.to_string()).is_none()
+                    && self.workspace_by_number(n).is_none()
+                    && self.output_assigned_to(&n.to_string(), n, owner).is_none_or(|o| o == output)
             })
             .unwrap()
+            .to_string()
     }
 
     pub(crate) fn create_workspace(&mut self, name: &str, output: ConId) -> ConId {
@@ -680,7 +713,7 @@ impl Tree {
         }
         let num = workspace_number(name);
         let output = self
-            .workspace_output(name, num, owner)
+            .output_assigned_to(name, num, owner)
             .or_else(|| self.focused_output(owner))
             .expect("no output to create a workspace on");
         self.create_workspace(name, output)
@@ -749,33 +782,34 @@ impl Tree {
 
     /// Moves a workspace to another output when outputs come and go, keeping the target output's visible
     /// workspace visible and giving the old output a new workspace if it would be left without one.
-    pub fn move_workspace_to_output(&mut self, ws: ConId, output: ConId) {
+    fn move_workspace_to_output(&mut self, ws: ConId, output: ConId) {
         let old_output = self.output_of(ws).unwrap();
-        if old_output == output {
-            return;
+        self.transfer_workspace(ws, output);
+        if self.get(self.output_content(old_output)).nodes.is_empty() {
+            let name = self.free_workspace_name_for(old_output);
+            let new_ws = self.create_workspace(&name, old_output);
+            self.show_workspace_on_output(new_ws);
         }
-        let was_visible = self.is_visible_workspace(ws);
+    }
+
+    /// Moves a workspace behind the ones `output` has, which keeps showing the same one.
+    fn transfer_workspace(&mut self, ws: ConId, output: ConId) {
+        let old_output = self.output_of(ws).unwrap();
         self.detach(ws);
         let content = self.output_content(output);
         self.attach(ws, content, true);
-        // Keep the target output's visible workspace visible.
-        if self.get(content).focus.len() > 1 {
-            let focus = &mut self.get_mut(content).focus;
-            if let Some(pos) = focus.iter().position(|&c| c == ws) {
-                let w = focus.remove(pos);
-                focus.push(w);
-            }
-        }
-        // The old output must still show something.
-        if was_visible {
-            let old_content = self.output_content(old_output);
-            if self.get(old_content).nodes.is_empty() {
-                let name = self.free_workspace_name_for(old_output);
-                let new_ws = self.create_workspace(&name, old_output);
-                self.show_workspace_on_output(new_ws);
-            }
-        }
+        let focus = &mut self.get_mut(content).focus;
+        focus.retain(|&c| c != ws);
+        focus.push(ws);
+        self.fix_floating_coordinates(ws, self.get(old_output).rect, self.get(output).rect);
         self.push_event(Event::workspace("move", Some(ws), None));
+    }
+
+    /// Keeps a workspace's floating windows at the same relative position when its output area changes.
+    fn fix_floating_coordinates(&mut self, ws: ConId, from: Rect, to: Rect) {
+        for fc in self.get(ws).floating_nodes.clone() {
+            self.floating_fix_coordinates(fc, from, to);
+        }
     }
 
     // ----- windows -----

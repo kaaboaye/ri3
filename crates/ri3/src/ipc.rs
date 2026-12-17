@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ri3_ipc::{Decoder, EventType, MessageType, reply};
 use smithay::reexports::calloop::generic::Generic;
@@ -27,17 +27,24 @@ struct IpcClient {
 }
 
 /// Creates the socket and serves it from the event loop. Returns its path.
-pub fn listen(loop_handle: &LoopHandle<'static, Ri3>, explicit: Option<&std::path::Path>) -> io::Result<PathBuf> {
+pub fn listen(
+    loop_handle: &LoopHandle<'static, Ri3>,
+    explicit: Option<&Path>,
+    process: u32,
+) -> io::Result<PathBuf> {
     let dir = runtime_dir();
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let path = explicit.map(PathBuf::from).unwrap_or_else(|| dir.join(format!("ipc-socket.{}", std::process::id())));
+    remove_dead_sockets(&dir);
+    let path = explicit.map(PathBuf::from).unwrap_or_else(|| dir.join(format!("ipc-socket.{process}")));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
     listener.set_nonblocking(true)?;
+    let file = SocketFile(path.clone());
 
     loop_handle
-        .insert_source(Generic::new(listener, Interest::READ, Mode::Level), |_, listener, state| {
+        .insert_source(Generic::new(listener, Interest::READ, Mode::Level), move |_, listener, state| {
+            let _ = &file;
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
@@ -56,6 +63,26 @@ pub fn listen(loop_handle: &LoopHandle<'static, Ri3>, explicit: Option<&std::pat
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
     Ok(path)
+}
+
+/// The socket's file, deleted when ri3 stops serving it.
+struct SocketFile(PathBuf);
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Deletes sockets a killed ri3 left behind, so whatever looks for `ipc-socket.*` finds running ones only.
+fn remove_dead_sockets(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("ipc-socket.")) {
+        let refused = UnixStream::connect(entry.path()).is_err_and(|err| err.kind() == io::ErrorKind::ConnectionRefused);
+        if refused {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// `$XDG_RUNTIME_DIR/ri3`, where ri3 keeps its sockets.
