@@ -1,0 +1,368 @@
+//! The bar's state and behaviour, ported from i3bar: config, workspaces and binding mode from IPC, the status
+//! command, when the bar is shown, and what clicks do.
+
+use std::process::ChildStdout;
+use std::time::Duration;
+
+use ri3_ipc::reply::{self, BarConfig, BarHiddenState, BarMode};
+use ri3_ipc::{EventType, MessageType};
+use smithay_client_toolkit::reexports::calloop::generic::Generic;
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use wayland_client::Connection;
+
+use crate::config::{ButtonColors, Colors, workspace_label};
+use crate::draw::{self, Font, Label};
+use crate::ipc::Ipc;
+use crate::layout::{self, BarLayout, Hit, Measure};
+use crate::protocol::{Block, Click, Update};
+use crate::status::{self, Status};
+use crate::wayland::Wl;
+
+pub struct App {
+    pub loop_handle: LoopHandle<'static, App>,
+    pub conn: Connection,
+    pub ipc: Ipc,
+    pub config: BarConfig,
+    /// `-t`: honour the alpha of colors.
+    pub transparency: bool,
+    pub colors: Colors,
+    pub font: Font,
+    pub bar_height: i32,
+    pub outputs: Vec<reply::Output>,
+    pub workspaces: Vec<reply::Workspace>,
+    /// The binding mode unless it is `default`, and whether its name is pango markup.
+    pub binding_mode: Option<(String, bool)>,
+    /// A `hide` mode bar whose modifier is held.
+    pub visible_by_modifier: bool,
+    pub blocks: Vec<Block>,
+    status: Option<Status>,
+    status_source: Option<RegistrationToken>,
+    pub wl: Wl,
+    pub exit: bool,
+}
+
+impl App {
+    #[expect(clippy::too_many_arguments, reason = "built once in main")]
+    pub fn new(
+        loop_handle: LoopHandle<'static, App>,
+        conn: Connection,
+        ipc: Ipc,
+        config: BarConfig,
+        transparency: bool,
+        wl: Wl,
+        outputs: Vec<reply::Output>,
+        workspaces: Vec<reply::Workspace>,
+    ) -> App {
+        App {
+            loop_handle,
+            conn,
+            ipc,
+            colors: Colors::new(&config.colors, transparency),
+            font: Font::new(config.font.as_deref()),
+            config,
+            transparency,
+            bar_height: 0,
+            outputs,
+            workspaces,
+            binding_mode: None,
+            visible_by_modifier: false,
+            blocks: Vec::new(),
+            status: None,
+            status_source: None,
+            wl,
+            exit: false,
+        }
+    }
+
+    /// Takes a new config (at start and on `barconfig_update`): colors, font, size, surfaces, status command.
+    pub fn apply_config(&mut self, config: BarConfig) {
+        let restart_status = self.status.is_none() || config.status_command != self.config.status_command;
+        self.config = config;
+        self.colors = Colors::new(&self.config.colors, self.transparency);
+        self.font = Font::new(self.config.font.as_deref());
+        let p = self.config.padding;
+        let padding_set = p.x != 0 || p.y != 0 || p.width != 0 || p.height != 0;
+        self.bar_height = layout::bar_height(self.font.height, self.config.bar_height, p.y, p.height, padding_set);
+        if restart_status {
+            self.start_status();
+        }
+        self.update_surfaces();
+        self.redraw();
+    }
+
+    /// Whether the bar is shown, i3bar's rules for `mode` and `hidden_state`.
+    pub fn visible(&self) -> bool {
+        match self.config.mode {
+            BarMode::Dock => true,
+            BarMode::Invisible => false,
+            BarMode::Hide => {
+                self.config.hidden_state == BarHiddenState::Show
+                    || self.visible_by_modifier
+                    || self.workspaces.iter().any(|w| w.urgent)
+                    || self.blocks.iter().any(|b| b.urgent)
+                    || (self.binding_mode.is_some() && self.config.binding_mode_indicator)
+            }
+        }
+    }
+
+    /// Whether the bar belongs on `output` (`output` directives; none means all).
+    pub fn on_output(&self, output: &reply::Output) -> bool {
+        self.config.outputs.is_empty()
+            || self.config.outputs.iter().any(|o| {
+                o.eq_ignore_ascii_case(&output.name)
+                    || (o.eq_ignore_ascii_case("primary") && output.primary)
+                    || (o.eq_ignore_ascii_case("nonprimary") && !output.primary)
+            })
+    }
+
+    // ----- IPC -----
+
+    pub fn refresh_outputs(&mut self) {
+        match self.ipc.request_json(MessageType::GetOutputs, b"") {
+            Ok(outputs) => self.outputs = outputs,
+            Err(err) => self.lost_ipc(&err),
+        }
+    }
+
+    pub fn refresh_workspaces(&mut self) {
+        match self.ipc.request_json(MessageType::GetWorkspaces, b"") {
+            Ok(workspaces) => self.workspaces = workspaces,
+            Err(err) => self.lost_ipc(&err),
+        }
+    }
+
+    fn lost_ipc(&mut self, err: &std::io::Error) {
+        eprintln!("ri3-bar: lost the IPC connection: {err}");
+        self.exit = true;
+    }
+
+    /// Handles an IPC event.
+    pub fn event(&mut self, event_type: u32, payload: &[u8]) {
+        let is = |e: EventType| event_type == e as u32;
+        if is(EventType::Workspace) {
+            self.refresh_workspaces();
+        } else if is(EventType::Output) {
+            self.refresh_outputs();
+        } else if is(EventType::Mode) {
+            let event: serde_json::Value = serde_json::from_slice(payload).unwrap_or_default();
+            let name = event["change"].as_str().unwrap_or("default");
+            self.binding_mode =
+                (name != "default").then(|| (name.to_string(), event["pango_markup"].as_bool().unwrap_or(false)));
+        } else if is(EventType::BarconfigUpdate) {
+            match serde_json::from_slice::<BarConfig>(payload) {
+                Ok(config) if config.id == self.config.id => self.apply_config(config),
+                Ok(_) => {}
+                Err(err) => eprintln!("ri3-bar: bad barconfig_update: {err}"),
+            }
+        } else if is(EventType::BarStateUpdate) {
+            let update: reply::BarStateUpdate = serde_json::from_slice(payload).unwrap_or_default();
+            if update.id == self.config.id {
+                self.visible_by_modifier = update.visible_by_modifier;
+            }
+        }
+        self.update_surfaces();
+        self.redraw();
+    }
+
+    // ----- the status command -----
+
+    fn stop_status(&mut self) {
+        if let Some(token) = self.status_source.take() {
+            self.loop_handle.remove(token);
+        }
+        if let Some(mut status) = self.status.take() {
+            status.kill();
+        }
+    }
+
+    fn start_status(&mut self) {
+        self.stop_status();
+        self.blocks.clear();
+        let Some(command) = self.config.status_command.clone() else { return };
+        let (status, stdout) = match Status::spawn(&command) {
+            Ok(s) => s,
+            Err(err) => {
+                self.blocks = status::error_blocks(&format!("status_command failed to start: {err}"));
+                return;
+            }
+        };
+        self.status = Some(status);
+        let source = Generic::new(stdout, Interest::READ, Mode::Level);
+        let token = self.loop_handle.insert_source(source, |_, stdout, app| {
+            // Safety: the stdout is not replaced or dropped through this reference.
+            let stdout: &mut ChildStdout = unsafe { stdout.get_mut() };
+            Ok(app.status_output(stdout))
+        });
+        match token {
+            Ok(token) => self.status_source = Some(token),
+            Err(err) => eprintln!("ri3-bar: cannot watch the status command: {err}"),
+        }
+    }
+
+    fn status_output(&mut self, stdout: &mut ChildStdout) -> PostAction {
+        let Some(status) = &mut self.status else { return PostAction::Remove };
+        match status.read(stdout) {
+            Some(updates) => {
+                if updates.is_empty() {
+                    return PostAction::Continue;
+                }
+                for update in updates {
+                    self.blocks = match update {
+                        Update::Blocks(blocks) => blocks,
+                        Update::Error(message) => status::error_blocks(&message),
+                    };
+                }
+            }
+            None => {
+                // End of output: the command is exiting. Show why once it is gone.
+                self.status_source = None;
+                let timer = Timer::from_duration(Duration::from_millis(50));
+                let _ = self.loop_handle.insert_source(timer, |_, _, app| {
+                    let Some(status) = &mut app.status else { return TimeoutAction::Drop };
+                    match status.try_wait() {
+                        Some(exit) => {
+                            app.status = None;
+                            app.blocks = status::error_blocks(&status::exit_message(Some(exit)));
+                            app.update_surfaces();
+                            app.redraw();
+                            TimeoutAction::Drop
+                        }
+                        None => TimeoutAction::ToDuration(Duration::from_millis(200)),
+                    }
+                });
+                return PostAction::Remove;
+            }
+        }
+        self.update_surfaces();
+        self.redraw();
+        PostAction::Continue
+    }
+
+    pub fn shutdown(&mut self) {
+        self.stop_status();
+    }
+
+    // ----- drawing -----
+
+    fn workspaces_on(&self, output: &str) -> Vec<&reply::Workspace> {
+        self.workspaces.iter().filter(|w| w.output == output).collect()
+    }
+
+    /// Lays out and draws the bar of `output`.
+    pub fn render(&self, output: &str, width: i32, height: i32) -> Result<(BarLayout, pangocairo::cairo::ImageSurface), pangocairo::cairo::Error> {
+        let workspaces = if self.config.workspace_buttons { self.workspaces_on(output) } else { Vec::new() };
+        let labels: Vec<String> = workspaces.iter().map(|w| workspace_label(&self.config, &w.name, w.num)).collect();
+        let widths: Vec<i32> = labels.iter().map(|l| self.font.text_width(l, true)).collect();
+        let mode = self.binding_mode.as_ref().filter(|_| self.config.binding_mode_indicator);
+        let input = layout::Input {
+            bar_width: width,
+            padding_left: self.config.padding.x,
+            padding_right: self.config.padding.width,
+            workspaces: &widths,
+            mode: mode.map(|(name, markup)| self.font.text_width(name, *markup)),
+            min_width: self.config.workspace_min_width as i32,
+            blocks: &self.blocks,
+            separator_symbol: self.config.separator_symbol.as_deref().map(|s| self.font.text_width(s, false)),
+        };
+        let bar_layout = layout::layout(&input, &self.font);
+        let c = &self.colors;
+        let ws_colors = |w: &reply::Workspace| -> ButtonColors {
+            if w.urgent {
+                c.urgent_ws
+            } else if w.visible && w.focused {
+                c.focused_ws
+            } else if w.visible {
+                c.active_ws
+            } else {
+                c.inactive_ws
+            }
+        };
+        let scene = draw::Scene {
+            width,
+            height,
+            focused: self.workspaces.iter().any(|w| w.focused && w.output == output),
+            colors: c,
+            font: &self.font,
+            layout: &bar_layout,
+            workspaces: labels
+                .iter()
+                .zip(&workspaces)
+                .map(|(text, w)| Label { text, markup: true, colors: ws_colors(w) })
+                .collect(),
+            mode: mode.map(|(name, markup)| Label { text: name, markup: *markup, colors: c.binding_mode }),
+            blocks: &self.blocks,
+            separator_symbol: self.config.separator_symbol.as_deref(),
+        };
+        let image = draw::draw(&scene)?;
+        Ok((bar_layout, image))
+    }
+
+    // ----- clicks -----
+
+    /// A press or release of X11 `button` at `(x, y)` on bar number `bar`, handled like i3bar's
+    /// `handle_button`.
+    pub fn click(&mut self, bar: usize, x: f64, y: f64, button: u32, release: bool) {
+        let (x, y) = (x as i32, y as i32);
+        let b = &self.wl.bars[bar];
+        if x < self.config.padding.x {
+            return;
+        }
+        let hit = b.layout.hit(x);
+        let output = b.output.clone();
+        let origin = (b.rect.x, b.rect.y);
+
+        // The status line belongs to the status command when it takes clicks.
+        if let Some(status) = &mut self.status
+            && status.wants_clicks()
+            && matches!(hit, Hit::Block { .. } | Hit::Status)
+        {
+            if let (Hit::Block { index, relative_x, width }, false) = (hit, release) {
+                let block = &self.blocks[index];
+                status.click(&Click {
+                    name: block.name.clone(),
+                    instance: block.instance.clone(),
+                    button,
+                    // Wayland only tells the focused client about modifiers, and the bar never has the keyboard.
+                    modifiers: Vec::new(),
+                    x: origin.0 + x,
+                    y: origin.1 + y,
+                    relative_x,
+                    relative_y: y,
+                    output_x: x,
+                    output_y: y,
+                    width,
+                    height: self.bar_height,
+                });
+            }
+            return;
+        }
+
+        // `bindsym buttonN` in the bar block replaces the default action.
+        if let Some(binding) = self.config.bindings.iter().find(|b| b.input_code == button && b.release == release) {
+            let command = binding.command.clone();
+            self.ipc.command(&command);
+            return;
+        }
+        if release {
+            return;
+        }
+        let workspaces = self.workspaces_on(&output);
+        let current = workspaces.iter().position(|w| w.visible);
+        let target = match (button, current) {
+            (4 | 6, Some(cur)) if cur > 0 => cur - 1,
+            (5 | 7, Some(cur)) if cur + 1 < workspaces.len() => cur + 1,
+            (1, _) => match hit {
+                Hit::Workspace(i) => i,
+                // Elsewhere: focus this output's visible workspace.
+                _ => match workspaces.iter().position(|w| w.visible && !w.focused) {
+                    Some(i) => i,
+                    None => return,
+                },
+            },
+            _ => return,
+        };
+        let command = format!("[con_id={}] focus workspace", workspaces[target].id);
+        self.ipc.command(&command);
+    }
+}

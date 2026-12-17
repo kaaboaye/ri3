@@ -70,6 +70,7 @@ Cargo workspace. Heavy dependencies stay in one crate so the rest compiles in se
 | `ri3` | the compositor: backends, rendering, input, Xwayland, IPC server, agent sessions | smithay |
 | `ri3-msg` | `i3-msg` compatible client | none |
 | `ri3-agent` | Computer Use CLI and MCP server | none |
+| `ri3-bar` | i3bar as a layer-shell panel: workspace buttons, binding mode, i3bar protocol status line | sctk, pango |
 
 The compositor has three backends: `headless` (tests), `winit` (a window in another session, for development)
 and `nested` (agent sessions: a CPU-rendered window in the parent ri3). The real-hardware backend (DRM/KMS,

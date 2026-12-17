@@ -1442,6 +1442,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ri3-bar"
+version = "0.1.0"
+dependencies = [
+ "pangocairo",
+ "ri3-ipc",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "smithay-client-toolkit",
+ "wayland-client",
+]
+
+[[package]]
 name = "ri3-config"
 version = "0.1.0"
 dependencies = [

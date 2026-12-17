@@ -5,3 +5,6 @@ End-to-end scripts. Each runs inside a headless ri3 session (so `I3SOCK` and `WA
         -c /src/tests/e2e/test.config --exec /src/tests/e2e/commands.sh'
 
 Screenshots land in `target/e2e/`.
+
+`bar.sh` needs `-c /src/tests/e2e/bar.config` and the layer-shell test client from
+`./dev cargo build --workspace --examples`.
