@@ -222,14 +222,6 @@ impl Settings {
 }
 
 impl Settings {
-    /// The first output a workspace is assigned to by name, or by number for numbered names.
-    pub fn assigned_output(&self, name: &str, num: i32) -> Option<&str> {
-        self.workspace_outputs
-            .iter()
-            .find(|(ws, _)| ws == name || (num >= 0 && crate::con::workspace_number(ws) == num && ws.parse::<i32>().is_ok()))
-            .and_then(|(_, outputs)| outputs.first().map(String::as_str))
-    }
-
     pub fn workspace_gaps(&self, name: &str) -> Option<Gaps> {
         self.workspace_gaps.iter().find(|(ws, _)| ws == name).map(|(_, g)| *g)
     }

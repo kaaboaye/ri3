@@ -258,3 +258,19 @@ fn floating_windows_follow_their_output() {
     f.tree.set_output_rect(out2, Rect::new(2000, 0, 1000, 600));
     assert_eq!(at(&f), (2100, 50), "also when the output itself moves");
 }
+
+#[test]
+fn assignments_to_missing_outputs_do_not_count() {
+    let assign = |name: &str, outputs: &[&str]| (name.to_string(), outputs.iter().map(|o| o.to_string()).collect());
+    // Names from an X driver for outputs that are called OUT-1 and OUT-2 here, with the second workspace's fixed.
+    let workspace_outputs = vec![assign("1", &["DisplayPort-0"]), assign("2", &["DisplayPort-2", "OUT-2"])];
+    let mut f = Fixture::with_settings(Settings { workspace_outputs, ..Settings::default() });
+    assert_eq!(f.workspace_names(), ["1"], "not the first unassigned number");
+    f.ok("workspace 2");
+    f.open("a");
+    let on = |f: &Fixture, ws: &str| f.tree.get(f.tree.output_of(f.ws_named(ws)).unwrap()).name().to_string();
+    assert_eq!(on(&f, "2"), "OUT-1");
+    f.tree.add_output("OUT-2", Rect::new(1000, 0, 1000, 600), Owner::User);
+    assert_eq!(on(&f, "2"), "OUT-2", "moves once one of its outputs appears");
+    assert_eq!(f.focused_name(), "a");
+}

@@ -146,6 +146,26 @@ impl Tree {
         outputs.into_iter().find(|&o| self.get(o).name().eq_ignore_ascii_case(name))
     }
 
+    /// The output a workspace is assigned to, by its exact name, else by its number (i3's `get_assigned_output`).
+    /// Only outputs that are there count: the first such one of `workspace 1 output DP-1 HDMI-A-1`. A workspace
+    /// whose outputs are all missing opens anywhere, as if it was not assigned.
+    pub(crate) fn output_assigned_to(&self, name: &str, num: i32, owner: &Owner) -> Option<ConId> {
+        let mut by_number = None;
+        for (workspace, outputs) in &self.settings.workspace_outputs {
+            let exact = workspace == name;
+            let same_number = num >= 0 && workspace.parse() == Ok(num);
+            if !exact && !(same_number && by_number.is_none()) {
+                continue;
+            }
+            let output = outputs.iter().find_map(|o| self.output_named(o, owner));
+            if exact && output.is_some() {
+                return output;
+            }
+            by_number = by_number.or(output);
+        }
+        by_number
+    }
+
     /// Picks the output after `current` from a user-given list (i3's `user_output_names_find_next`): the
     /// next listed output that exists after the current one, wrapping around to the first that exists; the
     /// first existing one if the current output is not listed. `next` stands for all outputs and `nonprimary`
