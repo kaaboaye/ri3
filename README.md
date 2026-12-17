@@ -71,9 +71,9 @@ Cargo workspace. Heavy dependencies stay in one crate so the rest compiles in se
 | `ri3-msg` | `i3-msg` compatible client | none |
 | `ri3-agent` | Computer Use CLI and MCP server | none |
 
-The compositor has three backends: `headless` (tests), `winit` (a window in another session, for development)
-and `nested` (agent sessions: a CPU-rendered window in the parent ri3). The real-hardware backend (DRM/KMS,
-libinput) comes next.
+The compositor has four backends: `udev` (real hardware: DRM/KMS, libinput, a logind/seatd session; see
+[docs/running.md](docs/running.md)), `headless` (tests), `winit` (a window in another session, for development)
+and `nested` (agent sessions: a CPU-rendered window in the parent ri3).
 
 ## Local development setup
 

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=ri3
+Comment=i3-compatible tiling Wayland compositor
+Exec=ri3 --backend udev
+TryExec=ri3
+Type=Application
+DesktopNames=ri3
