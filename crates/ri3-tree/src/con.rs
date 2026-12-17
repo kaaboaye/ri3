@@ -1,0 +1,342 @@
+//! Containers: the nodes of the tree.
+
+use crate::rect::Rect;
+
+/// Stable container id; also the `id` field in IPC replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ConId(pub u64);
+
+/// Identifies a window to the compositor (the tree never looks inside it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WindowId(pub u64);
+
+/// Who a seat, output or window belongs to: the human user or an agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum Owner {
+    #[default]
+    User,
+    Agent(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConKind {
+    Root,
+    Output,
+    /// A container: a split container or a window.
+    Con,
+    FloatingCon,
+    Workspace,
+    Dockarea,
+}
+
+impl ConKind {
+    pub fn ipc_name(self) -> &'static str {
+        match self {
+            ConKind::Root => "root",
+            ConKind::Output => "output",
+            ConKind::Con => "con",
+            ConKind::FloatingCon => "floating_con",
+            ConKind::Workspace => "workspace",
+            ConKind::Dockarea => "dockarea",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// Only as a `workspace_layout`: no wrapping container.
+    Default,
+    SplitH,
+    SplitV,
+    Stacked,
+    Tabbed,
+    Dockarea,
+    Output,
+}
+
+impl Layout {
+    pub fn ipc_name(self) -> &'static str {
+        match self {
+            Layout::Default => "default",
+            Layout::SplitH => "splith",
+            Layout::SplitV => "splitv",
+            Layout::Stacked => "stacked",
+            Layout::Tabbed => "tabbed",
+            Layout::Dockarea => "dockarea",
+            Layout::Output => "output",
+        }
+    }
+
+    pub fn is_split(self) -> bool {
+        matches!(self, Layout::SplitH | Layout::SplitV)
+    }
+
+    pub fn orientation(self) -> Orientation {
+        match self {
+            Layout::SplitH => Orientation::Horizontal,
+            Layout::SplitV => Orientation::Vertical,
+            _ => Orientation::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Orientation {
+    None,
+    Horizontal,
+    Vertical,
+}
+
+impl Orientation {
+    pub fn ipc_name(self) -> &'static str {
+        match self {
+            Orientation::None => "none",
+            Orientation::Horizontal => "horizontal",
+            Orientation::Vertical => "vertical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderStyle {
+    Normal,
+    Pixel,
+    None,
+}
+
+impl BorderStyle {
+    pub fn ipc_name(self) -> &'static str {
+        match self {
+            BorderStyle::Normal => "normal",
+            BorderStyle::Pixel => "pixel",
+            BorderStyle::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenMode {
+    None,
+    /// Fullscreen on its output.
+    Output,
+    /// Fullscreen across all outputs.
+    Global,
+}
+
+impl FullscreenMode {
+    pub fn ipc_value(self) -> u8 {
+        match self {
+            FullscreenMode::None => 0,
+            FullscreenMode::Output => 1,
+            FullscreenMode::Global => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatingState {
+    AutoOff,
+    UserOff,
+    AutoOn,
+    UserOn,
+}
+
+impl FloatingState {
+    pub fn ipc_name(self) -> &'static str {
+        match self {
+            FloatingState::AutoOff => "auto_off",
+            FloatingState::UserOff => "user_off",
+            FloatingState::AutoOn => "auto_on",
+            FloatingState::UserOn => "user_on",
+        }
+    }
+
+    pub fn is_on(self) -> bool {
+        matches!(self, FloatingState::AutoOn | FloatingState::UserOn)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScratchpadState {
+    None,
+    Fresh,
+    Changed,
+}
+
+impl ScratchpadState {
+    pub fn ipc_name(self) -> &'static str {
+        match self {
+            ScratchpadState::None => "none",
+            ScratchpadState::Fresh => "fresh",
+            ScratchpadState::Changed => "changed",
+        }
+    }
+}
+
+/// What the tree knows about a window. The compositor keeps it up to date.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub id: Option<WindowId>,
+    /// Wayland `app_id` or X11 `WM_CLASS` class.
+    pub class: Option<String>,
+    /// X11 `WM_CLASS` instance; the `app_id` for Wayland windows.
+    pub instance: Option<String>,
+    pub title: Option<String>,
+    pub window_role: Option<String>,
+    /// `normal`, `dialog`, `utility`, `toolbar`, `splash`, `menu`, `dropdown_menu`, `popup_menu`, `tooltip`,
+    /// `notification`, or `unknown`.
+    pub window_type: Option<String>,
+    pub machine: Option<String>,
+    pub transient_for: Option<WindowId>,
+    pub urgent: bool,
+    /// Fixed-size windows (min == max) float by default, like dialogs.
+    pub min_size: Option<(i32, i32)>,
+    pub max_size: Option<(i32, i32)>,
+    /// The size the window asked for, used when it floats.
+    pub requested_size: Option<(i32, i32)>,
+    pub pid: Option<u32>,
+    pub owner: Owner,
+    /// Whether this is an X11 window (shows up as `window` in IPC replies).
+    pub x11_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gaps {
+    pub inner: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub left: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Con {
+    pub id: ConId,
+    pub kind: ConKind,
+    pub parent: Option<ConId>,
+    /// Tiling children in order.
+    pub nodes: Vec<ConId>,
+    /// Floating children (only on workspaces), in stacking order.
+    pub floating_nodes: Vec<ConId>,
+    /// Children, most recently focused first.
+    pub focus: Vec<ConId>,
+    pub name: Option<String>,
+    /// Workspace number, -1 if the name does not start with one.
+    pub num: i32,
+    pub layout: Layout,
+    pub last_split_layout: Layout,
+    pub workspace_layout: Layout,
+    /// Share of the parent's size along its split axis; 0 means "equal share".
+    pub percent: f64,
+    pub border_style: BorderStyle,
+    /// -1 means the configured default.
+    pub border_width: i32,
+    pub fullscreen: FullscreenMode,
+    pub floating: FloatingState,
+    pub scratchpad: ScratchpadState,
+    pub sticky: bool,
+    pub urgent: bool,
+    pub marks: Vec<String>,
+    pub title_format: Option<String>,
+    pub window_icon: bool,
+    pub window_icon_padding: i32,
+    pub window: Option<WindowInfo>,
+    /// Per-workspace gaps (added to the global ones).
+    pub gaps: Gaps,
+    pub owner: Owner,
+
+    /// Computed by layout: outer rectangle.
+    pub rect: Rect,
+    /// Computed by layout: the window's area (relative to `rect`).
+    pub window_rect: Rect,
+    /// Computed by layout: the decoration (titlebar/tab) relative to the parent.
+    pub deco_rect: Rect,
+    /// Floating geometry the window asked for (absolute).
+    pub geometry: Rect,
+    /// Whether layout placed this container on screen.
+    pub mapped: bool,
+}
+
+impl Con {
+    pub fn new(id: ConId, kind: ConKind) -> Con {
+        Con {
+            id,
+            kind,
+            parent: None,
+            nodes: Vec::new(),
+            floating_nodes: Vec::new(),
+            focus: Vec::new(),
+            name: None,
+            num: -1,
+            layout: Layout::SplitH,
+            last_split_layout: Layout::SplitH,
+            workspace_layout: Layout::Default,
+            percent: 0.0,
+            border_style: BorderStyle::Normal,
+            border_width: -1,
+            fullscreen: FullscreenMode::None,
+            floating: FloatingState::AutoOff,
+            scratchpad: ScratchpadState::None,
+            sticky: false,
+            urgent: false,
+            marks: Vec::new(),
+            title_format: None,
+            window_icon: false,
+            window_icon_padding: -1,
+            window: None,
+            gaps: Gaps::default(),
+            owner: Owner::User,
+            rect: Rect::default(),
+            window_rect: Rect::default(),
+            deco_rect: Rect::default(),
+            geometry: Rect::default(),
+            mapped: false,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.name.as_deref().unwrap_or("")
+    }
+
+    /// A leaf: no tiling or floating children (a window, or an empty split container).
+    pub fn is_leaf(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+/// Number from the start of a workspace name, like i3's `ws_name_to_number` (`strtol`): "3: mail" → 3,
+/// "mail" → -1, negative numbers → -1.
+pub fn workspace_number(name: &str) -> i32 {
+    let s = name.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let (negative, s) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let digits = &s[..s.bytes().take_while(u8::is_ascii_digit).count()];
+    if digits.is_empty() || negative && digits.bytes().any(|b| b != b'0') {
+        return -1;
+    }
+    match digits.parse::<i64>() {
+        Ok(n) if n <= i32::MAX as i64 => n as i32,
+        _ => -1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_numbers() {
+        assert_eq!(workspace_number("3"), 3);
+        assert_eq!(workspace_number("3: mail"), 3);
+        assert_eq!(workspace_number("10"), 10);
+        assert_eq!(workspace_number("mail"), -1);
+        assert_eq!(workspace_number(""), -1);
+        assert_eq!(workspace_number("99999999999"), -1);
+        assert_eq!(workspace_number(" 4"), 4);
+        assert_eq!(workspace_number("+5"), 5);
+        assert_eq!(workspace_number("-5"), -1);
+    }
+}

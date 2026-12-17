@@ -1,0 +1,562 @@
+//! Layout: computes every container's rectangles from the output rectangles, following i3's `render.c`
+//! (splits, stacked and tabbed decorations, borders, gaps, fullscreen, floating).
+
+use crate::con::*;
+use crate::rect::Rect;
+use crate::settings::{HideEdgeBorders, SmartGaps};
+use crate::tree::Tree;
+
+/// Which edges of a container touch the workspace edge (i3's `adjacent_t`).
+const ADJ_LEFT: u8 = 1;
+const ADJ_RIGHT: u8 = 2;
+const ADJ_UPPER: u8 = 4;
+const ADJ_LOWER: u8 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+struct Params {
+    rect: Rect,
+    x: i32,
+    y: i32,
+    children: usize,
+    deco_height: i32,
+    sizes: Vec<i32>,
+}
+
+impl Tree {
+    /// The fullscreen mode as i3 sees it: the visible workspace of an output counts as output-fullscreen.
+    pub fn fullscreen_mode(&self, id: ConId) -> FullscreenMode {
+        let con = self.get(id);
+        if con.kind == ConKind::Workspace {
+            if self.is_visible_workspace(id) { FullscreenMode::Output } else { FullscreenMode::None }
+        } else {
+            con.fullscreen
+        }
+    }
+
+    /// Breadth-first search below `con` for a container in fullscreen `mode` (i3's `con_get_fullscreen_con`).
+    pub fn fullscreen_con(&self, con: ConId, mode: FullscreenMode) -> Option<ConId> {
+        let mut queue = std::collections::VecDeque::from([con]);
+        while let Some(current) = queue.pop_front() {
+            if current != con && self.fullscreen_mode(current) == mode {
+                return Some(current);
+            }
+            let c = self.get(current);
+            queue.extend(c.nodes.iter().copied());
+            queue.extend(c.floating_nodes.iter().copied());
+        }
+        None
+    }
+
+    /// The fullscreen container covering a workspace: output fullscreen inside it, or global fullscreen
+    /// anywhere.
+    pub fn fullscreen_covering(&self, ws: ConId) -> Option<ConId> {
+        self.fullscreen_con(ws, FullscreenMode::Output).or_else(|| self.fullscreen_con(self.root, FullscreenMode::Global))
+    }
+
+    /// The border style actually drawn (i3's `con_border_style`).
+    pub fn effective_border_style(&self, id: ConId) -> BorderStyle {
+        let con = self.get(id);
+        if matches!(con.fullscreen, FullscreenMode::Output | FullscreenMode::Global) {
+            return BorderStyle::None;
+        }
+        if let Some(p) = con.parent {
+            let parent = self.get(p);
+            if parent.layout == Layout::Stacked {
+                return if parent.nodes.len() == 1 { con.border_style } else { BorderStyle::Normal };
+            }
+            if parent.layout == Layout::Tabbed && con.border_style != BorderStyle::Normal {
+                return if parent.nodes.len() == 1 { con.border_style } else { BorderStyle::Normal };
+            }
+            if parent.kind == ConKind::Dockarea {
+                return BorderStyle::None;
+            }
+        }
+        con.border_style
+    }
+
+    pub fn effective_border_width(&self, id: ConId) -> i32 {
+        let con = self.get(id);
+        if con.border_width >= 0 {
+            con.border_width
+        } else if self.is_floating(id) {
+            self.settings.default_floating_border_width
+        } else {
+            self.settings.default_border_width
+        }
+    }
+
+    fn adjacent_borders(&self, id: ConId) -> u8 {
+        if self.is_floating(id) {
+            return 0;
+        }
+        let Some(ws) = self.workspace_of(id) else { return 0 };
+        let r = self.get(id).rect;
+        let w = self.get(ws).rect;
+        let mut result = 0;
+        if r.x == w.x {
+            result |= ADJ_LEFT;
+        }
+        if r.x + r.width == w.x + w.width {
+            result |= ADJ_RIGHT;
+        }
+        if r.y == w.y {
+            result |= ADJ_UPPER;
+        }
+        if r.y + r.height == w.y + w.height {
+            result |= ADJ_LOWER;
+        }
+        result
+    }
+
+    /// Inset of the window inside its container for borders, without the titlebar
+    /// (i3's `con_border_style_rect_without_title`).
+    fn border_rect_without_title(&self, id: ConId) -> Rect {
+        let hide = self.settings.hide_edge_borders;
+        let single = || self.workspace_of(id).is_some_and(|ws| self.num_visible_children(ws) <= 1);
+        if (hide == HideEdgeBorders::Smart && single())
+            || (hide == HideEdgeBorders::SmartNoGaps && single() && !self.has_outer_gaps(self.effective_gaps(id)))
+        {
+            if !self.is_floating(id) {
+                return Rect::default();
+            }
+        }
+        let style = self.effective_border_style(id);
+        if style == BorderStyle::None {
+            return Rect::default();
+        }
+        let bw = self.effective_border_width(id);
+        let mut result = if style == BorderStyle::Normal {
+            Rect::new(bw, 0, -(2 * bw), -bw)
+        } else {
+            Rect::new(bw, bw, -(2 * bw), -(2 * bw))
+        };
+        let mask = match hide {
+            HideEdgeBorders::Vertical => ADJ_LEFT | ADJ_RIGHT,
+            HideEdgeBorders::Horizontal => ADJ_UPPER | ADJ_LOWER,
+            HideEdgeBorders::Both => ADJ_LEFT | ADJ_RIGHT | ADJ_UPPER | ADJ_LOWER,
+            _ => 0,
+        };
+        let hidden = self.adjacent_borders(id) & mask;
+        if hidden & ADJ_LEFT != 0 {
+            result.x -= bw;
+            result.width += bw;
+        }
+        if hidden & ADJ_RIGHT != 0 {
+            result.width += bw;
+        }
+        if hidden & ADJ_UPPER != 0 && style != BorderStyle::Normal {
+            result.y -= bw;
+            result.height += bw;
+        }
+        if hidden & ADJ_LOWER != 0 {
+            result.height += bw;
+        }
+        result
+    }
+
+    /// Inset of the window inside its container including the titlebar (i3's `con_border_style_rect`).
+    pub fn border_rect(&self, id: ConId) -> Rect {
+        let mut result = self.border_rect_without_title(id);
+        if self.effective_border_style(id) == BorderStyle::Normal && self.draws_deco_into_frame(id) {
+            result.y += self.settings.deco_height;
+            result.height -= self.settings.deco_height;
+        }
+        result
+    }
+
+    // ----- gaps -----
+
+    pub fn effective_gaps(&self, id: ConId) -> Gaps {
+        let Some(ws) = self.workspace_of(id) else { return Gaps::default() };
+        let w = self.get(ws);
+        let one_child = self.num_visible_children(ws) <= 1
+            || (w.nodes.len() == 1 && matches!(self.get(w.nodes[0]).layout, Layout::Tabbed | Layout::Stacked));
+        let s = &self.settings;
+        if s.smart_gaps == SmartGaps::On && one_child {
+            return Gaps::default();
+        }
+        let mut gaps = Gaps { inner: w.gaps.inner + s.gaps.inner, ..Gaps::default() };
+        if s.smart_gaps != SmartGaps::InverseOuter || one_child {
+            gaps.top = w.gaps.top + s.gaps.top;
+            gaps.right = w.gaps.right + s.gaps.right;
+            gaps.bottom = w.gaps.bottom + s.gaps.bottom;
+            gaps.left = w.gaps.left + s.gaps.left;
+        }
+        gaps
+    }
+
+    fn has_outer_gaps(&self, g: Gaps) -> bool {
+        g.top > 0 || g.right > 0 || g.bottom > 0 || g.left > 0
+    }
+
+    fn inside_stacked_or_tabbed(&self, id: ConId) -> bool {
+        self.ancestors(id).skip(1).any(|c| matches!(self.get(c).layout, Layout::Tabbed | Layout::Stacked))
+    }
+
+    fn gaps_should_inset(&self, id: ConId) -> bool {
+        let con = self.get(id);
+        let Some(p) = con.parent else { return false };
+        if self.is_floating(id) {
+            return false;
+        }
+        let parent = self.get(p);
+        let leaf_or_stacked_tabbed = con.is_leaf() || matches!(con.layout, Layout::Stacked | Layout::Tabbed);
+        if leaf_or_stacked_tabbed && parent.kind == ConKind::Workspace {
+            return true;
+        }
+        leaf_or_stacked_tabbed
+            && !self.inside_stacked_or_tabbed(id)
+            && parent.kind == ConKind::Con
+            && parent.layout.is_split()
+    }
+
+    /// Whether there is a tiling neighbour in `direction` (i3's `resize_find_tiling_participants` as used by
+    /// `gaps_has_adjacent_container`).
+    pub fn has_tiling_neighbour(&self, id: ConId, direction: Direction) -> bool {
+        let ws = self.workspace_of(id);
+        let fullscreen = ws.and_then(|w| self.fullscreen_covering(w));
+        if fullscreen == Some(id) {
+            return false;
+        }
+        let Some((_, second)) = self.tiling_participants(id, direction) else { return false };
+        match fullscreen {
+            None => true,
+            Some(f) => self.has_ancestor(id, f) && self.has_ancestor(second, f),
+        }
+    }
+
+    /// Finds the container next to `id` in `direction` and the ancestor of `id` that borders it.
+    pub fn tiling_participants(&self, id: ConId, direction: Direction) -> Option<(ConId, ConId)> {
+        let wanted = match direction {
+            Direction::Left | Direction::Right => Orientation::Horizontal,
+            Direction::Up | Direction::Down => Orientation::Vertical,
+        };
+        let mut first = id;
+        loop {
+            let parent = self.get(first).parent?;
+            let p = self.get(parent);
+            if matches!(p.kind, ConKind::Workspace | ConKind::Con) && p.layout.orientation() == wanted {
+                let i = p.nodes.iter().position(|&c| c == first)?;
+                let other = match direction {
+                    Direction::Left | Direction::Up => i.checked_sub(1).map(|j| p.nodes[j]),
+                    Direction::Right | Direction::Down => p.nodes.get(i + 1).copied(),
+                };
+                if let Some(second) = other {
+                    return Some((first, second));
+                }
+            }
+            if p.kind != ConKind::Con {
+                return None;
+            }
+            first = parent;
+        }
+    }
+
+    // ----- layout -----
+
+    /// Recomputes all rectangles. `usable` gives each output's area minus panels (layer-shell exclusive
+    /// zones), by output id; outputs not listed use their full rectangle.
+    pub fn render(&mut self, usable: &[(ConId, Rect)]) {
+        self.mark_unmapped(self.root);
+        let outputs = self.outputs();
+        let mut root_rect = Rect::default();
+        for &o in &outputs {
+            let r = self.get(o).rect;
+            let right = (root_rect.x + root_rect.width).max(r.x + r.width);
+            let bottom = (root_rect.y + root_rect.height).max(r.y + r.height);
+            root_rect = Rect::new(0, 0, right, bottom);
+        }
+        let root = self.root;
+        self.get_mut(root).rect = root_rect;
+
+        let global = self.fullscreen_con(root, FullscreenMode::Global);
+        if let Some(f) = global {
+            self.get_mut(f).rect = root_rect;
+            self.render_con(f);
+        } else {
+            for &o in &outputs {
+                let area = usable.iter().find(|(id, _)| *id == o).map(|(_, r)| *r);
+                self.render_output(o, area);
+            }
+        }
+
+        // Floating windows go on top of every output's tiling windows.
+        for &o in &outputs {
+            let Some(ws) = self.visible_workspace(o) else { continue };
+            let fullscreen = self.fullscreen_covering(ws);
+            for f in self.get(ws).floating_nodes.clone() {
+                if self.fullscreen_blocks_floating(fullscreen, f) {
+                    continue;
+                }
+                self.render_con(f);
+            }
+        }
+    }
+
+    fn mark_unmapped(&mut self, id: ConId) {
+        self.get_mut(id).mapped = false;
+        let children: Vec<ConId> = {
+            let c = self.get(id);
+            c.nodes.iter().chain(c.floating_nodes.iter()).copied().collect()
+        };
+        for child in children {
+            self.mark_unmapped(child);
+        }
+    }
+
+    fn fullscreen_blocks_floating(&self, fullscreen: Option<ConId>, floating: ConId) -> bool {
+        use crate::settings::PopupDuringFullscreen::*;
+        let Some(fs) = fullscreen else { return false };
+        match self.settings.popup_during_fullscreen {
+            LeaveFullscreen | Ignore => true,
+            Smart => {
+                let Some(fs_window) = self.get(fs).window.as_ref().and_then(|w| w.id) else { return true };
+                let leaf = self.descend_focused(floating);
+                !self.is_transient_for(leaf, fs_window)
+            }
+            All => self.has_ancestor(fs, floating),
+        }
+    }
+
+    /// Whether the window in `con` is (transitively) transient for `window`.
+    pub fn is_transient_for(&self, con: ConId, window: crate::con::WindowId) -> bool {
+        let mut current = self.get(con).window.as_ref().and_then(|w| w.transient_for);
+        let mut hops = 0;
+        while let Some(t) = current {
+            if t == window {
+                return true;
+            }
+            hops += 1;
+            if hops > 32 {
+                return false;
+            }
+            current = self.find_window(t).and_then(|c| self.get(c).window.as_ref().and_then(|w| w.transient_for));
+        }
+        false
+    }
+
+    fn render_output(&mut self, output: ConId, usable: Option<Rect>) {
+        if self.is_internal_output(output) {
+            return;
+        }
+        let output_rect = self.get(output).rect;
+        self.get_mut(output).mapped = true;
+        let content = self.output_content(output);
+        let area = usable.unwrap_or(output_rect);
+        self.get_mut(content).rect = area;
+        self.get_mut(content).mapped = true;
+        let Some(ws) = self.visible_workspace(output) else { return };
+        if let Some(fs) = self.fullscreen_con(ws, FullscreenMode::Output) {
+            self.get_mut(ws).rect = area;
+            self.get_mut(ws).mapped = true;
+            self.get_mut(fs).rect = output_rect;
+            self.render_con(fs);
+            return;
+        }
+        self.get_mut(ws).rect = area;
+        self.render_con(ws);
+    }
+
+    fn render_con(&mut self, id: ConId) {
+        let children = self.get(id).nodes.len();
+        let mut p = Params {
+            rect: self.get(id).rect,
+            x: self.get(id).rect.x,
+            y: self.get(id).rect.y,
+            children,
+            deco_height: self.settings.deco_height,
+            sizes: Vec::new(),
+        };
+
+        if self.get(id).kind == ConKind::Workspace {
+            let g = self.effective_gaps(id);
+            let inset = Rect::new(g.left, g.top, -(g.left + g.right), -(g.top + g.bottom));
+            let con = self.get_mut(id);
+            con.rect = con.rect.add(inset);
+            p.rect = p.rect.add(inset);
+            p.x += g.left;
+            p.y += g.top;
+        }
+
+        if self.gaps_should_inset(id) {
+            let g = self.effective_gaps(id);
+            let half = |d| if self.has_tiling_neighbour(id, d) { g.inner / 2 } else { g.inner };
+            let mut inset = Rect::new(
+                half(Direction::Left),
+                half(Direction::Up),
+                -half(Direction::Right),
+                -half(Direction::Down),
+            );
+            inset.width -= inset.x;
+            inset.height -= inset.y;
+            if self.get(id).fullscreen == FullscreenMode::None {
+                p.rect = p.rect.add(inset);
+                let con = self.get_mut(id);
+                con.rect = con.rect.add(inset);
+            }
+            p.x = self.get(id).rect.x;
+            p.y = self.get(id).rect.y;
+        }
+
+        self.get_mut(id).mapped = true;
+
+        if self.get(id).window.is_some() {
+            let r = self.get(id).rect;
+            let mut inset = Rect::new(0, 0, r.width, r.height);
+            if self.get(id).fullscreen == FullscreenMode::None {
+                inset = inset.add(self.border_rect(id));
+            }
+            self.get_mut(id).window_rect = inset.sanitize();
+        }
+
+        let kind = self.get(id).kind;
+        if kind != ConKind::Output {
+            let mode = if kind == ConKind::Root { FullscreenMode::Global } else { FullscreenMode::Output };
+            if let Some(fs) = self.fullscreen_con(id, mode) {
+                if kind != ConKind::Workspace || self.get(fs).kind != ConKind::Workspace {
+                    self.get_mut(fs).rect = p.rect;
+                    self.render_con(fs);
+                    if kind != ConKind::Root {
+                        return;
+                    }
+                }
+            }
+        }
+
+        let layout = self.get(id).layout;
+        if layout.is_split() && children > 0 {
+            p.sizes = self.precalculate_sizes(id, &p);
+        }
+
+        let nodes = self.get(id).nodes.clone();
+        for (i, &child) in nodes.iter().enumerate() {
+            match layout {
+                Layout::SplitH | Layout::SplitV => self.render_split(id, child, &mut p, i),
+                Layout::Stacked => self.render_stacked(id, child, &p, i),
+                Layout::Tabbed => self.render_tabbed(id, child, &p, i),
+                _ => {}
+            }
+            let r = self.get(child).rect.sanitize();
+            self.get_mut(child).rect = r;
+            self.render_con(child);
+            if layout.is_split() && self.get(child).is_leaf() && self.get(child).border_style == BorderStyle::Normal {
+                let w = self.get(child).rect.width;
+                self.get_mut(child).deco_rect.width = w;
+            }
+        }
+    }
+
+    fn precalculate_sizes(&self, id: ConId, p: &Params) -> Vec<i32> {
+        let con = self.get(id);
+        let total = if con.layout == Layout::SplitH { p.rect.width } else { p.rect.height };
+        let n = p.children;
+        let mut sizes: Vec<i32> = con
+            .nodes
+            .iter()
+            .map(|&c| {
+                let pct = self.get(c).percent;
+                let pct = if pct > 0.0 { pct } else { 1.0 / n as f64 };
+                (pct * total as f64).round() as i32
+            })
+            .collect();
+        let mut assigned: i32 = sizes.iter().sum();
+        let signal = if assigned < total { 1 } else { -1 };
+        while assigned != total {
+            for s in sizes.iter_mut() {
+                if assigned == total {
+                    break;
+                }
+                *s += signal;
+                assigned += signal;
+            }
+        }
+        sizes
+    }
+
+    fn render_split(&mut self, _parent: ConId, child: ConId, p: &mut Params, i: usize) {
+        let layout = self.get(_parent).layout;
+        let rect = if layout == Layout::SplitH {
+            let r = Rect::new(p.x, p.y, p.sizes[i], p.rect.height);
+            p.x += r.width;
+            r
+        } else {
+            let r = Rect::new(p.x, p.y, p.rect.width, p.sizes[i]);
+            p.y += r.height;
+            r
+        };
+        let c = self.get_mut(child);
+        c.rect = rect;
+        if c.is_leaf() {
+            c.deco_rect = if c.border_style == BorderStyle::Normal {
+                Rect::new(0, 0, rect.width, p.deco_height)
+            } else {
+                Rect::default()
+            };
+        }
+    }
+
+    fn render_stacked(&mut self, parent: ConId, child: ConId, p: &Params, i: usize) {
+        let parent_rect = self.get(parent).rect;
+        let style = self.get(child).border_style;
+        let c = self.get_mut(child);
+        c.rect = Rect::new(p.x, p.y, p.rect.width, p.rect.height);
+        c.deco_rect = Rect::new(
+            p.x - parent_rect.x,
+            p.y - parent_rect.y + i as i32 * p.deco_height,
+            c.rect.width,
+            p.deco_height,
+        );
+        if p.children > 1 || (style != BorderStyle::Pixel && style != BorderStyle::None) {
+            c.rect.y += p.deco_height * p.children as i32;
+            c.rect.height -= p.deco_height * p.children as i32;
+        }
+    }
+
+    fn render_tabbed(&mut self, parent: ConId, child: ConId, p: &Params, i: usize) {
+        let parent_rect = self.get(parent).rect;
+        let style = self.get(child).border_style;
+        let c = self.get_mut(child);
+        c.rect = Rect::new(p.x, p.y, p.rect.width, p.rect.height);
+        let tab_width = (c.rect.width as f32 / p.children as f32).floor() as i32;
+        c.deco_rect.width = tab_width;
+        c.deco_rect.x = p.x - parent_rect.x + i as i32 * tab_width;
+        c.deco_rect.y = p.y - parent_rect.y;
+        if i == p.children - 1 {
+            c.deco_rect.width = c.rect.width - c.deco_rect.x;
+        }
+        if p.children > 1 || (style != BorderStyle::Pixel && style != BorderStyle::None) {
+            c.rect.y += p.deco_height;
+            c.rect.height -= p.deco_height;
+            c.deco_rect.height = p.deco_height;
+        } else {
+            c.deco_rect.height = if style == BorderStyle::Pixel { 1 } else { 0 };
+        }
+    }
+
+    /// Whether a window is actually visible: mapped, and the selected child of every tabbed/stacked
+    /// ancestor.
+    pub fn is_window_visible(&self, id: ConId) -> bool {
+        if !self.get(id).mapped {
+            return false;
+        }
+        let mut child = id;
+        while let Some(parent) = self.get(child).parent {
+            let p = self.get(parent);
+            if matches!(p.layout, Layout::Tabbed | Layout::Stacked) {
+                let selected = p.focus.iter().copied().find(|&c| self.get(c).kind != ConKind::FloatingCon);
+                if selected != Some(child) {
+                    return false;
+                }
+            }
+            child = parent;
+        }
+        true
+    }
+}

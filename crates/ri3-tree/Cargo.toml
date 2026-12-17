@@ -1,0 +1,11 @@
+[package]
+name = "ri3-tree"
+description = "ri3's layout tree: containers, workspaces, outputs, focus per seat, and i3's layout rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ri3-ipc = { path = "../ri3-ipc" }
+serde_json = "1"

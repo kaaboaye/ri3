@@ -1,0 +1,23 @@
+//! ri3's layout tree.
+//!
+//! The observable behaviour follows i3 4.25 (tree shape in IPC replies, where windows open, layout
+//! rectangles, focus rules), but the tree tracks focus per owner so agent sessions and the user never
+//! move each other's focus.
+
+pub mod con;
+pub mod dump;
+pub mod event;
+pub mod manage;
+pub mod rect;
+pub mod render;
+pub mod settings;
+pub mod tree;
+
+pub use con::{ConId, ConKind, Layout, Owner, WindowId, WindowInfo};
+pub use event::IpcEvent;
+pub use rect::Rect;
+pub use settings::Settings;
+pub use tree::Tree;
+
+#[cfg(test)]
+mod tests;

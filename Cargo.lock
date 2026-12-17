@@ -1241,6 +1241,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ri3-tree"
+version = "0.1.0"
+dependencies = [
+ "ri3-ipc",
+ "serde_json",
+]
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

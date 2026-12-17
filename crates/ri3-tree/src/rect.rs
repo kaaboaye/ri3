@@ -1,0 +1,37 @@
+//! Integer rectangles in logical pixels.
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Rect {
+    pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Rect {
+        Rect { x, y, width, height }
+    }
+
+    /// Adds every field of `other` (i3's `rect_add`, used with relative insets).
+    pub fn add(self, other: Rect) -> Rect {
+        Rect::new(self.x + other.x, self.y + other.y, self.width + other.width, self.height + other.height)
+    }
+
+    /// Clamps negative sizes to zero (i3's `rect_sanitize_dimensions`).
+    pub fn sanitize(self) -> Rect {
+        Rect::new(self.x, self.y, self.width.max(0), self.height.max(0))
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.width && y < self.y + self.height
+    }
+
+    pub fn center(&self) -> (i32, i32) {
+        (self.x + self.width / 2, self.y + self.height / 2)
+    }
+
+    pub fn to_ipc(self) -> ri3_ipc::reply::Rect {
+        ri3_ipc::reply::Rect { x: self.x, y: self.y, width: self.width, height: self.height }
+    }
+}
