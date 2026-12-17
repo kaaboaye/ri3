@@ -209,10 +209,10 @@ impl Ri3 {
 /// Sends the initial configure to new popups (toplevels get theirs when they are managed).
 fn handle_xdg_commit(popups: &mut PopupManager, surface: &WlSurface) {
     popups.commit(surface);
-    if let Some(PopupKind::Xdg(xdg)) = popups.find_popup(surface) {
-        if !xdg.is_initial_configure_sent() {
-            let _ = xdg.send_configure();
-        }
+    if let Some(PopupKind::Xdg(xdg)) = popups.find_popup(surface)
+        && !xdg.is_initial_configure_sent()
+    {
+        let _ = xdg.send_configure();
     }
 }
 
