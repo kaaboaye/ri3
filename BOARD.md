@@ -12,6 +12,9 @@ urgent. Finished things move to the end and are deleted after a while.
 | what | where | notes |
 | --- | --- | --- |
 | Small protocols of group 2 and the X11 requests i3 answers (sticky, `_NET_WM_DESKTOP`, EWMH lists for wmctrl/xdotool, fullscreen X11 windows on their monitor) | subagent "małe protokoły" | |
+| As quick as i3, part 1: from a command to the finished picture (first change 5–10 ms vs 1 ms; focus, tab, workspace finished after 17 ms vs 2–5 ms) | subagent "od komendy do gotowego obrazu" (GPT-6.3 Astra) | results are ideas first, merged only what is measured |
+| As quick as i3, part 2: opening windows (GTK terminal 54 ms vs 22 ms) | subagent "otwieranie okien" (Gemini 4 Neon) | |
+| As quick as i3, part 3: real monitors and keyboard (key press to picture, vblank, udev), and a fair comparison with i3 | subagent "prawdziwy monitor i klawiatura" (Opus) | |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 Each branch has its own worktree and subagent thread. When one is done: review, rebase onto `main`, all checks, `./update`,
