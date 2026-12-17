@@ -26,6 +26,9 @@ RUN echo 'Server = https://archive.archlinux.org/packages/.all' >>/etc/pacman.d/
 # For tests/e2e/fcitx.sh: a real input method, with an engine whose result is easy to predict.
 RUN pacman -S --noconfirm --needed fcitx5 fcitx5-hangul && pacman -Scc --noconfirm
 
+# A real client of the GlobalShortcuts portal.
+RUN pacman -S --noconfirm --needed electron && pacman -Scc --noconfirm
+
 ARG UID=1000
 ARG GID=1000
 RUN groupadd -g ${GID} dev && useradd -m -u ${UID} -g ${GID} dev \
