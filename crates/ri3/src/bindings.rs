@@ -48,14 +48,15 @@ pub struct KeyEvent<'a> {
 }
 
 impl Ri3 {
-    /// The binding of the active mode that `event` triggers, if any.
-    pub fn match_binding(&self, event: &KeyEvent, mods: &ModifiersState) -> Option<Binding> {
+    /// The binding of the active mode that `event` triggers, if any. With `inhibited` the focused app has all keys but
+    /// those of `--inhibited` bindings.
+    pub fn match_binding(&self, event: &KeyEvent, mods: &ModifiersState, inhibited: bool) -> Option<Binding> {
         let mode = self.config.config.mode(&self.binding_mode)?;
         let current = current_modifiers(mods);
         mode.bindings
             .iter()
             .find(|b| {
-                if b.release != event.release || binding_modifiers(b.modifiers) != current {
+                if b.release != event.release || binding_modifiers(b.modifiers) != current || (inhibited && !b.inhibited) {
                     return false;
                 }
                 match &b.input {
@@ -71,9 +72,9 @@ impl Ri3 {
     }
 
     /// Whether a press should be swallowed because the same key has a `--release` binding.
-    pub fn has_release_binding(&self, event: &KeyEvent, mods: &ModifiersState) -> bool {
+    pub fn has_release_binding(&self, event: &KeyEvent, mods: &ModifiersState, inhibited: bool) -> bool {
         let release = KeyEvent { release: true, ..*event };
-        self.match_binding(&release, mods).is_some()
+        self.match_binding(&release, mods, inhibited).is_some()
     }
 
     /// The mouse binding of the active mode for `button` (i3's numbering) with the current modifiers, on press
@@ -156,6 +157,7 @@ mod tests {
             border: false,
             whole_window: false,
             exclude_titlebar: false,
+            inhibited: false,
             command: command.into(),
         }
     }

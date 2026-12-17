@@ -254,6 +254,7 @@ impl Ri3 {
             return;
         }
         self.windows.with_content.remove(&id);
+        self.shortcuts.forget(id);
         self.keep_contents(window);
         self.space.unmap_elem(window);
         self.forget_in_layouts(id);

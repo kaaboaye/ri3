@@ -146,14 +146,16 @@ pub struct Binding {
     pub whole_window: bool,
     /// `--exclude-titlebar`: mouse bindings do not trigger on the title bar.
     pub exclude_titlebar: bool,
+    /// `--inhibited` (ri3 extension, sway's syntax): key bindings also work while the focused app has all keys.
+    pub inhibited: bool,
     /// The command to run, parsed when it runs (like i3).
     pub command: String,
 }
 
 impl Binding {
     /// `configure_binding`: builds a binding from the arguments of `cfg_binding`/`cfg_mode_binding`.
-    pub(super) fn from_config(args: [Option<&str>; 8], problems: &mut Vec<Problem>) -> Option<Binding> {
-        let [bindtype, modifiers, key, release, border, whole_window, exclude_titlebar, command] = args;
+    pub(super) fn from_config(args: [Option<&str>; 9], problems: &mut Vec<Problem>) -> Option<Binding> {
+        let [bindtype, modifiers, key, release, border, whole_window, exclude_titlebar, command, inhibited] = args;
         let key = key.unwrap_or_default();
         let number = |digits: &str| parse_long(digits, 10).and_then(|n| u32::try_from(n).ok());
         let input = match (bindtype, strip_prefix_ignore_case(key, "button")) {
@@ -197,6 +199,7 @@ impl Binding {
             border: border.is_some(),
             whole_window: whole_window.is_some(),
             exclude_titlebar: exclude_titlebar.is_some(),
+            inhibited: inhibited.is_some(),
             command: command.unwrap_or_default().to_string(),
         })
     }
@@ -248,6 +251,8 @@ mod tests {
 
     fn bind(args: [Option<&str>; 8]) -> (Option<Binding>, Vec<Problem>) {
         let mut problems = Vec::new();
+        let [bindtype, modifiers, key, release, border, whole_window, exclude_titlebar, command] = args;
+        let args = [bindtype, modifiers, key, release, border, whole_window, exclude_titlebar, command, None];
         (Binding::from_config(args, &mut problems), problems)
     }
 
@@ -303,6 +308,7 @@ mod tests {
             border: false,
             whole_window: false,
             exclude_titlebar: false,
+            inhibited: false,
             command: "nop".into(),
         };
         let mut problems = Vec::new();

@@ -6,6 +6,8 @@
 //!                                    through the protocol, print `unlocked` and exit
 //!     test_client power on|off|get   set (or show) every output's power mode, print `power <output> on|off`
 //!     test_client inhibit TITLE      a window with an idle inhibitor, until killed
+//!     test_client shortcuts TITLE    a window that wants all keys (keyboard-shortcuts-inhibit), prints `active`,
+//!                                    `inactive` and every key
 //!     test_client activate TITLE     a window that asks to be activated (xdg-activation) after a second
 //!     test_client fullscreen TITLE   a window that enters and leaves fullscreen as told on stdin (`enter`,
 //!                                    `enter OUTPUT`, `leave`) and prints every size it is given, `<w>x<h>` and
@@ -41,6 +43,10 @@ use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
 };
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
+    zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1},
+};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
@@ -58,7 +64,7 @@ fn say(line: &str) {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | inhibit TITLE | activate TITLE | fullscreen TITLE | wlr-shot N");
+    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | inhibit TITLE | shortcuts TITLE | activate TITLE | fullscreen TITLE | wlr-shot N");
     std::process::exit(2);
 }
 
@@ -146,6 +152,13 @@ fn main() {
             let _inhibitor: ZwpIdleInhibitorV1 = manager.create_inhibitor(&surface, &qh, Noop);
             say("inhibiting");
             std::mem::forget(_inhibitor);
+        }
+        (Some("shortcuts"), Some(title)) => {
+            app.start_window(&globals, &qh, title);
+            let manager: ZwpKeyboardShortcutsInhibitManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("shortcuts inhibit manager");
+            let seat = app.seats.seats().next().expect("a seat");
+            let surface = app.window.as_ref().unwrap().wl_surface().clone();
+            manager.inhibit_shortcuts(&surface, &seat, &qh, InhibitorData);
         }
         (Some("activate"), Some(title)) => {
             app.activation = ActivationState::bind(&globals, &qh).ok();
@@ -397,6 +410,22 @@ struct Noop;
 
 impl<I: wayland_client::Proxy> Dispatch2<I, App> for Noop {
     fn event(&self, _: &mut App, _: &I, _: I::Event, _: &Connection, _: &QueueHandle<App>) {}
+}
+
+struct InhibitorData;
+
+impl Dispatch2<ZwpKeyboardShortcutsInhibitorV1, App> for InhibitorData {
+    fn event(
+        &self,
+        _: &mut App,
+        _: &ZwpKeyboardShortcutsInhibitorV1,
+        event: zwp_keyboard_shortcuts_inhibitor_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
+        let active = matches!(event, zwp_keyboard_shortcuts_inhibitor_v1::Event::Active);
+        say(if active { "active" } else { "inactive" });
+    }
 }
 
 struct PowerData;

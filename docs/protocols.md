@@ -18,7 +18,6 @@ replaced at login, so a protocol that is new there works from the next login on.
 | **1. Noticed every day** | | | |
 | Portal `GlobalShortcuts` | Hyprland | keys an app gets everywhere, press and release: push-to-talk | - |
 | Portal `Screenshot`, with `PickColor` | sway, Hyprland | without it screenshot and color tools of apps and Flatpaks fail | - |
-| `keyboard-shortcuts-inhibit`, `xwayland-keyboard-grab` | 4 of 7 | remote desktops and virtual machines get Mod+… themselves | the first |
 | X11: sticky, `_NET_WM_DESKTOP`, `_NET_CURRENT_DESKTOP`, `_NET_CLOSE_WINDOW` from clients | i3 | i3 answers these | - |
 | **2. Small, smithay has most of it** | | | |
 | `gamma-control` | 6 of 7 | night light (gammastep, wlsunset) | yes |
@@ -43,8 +42,9 @@ text-input, `background-effect` (i3 has no blur).
 
 Windows: `xdg-shell`, `xdg-decoration` and KDE's, `xdg-activation`, `xdg-foreign`, `xdg-toplevel-icon`, `layer-shell`,
 `session-lock`, `wlr-foreign-toplevel-management`, `ext-foreign-toplevel-list`, Xwayland. Pictures: `linux-dmabuf`,
-`linux-drm-syncobj`, `viewporter`, `fractional-scale`, `presentation-time`, `single-pixel-buffer`. Input: `cursor-shape`,
-`relative-pointer`, `pointer-constraints`, `virtual-keyboard`, `text-input-v3`, `input-method-v2`, `idle-notify`, `idle-inhibit`. Clipboard: core, primary
+`linux-drm-syncobj`, `viewporter`, `fractional-scale`, `presentation-time`, `single-pixel-buffer`. Input:
+`cursor-shape`, `relative-pointer`, `pointer-constraints`, `virtual-keyboard`, `text-input-v3`, `input-method-v2`,
+`keyboard-shortcuts-inhibit`, `xwayland-keyboard-grab`, `idle-notify`, `idle-inhibit`. Clipboard: core, primary
 selection, `data-control` (wlr and ext). Drag and drop: with the app's picture under the pointer, also from and to X11
-apps (XDND). Screens: `xdg-output`, `output-management`, `output-power-management`. Capture:
-`wlr-screencopy`, `ext-image-copy-capture` of outputs, the ScreenCast portal. Control: i3's IPC, complete.
+apps (XDND). Screens: `xdg-output`, `output-management`, `output-power-management`. Capture: `wlr-screencopy`,
+`ext-image-copy-capture` of outputs, the ScreenCast portal. Control: i3's IPC, complete.

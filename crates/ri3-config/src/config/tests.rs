@@ -647,3 +647,17 @@ fn diagnostics_display_with_file_and_line() {
     assert_eq!(shown[0], "<test>:1: invalid color \"#1\", expected #rrggbb or #rrggbbaa");
     assert!(shown[3].starts_with("<test>:2: Expected one of these tokens:"), "{shown:?}");
 }
+
+/// sway's `--inhibited`, on either side of the key like i3's options, and in modes.
+#[test]
+fn inhibited_bindings() {
+    let config = clean(
+        "bindsym --inhibited Mod4+Escape shortcuts_inhibitor disable\n\
+         bindsym Mod4+x nop\n\
+         bindcode --release 24 --inhibited nop\n\
+         mode \"m\" {\n  bindsym --inhibited a nop\n}\n",
+    );
+    let inhibited: Vec<bool> = config.modes.iter().flat_map(|m| &m.bindings).map(|b| b.inhibited).collect();
+    assert_eq!(inhibited, [true, false, true, true]);
+    assert_eq!(config.modes[0].bindings[0].command, "shortcuts_inhibitor disable");
+}

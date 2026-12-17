@@ -104,6 +104,9 @@ struct SavedWindow {
     id: u64,
     place: Place,
     app_id: Option<String>,
+    /// What the user decided about ri3's keys for it, see [`crate::shortcuts`].
+    #[serde(default)]
+    shortcuts: Option<bool>,
 }
 
 /// What a window is recognized by.
@@ -234,6 +237,11 @@ impl Ri3 {
             return false;
         }
         tracing::info!(windows = saved.windows.len(), "continuing where the previous ri3 stopped");
+        for window in &saved.windows {
+            if let Some(allow) = window.shortcuts {
+                self.shortcuts.decide(WindowId(window.id), allow);
+            }
+        }
         keeper.expected = saved.windows;
         self.windows.continue_after(saved.next_window);
         self.binding_mode = saved.binding_mode;
@@ -330,7 +338,7 @@ impl Ri3 {
             let id = Windows::id_of(window)?;
             let con = self.tree.find_window(id)?;
             let app_id = self.tree.get(con).window.as_ref().and_then(|w| w.class.clone());
-            Some(SavedWindow { id: id.0, place, app_id })
+            Some(SavedWindow { id: id.0, place, app_id, shortcuts: self.shortcuts.decision(id) })
         }));
         let saved = Saved {
             tree: self.tree.save(),

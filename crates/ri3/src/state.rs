@@ -136,6 +136,8 @@ pub struct Ri3 {
     pub mouse: crate::mouse::Mouse,
     pub text_fields: crate::text_input::TextFields,
     pub input_method: crate::input_method::InputMethod,
+    /// Apps that want ri3's key bindings for themselves.
+    pub shortcuts: crate::shortcuts::Shortcuts,
     /// What apps drag and drop.
     pub drag: crate::drag::Drag,
 }
@@ -169,6 +171,7 @@ impl Ri3 {
         let foreign_toplevels = crate::foreign_toplevel::ForeignToplevels::new(&dh);
         let screencopy = crate::screencopy::Screencopy::new(&dh);
         let output_power = crate::output_power::OutputPower::new(&dh);
+        let shortcuts = crate::shortcuts::Shortcuts::new(&dh);
         if options.agent.is_none() {
             crate::virtual_keyboard::create_global(&dh);
             crate::text_input::create_global(&dh);
@@ -288,6 +291,7 @@ impl Ri3 {
             output_power,
             input: Default::default(),
             mouse: Default::default(),
+            shortcuts,
             text_fields: Default::default(),
             input_method: Default::default(),
             drag: Default::default(),
@@ -343,6 +347,7 @@ impl Ri3 {
         self.finish_popup_grab();
         self.update_drag();
         self.update_input_method();
+        self.update_shortcuts();
         self.update_surfaces_above();
         if self.needs_redraw {
             self.damage_casts();
@@ -413,6 +418,10 @@ impl Ri3 {
                 Effect::Bar { command } => self.bar_command(&command),
                 Effect::WarpPointer { x, y } => self.warp_pointer(x, y),
                 Effect::OutputPower { output, power } => self.output_power_command(&output, power),
+                Effect::ShortcutsInhibitor { window, enable } => {
+                    self.shortcuts.decide(window, enable);
+                    self.save_soon();
+                }
             }
         }
     }

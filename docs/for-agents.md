@@ -87,7 +87,7 @@ Neither exists in an agent session; use `ri3-agent type` there.
 `ri3-msg COMMAND` runs any i3 command and prints `[{"success":true}]` or the error (`i3-msg` is the same program here):
 
     ri3-msg '[con_id=94]' focus
-    ri3-msg '[app_id="thunderbird"] move container to workspace 4'     # also: class, title, workspace, con_mark …
+    ri3-msg '[class="thunderbird"] move container to workspace 4'     # `class` is also the app_id; title, workspace, con_mark …
     ri3-msg 'exec --no-startup-id foot'     # started by ri3, so it outlives your shell; opens on the user's workspace
 
 `ri3-msg -t subscribe -m '["window","workspace"]'` follows events. `restart` is safe: ri3 starts anew (also into a new
@@ -121,6 +121,8 @@ Beyond i3's syntax:
   (`DisplayPort-0`) are understood too. `scale` makes things larger. Do not set `Xft.dpi` as well.
 - A binding in a file replaces the same key's binding in the files it includes. `exec` lines add up; those that only start
   X11 tools like `xrandr`, `xset` or `xss-lock` are skipped.
+- `bindsym --inhibited …` also works while a remote desktop or virtual machine has all keys, and `shortcuts_inhibitor
+  disable` (with criteria, or in `for_window`) keeps a window from getting them. Super+Escape takes them back.
 - `,` and `;` end an i3 command, also inside `exec`, unless the whole command is in double quotes.
 
 ## When something is wrong

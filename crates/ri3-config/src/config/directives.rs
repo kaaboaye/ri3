@@ -441,7 +441,7 @@ impl Loader {
             // Inside a mode block with an invalid name, which was already reported.
             (None, _) => return,
         };
-        let args = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| str_arg(call, i));
+        let args = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|i| str_arg(call, i));
         let Some(binding) = Binding::from_config(args, problems) else { return };
         let modes = &mut self.config.modes;
         let index = modes.iter().position(|mode| mode.name == name).unwrap_or_else(|| {

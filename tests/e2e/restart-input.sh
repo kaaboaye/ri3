@@ -1,6 +1,6 @@
 #!/bin/sh
-# What input methods and text fields make of a restart of ri3: both go on, with nothing left over from before. Runs
-# under ri3-session.
+# What input methods, text fields and apps that want all keys make of a restart of ri3: they go on, with nothing left
+# over from before. Runs under ri3-session.
 M=/src/target/debug/ri3-msg
 C=/src/target/debug/examples
 export LANG=C.UTF-8
@@ -72,6 +72,30 @@ check "also after a crash" "'a漢b漢'" last gtk
 exec 3>&-; sleep 0.3
 check "another input method can follow" typed $C/input_method_client type ' koniec'
 check "and write" "'a漢b漢 koniec'" last gtk
+
+# Who wants all keys asks the next ri3 as well, and what the user decided about it stays. Keys: Super+x sets a mark.
+$C/test_client shortcuts all-win >"$work/all" &
+$C/test_client shortcuts not-win >"$work/not" &
+GDK_BACKEND=x11 /src/tests/e2e/grab_gtk.py x11-win >"$work/x11" 2>/dev/null &
+check "windows that want all keys" 5 windows
+check "both get them" "active active" sh -c "cat $work/all $work/not | grep active | tr '\n' ' ' | sed 's/ $//'"
+$M '[title="not-win"] shortcuts_inhibitor disable, [title="all-win"] focus' >/dev/null
+$M '[title="all-win"] focus' >/dev/null
+check "one is not allowed to" "active inactive" said not active
+heard all not; sleep 0.7
+restart $M restart >/dev/null
+check "after a restart one asks again" "inactive active" said all active
+check "the other one still does not get them" "" said not active
+bound="$XDG_RUNTIME_DIR/bound"; rm -f "$bound"
+keys +125 45 -125; sleep 0.3
+check "its keys are its own" "no" sh -c "[ -e $bound ] && echo yes || echo no"
+$M '[title="not-win"] focus' >/dev/null; sleep 0.3
+keys +125 45 -125
+check "the others' are ri3's" "yes" sh -c "[ -e $bound ] && echo yes || echo no"
+rm -f "$bound"
+$M '[title="x11-win"] focus' >/dev/null; sleep 0.5
+keys +125 45 -125; sleep 0.3
+check "an X11 app's keyboard grab counts as well" "no" sh -c "[ -e $bound ] && echo yes || echo no"
 
 echo "== $fails failures"
 rm -rf "$work"

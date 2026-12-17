@@ -169,6 +169,9 @@ pub enum Command {
     /// `output <name|*> power on|off|toggle` (ri3 extension, sway's syntax; `dpms` is accepted for `power`):
     /// turns monitors off or on without changing the layout.
     OutputPower { output: String, power: ToggleAction },
+    /// `shortcuts_inhibitor enable|disable` (ri3 extension, sway's syntax): whether the window gets the keys of key
+    /// bindings when it asks for them, like a remote desktop does.
+    ShortcutsInhibitor { enable: bool },
     /// `open`: opens an empty placeholder container.
     Open,
     /// `reload`: reloads the config.
@@ -563,6 +566,7 @@ impl Command {
             "cmd_open" => Command::Open,
             "cmd_output_power" => Command::OutputPower { output: kernel_name(&text(0)), power: toggle_action(1) },
             "cmd_reload" => Command::Reload,
+            "cmd_shortcuts_inhibitor" => Command::ShortcutsInhibitor { enable: is(0, "enable") },
             "cmd_rename_workspace" => Command::RenameWorkspace { old_name: optional(0), new_name: text(1) },
             "cmd_resize" => Command::Resize {
                 way: if is(0, "shrink") { ResizeWay::Shrink } else { ResizeWay::Grow },

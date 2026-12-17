@@ -35,7 +35,7 @@ the portal around ri3, which `with-portal.sh` starts:
         -c /src/tests/e2e/outputs.config --exec /src/tests/e2e/outputs.sh'
 
 Scenarios that inject keys or pointer events (`lock.sh`, `idle.sh`, `input.sh`, `mouse.sh`, `menus.sh`, `tray.sh`,
-`fullscreen.sh`, `fullscreen-video.sh`) run ri3 as an agent session, whose socket accepts `ri3-agent`'s input actions;
+`fullscreen.sh`, `fullscreen-video.sh`, `drag.sh`, `shortcuts.sh`) run ri3 as an agent session, whose socket accepts `ri3-agent`'s input actions;
 real devices and agent input share one input path:
 
     ./dev sh -c 'target/debug/ri3 --backend headless --headless-outputs 1280x720 -c /src/tests/e2e/mouse.config \

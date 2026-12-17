@@ -445,6 +445,32 @@ fn a_drag_ends() {
 }
 
 #[test]
+fn who_wants_all_keys_asks_again() {
+    let mut w = World::new();
+    w.window();
+    w.bind(14, "zwp_keyboard_shortcuts_inhibit_manager_v1");
+    w.request(14, "inhibit_shortcuts", &[new(15), o(9), o(6)]);
+    w.server();
+    w.event(15, "active", &[]);
+    w.client();
+    let asked = w.restart();
+    assert!(asked.iter().any(|l| l.contains("inhibit_shortcuts")), "{asked:#?}");
+    assert!(w.client().contains(&"zwp_keyboard_shortcuts_inhibitor_v1@15.inactive()".into()), "until the new one says so");
+}
+
+#[test]
+fn an_x11_keyboard_grab_goes_on() {
+    let mut w = World::new();
+    w.window();
+    w.bind(14, "zwp_xwayland_keyboard_grab_manager_v1");
+    w.request(14, "grab_keyboard", &[new(15), o(9), o(6)]);
+    w.server();
+    assert!(w.restart().iter().any(|l| l.contains("grab_keyboard")));
+    w.request(15, "destroy", &[]);
+    assert!(w.server().iter().any(|l| l.starts_with("zwp_xwayland_keyboard_grab_v1") && l.contains("destroy")));
+}
+
+#[test]
 fn text_fields_start_over() {
     let mut w = World::new();
     w.window();

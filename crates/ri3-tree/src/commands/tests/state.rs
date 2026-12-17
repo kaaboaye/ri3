@@ -152,6 +152,20 @@ fn moving_a_floating_window_onto_another_output_changes_its_workspace() {
 }
 
 #[test]
+fn shortcuts_inhibitors_are_for_windows() {
+    let mut f = Fixture::new();
+    let (a, b) = (f.open("a"), f.open("b"));
+    let window = |f: &Fixture, con| f.tree.get(con).window.as_ref().unwrap().id.unwrap();
+    let outcome = f.ok("shortcuts_inhibitor disable");
+    assert_eq!(outcome.effects, [Effect::ShortcutsInhibitor { window: window(&f, b), enable: false }]);
+    let outcome = f.ok("[class=\"^a$\"] shortcuts_inhibitor enable");
+    assert_eq!(outcome.effects, [Effect::ShortcutsInhibitor { window: window(&f, a), enable: true }]);
+    f.ok("open");
+    let outcome = f.tree.run_command_str("shortcuts_inhibitor enable", &Owner::User);
+    assert!(!outcome.results[0].success, "not for an empty container");
+}
+
+#[test]
 fn kill_produces_effects_and_closes_empty_containers() {
     // 164-kill-win-vs-client.t
     let mut f = Fixture::new();

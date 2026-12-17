@@ -15,7 +15,6 @@ urgent. Finished things move to the end and are deleted after a while.
 | Agent sessions: `type` loses letters like `ł` in Chromium and mixes up the order of long texts with many different characters; a session's private D-Bus starts services that fight with the user's over the shared `XDG_RUNTIME_DIR` (document portal, darkman, keyring); command line tools that ask the user's desktop for approval (`op`) have to keep working in a session; `launch` always says success; no tool for i3 commands in the MCP; Chromium says it crashed after `session stop` | branch of the subagent "sesje agentów" | reported by an agent that used one |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 | Managing windows feels slower than i3: opening, moving, closing | branch `perf-latency-benchmark-vs-i3` | in final tests. Layouts wait 30 ms at most instead of 200, and not for slow apps; also cuts windows off at their tile (Chromium is at least 500 px wide and covered its neighbor); benchmark next to the real i3; `ri3-msg -t timings`. Before merging: drop the committed `tests/perf/__pycache__` |
-| Nothing under the pointer while dragging; text-input and input-method; shortcuts for remote desktops | branch `ri3-dnd-icon-text-input-shortcuts-inhibit` | |
 | Portals: GlobalShortcuts (push-to-talk on a single key), Screenshot, PickColor | branch `portal-global-shortcuts-screenshot` | afterwards install the changed `contrib/ri3.portal` and `ri3-portals.conf` |
 
 Each branch has its own worktree and subagent thread. When one is done: review, rebase onto `main`, all checks, `./update`,
@@ -74,6 +73,9 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-17 The picture of what is dragged, drag and drop from and to X11 apps, Escape cancels it. Input methods
+  (fcitx5 tried) and text from dictation tools: [docs/running.md](docs/running.md#input-methods-dictation-and-programs-that-type)
+  says how. Remote desktops get all keys, Super+Escape takes them back; for X11 ones from the next login on.
 - 2026-12-17 ri3 and ri3-session used 60% of a core together while Thunderbird was open: it repeats a request after every
   answer, and ri3 always answered. `tests/e2e/stubborn.sh`.
 - 2026-12-17 A restart keeps the picture on the monitors; the next ri3 gets ready while the old one runs. Complete from the

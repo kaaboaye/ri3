@@ -7,7 +7,7 @@ use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, Event, InputBackend, InputEvent, InputTime, KeyState, KeyboardKeyEvent,
     PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
-use smithay::input::keyboard::{FilterResult, KeyboardSource, Keycode, Keysym, xkb};
+use smithay::input::keyboard::{FilterResult, KeyboardSource, Keycode, Keysym, ModifiersState, xkb};
 use smithay::input::pointer::AxisFrame;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 
@@ -24,6 +24,8 @@ enum KeyAction {
     Quit,
     /// A key pressed during a mouse drag cancels it (like i3) and goes nowhere else.
     CancelDrag,
+    /// Super+Escape: whether the focused app gets ri3's keys, see [`crate::shortcuts`].
+    ToggleShortcuts,
     /// A key for the open share picker.
     Picker(Keysym),
 }
@@ -85,6 +87,8 @@ impl Ri3 {
         let locked = self.lock.locked;
         let dragging = self.mouse_dragging();
         let mut cancel_drop = false;
+        let shortcuts = self.shortcuts_wanted();
+        let inhibited = shortcuts.is_some_and(|(_, has_them)| has_them);
         let handled = keyboard.input_intercept(KeyboardSource::MAIN, self, keycode, key_state, |state, mods, handle| {
             let raw_syms = handle.raw_syms();
             if owns_seat && !release {
@@ -124,9 +128,11 @@ impl Ri3 {
                 modified_sym: handle.modified_sym(),
                 release,
             };
-            if let Some(binding) = state.match_binding(&key, mods) {
+            if let Some(binding) = state.match_binding(&key, mods, inhibited) {
                 FilterResult::Intercept(Some(KeyAction::Binding(binding)))
-            } else if !release && state.has_release_binding(&key, mods) {
+            } else if shortcuts.is_some() && !release && is_way_out(&raw_syms, mods) {
+                FilterResult::Intercept(Some(KeyAction::ToggleShortcuts))
+            } else if !release && state.has_release_binding(&key, mods, inhibited) {
                 FilterResult::Intercept(None)
             } else {
                 FilterResult::Forward
@@ -155,6 +161,7 @@ impl Ri3 {
                 self.loop_signal.stop();
             }
             Some(KeyAction::CancelDrag) => self.cancel_mouse_drag(),
+            Some(KeyAction::ToggleShortcuts) => self.toggle_shortcuts(),
             Some(KeyAction::Picker(key)) => self.picker_key(key),
             None => {}
         }
@@ -172,6 +179,11 @@ impl Ri3 {
         let max_y = (g.loc.y + g.size.h) as f64 - 1.0;
         (to.x.clamp(g.loc.x as f64, max_x), to.y.clamp(g.loc.y as f64, max_y)).into()
     }
+}
+
+/// Super+Escape, and no other modifier.
+fn is_way_out(syms: &[Keysym], mods: &ModifiersState) -> bool {
+    syms.contains(&Keysym::Escape) && mods.logo && !(mods.ctrl || mods.alt || mods.shift)
 }
 
 fn is_modifier_keysym(sym: Keysym) -> bool {

@@ -59,12 +59,18 @@ fn config_trace(input: &str) -> String {
 const RI3_TOP_LEVEL_TOKENS: &str = ", 'output', 'input', 'primary_selection'";
 
 /// ri3's command extensions (see the end of `INITIAL` in `specs/commands.spec`).
-const RI3_COMMAND_TOKENS: &str = ", 'output'";
+const RI3_COMMAND_TOKENS: &str = ", 'output', 'shortcuts_inhibitor'";
 
 /// i3's expected output, adjusted for ri3's config extensions.
 fn with_ri3_extensions(expected: &str) -> String {
     let last_i3_token = "'client.placeholder'\n";
-    expected.replace(last_i3_token, &format!("'client.placeholder'{RI3_TOP_LEVEL_TOKENS}\n"))
+    let expected = expected.replace(last_i3_token, &format!("'client.placeholder'{RI3_TOP_LEVEL_TOKENS}\n"));
+    let adjust = |line: &str| match line.strip_suffix(')') {
+        // The last argument is ri3's `--inhibited`, which no i3 config has.
+        Some(call) if line.starts_with("cfg_binding(") || line.starts_with("cfg_mode_binding(") => format!("{call}, (null))\n"),
+        _ => format!("{line}\n"),
+    };
+    expected.lines().map(adjust).collect()
 }
 
 fn run(file: &str, trace: fn(&str) -> String) {

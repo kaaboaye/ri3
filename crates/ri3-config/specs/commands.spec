@@ -46,6 +46,7 @@ state INITIAL:
   'gaps' -> GAPS
   # ri3 extensions (not in i3) come last, so i3's tokens keep their order in error messages.
   'output' -> OUTPUT
+  'shortcuts_inhibitor' -> SHORTCUTS_INHIBITOR
 
 state CRITERIA:
   ctype = 'class'       -> CRITERION
@@ -568,3 +569,9 @@ state OUTPUT_OPTION:
 state OUTPUT_POWER:
   power = 'on', 'off', 'toggle'
       -> call cmd_output_power($output, $power)
+
+# ri3 extension (not in i3), sway's syntax: whether a window may have the keys of key bindings if it asks for them.
+# shortcuts_inhibitor enable|disable
+state SHORTCUTS_INHIBITOR:
+  action = 'enable', 'disable'
+      -> call cmd_shortcuts_inhibitor($action)

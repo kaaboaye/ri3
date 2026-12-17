@@ -77,6 +77,8 @@ pub enum Detail {
     Focus(Option<(Rc<Object>, u32)>),
     /// `wl_data_device`: something is being dragged over the client.
     DraggedOver(bool),
+    /// `zwp_keyboard_shortcuts_inhibitor_v1`: the client gets all keys while it has the focus.
+    HasShortcuts(bool),
     TextInput(TextInput),
     InputMethod(InputMethod),
     /// `zwp_linux_buffer_params_v1`: the arguments of `create`, until the buffer arrives.
@@ -145,6 +147,7 @@ impl Object {
             "wl_buffer" => Detail::Buffer { busy: false },
             "wl_pointer" | "wl_keyboard" | "wl_touch" => Detail::Focus(None),
             "wl_data_device" => Detail::DraggedOver(false),
+            "zwp_keyboard_shortcuts_inhibitor_v1" => Detail::HasShortcuts(false),
             "zwp_text_input_v3" => Detail::TextInput(TextInput::default()),
             "zwp_input_method_v2" => Detail::InputMethod(InputMethod::default()),
             "zwp_linux_buffer_params_v1" => Detail::Params(None),

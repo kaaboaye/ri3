@@ -195,6 +195,24 @@ dragging borders resizes, `tiling_drag` moves tiled windows by their titlebar or
 as in i3. A key press during a drag cancels it; what an app drags (a file, a link) only Escape cancels, so bindings can
 switch the workspace on the way. Games and 3D apps can lock or confine the pointer.
 
+## Remote desktops and virtual machines
+
+An app that shows another desktop needs all keys, also those of ri3's bindings. Remmina, virt-manager and others ask for
+them (`keyboard-shortcuts-inhibit` on Wayland, a keyboard grab on X11) and get them while their window has the focus.
+
+**The way out is Super+Escape.** It gives ri3 its keys back; pressed again, the app has them. It works without any
+configuration and whatever `$mod` is, unless you have your own `--inhibited` binding for it. The mouse is another way:
+once another window has the focus, ri3's keys are back.
+
+    # Works while an app has all keys (sway's syntax)
+    bindsym --inhibited $mod+Shift+q kill
+    # Never for these windows; `shortcuts_inhibitor enable` allows it again
+    for_window [class="^chromium$"] shortcuts_inhibitor disable
+
+`ri3-msg shortcuts_inhibitor disable` does the same for the focused window, or with criteria for others. A decision
+stays with the window, also over a restart of ri3. Ctrl+Alt+F1 to F12 and Ctrl+Alt+Backspace always work, and the lock
+screen gets its keys whatever an app asked for. Mouse bindings and `floating_modifier` are not affected.
+
 ## Locking, idle and monitor power
 
 i3 setups lock with `xss-lock`/`i3lock` and blank the screen with `xset dpms`; on Wayland the compositor provides

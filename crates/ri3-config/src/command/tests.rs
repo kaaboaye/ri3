@@ -146,6 +146,7 @@ fn examples() -> Vec<(&'static str, Command)> {
         ("title_window_icon no", C::TitleWindowIcon { icon: TitleWindowIcon::Off }),
         ("title_window_icon toggle 2", C::TitleWindowIcon { icon: TitleWindowIcon::Toggle { padding: 2 } }),
         ("output * power off", C::OutputPower { output: "*".into(), power: ToggleAction::Disable }),
+        ("shortcuts_inhibitor disable", C::ShortcutsInhibitor { enable: false }),
         ("unmark", C::Unmark { mark: None }),
         ("unmark foo", C::Unmark { mark: Some("foo".into()) }),
         ("workspace prev_on_output", C::Workspace { workspace: RelativeWorkspace::PrevOnOutput }),
@@ -180,7 +181,7 @@ fn examples_cover_every_function_of_the_spec() {
         .filter(|func| !func.starts_with("cmd_criteria_"))
         .collect();
     assert_eq!(spec.difference(&covered).collect::<Vec<_>>(), Vec::<&&str>::new());
-    assert_eq!(spec.len(), 52);
+    assert_eq!(spec.len(), 53);
 }
 
 #[test]
@@ -249,6 +250,15 @@ fn chained_operations_keep_their_own_output_lists() {
 fn empty_and_blank_input() {
     assert_eq!(CommandList::parse(""), CommandList::default());
     assert_eq!(CommandList::parse("  ;  "), CommandList::default());
+}
+
+#[test]
+fn shortcuts_inhibitor_extension() {
+    assert_eq!(ops("shortcuts_inhibitor enable"), [Command::ShortcutsInhibitor { enable: true }]);
+    let list = CommandList::parse("[class=\"vm\"] shortcuts_inhibitor disable");
+    assert_eq!(list.groups[0].ops, [Command::ShortcutsInhibitor { enable: false }]);
+    assert!(CommandList::parse("shortcuts_inhibitor").error.is_some());
+    assert!(CommandList::parse("shortcuts_inhibitor sometimes").error.is_some());
 }
 
 #[test]

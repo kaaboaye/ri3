@@ -451,6 +451,7 @@ impl Connection {
                     }
                 }
             }
+            ("zwp_keyboard_shortcuts_inhibitor_v1", event) => *target.detail.borrow_mut() = Detail::HasShortcuts(event == "active"),
             (_, "cancelled") => self.forget_source(&target),
             ("wl_data_source", "dnd_finished") => self.drag = None,
             ("ext_idle_notification_v1", event) => *target.detail.borrow_mut() = Detail::Idle(event == "idled"),
@@ -670,7 +671,7 @@ impl Connection {
                 }
                 None
             }
-            Detail::Idle(active @ true) | Detail::DraggedOver(active @ true) => {
+            Detail::Idle(active @ true) | Detail::DraggedOver(active @ true) | Detail::HasShortcuts(active @ true) => {
                 *active = false;
                 None
             }
@@ -686,6 +687,7 @@ impl Connection {
             }
             ("ext_idle_notification_v1", _) => self.event(object, "resumed", &[]),
             ("wl_data_device", _) => self.event(object, "leave", &[]),
+            ("zwp_keyboard_shortcuts_inhibitor_v1", _) => self.event(object, "inactive", &[]),
             ("zwp_input_method_v2", _) => {
                 self.event(object, "deactivate", &[]);
                 self.event(object, "done", &[]);

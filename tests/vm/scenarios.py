@@ -350,7 +350,7 @@ def input_method(run):
     run.start("exec foot -T text sh -c 'cat >/tmp/typed'\nbindsym Mod4+x exec touch /tmp/bound\n")
     run.eventually("a terminal", lambda: "text" in run.windows())
     run.sh("rm -f /tmp/bound /tmp/im; mkfifo /tmp/im; cd /src; export XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1;"
-           "(target/debug/examples/input_method_client serve </tmp/im >/tmp/im.log 2>&1 &); (sleep 60 >/tmp/im &); echo grab >/tmp/im")
+           "(target/debug/examples/input_method_client serve </tmp/im >/tmp/im.log 2>&1 &); (sleep 60 >/tmp/im 2>/dev/null &); echo grab >/tmp/im")
     run.eventually("it is told of the text field", lambda: "activate" in run.sh("cat /tmp/im.log"))
     time.sleep(0.3)
     for key in "axb\n":  # Not too fast: foot drops text that crosses the news of its moving cursor.
@@ -366,6 +366,31 @@ def input_method(run):
     vm.type("xyz\n")
     run.eventually("the keyboard is back when it dies", lambda: run.sh("tail -n 1 /tmp/typed"), "xyz")
     run.stop()
+
+
+def shortcuts(run):
+    """An app that wants all keys does not get the ways out."""
+    vm = run.vm
+    run.start("bindsym Mod4+x exec touch /tmp/bound\n")
+    run.sh("rm -f /tmp/bound")
+    bound = lambda: run.sh("ls /tmp/bound 2>/dev/null") != ""
+    run.msg("'exec target/debug/examples/test_client shortcuts greedy >/tmp/greedy.log'")
+    run.eventually("an app has all keys", lambda: "active" in run.sh("cat /tmp/greedy.log"))
+    vm.key("mod-x")
+    run.eventually("it gets those of bindings", lambda: "key x" in run.sh("cat /tmp/greedy.log"))
+    run.check("which do not run", not bound())
+    vm.key("ctrl-alt-f2")
+    run.eventually("Ctrl+Alt+F2 switches the terminal", run.active_vt, "tty2")
+    vm.key("ctrl-alt-f1")
+    run.eventually("and Ctrl+Alt+F1 back", run.active_vt, "tty1")
+    run.wait(lambda: run.shows("208020"))
+    vm.key("mod-esc")
+    run.eventually("Super+Escape takes the keys away", lambda: run.sh("tail -n 1 /tmp/greedy.log"), "inactive")
+    vm.key("mod-x")
+    run.eventually("bindings work again", bound)
+    vm.key("mod-esc")
+    run.eventually("and gives them back", lambda: run.sh("tail -n 1 /tmp/greedy.log"), "active")
+    run.stop()  # With Ctrl+Alt+Backspace.
 
 
 def hotplug(run):
@@ -960,8 +985,9 @@ END""", root=True)
     run.stop()
 
 
-SCENARIOS = [desktop, monitors, drag, input_method, hotplug, power, vt_switch, lock, scanout, fullscreen, second_gpu, crash, restart,
-             restart_input, restart_plain, restart_away, restart_never, display_manager, start_errors]
+SCENARIOS = [desktop, monitors, drag, input_method, shortcuts, hotplug, power, vt_switch, lock, scanout, fullscreen,
+             second_gpu, crash, restart, restart_input, restart_plain, restart_away, restart_never, display_manager,
+             start_errors]
 
 
 def main():

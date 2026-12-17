@@ -62,6 +62,11 @@ pub enum Effect {
         output: String,
         power: ri3_config::command::ToggleAction,
     },
+    /// Whether a window gets ri3's keys when it asks for them.
+    ShortcutsInhibitor {
+        window: WindowId,
+        enable: bool,
+    },
 }
 
 /// The outcome of a command string: one IPC result per operation, plus effects.
@@ -231,6 +236,7 @@ impl Tree {
                 }
                 _ => out.ok(),
             },
+            Command::ShortcutsInhibitor { enable } => self.cmd_shortcuts_inhibitor(ctx, *enable, out),
             Command::Split { direction } => self.cmd_split(ctx, *direction, out),
             Command::Sticky { action } => self.cmd_sticky(ctx, *action, out),
             Command::Swap { target } => self.cmd_swap(ctx, target, out),
@@ -250,6 +256,19 @@ impl Tree {
 
     fn effect(&mut self, effect: Effect, out: &mut CommandOutcome) {
         self.pending_effects.push(effect);
+        out.ok();
+    }
+
+    /// `shortcuts_inhibitor enable|disable`: for the windows among the targets.
+    fn cmd_shortcuts_inhibitor(&mut self, ctx: &Ctx, enable: bool, out: &mut CommandOutcome) {
+        let Some(targets) = self.targets(ctx, out) else { return };
+        let windows: Vec<WindowId> =
+            targets.iter().filter_map(|&con| self.get(con).window.as_ref().and_then(|w| w.id)).collect();
+        if windows.is_empty() && !targets.is_empty() {
+            return out.error("Only windows can have a shortcuts inhibitor");
+        }
+        let effects = windows.into_iter().map(|window| Effect::ShortcutsInhibitor { window, enable });
+        self.pending_effects.extend(effects);
         out.ok();
     }
 
