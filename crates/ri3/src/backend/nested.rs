@@ -74,6 +74,8 @@ pub struct Nested {
     client: Client,
     /// Whether the last frame changed anything that the parent has not seen yet.
     dirty: bool,
+    /// The render buffer holds a complete previous frame.
+    rendered_once: bool,
 }
 
 impl Nested {
@@ -137,7 +139,7 @@ impl Nested {
 
         // The window and its first commit are still buffered: send them, or the parent never sees us.
         conn.flush()?;
-        Ok(Nested { renderer, output, buffer, damage_tracker, conn, queue, client, dirty: true })
+        Ok(Nested { renderer, output, buffer, damage_tracker, conn, queue, client, dirty: true, rendered_once: false })
     }
 
     pub fn output(&self) -> &Output {
@@ -175,6 +177,7 @@ impl Nested {
         self.output.set_preferred(mode);
         if let Ok(buffer) = self.renderer.create_buffer(Fourcc::Argb8888, (w, h).into()) {
             self.buffer = buffer;
+            self.rendered_once = false;
         }
         self.damage_tracker = OutputDamageTracker::from_output(&self.output);
         self.dirty = true;
@@ -183,9 +186,15 @@ impl Nested {
     pub fn render(&mut self, scene: &mut Scene) {
         let elements = scene.output_elements(&mut self.renderer, &self.output);
         let Ok(mut framebuffer) = self.renderer.bind(&mut self.buffer) else { return };
-        match self.damage_tracker.render_output(&mut self.renderer, &mut framebuffer, 0, &elements, CLEAR_COLOR) {
-            Ok(result) if result.damage.is_some_and(|d| !d.is_empty()) => self.dirty = true,
-            Ok(_) => {}
+        // The buffer keeps the previous frame (until a resize replaces it).
+        let age = if self.rendered_once { 1 } else { 0 };
+        match self.damage_tracker.render_output(&mut self.renderer, &mut framebuffer, age, &elements, CLEAR_COLOR) {
+            Ok(result) => {
+                self.rendered_once = true;
+                if result.damage.is_some_and(|d| !d.is_empty()) {
+                    self.dirty = true;
+                }
+            }
             Err(err) => tracing::warn!(?err, "render failed"),
         }
         drop(framebuffer);
