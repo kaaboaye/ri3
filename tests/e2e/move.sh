@@ -18,8 +18,9 @@ mine() { for p in $(pgrep -x "$1"); do grep -qz "^XDG_RUNTIME_DIR=$XDG_RUNTIME_D
 # Unlocks by taking over from swaylock, which could not check a password here.
 unlock() {
     kill $(mine swaylock); rm -f /tmp/ri3-unlock-move
-    $T lock /tmp/ri3-unlock-move >/dev/null & sleep 0.5
-    touch /tmp/ri3-unlock-move; sleep 0.4; rm -f /tmp/ri3-unlock-move
+    $T lock /tmp/ri3-unlock-move >$E/move-locker.txt & LOCKER=$!
+    wait_for "grep -q locked $E/move-locker.txt"
+    touch /tmp/ri3-unlock-move; wait $LOCKER; rm -f /tmp/ri3-unlock-move
 }
 
 sleep 2
