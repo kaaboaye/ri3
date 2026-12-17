@@ -10,7 +10,8 @@ use smithay::input::pointer::{CursorImageStatus, Focus};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
-use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_seat, wl_surface::WlSurface};
+use smithay::output::Output;
+use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
@@ -56,6 +57,8 @@ impl CompositorHandler for Ri3 {
     fn commit(&mut self, surface: &WlSurface) {
         self.backend.early_import(surface);
         on_commit_buffer_handler::<Self>(surface);
+        // Before a commit that takes a window off the screen is handled: only the one after it announces it again.
+        self.toplevel_announced(surface);
         if !is_sync_subsurface(surface) {
             let mut root = surface.clone();
             while let Some(parent) = get_parent(&root) {
@@ -70,7 +73,6 @@ impl CompositorHandler for Ri3 {
         }
         handle_xdg_commit(&mut self.popups, surface);
         self.layer_surface_commit(surface);
-        self.toplevel_announced(surface);
         self.needs_redraw = true;
     }
 }
@@ -164,7 +166,11 @@ impl WaylandDndGrabHandler for Ri3 {
     }
 }
 
-impl OutputHandler for Ri3 {}
+impl OutputHandler for Ri3 {
+    fn output_bound(&mut self, output: Output, wl_output: WlOutput) {
+        self.foreign_toplevels_output_bound(&output, &wl_output);
+    }
+}
 
 impl FractionalScaleHandler for Ri3 {
     /// The scale of the output the surface is on (the focused one until it is shown somewhere).

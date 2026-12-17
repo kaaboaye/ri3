@@ -39,6 +39,7 @@ run idle 1280x720 test.config $(agent idle)
 run screencopy 1280x720 test.config $(agent screencopy)
 run clipboard 1280x720 test.config
 run input 1280x720 input.config $(agent input)
+run window-list 1280x720 test.config $(agent window-list)
 run keymap 1280x720 input.config
 run mouse 1280x720 mouse.config $(agent mouse)
 printf '# a comment\nfrobnicate everything\n' >target/e2e/nagbar-extra.config

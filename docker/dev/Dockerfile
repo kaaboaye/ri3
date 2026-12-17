@@ -13,7 +13,7 @@ RUN pacman -Syu --noconfirm --needed \
         dbus pipewire wireplumber xdg-desktop-portal xdg-desktop-portal-gtk \
         foot weston xterm gtk3 gtk3-demos chromium i3status \
         jq python wayland-utils wlr-randr \
-        swaylock swayidle grim slurp wl-clipboard \
+        swaylock swayidle grim slurp wl-clipboard rofi python-dbusmock \
         gstreamer gst-plugins-base gst-plugins-good gst-plugin-pipewire \
     && pacman -Scc --noconfirm
 

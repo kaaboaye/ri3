@@ -8,6 +8,7 @@ mod closing;
 mod config;
 mod fences;
 mod focus;
+mod foreign_toplevel;
 mod handlers;
 mod input;
 mod input_config;

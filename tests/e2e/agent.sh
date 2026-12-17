@@ -18,6 +18,7 @@ def f(n):
         r=f(c)
         if r: return r
 print(f(json.load(sys.stdin)))")"
+echo "the user's window list:"; /src/target/debug/examples/foreign_toplevels list
 $M -t get_workspaces | python3 -c "import json,sys; print([(w['name'], w['focused']) for w in json.load(sys.stdin)])"
 /src/target/debug/ri3-agent user-screenshot -o /src/target/e2e/agent-user-view.png >/dev/null
 $M 'workspace "11: demo"' >/dev/null; sleep 1

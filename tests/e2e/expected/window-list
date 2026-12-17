@@ -1,0 +1,35 @@
+windows, most recently used first:
+  x11 (XTerm), activated, on HEADLESS-1
+  two (browser), on HEADLESS-1
+  one (editor), on HEADLESS-1
+  ext list: one, two, x11
+activated one: one has the focus
+fullscreen two:
+  two (browser), activated, fullscreen, on HEADLESS-1
+  one (editor), on HEADLESS-1
+  x11 (XTerm), on HEADLESS-1
+  ext list: one, two, x11
+two in the scratchpad:
+  one (editor), activated, on HEADLESS-1
+  x11 (XTerm), on HEADLESS-1
+  two (browser), minimized
+  ext list: one, two, x11
+activated two: two has the focus
+events:
+  one (editor), activated, on HEADLESS-1
+  x11 (XTerm), on HEADLESS-1
+  one (editor), on HEADLESS-1
+  two (browser), activated, fullscreen, on HEADLESS-1
+  two (browser), activated, on HEADLESS-1
+  two (browser), minimized
+  one (editor), activated, on HEADLESS-1
+  two (browser), activated, on HEADLESS-1
+  one (editor), on HEADLESS-1
+  x11 closed
+  one (editor), activated, on HEADLESS-1
+  two closed
+before rofi: three
+picked one in rofi -show window: one
+started in rofi -show run: started-by-rofi
+after Escape the keyboard is back with started-by-rofi
+ri3 exited with 0

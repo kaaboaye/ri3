@@ -93,6 +93,7 @@ impl Ri3 {
             // Nothing moved, but an X11 client may have changed its own geometry: put it back.
             self.configure_windows(&layout);
         }
+        self.update_foreign_toplevels();
         self.needs_redraw = true;
     }
 

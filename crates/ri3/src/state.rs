@@ -125,6 +125,8 @@ pub struct Ri3 {
     pub lock: crate::lock::Lock,
     /// Data control, activation, pointer constraints and other small protocols.
     pub protocols: crate::protocols::Protocols,
+    /// The window list for launchers and taskbars.
+    pub foreign_toplevels: crate::foreign_toplevel::ForeignToplevels,
     /// Screen capture for clients (grim, wf-recorder).
     pub screencopy: crate::screencopy::Screencopy,
     /// Monitors turned off by `wlr-output-power-management` (DPMS).
@@ -159,6 +161,7 @@ impl Ri3 {
         let output_management = crate::output_management::OutputManagementState::new(&dh);
         let lock = crate::lock::Lock::new(&dh, loop_handle.clone());
         let protocols = crate::protocols::Protocols::new(&dh, &primary_selection_state);
+        let foreign_toplevels = crate::foreign_toplevel::ForeignToplevels::new(&dh);
         let screencopy = crate::screencopy::Screencopy::new(&dh);
         let output_power = crate::output_power::OutputPower::new(&dh);
         let mut seat_state = SeatState::new();
@@ -266,6 +269,7 @@ impl Ri3 {
             output_management,
             lock,
             protocols,
+            foreign_toplevels,
             screencopy,
             output_power,
             input: Default::default(),
