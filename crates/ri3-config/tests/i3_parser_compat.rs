@@ -56,7 +56,7 @@ fn config_trace(input: &str) -> String {
 
 /// ri3's config extensions (see the end of `INITIAL` in `specs/config.spec`) add these tokens to the top-level
 /// state, so i3's error messages for unknown directives list them too.
-const RI3_TOP_LEVEL_TOKENS: &str = ", 'output'";
+const RI3_TOP_LEVEL_TOKENS: &str = ", 'output', 'input'";
 
 /// i3's expected output, adjusted for ri3's config extensions.
 fn with_ri3_extensions(expected: &str) -> String {

@@ -13,6 +13,7 @@ mod binding;
 mod color;
 mod directives;
 mod include;
+mod input;
 mod output;
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,10 @@ use std::time::Duration;
 pub use bar::{BarBinding, BarColorClass, BarColors, BarConfig, BarHiddenState, BarMode, BarPadding, BarPosition};
 pub use binding::{Binding, BindingInput, DEFAULT_MODE, Mode, Modifiers};
 pub use color::{ClientColors, Color, ColorClass};
+pub use input::{
+    AccelProfile, ClickMethod, DEVICE_TYPES, InputConfig, InputSettings, PointerAccel, ScrollFactor, ScrollMethod,
+    TapButtonMap, input_identifier, resolve_input,
+};
 pub use output::{
     AvailableMode, OutputConfig, OutputMode, OutputScale, OutputTransform, Placement, arrange_outputs, logical_size,
     resolve_output_config, select_mode,
@@ -95,6 +100,8 @@ pub struct Config {
     pub bars: Vec<BarConfig>,
     /// `output <name> …` (ri3 extension, sway's syntax), one entry per name in the order first seen.
     pub outputs: Vec<OutputConfig>,
+    /// `input <identifier> …` (ri3 extension, sway's syntax), one entry per identifier in the order first seen.
+    pub inputs: Vec<InputConfig>,
 }
 
 impl Default for Config {
@@ -135,6 +142,7 @@ impl Default for Config {
             ipc_kill_timeout: Duration::from_secs(10),
             bars: Vec::new(),
             outputs: Vec::new(),
+            inputs: Vec::new(),
         }
     }
 }

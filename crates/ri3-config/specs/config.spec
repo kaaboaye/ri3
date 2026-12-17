@@ -64,6 +64,7 @@ state INITIAL:
       -> COLOR_BORDER
   # ri3 extensions (not in i3) come last, so i3's tokens keep their order in error messages.
   'output'                                 -> OUTPUT
+  'input'                                  -> INPUT
 
 # We ignore comments and 'set' lines (variables).
 state IGNORE_LINE:
@@ -813,3 +814,54 @@ state OUTPUT_SCALE:
 state OUTPUT_TRANSFORM:
   transform = word
       -> call cfg_output_transform($transform); OUTPUT_OPTION
+
+# ri3 extension (not in i3): input device settings with sway's syntax, one option per line, either directly or
+# in a block. Lines for the same identifier add up.
+# input <identifier|type:<type>|*> <option> <value>
+# input <identifier|type:<type>|*> {
+#   <option> <value>
+# }
+# An option is a word and its value the rest of the line, both checked when the config is applied
+# (src/config/input.rs). That keeps this to a few states for both forms, lets errors name the option and the values
+# it accepts, and avoids literal tokens, which match prefixes ('tap' would match tap_button_map).
+state INPUT:
+  input = word
+      -> call cfg_input($input); INPUT_SETTING
+
+state INPUT_SETTING:
+  '{'
+      -> INPUT_BLOCK
+  end
+      -> INPUT_BRACE
+  option = word
+      -> INPUT_VALUE
+
+state INPUT_VALUE:
+  value = string
+      -> call cfg_input_option($option, $value)
+
+# The brace on the next line, like for `bar` and `mode`.
+state INPUT_BRACE:
+  end
+      ->
+  '{'
+      -> INPUT_BLOCK
+
+state INPUT_BLOCK:
+  end ->
+  error ->
+  '#' -> INPUT_BLOCK_IGNORE_LINE
+  'set' -> INPUT_BLOCK_IGNORE_LINE
+  '}'
+      -> INITIAL
+  option = word
+      -> INPUT_BLOCK_VALUE
+
+# We ignore comments and 'set' lines (variables).
+state INPUT_BLOCK_IGNORE_LINE:
+  line
+      -> INPUT_BLOCK
+
+state INPUT_BLOCK_VALUE:
+  value = string
+      -> call cfg_input_option($option, $value); INPUT_BLOCK
