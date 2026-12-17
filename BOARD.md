@@ -12,7 +12,6 @@ urgent. Finished things move to the end and are deleted after a while.
 | what | where | notes |
 | --- | --- | --- |
 | Small protocols of group 2 and the X11 requests i3 answers (sticky, `_NET_WM_DESKTOP`, EWMH lists for wmctrl/xdotool, fullscreen X11 windows on their monitor) | subagent "małe protokoły" | |
-| README and docs good to show to strangers (first look of the repository, screenshots, development notes apart) | subagent "README i dokumentacja" (Gemini) | before anything goes to smithay |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 Each branch has its own worktree and subagent thread. When one is done: review, rebase onto `main`, all checks, `./update`,
@@ -75,6 +74,9 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 README for people who see ri3 for the first time: what it is, screenshots, how it compares with i3, how to
+  try it, honest limits. The rest of the docs split into running, configuring, troubleshooting and development
+  (docs/development.md holds what README.md held for agents). Written by Gemini, checked against the code.
 - 2026-12-17 ri3 builds on a fork of smithay (kaaboaye/smithay, branch `ri3`: today's master and two fixes,
   docs/smithay.md). Pasting 64 kB or more from a Wayland app into an X11 GTK 3 app works (it got nothing); smithay's
   hang when an X11 window is unmapped is fixed there instead of staying on an older smithay. Reported by ttser's agent.
@@ -103,7 +105,7 @@ tell the developer what to try, remove the worktree.
   was missing after waking up. `ri3-session` brought the unplugged monitor back for the apps, and bars were never told that
   their monitor went. VM scenario `asleep`. Under a `ri3-session` from before this, ri3 refuses to restart then.
 - 2026-12-17 The picture of what is dragged, drag and drop from and to X11 apps, Escape cancels it. Input methods
-  (fcitx5 tried) and text from dictation tools: [docs/running.md](docs/running.md#input-methods-dictation-and-programs-that-type)
+  (fcitx5 tried) and text from dictation tools: [docs/configuring.md](docs/configuring.md#input-methods-dictation-and-programs-that-type)
   says how. Remote desktops get all keys, Super+Escape takes them back; for X11 ones from the next login on.
 - 2026-12-17 ri3 and ri3-session used 60% of a core together while Thunderbird was open: it repeats a request after every
   answer, and ri3 always answered. `tests/e2e/stubborn.sh`.
