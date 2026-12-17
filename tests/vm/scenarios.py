@@ -611,6 +611,16 @@ def restart(run):
     is_seamless("restart with a fullscreen window", lambda: run.msg("restart"))
     run.msg("'[title=green] fullscreen disable; [title=red] focus'")
 
+    run.msg("workspace 3")
+    run.msg("""'exec xterm -T x11 -bg "#aa00aa" -e sleep infinity'""")
+    run.eventually("an X11 window", lambda: run.shows("aa00aa", at_least=90), timeout=8)
+    time.sleep(0.3)
+    is_seamless("restart with an X11 window", lambda: run.msg("restart"))
+    run.msg("'[title=x11] kill'")
+    run.eventually("it can be closed", lambda: "x11" in run.windows(), False)
+    run.msg("workspace 1")
+    run.eventually("back", lambda: run.shows("00aa00", at_least=60))
+
     vm.monitors[1].plug(1024, 768)
     run.eventually("a second monitor", lambda: len(run.outputs()), 2)
     run.eventually("with a bar", lambda: vm.shot(1).pixel(500, 766), "123456")
