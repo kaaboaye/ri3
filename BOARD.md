@@ -28,13 +28,10 @@ tell the developer what to try, remove the worktree.
 ## Waiting for the developer
 
 - Do windows feel as quick as on i3, once the latency work is live?
-- Log out and in once for the new `ri3-session`, see the first entry of "Done lately".
 - Try on the real hardware: suspend and wake up (blocked while agents work, the app running them asks for that), the second
   monitor, sharing a window group in a call.
 - One line about ri3 in the global instructions of the developer's agents? (asked, no answer yet)
 - pasystray shows no icon: the distribution builds it without libappindicator. Build it with, or live without?
-- The dictation tool only knows X11; the developer ports it. It can use the GlobalShortcuts portal and input-method-v2 from
-  the branches above.
 
 ## Later
 
@@ -65,6 +62,7 @@ tell the developer what to try, remove the worktree.
 
 ## Decided
 
+- The dictation tool (ttser) is ported by its own agent; ri3 offers it the GlobalShortcuts portal and input-method-v2.
 - Agent sessions keep access to the user's files and to password managers that ask on the user's desktop. No private home.
 - Checked fixes go live at once by `./update`.
 
