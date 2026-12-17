@@ -2,24 +2,33 @@
 //! portal (`org.freedesktop.portal.ScreenCast` on `org.freedesktop.portal.Desktop`), then PipeWire through the
 //! portal's remote.
 //!
-//!     screencast_client [--types N] [--cursor-mode N] [--persist-mode N] [--restore-token T] [--out DIR]
+//!     screencast_client [--dmabuf] [--types N] [--cursor-mode N] [--persist-mode N] [--restore-token T] [--out DIR]
 //!
 //! Prints `started node=ID size=WxH restore_token=T` once the portal answered, then reads commands on stdin:
 //! `snap NAME` saves the latest frame (the first one, if none came yet) to `DIR/screencast-NAME.png` and prints
 //! `snap NAME WxH frames=N top=RRGGBB:FRACTION second=…`, where `frames` counts all frames received so far;
+//! with `--dmabuf` it takes frames in GPU buffers, like Chromium, and reads them back with the GPU;
 //! `quit` closes the session. Exits with 1 if the portal refused.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::BufRead;
-use std::os::fd::OwnedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
 
 use futures_core::Stream;
 use pipewire as pw;
 use pw::spa;
+use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+use smithay::backend::allocator::gbm::GbmDevice;
+use smithay::backend::allocator::{Buffer, Fourcc, Modifier};
+use smithay::backend::egl::{EGLContext, EGLDisplay};
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::{ExportMem, ImportDma};
+use smithay::utils::{DeviceFd, Rectangle as GpuRectangle};
 use spa::param::video::{VideoFormat, VideoInfoRaw};
-use spa::pod::{ChoiceValue, Object, Pod, Property, Value};
+use spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
@@ -34,6 +43,7 @@ fn variant<'a>(v: impl Into<Variant<'a>>) -> OwnedVariant {
 }
 
 struct Options {
+    dmabuf: bool,
     types: u32,
     cursor_mode: u32,
     persist_mode: u32,
@@ -42,11 +52,12 @@ struct Options {
 }
 
 fn parse_args() -> Options {
-    let mut o = Options { types: 3, cursor_mode: 1, persist_mode: 0, restore_token: None, out: "target/e2e".into() };
+    let mut o = Options { dmabuf: false, types: 3, cursor_mode: 1, persist_mode: 0, restore_token: None, out: "target/e2e".into() };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().expect("missing value");
         match a.as_str() {
+            "--dmabuf" => o.dmabuf = true,
             "--types" => o.types = value().parse().unwrap(),
             "--cursor-mode" => o.cursor_mode = value().parse().unwrap(),
             "--persist-mode" => o.persist_mode = value().parse().unwrap(),
@@ -124,10 +135,44 @@ async fn start_portal(o: &Options) -> zbus::Result<(Connection, OwnedObjectPath,
     Ok((conn, session, node, fd.into(), token))
 }
 
+/// Opens the GPU to read frames in GPU buffers.
+fn open_gpu() -> GlesRenderer {
+    let file = std::fs::OpenOptions::new().read(true).write(true).open("/dev/dri/renderD128").expect("a render node");
+    let gbm = GbmDevice::new(DeviceFd::from(OwnedFd::from(file))).expect("GBM");
+    let display = unsafe { EGLDisplay::new(gbm) }.expect("EGL display");
+    unsafe { GlesRenderer::new(EGLContext::new(&display).expect("EGL context")) }.expect("GLES renderer")
+}
+
+/// Reads a frame back as tightly packed RGBA.
+fn read_dmabuf(gpu: &mut GlesRenderer, dmabuf: &Dmabuf) -> Vec<u8> {
+    let texture = gpu.import_dmabuf(dmabuf, None).expect("import the frame");
+    let mapping = gpu.copy_texture(&texture, GpuRectangle::from_size(dmabuf.size()), Fourcc::Abgr8888).expect("copy");
+    gpu.map_texture(&mapping).expect("map").to_vec()
+}
+
+/// The frame's buffer, as described by its PipeWire data blocks.
+fn dmabuf_of(datas: &[spa::buffer::Data], (format, width, height): (VideoFormat, u32, u32), modifier: u64) -> Dmabuf {
+    let fourcc = match format {
+        VideoFormat::BGRx => Fourcc::Xrgb8888,
+        VideoFormat::BGRA => Fourcc::Argb8888,
+        VideoFormat::RGBx => Fourcc::Xbgr8888,
+        _ => Fourcc::Abgr8888,
+    };
+    let mut builder = Dmabuf::builder((width as i32, height as i32), fourcc, Modifier::from(modifier), DmabufFlags::empty());
+    for data in datas {
+        // Safety: the stream keeps the descriptor open while the buffer exists.
+        let fd = unsafe { BorrowedFd::borrow_raw(data.as_raw().fd as i32) }.try_clone_to_owned().expect("dup");
+        builder.add_plane(fd, data.chunk().offset(), data.chunk().stride() as u32);
+    }
+    builder.build().expect("a dmabuf")
+}
+
 /// The latest frame (tightly packed, in `format`), and snapshots asked for before the first one came.
 #[derive(Default)]
 struct Frames {
+    gpu: Option<GlesRenderer>,
     format: Option<(VideoFormat, u32, u32)>,
+    modifier: u64,
     count: u64,
     latest: Option<(VideoFormat, u32, u32, Vec<u8>)>,
     pending: Vec<String>,
@@ -166,10 +211,11 @@ fn save(frames: &Frames, name: &str) {
     println!("snap {name} {width}x{height} frames={} top={}", frames.count, colors.join(" second="));
 }
 
-fn enum_format() -> Vec<u8> {
+/// Raw video of any size, in GPU buffers if `modifiers` are given.
+fn enum_format(modifiers: &[i64]) -> Vec<u8> {
     let formats: Vec<Id> =
         [VideoFormat::BGRx, VideoFormat::BGRA, VideoFormat::RGBx, VideoFormat::RGBA].iter().map(|f| Id(f.as_raw())).collect();
-    let object = Object {
+    let mut object = Object {
         type_: SpaTypes::ObjectParamFormat.as_raw(),
         id: spa::param::ParamType::EnumFormat.as_raw(),
         properties: vec![
@@ -203,6 +249,14 @@ fn enum_format() -> Vec<u8> {
             ),
         ],
     };
+    if let Some(&default) = modifiers.first() {
+        let choice = Choice(ChoiceFlags::empty(), ChoiceEnum::Enum { default, alternatives: modifiers.to_vec() });
+        object.properties.push(Property {
+            key: spa::param::format::FormatProperties::VideoModifier.as_raw(),
+            flags: PropertyFlags::MANDATORY | PropertyFlags::DONT_FIXATE,
+            value: Value::Choice(ChoiceValue::Long(choice)),
+        });
+    }
     spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object)).unwrap().0.into_inner()
 }
 
@@ -225,7 +279,13 @@ fn main() {
     props.insert(*pw::keys::MEDIA_CATEGORY, "Capture");
     props.insert(*pw::keys::MEDIA_ROLE, "Screen");
     let stream = pw::stream::StreamRc::new(core.clone(), "ri3-e2e-consumer", props).unwrap();
-    let frames = Arc::new(Mutex::new(Frames { out: options.out.clone(), ..Default::default() }));
+    let gpu = options.dmabuf.then(open_gpu);
+    let modifiers: Vec<i64> = gpu
+        .iter()
+        .flat_map(|gpu| gpu.dmabuf_formats().iter().filter(|f| f.code == Fourcc::Xrgb8888).map(|f| f.modifier).collect::<Vec<_>>())
+        .map(|modifier| u64::from(modifier) as i64)
+        .collect();
+    let frames = Rc::new(RefCell::new(Frames { gpu, out: options.out.clone(), ..Default::default() }));
 
     let _listener = stream
         .add_local_listener::<()>()
@@ -239,8 +299,11 @@ fn main() {
                 }
                 let mut info = VideoInfoRaw::new();
                 if info.parse(param).is_ok() {
-                    eprintln!("consumer: format {:?} {}x{}", info.format(), info.size().width, info.size().height);
-                    frames.lock().unwrap().format = Some((info.format(), info.size().width, info.size().height));
+                    let (format, size, modifier) = (info.format(), info.size(), info.modifier());
+                    eprintln!("consumer: format {format:?} {}x{} modifier {modifier:#x}", size.width, size.height);
+                    let mut frames = frames.borrow_mut();
+                    frames.format = Some((format, size.width, size.height));
+                    frames.modifier = modifier;
                 }
             }
         })
@@ -249,10 +312,23 @@ fn main() {
             move |stream, _| {
                 let Some(mut buffer) = stream.dequeue_buffer() else { return };
                 let datas = buffer.datas_mut();
+                if datas.first().is_some_and(|data| data.type_() == spa::buffer::DataType::DmaBuf) {
+                    let mut frames = frames.borrow_mut();
+                    let (Some(format), modifier) = (frames.format, frames.modifier) else { return };
+                    let dmabuf = dmabuf_of(datas, format, modifier);
+                    let Some(gpu) = &mut frames.gpu else { return };
+                    let pixels = read_dmabuf(gpu, &dmabuf);
+                    frames.count += 1;
+                    frames.latest = Some((VideoFormat::RGBA, format.1, format.2, pixels));
+                    for name in std::mem::take(&mut frames.pending) {
+                        save(&frames, &name);
+                    }
+                    return;
+                }
                 let Some(data) = datas.first_mut() else { return };
                 let (offset, size, stride) =
                     (data.chunk().offset() as usize, data.chunk().size() as usize, data.chunk().stride().max(0) as usize);
-                let mut frames = frames.lock().unwrap();
+                let mut frames = frames.borrow_mut();
                 let Some((format, width, height)) = frames.format else { return };
                 let Some(bytes) = data.data() else { return };
                 if size == 0 || stride == 0 || offset + size > bytes.len() {
@@ -274,7 +350,7 @@ fn main() {
         .register()
         .unwrap();
 
-    let format = enum_format();
+    let format = enum_format(&modifiers);
     let mut params = [Pod::from_bytes(&format).unwrap()];
     stream
         .connect(
@@ -303,7 +379,7 @@ fn main() {
             let mut words = line.split_whitespace();
             match (words.next(), words.next()) {
                 (Some("snap"), Some(name)) => {
-                    let mut frames = frames.lock().unwrap();
+                    let mut frames = frames.borrow_mut();
                     if frames.latest.is_some() {
                         save(&frames, name);
                     } else {

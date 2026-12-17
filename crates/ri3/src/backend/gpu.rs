@@ -4,6 +4,8 @@
 //! client's buffer once per GL context, in the type of the renderer that asked first. Drawing the same surface
 //! with the plain `GlesRenderer` in between would find a texture of another type and leave the window out.
 
+use std::collections::HashMap;
+
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::format::FormatSet;
@@ -13,13 +15,14 @@ use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiRenderer};
-use smithay::backend::renderer::{ImportDma, ImportMemWl};
+use smithay::backend::renderer::{Bind, ImportDma, ImportMemWl};
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
 use smithay::wayland::drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd};
 
 use super::RendererJob;
+use crate::screencast::GpuMemory;
 use crate::state::Ri3;
 
 type Api = GbmGlesBackend<GlesRenderer, DrmDeviceFd>;
@@ -27,6 +30,7 @@ pub type GpuRenderer<'a> = MultiRenderer<'a, 'a, Api, Api>;
 
 pub struct Gpus {
     manager: GpuManager<Api>,
+    gbm: HashMap<DrmNode, GbmDevice<DrmDeviceFd>>,
     /// Render node of the GPU that draws everything; other GPUs' monitors get copies.
     pub primary: DrmNode,
 }
@@ -44,15 +48,18 @@ impl Gpus {
     pub fn new(primary: DrmNode) -> Result<Gpus, String> {
         let manager = GpuManager::new(GbmGlesBackend::with_context_priority(ContextPriority::High))
             .map_err(|err| format!("could not set up GPU rendering: {err}"))?;
-        Ok(Gpus { manager, primary })
+        Ok(Gpus { manager, gbm: HashMap::new(), primary })
     }
 
     pub fn add(&mut self, render_node: DrmNode, gbm: GbmDevice<DrmDeviceFd>) -> Result<(), String> {
-        self.manager.as_mut().add_node(render_node, gbm).map_err(|err| format!("GLES: {err}"))
+        self.manager.as_mut().add_node(render_node, gbm.clone()).map_err(|err| format!("GLES: {err}"))?;
+        self.gbm.insert(render_node, gbm);
+        Ok(())
     }
 
     pub fn remove(&mut self, render_node: DrmNode) {
         self.manager.as_mut().remove_node(&render_node);
+        self.gbm.remove(&render_node);
     }
 
     /// The renderer of one GPU.
@@ -81,6 +88,13 @@ impl Gpus {
             dmabuf.set_node(self.primary);
         }
         imported
+    }
+
+    /// Buffers ri3 can draw screen casts into.
+    pub fn cast_memory(&mut self) -> Option<GpuMemory> {
+        let gbm = self.gbm.get(&self.primary)?.clone();
+        let formats = Bind::<Dmabuf>::supported_formats(&self.renderer(self.primary).ok()?)?;
+        Some(GpuMemory::new(gbm, formats))
     }
 
     /// Lets the GPUs prepare a client buffer before it is drawn (needed when another GPU drives the monitor).

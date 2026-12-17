@@ -12,6 +12,9 @@ set -u
 
 msg=$BIN/ri3-msg
 client=$BIN/examples/screencast_client
+gpu=false
+# On the GPU frames stay there: ri3 draws into buffers the consumer reads without a copy.
+[ "${RI3_E2E_BACKEND:-headless}" = headless-gpu ] && client="$client --dmabuf" gpu=true
 out=/src/target/e2e
 work=$(mktemp -d /tmp/ri3-screencast-work.XXXXXX)
 failures=0
@@ -113,6 +116,7 @@ snap initial
 size0=$size
 expect initial "$size0" 22aa22 "the group shows its selected tab (green)"
 [ "$size0" = none ] && fail "no frame at all"
+[ "$($msg -t screencast | jq '.casts[0].gpu_buffers')" = $gpu ] && pass "frames in GPU buffers: $gpu" || fail "GPU buffers: not $gpu"
 
 # Nothing changes: no frames, no work (once the first picture was repeated for consumers that start slowly).
 sleep 1.2

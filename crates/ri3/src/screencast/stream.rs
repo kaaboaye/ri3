@@ -1,6 +1,11 @@
-//! PipeWire video streams: one source node per screen cast. ri3 drives each stream itself and fills shared
-//! memory (memfd) buffers from its renderer whenever what the cast shows changes, so consumers in other
-//! processes (Chromium, Firefox, OBS, GStreamer) map them without copies.
+//! PipeWire video streams: one source node per screen cast. ri3 drives each stream itself and sends a frame
+//! whenever what the cast shows changes.
+//!
+//! Frames travel in one of two kinds of buffers, as the consumer (Chromium, Firefox, OBS, GStreamer) can:
+//! - on the GPU (dmabuf): ri3 draws straight into the buffer the consumer samples from, nothing is copied. Both
+//!   have to agree on a memory layout (DRM modifier) first: ri3 offers those it can draw to, the consumer
+//!   answers with those it can read, and ri3 allocates a buffer to see which one the driver picks.
+//! - in shared memory (memfd), which the consumer maps: the changed part of the picture is copied there.
 
 use std::cell::{Cell, RefCell};
 use std::io::Cursor;
@@ -12,11 +17,16 @@ use pipewire as pw;
 use pw::spa;
 use rustix::fs::{MemfdFlags, SealFlags};
 use rustix::mm::{MapFlags, ProtFlags};
+use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
+use smithay::backend::allocator::format::FormatSet;
+use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
+use smithay::backend::allocator::{Allocator, Buffer, Fourcc, Modifier};
+use smithay::backend::drm::DrmDeviceFd;
 use spa::param::ParamType;
 use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
 use spa::param::video::{VideoFormat, VideoInfoRaw};
 use spa::pod::serialize::PodSerializer;
-use spa::pod::{ChoiceValue, Object, Pod, Property, Value};
+use spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
 
 /// Frame rate offered to consumers when they do not ask for less.
@@ -53,6 +63,15 @@ impl PixelFormat {
         PixelFormat::ALL.into_iter().find(|f| f.spa() == format)
     }
 
+    fn fourcc(self) -> Fourcc {
+        match self {
+            PixelFormat::Bgrx => Fourcc::Xrgb8888,
+            PixelFormat::Bgra => Fourcc::Argb8888,
+            PixelFormat::Rgbx => Fourcc::Xbgr8888,
+            PixelFormat::Rgba => Fourcc::Abgr8888,
+        }
+    }
+
     /// Whether blue comes first in memory (DRM's `ARGB8888`/`XRGB8888` on little-endian).
     pub fn blue_first(self) -> bool {
         matches!(self, PixelFormat::Bgrx | PixelFormat::Bgra)
@@ -67,6 +86,35 @@ pub struct Negotiated {
     pub height: u32,
     /// Frames per second the consumer takes at most.
     pub max_fps: u32,
+    /// The memory layout of GPU buffers; `None` for shared memory.
+    pub modifier: Option<Modifier>,
+}
+
+/// Where GPU buffers for casts come from.
+pub struct GpuMemory {
+    allocator: RefCell<GbmAllocator<DrmDeviceFd>>,
+    /// What the renderer can draw to.
+    formats: FormatSet,
+}
+
+impl GpuMemory {
+    pub fn new(gbm: GbmDevice<DrmDeviceFd>, formats: FormatSet) -> GpuMemory {
+        GpuMemory { allocator: RefCell::new(GbmAllocator::new(gbm, GbmBufferFlags::RENDERING)), formats }
+    }
+
+    fn modifiers(&self, format: PixelFormat) -> Vec<Modifier> {
+        let fourcc = format.fourcc();
+        let modifiers: Vec<Modifier> = self.formats.iter().filter(|f| f.code == fourcc).map(|f| f.modifier).collect();
+        // Without an explicit layout the two sides could disagree; only for drivers that have nothing else.
+        let explicit: Vec<Modifier> = modifiers.iter().copied().filter(|m| *m != Modifier::Invalid).collect();
+        if explicit.is_empty() { modifiers } else { explicit }
+    }
+
+    /// A buffer in one of `modifiers`, the one the driver likes best.
+    fn allocate(&self, format: PixelFormat, width: u32, height: u32, modifiers: &[Modifier]) -> Result<Dmabuf, String> {
+        let buffer = self.allocator.borrow_mut().create_buffer(width, height, format.fourcc(), modifiers);
+        buffer.map_err(|err| err.to_string())?.export().map_err(|err| err.to_string())
+    }
 }
 
 impl Negotiated {
@@ -93,22 +141,45 @@ pub struct Shared {
     pub needs_frame: bool,
     /// When to send the picture again although nothing changed, soonest first (see [`REPEAT_AFTER_START`]).
     pub repeats: Vec<Instant>,
-    buffers: Vec<MappedBuffer>,
+    buffers: Vec<StreamBuffer>,
 }
 
-/// A memfd buffer ri3 allocated for a stream.
-struct MappedBuffer {
+/// A buffer ri3 allocated for a stream.
+struct StreamBuffer {
     raw: *mut pw::sys::pw_buffer,
-    _fd: OwnedFd,
-    ptr: *mut std::ffi::c_void,
-    size: usize,
+    memory: Memory,
     /// The picture it holds (see [`Frame::holds`]).
     holds: Option<u64>,
 }
 
-impl Drop for MappedBuffer {
+enum Memory {
+    Mapped(#[expect(dead_code, reason = "unmaps the memory when dropped")] Mapping),
+    Gpu(Dmabuf),
+}
+
+/// A memfd and where it is mapped here.
+struct Mapping {
+    fd: OwnedFd,
+    ptr: *mut std::ffi::c_void,
+    size: usize,
+}
+
+impl Mapping {
+    fn new(size: usize) -> rustix::io::Result<Mapping> {
+        let fd = rustix::fs::memfd_create("ri3-screencast", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
+        rustix::fs::ftruncate(&fd, size as u64)?;
+        rustix::fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::SEAL)?;
+        // Safety: a fresh shared mapping of a file we own.
+        let ptr = unsafe {
+            rustix::mm::mmap(std::ptr::null_mut(), size, ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED, &fd, 0)?
+        };
+        Ok(Mapping { fd, ptr, size })
+    }
+}
+
+impl Drop for Mapping {
     fn drop(&mut self) {
-        // Safety: `ptr` is a mapping of `size` bytes made in `add_buffer` and used by nothing else by now.
+        // Safety: `ptr` is a mapping of `size` bytes made in `new` and used by nothing else by now.
         unsafe {
             let _ = rustix::mm::munmap(self.ptr, self.size);
         }
@@ -159,8 +230,14 @@ impl PipeWire {
         self.main_loop.loop_().iterate(pw::loop_::Timeout::Finite(Duration::ZERO));
     }
 
-    /// Creates a video source node of `width`×`height` pixels.
-    pub fn create_stream(&self, name: &str, description: &str, width: u32, height: u32) -> Result<CastStream, String> {
+    /// Creates a video source node of `width`×`height` pixels, with GPU buffers if there is memory for them.
+    pub fn create_stream(
+        &self,
+        name: &str,
+        description: &str,
+        (width, height): (u32, u32),
+        gpu: Option<Rc<GpuMemory>>,
+    ) -> Result<CastStream, String> {
         let mut props = pw::properties::PropertiesBox::new();
         props.insert(*pw::keys::MEDIA_CLASS, "Video/Source");
         props.insert(*pw::keys::MEDIA_TYPE, "Video");
@@ -203,12 +280,16 @@ impl PipeWire {
                 }
             })
             .param_changed({
-                let shared = shared.clone();
-                move |stream, _, id, param| param_changed(stream, &shared, id, param)
+                let (shared, gpu) = (shared.clone(), gpu.clone());
+                move |stream, _, id, param| param_changed(stream, &shared, gpu.as_deref(), id, param)
             })
             .add_buffer({
-                let shared = shared.clone();
-                move |_, _, buffer| add_buffer(&shared, buffer)
+                let (shared, gpu) = (shared.clone(), gpu.clone());
+                move |_, _, buffer| {
+                    if let Err(err) = add_buffer(&shared, gpu.as_deref(), buffer) {
+                        tracing::warn!(err, "screen cast: no buffer");
+                    }
+                }
             })
             .remove_buffer({
                 let shared = shared.clone();
@@ -217,8 +298,8 @@ impl PipeWire {
             .register()
             .map_err(|e| format!("PipeWire stream listener: {e}"))?;
 
-        let format = enum_format(width, height);
-        let mut params = [Pod::from_bytes(&format).ok_or("bad format pod")?];
+        let formats = enum_formats(width, height, gpu.as_deref(), None);
+        let mut params = pods(&formats);
         stream
             .connect(
                 spa::utils::Direction::Output,
@@ -227,7 +308,7 @@ impl PipeWire {
                 &mut params,
             )
             .map_err(|e| format!("PipeWire stream connect: {e}"))?;
-        Ok(CastStream { stream, listener: Some(listener), shared, offered: (width, height) })
+        Ok(CastStream { stream, listener: Some(listener), shared, gpu, offered: (width, height) })
     }
 }
 
@@ -235,6 +316,7 @@ pub struct CastStream {
     stream: pw::stream::StreamRc,
     listener: Option<pw::stream::StreamListener<()>>,
     pub shared: Rc<RefCell<Shared>>,
+    gpu: Option<Rc<GpuMemory>>,
     /// The size last offered to consumers.
     offered: (u32, u32),
 }
@@ -243,13 +325,18 @@ pub struct CastStream {
 pub struct Frame {
     raw: *mut pw::sys::pw_buffer,
     pub format: Negotiated,
-    /// The number of the picture this buffer was last filled with: only what changed since needs copying.
+    /// The number of the picture this buffer was last filled with: only what changed since needs drawing.
     pub holds: Option<u64>,
+    /// The buffer to draw into, if it is on the GPU; else fill [`Frame::pixels`].
+    pub dmabuf: Option<Dmabuf>,
 }
 
 impl Frame {
-    /// The pixels: `height` rows of `stride` bytes.
+    /// The pixels of a buffer in shared memory: `height` rows of `stride` bytes.
     pub fn pixels(&mut self) -> &mut [u8] {
+        if self.dmabuf.is_some() {
+            return &mut [];
+        }
         // Safety: a dequeued buffer has the memfd mapping set up in `add_buffer`, `maxsize` bytes long, and
         // belongs to us until it is queued.
         unsafe {
@@ -280,9 +367,8 @@ impl CastStream {
             return;
         }
         self.offered = (width, height);
-        let format = enum_format(width, height);
-        let Some(pod) = Pod::from_bytes(&format) else { return };
-        if let Err(err) = self.stream.update_params(&mut [pod]) {
+        let formats = enum_formats(width, height, self.gpu.as_deref(), None);
+        if let Err(err) = self.stream.update_params(&mut pods(&formats)) {
             tracing::warn!(?err, "screen cast: cannot offer a new size");
         }
     }
@@ -301,24 +387,23 @@ impl CastStream {
         if raw.is_null() {
             return None;
         }
-        // Safety: `raw` is a valid buffer of this stream.
-        let ours = unsafe {
-            let spa_buffer = (*raw).buffer;
-            !spa_buffer.is_null() && (*spa_buffer).n_datas > 0 && !(*(*spa_buffer).datas).data.is_null()
-        };
-        if !ours {
+        let shared = self.shared.borrow();
+        let Some(buffer) = shared.buffers.iter().find(|b| b.raw == raw) else {
             // Safety: hands the buffer back untouched.
             unsafe { self.stream.queue_raw_buffer(raw) };
             return None;
-        }
-        let holds = self.shared.borrow().buffers.iter().find(|b| b.raw == raw).and_then(|b| b.holds);
-        Some(Frame { raw, format, holds })
+        };
+        let dmabuf = match &buffer.memory {
+            Memory::Gpu(dmabuf) => Some(dmabuf.clone()),
+            Memory::Mapped(_) => None,
+        };
+        Some(Frame { raw, format, holds: buffer.holds, dmabuf })
     }
 
     /// Returns a buffer that could not be filled. It is marked corrupted, so consumers skip it.
     pub fn give_back(&self, frame: Frame) {
-        if let Some(buffer) = self.shared.borrow_mut().buffers.iter_mut().find(|b| b.raw == frame.raw) {
-            buffer.holds = None;
+        if !self.set_holds(&frame, None) {
+            return;
         }
         // Safety: `frame` holds a buffer dequeued from this stream.
         unsafe {
@@ -329,21 +414,36 @@ impl CastStream {
         }
     }
 
+    /// Notes which picture a dequeued buffer holds. `false` if the buffer is gone: the stream was set up anew
+    /// since it was dequeued.
+    fn set_holds(&self, frame: &Frame, picture: Option<u64>) -> bool {
+        let mut shared = self.shared.borrow_mut();
+        let buffer = shared.buffers.iter_mut().find(|b| b.raw == frame.raw);
+        buffer.map(|b| b.holds = picture).is_some()
+    }
+
     /// Sends a frame filled with picture number `picture`. `seq` numbers frames, `pts` is the monotonic time in
     /// nanoseconds.
     pub fn queue(&self, frame: Frame, picture: u64, seq: u64, pts: i64) {
-        if let Some(buffer) = self.shared.borrow_mut().buffers.iter_mut().find(|b| b.raw == frame.raw) {
-            buffer.holds = Some(picture);
+        if !self.set_holds(&frame, Some(picture)) {
+            return;
         }
-        // Safety: `frame` holds a buffer dequeued from this stream; its spa_buffer, data and metas are valid.
+        // Safety: `frame` holds a buffer dequeued from this stream; its spa_buffer, datas and metas are valid.
         unsafe {
             let spa_buffer = (*frame.raw).buffer;
-            let data = &mut *(*spa_buffer).datas;
-            let chunk = &mut *data.chunk;
-            chunk.offset = 0;
-            chunk.stride = frame.format.stride() as i32;
-            chunk.size = (frame.format.stride() * frame.format.height as usize) as u32;
-            chunk.flags = 0;
+            let stride = frame.format.stride() as u32;
+            let planes: Vec<(u32, u32)> = match &frame.dmabuf {
+                Some(dmabuf) => dmabuf.offsets().zip(dmabuf.strides()).collect(),
+                None => vec![(0, stride)],
+            };
+            for (i, (offset, stride)) in planes.into_iter().enumerate().take((*spa_buffer).n_datas as usize) {
+                let chunk = &mut *(*(*spa_buffer).datas.add(i)).chunk;
+                chunk.offset = offset;
+                chunk.stride = stride as i32;
+                // Consumers of GPU buffers only look at whether there is anything.
+                chunk.size = stride * frame.format.height;
+                chunk.flags = 0;
+            }
             for i in 0..(*spa_buffer).n_metas as usize {
                 let meta = &*(*spa_buffer).metas.add(i);
                 if meta.type_ == spa::sys::SPA_META_Header
@@ -380,66 +480,131 @@ fn serialize(object: Object) -> Vec<u8> {
     PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(object)).expect("pod serializes").0.into_inner()
 }
 
-/// Raw video of exactly `width`×`height`, in any of our pixel formats, at a variable frame rate up to
-/// [`MAX_FPS`].
-fn enum_format(width: u32, height: u32) -> Vec<u8> {
-    let formats: Vec<Id> = PixelFormat::ALL.iter().map(|f| Id(f.spa().as_raw())).collect();
-    serialize(Object {
-        type_: SpaTypes::ObjectParamFormat.as_raw(),
-        id: ParamType::EnumFormat.as_raw(),
-        properties: vec![
-            Property::new(FormatProperties::MediaType.as_raw(), Value::Id(Id(MediaType::Video.as_raw()))),
-            Property::new(FormatProperties::MediaSubtype.as_raw(), Value::Id(Id(MediaSubtype::Raw.as_raw()))),
-            Property::new(
-                FormatProperties::VideoFormat.as_raw(),
-                Value::Choice(ChoiceValue::Id(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Enum { default: formats[0], alternatives: formats },
-                ))),
-            ),
-            Property::new(FormatProperties::VideoSize.as_raw(), Value::Rectangle(Rectangle { width, height })),
-            Property::new(FormatProperties::VideoFramerate.as_raw(), Value::Fraction(Fraction { num: 0, denom: 1 })),
-            Property::new(
-                FormatProperties::VideoMaxFramerate.as_raw(),
-                Value::Choice(ChoiceValue::Fraction(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Range {
-                        default: Fraction { num: MAX_FPS, denom: 1 },
-                        min: Fraction { num: 1, denom: 1 },
-                        max: Fraction { num: MAX_FPS, denom: 1 },
-                    },
-                ))),
-            ),
-        ],
-    })
+fn pods(params: &[Vec<u8>]) -> Vec<&Pod> {
+    params.iter().filter_map(|p| Pod::from_bytes(p)).collect()
 }
 
-/// One memfd block per buffer of `stride`×`height` bytes, plus a header for timestamps.
-fn buffer_params(format: &Negotiated) -> [Vec<u8>; 2] {
+/// The formats a stream offers, best first: GPU buffers (those of `agreed` in exactly that layout), then shared
+/// memory.
+fn enum_formats(width: u32, height: u32, gpu: Option<&GpuMemory>, agreed: Option<(PixelFormat, Modifier)>) -> Vec<Vec<u8>> {
+    let mut formats = Vec::new();
+    if let Some((format, modifier)) = agreed {
+        formats.push(enum_format(width, height, &[format], &[modifier]));
+    }
+    for format in gpu.iter().flat_map(|_| PixelFormat::ALL) {
+        let modifiers = gpu.map(|gpu| gpu.modifiers(format)).unwrap_or_default();
+        if !modifiers.is_empty() {
+            formats.push(enum_format(width, height, &[format], &modifiers));
+        }
+    }
+    formats.push(enum_format(width, height, &PixelFormat::ALL, &[]));
+    formats
+}
+
+/// Raw video of exactly `width`×`height` at a variable frame rate up to [`MAX_FPS`], in one of `formats` and, on
+/// the GPU, one of `modifiers`. One modifier is final; of several the consumer picks those it can read and
+/// leaves the choice to us.
+fn enum_format(width: u32, height: u32, formats: &[PixelFormat], modifiers: &[Modifier]) -> Vec<u8> {
+    let formats: Vec<Id> = formats.iter().map(|f| Id(f.spa().as_raw())).collect();
+    let mut properties = vec![
+        Property::new(FormatProperties::MediaType.as_raw(), Value::Id(Id(MediaType::Video.as_raw()))),
+        Property::new(FormatProperties::MediaSubtype.as_raw(), Value::Id(Id(MediaSubtype::Raw.as_raw()))),
+        Property::new(
+            FormatProperties::VideoFormat.as_raw(),
+            Value::Choice(ChoiceValue::Id(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Enum { default: formats[0], alternatives: formats },
+            ))),
+        ),
+    ];
+    let modifiers: Vec<i64> = modifiers.iter().map(|m| u64::from(*m) as i64).collect();
+    match modifiers[..] {
+        [] => {}
+        [modifier] => properties.push(Property {
+            key: FormatProperties::VideoModifier.as_raw(),
+            flags: PropertyFlags::MANDATORY,
+            value: Value::Long(modifier),
+        }),
+        [default, ..] => properties.push(Property {
+            key: FormatProperties::VideoModifier.as_raw(),
+            flags: PropertyFlags::MANDATORY | PropertyFlags::DONT_FIXATE,
+            value: Value::Choice(ChoiceValue::Long(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Enum { default, alternatives: modifiers },
+            ))),
+        }),
+    }
+    properties.extend([
+        Property::new(FormatProperties::VideoSize.as_raw(), Value::Rectangle(Rectangle { width, height })),
+        Property::new(FormatProperties::VideoFramerate.as_raw(), Value::Fraction(Fraction { num: 0, denom: 1 })),
+        Property::new(
+            FormatProperties::VideoMaxFramerate.as_raw(),
+            Value::Choice(ChoiceValue::Fraction(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range {
+                    default: Fraction { num: MAX_FPS, denom: 1 },
+                    min: Fraction { num: 1, denom: 1 },
+                    max: Fraction { num: MAX_FPS, denom: 1 },
+                },
+            ))),
+        ),
+    ]);
+    serialize(Object { type_: SpaTypes::ObjectParamFormat.as_raw(), id: ParamType::EnumFormat.as_raw(), properties })
+}
+
+/// The modifiers in a format the consumer answered with, and whether the choice among them is ours.
+fn answered_modifiers(format: &Pod) -> Option<(Vec<Modifier>, bool)> {
+    let (_, value) = spa::pod::deserialize::PodDeserializer::deserialize_any_from(format.as_bytes()).ok()?;
+    let Value::Object(object) = value else { return None };
+    let property = object.properties.into_iter().find(|p| p.key == FormatProperties::VideoModifier.as_raw())?;
+    let modifiers = match property.value {
+        Value::Long(modifier) => vec![modifier],
+        Value::Choice(ChoiceValue::Long(Choice(_, choice))) => match choice {
+            ChoiceEnum::Enum { alternatives, default } if alternatives.is_empty() => vec![default],
+            ChoiceEnum::Enum { alternatives, .. } => alternatives,
+            ChoiceEnum::None(modifier) => vec![modifier],
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let modifiers = modifiers.into_iter().map(|m| Modifier::from(m as u64)).collect();
+    Some((modifiers, property.flags.contains(PropertyFlags::DONT_FIXATE)))
+}
+
+/// The buffers for `format` (`planes` data blocks each on the GPU, else one memfd), plus a header for
+/// timestamps.
+fn buffer_params(format: &Negotiated, planes: usize) -> [Vec<u8>; 2] {
     let stride = format.stride() as i32;
     let size = stride * format.height as i32;
+    let (data_type, blocks) = match format.modifier {
+        Some(_) => (spa::sys::SPA_DATA_DmaBuf, planes as i32),
+        None => (spa::sys::SPA_DATA_MemFd, 1),
+    };
+    let mut properties = vec![
+        Property::new(
+            spa::sys::SPA_PARAM_BUFFERS_buffers,
+            Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range { default: 4, min: 2, max: 16 },
+            ))),
+        ),
+        Property::new(spa::sys::SPA_PARAM_BUFFERS_blocks, Value::Int(blocks)),
+        Property::new(
+            spa::sys::SPA_PARAM_BUFFERS_dataType,
+            Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Flags { default: 1 << data_type, flags: vec![] },
+            ))),
+        ),
+    ];
+    if format.modifier.is_none() {
+        properties.push(Property::new(spa::sys::SPA_PARAM_BUFFERS_size, Value::Int(size)));
+        properties.push(Property::new(spa::sys::SPA_PARAM_BUFFERS_stride, Value::Int(stride)));
+    }
     let buffers = serialize(Object {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
         id: ParamType::Buffers.as_raw(),
-        properties: vec![
-            Property::new(
-                spa::sys::SPA_PARAM_BUFFERS_buffers,
-                Value::Choice(ChoiceValue::Int(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Range { default: 4, min: 2, max: 16 },
-                ))),
-            ),
-            Property::new(spa::sys::SPA_PARAM_BUFFERS_blocks, Value::Int(1)),
-            Property::new(spa::sys::SPA_PARAM_BUFFERS_size, Value::Int(size)),
-            Property::new(spa::sys::SPA_PARAM_BUFFERS_stride, Value::Int(stride)),
-            Property::new(
-                spa::sys::SPA_PARAM_BUFFERS_dataType,
-                Value::Choice(ChoiceValue::Int(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Flags { default: 1 << spa::sys::SPA_DATA_MemFd, flags: vec![] },
-                ))),
-            ),
-        ],
+        properties,
     });
     let meta = serialize(Object {
         type_: SpaTypes::ObjectParamMeta.as_raw(),
@@ -455,7 +620,13 @@ fn buffer_params(format: &Negotiated) -> [Vec<u8>; 2] {
     [buffers, meta]
 }
 
-fn param_changed(stream: &pw::stream::Stream, shared: &Rc<RefCell<Shared>>, id: u32, param: Option<&Pod>) {
+fn param_changed(
+    stream: &pw::stream::Stream,
+    shared: &Rc<RefCell<Shared>>,
+    gpu: Option<&GpuMemory>,
+    id: u32,
+    param: Option<&Pod>,
+) {
     if id != ParamType::Format.as_raw() {
         return;
     }
@@ -472,65 +643,88 @@ fn param_changed(stream: &pw::stream::Stream, shared: &Rc<RefCell<Shared>>, id: 
         tracing::warn!(format = ?info.format(), "screen cast: consumer chose an unknown format");
         return;
     };
+    let (width, height) = (info.size().width, info.size().height);
+    let update = |params: &[Vec<u8>]| {
+        if let Err(err) = stream.update_params(&mut pods(params)) {
+            tracing::warn!(?err, "screen cast: cannot update the stream's parameters");
+        }
+    };
+
+    let (mut modifier, mut planes) = (None, 1);
+    if let (Some(gpu), Some((modifiers, choose))) = (gpu, answered_modifiers(param)) {
+        // A trial allocation tells which layout the driver picks and how many planes it has.
+        match gpu.allocate(format, width, height, &modifiers) {
+            Ok(dmabuf) if choose => {
+                let agreed = (format, dmabuf.format().modifier);
+                return update(&enum_formats(width, height, Some(gpu), Some(agreed)));
+            }
+            Ok(dmabuf) => (modifier, planes) = (Some(dmabuf.format().modifier), dmabuf.num_planes()),
+            Err(err) => {
+                tracing::warn!(err, ?format, "screen cast: no GPU buffers, using shared memory");
+                return update(&enum_formats(width, height, None, None));
+            }
+        }
+    }
+
     let max = info.max_framerate();
     let max_fps = if max.num > 0 && max.denom > 0 { (max.num / max.denom).clamp(1, MAX_FPS) } else { MAX_FPS };
-    let negotiated = Negotiated { format, width: info.size().width, height: info.size().height, max_fps };
+    let negotiated = Negotiated { format, width, height, max_fps, modifier };
     tracing::info!(?negotiated, "screen cast format");
     {
         let mut shared = shared.borrow_mut();
         shared.format = Some(negotiated);
         shared.needs_frame = true;
     }
-    let params = buffer_params(&negotiated);
-    let mut pods: Vec<&Pod> = params.iter().filter_map(|p| Pod::from_bytes(p)).collect();
-    if let Err(err) = stream.update_params(&mut pods) {
-        tracing::warn!(?err, "screen cast: cannot set buffer parameters");
-    }
+    update(&buffer_params(&negotiated, planes));
 }
 
-/// Gives a new buffer its memory: a sealed memfd, mapped here.
-fn add_buffer(shared: &Rc<RefCell<Shared>>, buffer: *mut pw::sys::pw_buffer) {
+/// Gives a new buffer its memory: a dmabuf, or a sealed memfd, mapped here.
+fn add_buffer(shared: &Rc<RefCell<Shared>>, gpu: Option<&GpuMemory>, buffer: *mut pw::sys::pw_buffer) -> Result<(), String> {
     let mut shared = shared.borrow_mut();
-    let Some(format) = shared.format else { return };
-    let size = format.stride() * format.height as usize;
-    // Safety: PipeWire hands us a valid buffer with at least the one data block we asked for.
-    let data = unsafe {
+    let format = shared.format.ok_or("no format yet")?;
+    // Safety: PipeWire hands us a valid buffer with `n_datas` data blocks.
+    let datas = unsafe {
         let spa_buffer = (*buffer).buffer;
         if spa_buffer.is_null() || (*spa_buffer).n_datas < 1 {
-            return;
+            return Err("a buffer without data blocks".into());
         }
-        &mut *(*spa_buffer).datas
+        std::slice::from_raw_parts_mut((*spa_buffer).datas, (*spa_buffer).n_datas as usize)
     };
     // When a buffer is added, `type` holds the types the consumer accepts.
-    if data.type_ & (1 << spa::sys::SPA_DATA_MemFd) == 0 {
-        tracing::warn!(types = data.type_, "screen cast: consumer does not take memfd buffers");
-        return;
-    }
-    let allocate = || -> rustix::io::Result<(OwnedFd, *mut std::ffi::c_void)> {
-        let fd = rustix::fs::memfd_create("ri3-screencast", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
-        rustix::fs::ftruncate(&fd, size as u64)?;
-        rustix::fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::SEAL)?;
-        // Safety: a fresh shared mapping of a file we own.
-        let ptr = unsafe {
-            rustix::mm::mmap(std::ptr::null_mut(), size, ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED, &fd, 0)?
-        };
-        Ok((fd, ptr))
-    };
-    let (fd, ptr) = match allocate() {
-        Ok(v) => v,
-        Err(err) => {
-            tracing::warn!(?err, "screen cast: cannot allocate a buffer");
-            return;
+    let accepted = datas[0].type_;
+    let accepts = |data_type: u32| accepted & (1 << data_type) != 0;
+    let memory = match (format.modifier, gpu) {
+        (Some(modifier), Some(gpu)) if accepts(spa::sys::SPA_DATA_DmaBuf) => {
+            let dmabuf = gpu.allocate(format.format, format.width, format.height, &[modifier])?;
+            if dmabuf.num_planes() != datas.len() {
+                return Err(format!("{} planes for {} data blocks", dmabuf.num_planes(), datas.len()));
+            }
+            for (data, (fd, stride)) in datas.iter_mut().zip(dmabuf.handles().zip(dmabuf.strides())) {
+                data.type_ = spa::sys::SPA_DATA_DmaBuf;
+                data.flags = spa::sys::SPA_DATA_FLAG_READWRITE;
+                data.fd = fd.as_raw_fd() as i64;
+                data.mapoffset = 0;
+                data.maxsize = stride * format.height;
+                data.data = std::ptr::null_mut();
+            }
+            Memory::Gpu(dmabuf)
         }
+        (None, _) if accepts(spa::sys::SPA_DATA_MemFd) => {
+            let mapping = Mapping::new(format.stride() * format.height as usize).map_err(|err| err.to_string())?;
+            let data = &mut datas[0];
+            data.type_ = spa::sys::SPA_DATA_MemFd;
+            data.flags = spa::sys::SPA_DATA_FLAG_READWRITE;
+            data.fd = mapping.fd.as_raw_fd() as i64;
+            data.mapoffset = 0;
+            data.maxsize = mapping.size as u32;
+            data.data = mapping.ptr;
+            Memory::Mapped(mapping)
+        }
+        _ => return Err(format!("the consumer takes other kinds of buffers ({accepted:#x})")),
     };
-    data.type_ = spa::sys::SPA_DATA_MemFd;
-    data.flags = spa::sys::SPA_DATA_FLAG_READWRITE;
-    data.fd = fd.as_raw_fd() as i64;
-    data.mapoffset = 0;
-    data.maxsize = size as u32;
-    data.data = ptr;
-    shared.buffers.push(MappedBuffer { raw: buffer, _fd: fd, ptr, size, holds: None });
+    shared.buffers.push(StreamBuffer { raw: buffer, memory, holds: None });
     shared.needs_frame = true;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -539,7 +733,7 @@ mod tests {
 
     #[test]
     fn enum_format_is_a_fixed_size_video_format() {
-        let bytes = enum_format(1234, 567);
+        let bytes = enum_format(1234, 567, &PixelFormat::ALL, &[]);
         let pod = Pod::from_bytes(&bytes).unwrap();
         let (_, value) = spa::pod::deserialize::PodDeserializer::deserialize_any_from(pod.as_bytes()).unwrap();
         let Value::Object(object) = value else { panic!("not an object") };
@@ -555,8 +749,8 @@ mod tests {
 
     #[test]
     fn buffers_are_one_memfd_block_per_frame() {
-        let format = Negotiated { format: PixelFormat::Bgrx, width: 100, height: 50, max_fps: 30 };
-        let [buffers, meta] = buffer_params(&format);
+        let format = Negotiated { format: PixelFormat::Bgrx, width: 100, height: 50, max_fps: 30, modifier: None };
+        let [buffers, meta] = buffer_params(&format, 1);
         let (_, Value::Object(object)) =
             spa::pod::deserialize::PodDeserializer::deserialize_any_from(&buffers).unwrap()
         else {
@@ -566,5 +760,16 @@ mod tests {
         assert_eq!(get(spa::sys::SPA_PARAM_BUFFERS_size), Value::Int(100 * 4 * 50));
         assert_eq!(get(spa::sys::SPA_PARAM_BUFFERS_stride), Value::Int(400));
         assert!(Pod::from_bytes(&meta).is_some());
+    }
+
+    #[test]
+    fn the_choice_of_a_memory_layout_is_negotiated() {
+        let (linear, tiled) = (Modifier::Linear, Modifier::from(0x0200_0000_0000_0001));
+        let offer = enum_format(10, 10, &[PixelFormat::Bgrx], &[linear, tiled]);
+        assert_eq!(answered_modifiers(Pod::from_bytes(&offer).unwrap()), Some((vec![linear, tiled], true)), "ours to choose");
+        let agreed = enum_format(10, 10, &[PixelFormat::Bgrx], &[tiled]);
+        assert_eq!(answered_modifiers(Pod::from_bytes(&agreed).unwrap()), Some((vec![tiled], false)), "settled");
+        let memory = enum_format(10, 10, &PixelFormat::ALL, &[]);
+        assert_eq!(answered_modifiers(Pod::from_bytes(&memory).unwrap()), None, "shared memory has no layouts");
     }
 }

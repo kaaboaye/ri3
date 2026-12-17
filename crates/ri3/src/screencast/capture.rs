@@ -1,9 +1,10 @@
-//! Drawing what a cast shows into its own offscreen buffer, independent of what the screen shows, and handing
-//! the pixels to PipeWire. Generic over the renderer, so it works with the GPU (udev, winit) and the CPU
-//! (headless, nested) alike.
+//! Drawing what a cast shows, independent of what the screen shows: straight into the stream's buffers when they
+//! are on the GPU, else into an offscreen picture whose changed part is copied into them. Generic over the
+//! renderer, so it works with the GPU (udev, winit) and the CPU (headless, nested) alike.
 
 use std::any::Any;
 use std::collections::VecDeque;
+use std::os::fd::OwnedFd;
 use std::sync::Mutex;
 
 use smithay::backend::allocator::Fourcc;
@@ -12,7 +13,7 @@ use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
 use smithay::backend::renderer::element::{AsRenderElements, surface::WaylandSurfaceRenderElement};
-use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture};
+use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
 use smithay::desktop::Window;
 use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
 use smithay::output::Output;
@@ -21,8 +22,8 @@ use smithay::wayland::compositor::with_states;
 
 use ri3_tree::Rect;
 
-use super::stream::CastStream;
-use crate::backend::CLEAR_COLOR;
+use super::stream::{CastStream, Frame, Negotiated};
+use crate::backend::{AnyRenderer, CLEAR_COLOR};
 use crate::backend::cursor::CursorTheme;
 use crate::render::{Origin, OutputElements, Scene};
 
@@ -61,6 +62,69 @@ pub struct Pointer<'a> {
 /// How many pictures back changed regions are remembered; at least the number of buffers in a stream.
 const HISTORY: usize = 16;
 
+/// What is kept between the frames of a cast.
+pub enum Picture {
+    Direct(Box<DirectPicture>),
+    Offscreen(Box<OffscreenPicture>),
+}
+
+/// For drawing into the stream's own buffers, which take turns.
+pub struct DirectPicture {
+    format: Negotiated,
+    scale: f64,
+    /// Finds out whether anything changed since the last look.
+    changes: OutputDamageTracker,
+    /// Finds out what to repaint in a buffer drawn some pictures ago.
+    damage: OutputDamageTracker,
+    /// Number of the newest picture. Numbers never repeat within a cast.
+    drawn: u64,
+}
+
+impl DirectPicture {
+    fn new(format: Negotiated, scale: f64, drawn: u64) -> DirectPicture {
+        let tracker = || OutputDamageTracker::new((format.width as i32, format.height as i32), scale, Transform::Normal);
+        DirectPicture { format, scale, changes: tracker(), damage: tracker(), drawn }
+    }
+
+    /// Draws the next picture into a free buffer of the stream, if there is something new.
+    fn render<R, T>(&mut self, renderer: &mut R, elements: &[OutputElements<R>], stream: &CastStream) -> Result<Outcome, String>
+    where
+        R: AnyRenderer<T>,
+    {
+        let changed = self.changes.damage_output(1, elements).map_err(|e| format!("damage: {e:?}"))?.0.is_some();
+        if !changed && !stream.shared.borrow().needs_frame {
+            return Ok(Outcome::Unchanged);
+        }
+        // From here on this picture has to reach the consumer, now or at the next try.
+        stream.shared.borrow_mut().needs_frame = true;
+        let Some(mut frame) = stream.dequeue() else { return Ok(Outcome::Retry) };
+        let Some(mut dmabuf) = frame.dmabuf.take() else {
+            stream.give_back(frame);
+            return Ok(Outcome::Retry);
+        };
+        // A buffer that holds the newest picture has age 1; a new one has none and is drawn in full.
+        let age = frame.holds.map_or(0, |holds| (self.drawn + 1).saturating_sub(holds) as usize);
+        let drawn = (|| {
+            let mut framebuffer = renderer.bind(&mut dmabuf).map_err(|e| format!("bind: {e:?}"))?;
+            let result = self.damage.render_output(renderer, &mut framebuffer, age, elements, CLEAR_COLOR);
+            let result = result.map_err(|e| format!("render: {e:?}"))?;
+            Ok::<_, String>((result.damage.is_some(), result.sync))
+        })();
+        frame.dmabuf = Some(dmabuf);
+        let (repainted, sync) = match drawn {
+            Ok(v) => v,
+            Err(err) => {
+                stream.give_back(frame);
+                return Err(err);
+            }
+        };
+        self.drawn += u64::from(repainted);
+        stream.shared.borrow_mut().needs_frame = false;
+        let fence = if sync.is_reached() { None } else { sync.export() };
+        Ok(Outcome::Drawn { frame, picture: self.drawn, fence })
+    }
+}
+
 /// A cast's offscreen picture. It is kept between frames, so only what changed is drawn again, and what
 /// changed is remembered, so only that is copied into each stream buffer.
 pub struct OffscreenPicture {
@@ -73,6 +137,16 @@ pub struct OffscreenPicture {
     /// The buffer holds a complete picture.
     filled: bool,
     changes: Changes,
+}
+
+impl Picture {
+    /// Number of the newest picture.
+    fn number(&self) -> u64 {
+        match self {
+            Picture::Direct(p) => p.drawn,
+            Picture::Offscreen(p) => p.changes.picture,
+        }
+    }
 }
 
 /// The regions that changed in the latest pictures, newest last.
@@ -106,37 +180,34 @@ impl Changes {
 /// Per-cast state the renderer needs.
 pub struct CastRender<'a> {
     pub stream: &'a CastStream,
-    pub picture: &'a mut Option<OffscreenPicture>,
+    pub picture: &'a mut Option<Picture>,
     /// The renderer cannot produce the blue-first layout: render red-first and swap while copying.
     pub swap_fallback: &'a mut bool,
     pub source: Source,
     pub geometry: Geometry,
     /// Draw the pointer (it is over what the cast shows).
     pub cursor: bool,
-    pub seq: u64,
 }
 
-/// What happened to a cast's frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What came of looking at a cast.
 pub enum Outcome {
-    /// Nothing changed, nothing sent.
+    /// Nothing changed, nothing to send.
     Unchanged,
-    Sent,
+    /// A frame with picture number `picture`, to be sent once the GPU finished it (`fence` gets readable).
+    Drawn { frame: Frame, picture: u64, fence: Option<OwnedFd> },
     /// There is something to send but no free buffer (or the setup changed): try again.
     Retry,
 }
 
-/// Brings a cast's picture up to date and sends it if it changed or the stream wants a frame.
+/// Draws the next frame of a cast if it changed or the stream wants one.
 pub fn render_frame<R, T>(
     renderer: &mut R,
     scene: &mut Scene,
     pointer: Option<&mut Pointer>,
     cast: CastRender,
-    pts: i64,
 ) -> Result<Outcome, String>
 where
-    R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
-    R::TextureId: Send + Clone + Texture + 'static,
+    R: AnyRenderer<T>,
     T: 'static,
 {
     let (format, needs_frame) = {
@@ -162,12 +233,27 @@ where
         }
     }
 
+    if format.modifier.is_some() {
+        let current = match cast.picture {
+            Some(Picture::Direct(picture)) if picture.format == format && picture.scale == geometry.scale => picture,
+            other => {
+                let drawn = other.as_ref().map_or(0, Picture::number);
+                let Picture::Direct(picture) = other.insert(Picture::Direct(Box::new(DirectPicture::new(format, geometry.scale, drawn))))
+                else {
+                    unreachable!("just made")
+                };
+                picture
+            }
+        };
+        return current.render(renderer, &elements, cast.stream);
+    }
+
     // The picture has the negotiated size; while a new size is being negotiated it is cropped or padded.
     let size = (format.width as i32, format.height as i32);
     let swap = format.format.blue_first() && *cast.swap_fallback;
     let fourcc = if format.format.blue_first() && !swap { Fourcc::Argb8888 } else { Fourcc::Abgr8888 };
-    let stale = cast.picture.as_ref().is_none_or(|o| o.size != size || o.fourcc != fourcc || o.scale != geometry.scale);
-    if stale {
+    let fits = |o: &OffscreenPicture| o.size == size && o.fourcc == fourcc && o.scale == geometry.scale;
+    if !matches!(cast.picture, Some(Picture::Offscreen(o)) if fits(o)) {
         let buffer = match renderer.create_buffer(fourcc, size.into()) {
             Ok(buffer) => buffer,
             Err(err) if fourcc == Fourcc::Argb8888 => {
@@ -178,8 +264,8 @@ where
             Err(err) => return Err(format!("offscreen buffer: {err:?}")),
         };
         // Buffers holding older pictures must be copied whole: skip a number so they look too old.
-        let picture = cast.picture.as_ref().map_or(0, |o| o.changes.picture + 1);
-        *cast.picture = Some(OffscreenPicture {
+        let picture = cast.picture.as_ref().map_or(0, |p| p.number() + 1);
+        *cast.picture = Some(Picture::Offscreen(Box::new(OffscreenPicture {
             buffer: Box::new(buffer),
             size,
             scale: geometry.scale,
@@ -187,9 +273,9 @@ where
             damage: OutputDamageTracker::new(size, geometry.scale, Transform::Normal),
             filled: false,
             changes: Changes { picture, regions: VecDeque::new() },
-        });
+        })));
     }
-    let picture = cast.picture.as_mut().expect("just made");
+    let Some(Picture::Offscreen(picture)) = cast.picture else { unreachable!("just made") };
     let buffer = picture.buffer.downcast_mut::<T>().ok_or("offscreen buffer of another renderer")?;
     let mut framebuffer = renderer.bind(buffer).map_err(|e| format!("bind: {e:?}"))?;
     let age = if picture.filled { 1 } else { 0 };
@@ -234,8 +320,7 @@ where
         }
     }
     cast.stream.shared.borrow_mut().needs_frame = false;
-    cast.stream.queue(frame, picture.changes.picture, cast.seq, pts);
-    Ok(Outcome::Sent)
+    Ok(Outcome::Drawn { frame, picture: picture.changes.picture, fence: None })
 }
 
 /// Copies a read-back `region` of the picture (rows of equal length, tightly or loosely packed) to its place in
@@ -307,6 +392,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
     use smithay::backend::allocator::gbm::GbmDevice;
     use smithay::backend::egl::{EGLContext, EGLDisplay};
     use smithay::backend::renderer::element::Id;

@@ -21,14 +21,16 @@ mod picker;
 pub use picker::Picker;
 pub mod portal;
 mod stream;
+pub use stream::GpuMemory;
 pub mod target;
 
 use std::collections::VecDeque;
+use std::os::fd::OwnedFd;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use futures_channel::oneshot;
 use serde_json::{Value, json};
-use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture};
 use smithay::desktop::Window;
 use smithay::input::keyboard::Keysym;
 use smithay::input::pointer::CursorImageStatus;
@@ -40,12 +42,12 @@ use smithay::utils::{Clock, Logical, Monotonic, Point, Rectangle};
 
 use ri3_tree::{ConId, Owner, Rect};
 
-use self::capture::{CastRender, Geometry, OffscreenPicture, Outcome, Pointer, Source};
+use self::capture::{CastRender, Geometry, Outcome, Picture, Pointer, Source};
 use self::picker::Action;
 use self::portal::{Portal, SourceOptions, StartOutcome, StreamInfo, ToCompositor};
-use self::stream::{CastStream, PipeWire, State};
+use self::stream::{CastStream, Frame, PipeWire, State};
 use self::target::{Kind, OutputInfo, Target};
-use crate::backend::RendererJob;
+use crate::backend::{AnyRenderer, RendererJob};
 use crate::backend::cursor::CursorTheme;
 use crate::render::Scene;
 use crate::state::Ri3;
@@ -69,7 +71,9 @@ struct Cast {
     /// The pointer is drawn into the frames.
     cursor: bool,
     stream: CastStream,
-    picture: Option<OffscreenPicture>,
+    picture: Option<Picture>,
+    /// A frame the GPU is still drawing.
+    unfinished: Option<(Frame, u64)>,
     /// Where it was last; still used when it shows nothing for a moment (an empty workspace).
     geometry: Geometry,
     swap_fallback: bool,
@@ -147,22 +151,16 @@ struct CastJob<'a, 'b> {
     /// Only if a cast shows it.
     pointer: Option<Pointer<'b>>,
     casts: Vec<CastRender<'b>>,
-    pts: i64,
 }
 
 impl RendererJob for CastJob<'_, '_> {
     type Output = Vec<Outcome>;
 
-    fn run<R, T>(mut self, renderer: &mut R) -> Vec<Outcome>
-    where
-        R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
-        R::TextureId: Send + Clone + Texture + 'static,
-        T: 'static,
-    {
+    fn run<R: AnyRenderer<T>, T: 'static>(mut self, renderer: &mut R) -> Vec<Outcome> {
         let mut outcomes = Vec::new();
         for cast in self.casts {
             let outcome =
-                capture::render_frame::<R, T>(renderer, &mut self.scene, self.pointer.as_mut(), cast, self.pts);
+                capture::render_frame::<R, T>(renderer, &mut self.scene, self.pointer.as_mut(), cast);
             outcomes.push(outcome.unwrap_or_else(|err| {
                 tracing::warn!(%err, "screen cast frame failed");
                 Outcome::Retry
@@ -180,7 +178,7 @@ impl Cast {
 
     /// When to look at this cast next: never while nobody watches or nothing changed.
     fn due(&self, now: Instant) -> Option<Instant> {
-        if !self.stream.is_streaming() {
+        if !self.stream.is_streaming() || self.unfinished.is_some() {
             return None;
         }
         let wait = self.interval() * (1 << self.stalled.min(5));
@@ -406,12 +404,13 @@ impl Ri3 {
         self.screencast.next_id += 1;
         let id = self.screencast.next_id;
         let label = self.target_label(&target);
+        let gpu = self.backend.gpus().and_then(|gpus| gpus.cast_memory()).map(Rc::new);
         let (pipewire, _) = self.screencast.pipewire.as_ref().expect("connected");
         let stream = pipewire.create_stream(
             &format!("ri3-screencast-{id}"),
             &format!("ri3: {label}"),
-            geometry.size.0 as u32,
-            geometry.size.1 as u32,
+            (geometry.size.0 as u32, geometry.size.1 as u32),
+            gpu,
         )?;
         self.screencast.casts.push(Cast {
             id,
@@ -420,6 +419,7 @@ impl Ri3 {
             cursor: request.options.cursor_mode & portal::CURSOR_EMBEDDED != 0,
             stream,
             picture: None,
+            unfinished: None,
             geometry,
             swap_fallback: false,
             dirty: true,
@@ -640,7 +640,6 @@ impl Ri3 {
         let location = self.seat.get_pointer().map(|p| p.current_location()).unwrap_or_default();
         let with_cursor: Vec<bool> =
             due.iter().map(|(i, _, geometry)| self.shows_pointer(&self.screencast.casts[*i], geometry, location)).collect();
-        let pts = Duration::from(Clock::<Monotonic>::new().now()).as_nanos() as i64;
 
         let layout = self.layouts.current();
         let Ri3 { windows, closing, decorations, colors, text, icons, config, lock, overlays, backend, screencast, .. } = self;
@@ -673,7 +672,6 @@ impl Ri3 {
                 source,
                 geometry,
                 cursor,
-                seq: cast.frames,
             });
         }
         let scene = Scene {
@@ -689,20 +687,22 @@ impl Ri3 {
             overlays,
             picker: None,
         };
-        let outcomes = match backend.with_renderer(CastJob { scene, pointer, casts: renders, pts }) {
+        let outcomes = match backend.with_renderer(CastJob { scene, pointer, casts: renders }) {
             Ok(outcomes) => outcomes,
             Err(err) => {
                 tracing::warn!(%err, "screen cast: no renderer");
-                vec![Outcome::Retry; indices.len()]
+                indices.iter().map(|_| Outcome::Retry).collect()
             }
         };
         for (i, outcome) in indices.into_iter().zip(outcomes) {
             let cast = &mut self.screencast.casts[i];
             match outcome {
                 Outcome::Unchanged => cast.stalled = 0,
-                Outcome::Sent => {
+                Outcome::Drawn { frame, picture, fence } => {
                     cast.stalled = 0;
-                    cast.frames += 1;
+                    cast.unfinished = Some((frame, picture));
+                    let id = cast.id;
+                    self.send_when_finished(id, fence);
                 }
                 Outcome::Retry => {
                     cast.stalled += 1;
@@ -718,6 +718,31 @@ impl Ri3 {
                 window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| None);
             }
         }
+    }
+
+    /// Sends a cast's frame once the GPU has drawn it: consumers should not have to wait for it, and not every
+    /// driver makes them.
+    fn send_when_finished(&mut self, id: u64, fence: Option<OwnedFd>) {
+        if let Some(fence) = fence {
+            let waiting = self.loop_handle.insert_source(Generic::new(fence, Interest::READ, Mode::OneShot), move |_, _, state| {
+                state.send_frame(id);
+                state.schedule_casts();
+                Ok(PostAction::Remove)
+            });
+            match waiting {
+                Ok(_) => return,
+                Err(err) => tracing::warn!(%err, "screen cast: cannot wait for the GPU"),
+            }
+        }
+        self.send_frame(id);
+    }
+
+    fn send_frame(&mut self, id: u64) {
+        let Some(cast) = self.screencast.casts.iter_mut().find(|c| c.id == id) else { return };
+        let Some((frame, picture)) = cast.unfinished.take() else { return };
+        let now = Duration::from(Clock::<Monotonic>::new().now()).as_nanos() as i64;
+        cast.stream.queue(frame, picture, cast.frames, now);
+        cast.frames += 1;
     }
 
     /// Whether the pointer is drawn into a cast: asked for, and over what the cast shows on screen.
@@ -816,6 +841,7 @@ impl Ri3 {
                     "state": format!("{:?}", shared.state),
                     "size": shared.format.map(|f| [f.width, f.height]),
                     "frames": c.frames,
+                    "gpu_buffers": shared.format.is_some_and(|f| f.modifier.is_some()),
                     "cursor": c.cursor,
                 })
             })

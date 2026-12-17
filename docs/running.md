@@ -209,6 +209,9 @@ out appear or disappear, and it keeps going on a hidden workspace. To add a wind
 group's last window ends the stream. While the screen is locked, viewers keep seeing the last picture, and nothing
 new can be shared.
 
+On a GPU the frames never leave it: ri3 draws them into buffers the app reads directly (Chromium does), so sharing
+costs little CPU. Apps that cannot do that get them through shared memory.
+
 `ri3-msg -t screencast` prints running casts and the open picker. `ri3-msg -t screencast '{"action":"pick","hint":"c"}'`
 (or `"con_id":12`, `"output":"DP-1"`) chooses, `{"action":"cancel"}` closes the picker, `{"action":"stop","cast":1}`
 ends a cast.
@@ -223,7 +226,8 @@ container cannot take over the GPU while the X session owns it. What was tested 
 parser and the mode/placement rules (unit tests), rendering at scale 1.5 and with rotated outputs on headless
 outputs, wlr-output-management with `wlr-randr`, all scenarios drawn by the real GPU through its render node
 (`--backend headless-gpu`: GPU clients, explicit sync, screen sharing), and the error path when no seat is
-available. Only scanout, vblank and hotplug have never run. Expect the first run on hardware to find problems; the log is the most useful thing to bring back.
+available. Only scanout, vblank and hotplug have never run. Expect the first run on hardware to find problems; the
+log is the most useful thing to bring back.
 
 Input settings, DPMS and per-keyboard layouts are only compiled for real devices; in the container they were tested
 with the headless backend (layouts, lock, idle, output power, screencopy, clipboard, mouse handling through injected

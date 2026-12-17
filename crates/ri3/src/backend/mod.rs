@@ -9,7 +9,9 @@ pub mod winit;
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture};
+use smithay::backend::renderer::{
+    Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, RendererSuper, Texture,
+};
 use ri3_config::config::OutputConfig;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::desktop::Window;
@@ -53,12 +55,7 @@ impl Backend {
         struct Job<'a, 'b>(&'a mut Scene<'b>, &'a Output);
         impl RendererJob for Job<'_, '_> {
             type Output = Result<Screenshot, String>;
-            fn run<R, T>(self, renderer: &mut R) -> Self::Output
-            where
-                R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
-                R::TextureId: Send + Clone + Texture + 'static,
-                T: 'static,
-            {
+            fn run<R: AnyRenderer<T>, T: 'static>(self, renderer: &mut R) -> Self::Output {
                 capture(renderer, self.0, self.1)
             }
         }
@@ -135,12 +132,7 @@ impl Backend {
         struct Job<'a>(&'a Window);
         impl RendererJob for Job<'_> {
             type Output = Option<ClosingWindow>;
-            fn run<R, T>(self, renderer: &mut R) -> Self::Output
-            where
-                R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
-                R::TextureId: Send + Clone + Texture + 'static,
-                T: 'static,
-            {
+            fn run<R: AnyRenderer<T>, T: 'static>(self, renderer: &mut R) -> Self::Output {
                 ClosingWindow::take(renderer, self.0)
             }
         }
@@ -190,14 +182,36 @@ impl DmabufHandler for Ri3 {
     }
 }
 
+/// What all of ri3's renderers can do: draw clients' buffers and memory, into offscreen buffers (`T`) and
+/// dmabufs, and read pixels back.
+pub trait AnyRenderer<T>:
+    RendererSuper<TextureId: Send + Clone + Texture + 'static>
+    + Renderer
+    + ImportAll
+    + ImportMem
+    + Offscreen<T>
+    + Bind<T>
+    + Bind<Dmabuf>
+    + ExportMem
+{
+}
+
+impl<T, R> AnyRenderer<T> for R where
+    R: RendererSuper<TextureId: Send + Clone + Texture + 'static>
+        + Renderer
+        + ImportAll
+        + ImportMem
+        + Offscreen<T>
+        + Bind<T>
+        + Bind<Dmabuf>
+        + ExportMem
+{
+}
+
 /// Work that needs the backend's renderer, whatever its type: a generic closure.
 pub trait RendererJob {
     type Output;
-    fn run<R, T>(self, renderer: &mut R) -> Self::Output
-    where
-        R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
-        R::TextureId: Send + Clone + Texture + 'static,
-        T: 'static;
+    fn run<R: AnyRenderer<T>, T: 'static>(self, renderer: &mut R) -> Self::Output;
 }
 
 impl Backend {
@@ -236,11 +250,7 @@ impl Screenshot {
 
 /// Draws `output` into a fresh offscreen buffer and reads it back: the picture as the user sees it, whatever
 /// the output's rotation.
-fn capture<R, T>(renderer: &mut R, scene: &mut Scene, output: &Output) -> Result<Screenshot, String>
-where
-    R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem,
-    R::TextureId: Send + Clone + Texture + 'static,
-{
+fn capture<R: AnyRenderer<T>, T>(renderer: &mut R, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
     let mode = output.current_mode().ok_or("output has no mode")?;
     let physical = output.current_transform().transform_size(mode.size);
     let elements = scene.output_elements(renderer, output);
