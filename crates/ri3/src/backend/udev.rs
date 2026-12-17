@@ -86,8 +86,7 @@ render_elements! {
 
 pub struct Udev {
     dh: DisplayHandle,
-    session: LibSeatSession,
-    libinput: Libinput,
+    loop_handle: LoopHandle<'static, Ri3>,
     /// Render node of the GPU that renders everything; other GPUs' monitors get copies.
     primary_gpu: DrmNode,
     gpus: GpuManager<GpuBackend>,
@@ -101,6 +100,9 @@ pub struct Udev {
     cursor_theme: CursorTheme,
     /// Connectors that rendered since decoration buffers were last cleaned up (see [`Scene::finish_frame`]).
     rendered_since_cleanup: HashSet<OutputId>,
+    libinput: Libinput,
+    /// Last, so the devices are closed before the seat is given up.
+    session: LibSeatSession,
 }
 
 /// A GPU with display connectors.
@@ -180,6 +182,7 @@ impl Udev {
 
         Ok(Udev {
             dh: dh.clone(),
+            loop_handle: loop_handle.clone(),
             session,
             libinput,
             primary_gpu,
@@ -246,9 +249,11 @@ impl Udev {
                 tracing::info!(output = %name, "disabled");
             }
             if let Some(global) = conn.global.take() {
-                self.dh.remove_global::<Ri3>(global);
+                remove_global_later(&self.dh, &self.loop_handle, global);
             }
-            conn.frame = FrameState::Idle;
+            if let FrameState::Throttled(token) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
+                self.loop_handle.remove(token);
+            }
             return false;
         }
 
@@ -373,6 +378,7 @@ impl Udev {
             Ok(renderer) => renderer,
             Err(err) => {
                 tracing::error!(output = %conn.output.name(), %err, "no renderer");
+                conn.redraw = true;
                 return RenderOutcome::NoDamage;
             }
         };
@@ -381,13 +387,13 @@ impl Udev {
         let mut elements = pointer_elements(&mut renderer, &output, geometry, pointer, cursor_status, cursor_theme);
         elements.extend(scene.output_elements(&mut renderer, &output).into_iter().map(UdevElements::Scene));
 
-        let mut reset = false;
+        let (mut reset, mut failed) = (false, false);
         let outcome = match surface.render_frame(&mut renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT) {
             Ok(result) if !result.is_empty => match surface.queue_frame(()) {
                 Ok(()) => RenderOutcome::Queued,
                 Err(err) => {
                     let err = SwapBuffersError::from(err);
-                    reset = test_failed(&err);
+                    (reset, failed) = (test_failed(&err), true);
                     tracing::warn!(output = %output.name(), ?err, "could not queue the frame");
                     RenderOutcome::NoDamage
                 }
@@ -399,23 +405,45 @@ impl Udev {
                     RenderFrameError::RenderFrame(DamageError::Rendering(err)) => Some(SwapBuffersError::from(err)),
                     _ => None,
                 };
-                reset = err.as_ref().is_some_and(test_failed);
+                (reset, failed) = (err.as_ref().is_some_and(test_failed), true);
                 tracing::warn!(output = %output.name(), ?err, "rendering failed");
                 RenderOutcome::NoDamage
             }
         };
-        if matches!(outcome, RenderOutcome::Queued) {
-            conn.frame = FrameState::Queued;
+        match outcome {
+            RenderOutcome::Queued => conn.frame = FrameState::Queued,
+            // Try again after the throttle period, damage or not.
+            _ if failed => conn.redraw = true,
+            _ => {}
         }
         if reset {
             // Typically after a VT switch, when another DRM master left the CRTCs in a state the compositor did
-            // not expect: start over from a known state.
+            // not expect: start over from a known state, which turns off every monitor of the device until they
+            // draw again.
             tracing::warn!(%id.node, "resetting the display state");
             if let Err(err) = device.drm.device_mut().reset_state() {
                 tracing::error!(?err, "could not reset the display state");
             }
+            for conn in device.connectors.values_mut() {
+                conn.redraw = true;
+            }
         }
         outcome
+    }
+}
+
+/// Withdraws a `wl_output` global now and destroys it a bit later, so clients binding it at this moment are not
+/// disconnected for binding a dead global.
+fn remove_global_later(dh: &DisplayHandle, loop_handle: &LoopHandle<'static, Ri3>, global: GlobalId) {
+    dh.disable_global::<Ri3>(global.clone());
+    let dh = dh.clone();
+    let removal = Timer::from_duration(Duration::from_secs(5));
+    let inserted = loop_handle.insert_source(removal, move |_, _, _| {
+        dh.remove_global::<Ri3>(global.clone());
+        TimeoutAction::Drop
+    });
+    if let Err(err) = inserted {
+        tracing::warn!(?err, "could not schedule removing an output global");
     }
 }
 
@@ -632,6 +660,23 @@ impl Ri3 {
                     self.connector_disconnected(node, &connector, crtc);
                     changed = true;
                 }
+                DrmScanEvent::Changed { connector, crtc: Some(crtc) } => {
+                    // E.g. the EDID arrived after the first probe: take the new mode list.
+                    if let Backend::Udev(udev) = &mut self.backend
+                        && let Some(conn) = udev.devices.get_mut(&node).and_then(|d| d.connectors.get_mut(&crtc))
+                    {
+                        for mode in connector.modes() {
+                            conn.output.add_mode(WlMode::from(*mode));
+                        }
+                        if let Some(preferred) =
+                            connector.modes().iter().find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+                        {
+                            conn.output.set_preferred(WlMode::from(*preferred));
+                        }
+                        conn.info = connector;
+                        changed = true;
+                    }
+                }
                 DrmScanEvent::Connected { connector, crtc: None } => {
                     let name = format!("{}-{}", connector.interface().as_str(), connector.interface_id());
                     tracing::warn!(output = %name, "monitor connected, but the GPU has no display controller left for it");
@@ -701,7 +746,7 @@ impl Ri3 {
         let Some(conn) = device.connectors.remove(&crtc) else { return };
         tracing::info!(output = %conn.output.name(), connector = ?info.handle(), "monitor disconnected");
         if let Some(global) = conn.global {
-            udev.dh.remove_global::<Ri3>(global);
+            remove_global_later(&udev.dh, &self.loop_handle, global);
         }
         if let FrameState::Throttled(token) = conn.frame {
             self.loop_handle.remove(token);
@@ -788,7 +833,9 @@ impl Ri3 {
                     tracing::error!(?err, "could not resume input");
                 }
                 for (node, device) in &mut udev.devices {
-                    if let Err(err) = device.drm.lock().activate(false) {
+                    // Start from a clean state: the other DRM master (X, another compositor, the console) may have
+                    // left any CRTC set up, including ones ri3 does not drive. Costs one modeset.
+                    if let Err(err) = device.drm.lock().activate(true) {
                         tracing::error!(%node, %err, "could not reactivate the GPU");
                     }
                     for conn in device.connectors.values_mut() {
@@ -799,11 +846,13 @@ impl Ri3 {
                         }
                     }
                 }
-                // Monitors may have been plugged or unplugged meanwhile.
+                // Monitors may have been plugged or unplugged meanwhile, and outputs that could not be lit while
+                // the session was away get another try.
                 let nodes: Vec<DrmNode> = udev.devices.keys().copied().collect();
                 for node in nodes {
                     self.device_changed(node);
                 }
+                self.configure_outputs();
                 self.needs_redraw = true;
             }
         }
@@ -879,6 +928,7 @@ impl Ri3 {
             && let Err(err) = surface.frame_submitted()
         {
             tracing::warn!(output = %conn.output.name(), ?err, "frame was not presented");
+            conn.redraw = true;
         }
         conn.frame = FrameState::Idle;
         if conn.redraw {

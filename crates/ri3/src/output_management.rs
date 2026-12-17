@@ -43,6 +43,8 @@ struct Head {
     modes: Vec<(ZwlrOutputModeV1, Mode)>,
     /// What the client was told last.
     sent: Option<HeadState>,
+    /// The client released the object (v3): no more events, and the monitor is not announced again.
+    released: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,9 +110,13 @@ fn config_transform(transform: wl_output::Transform) -> Option<OutputTransform> 
 }
 
 impl Ri3 {
-    /// Sends what changed in the monitor setup to every output manager client.
+    /// Sends what changed in the monitor setup to every output manager client. The serial moves on, so every
+    /// manager gets a `done` with it, changes or not; otherwise clients keep using a stale serial.
     pub fn output_management_changed(&mut self) {
         self.output_management.serial = self.output_management.serial.wrapping_add(1);
+        for manager in &mut self.output_management.managers {
+            manager.fresh = true;
+        }
         self.sync_output_managers();
     }
 
@@ -124,7 +130,7 @@ impl Ri3 {
             // Gone monitors.
             manager.heads.retain(|head| {
                 let keep = outputs.contains(&head.output);
-                if !keep {
+                if !keep && !head.released {
                     for (mode, _) in &head.modes {
                         mode.finished();
                     }
@@ -142,7 +148,9 @@ impl Ri3 {
                         manager.heads.len() - 1
                     }
                 };
-                changed |= send_head_state(&mut manager.heads[index], state);
+                if !manager.heads[index].released {
+                    changed |= send_head_state(&mut manager.heads[index], state);
+                }
             }
             if changed {
                 manager.manager.done(serial);
@@ -187,7 +195,7 @@ fn new_head(dh: &DisplayHandle, manager: &ZwlrOutputManagerV1, output: &Output) 
     if version >= 4 {
         head.adaptive_sync(zwlr_output_head_v1::AdaptiveSyncState::Disabled);
     }
-    Some(Head { output: output.clone(), head, modes, sent: None })
+    Some(Head { output: output.clone(), head, modes, sent: None, released: false })
 }
 
 /// Sends the properties that changed since the last time; returns whether anything was sent.
@@ -277,8 +285,9 @@ impl Dispatch2<ZwlrOutputHeadV1, Ri3> for HeadData {
         _data_init: &mut DataInit<'_, Ri3>,
     ) {
         if let zwlr_output_head_v1::Request::Release = request {
-            for manager in &mut state.output_management.managers {
-                manager.heads.retain(|h| &h.head != resource);
+            let heads = state.output_management.managers.iter_mut().flat_map(|m| &mut m.heads);
+            for head in heads.filter(|h| &h.head == resource) {
+                head.released = true;
             }
         }
     }

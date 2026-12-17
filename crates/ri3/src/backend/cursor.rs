@@ -49,7 +49,8 @@ impl CursorTheme {
         for candidate in [name, "default", "left_ptr"] {
             if let Some(images) = self.file(candidate) {
                 let i = nearest(images, nominal);
-                image = Some(to_cursor_image(&i.pixels_rgba, i.width, i.height, (i.xhot, i.yhot)));
+                // Despite the name, `pixels_rgba` is the file's little-endian ARGB32: B,G,R,A in memory.
+                image = Some(to_cursor_image(&i.pixels_rgba, Fourcc::Argb8888, i.width, i.height, (i.xhot, i.yhot)));
                 break;
             }
         }
@@ -77,9 +78,8 @@ fn nearest(images: &[Image], size: u32) -> &Image {
     images.iter().min_by_key(|image| (i64::from(image.size) - i64::from(size)).abs()).expect("non-empty cursor file")
 }
 
-fn to_cursor_image(rgba: &[u8], width: u32, height: u32, hotspot: (u32, u32)) -> CursorImage {
-    // xcursor's `pixels_rgba` is R,G,B,A in memory, i.e. DRM Abgr8888 on little-endian.
-    let buffer = MemoryRenderBuffer::from_slice(rgba, Fourcc::Abgr8888, (width as i32, height as i32), 1, Transform::Normal, None);
+fn to_cursor_image(pixels: &[u8], format: Fourcc, width: u32, height: u32, hotspot: (u32, u32)) -> CursorImage {
+    let buffer = MemoryRenderBuffer::from_slice(pixels, format, (width as i32, height as i32), 1, Transform::Normal, None);
     CursorImage { buffer, size: (width as i32, height as i32), hotspot: (hotspot.0 as i32, hotspot.1 as i32) }
 }
 
@@ -116,7 +116,8 @@ fn fallback_arrow() -> CursorImage {
             _ => [0, 0, 0, 0],
         })
         .collect();
-    to_cursor_image(&rgba, width, height, (0, 0))
+    // R,G,B,A in memory.
+    to_cursor_image(&rgba, Fourcc::Abgr8888, width, height, (0, 0))
 }
 
 #[cfg(test)]
