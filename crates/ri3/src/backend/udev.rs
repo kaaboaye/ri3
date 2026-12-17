@@ -71,6 +71,9 @@ use crate::state::Ri3;
 /// scans out well.
 const COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Abgr8888];
 
+/// How long a pause event may take after the first signs of it, see [`Ri3::check_session_soon`].
+const SESSION_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
 type GbmDrmOutputManager =
     DrmOutputManager<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
 type GbmDrmOutput = DrmOutput<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
@@ -94,6 +97,12 @@ pub struct Udev {
     keyboards: Vec<libinput::Device>,
     /// Every input device, to apply `input` settings again on reload.
     input_devices: Vec<libinput::Device>,
+    /// [`Ri3::check_session`] is scheduled.
+    session_check: bool,
+    /// Input devices (`event4`) that went away since the last check.
+    removed_inputs: Vec<String>,
+    /// The session is active as far as ri3 was told, but another VT has the GPU.
+    interrupted: bool,
     pub cursor_status: CursorImageStatus,
     cursor_theme: CursorTheme,
     planes: PlaneUse,
@@ -235,6 +244,9 @@ impl Udev {
             outputs: Vec::new(),
             keyboards: Vec::new(),
             input_devices: Vec::new(),
+            session_check: false,
+            removed_inputs: Vec::new(),
+            interrupted: false,
             cursor_status: CursorImageStatus::default_named(),
             cursor_theme: CursorTheme::load(),
             planes: PlaneUse::from_env(),
@@ -438,7 +450,7 @@ impl Udev {
         geometry: Rectangle<i32, Logical>,
         pointer: Point<f64, Logical>,
     ) -> RenderOutcome {
-        if !self.session.is_active() {
+        if !self.session.is_active() || self.interrupted {
             return RenderOutcome::Skipped;
         }
         let Udev { devices, gpus, cursor_status, cursor_theme, planes, .. } = self;
@@ -981,6 +993,8 @@ impl Ri3 {
             InputEvent::DeviceRemoved { device } => {
                 udev.keyboards.retain(|k| k != device);
                 udev.input_devices.retain(|k| k != device);
+                udev.removed_inputs.push(device.sysname().to_string());
+                self.check_session_soon();
             }
             InputEvent::Keyboard { event } => {
                 use smithay::backend::input::Event;
@@ -992,11 +1006,47 @@ impl Ri3 {
         self.process_input_event(event);
     }
 
+    /// Looks a moment later whether the session is still what ri3 thinks it is. logind takes devices away before it
+    /// announces a pause, and says nothing at all when the user is back within moments. ri3 would stay without
+    /// input (not even VT switching) and behind the console's picture.
+    fn check_session_soon(&mut self) {
+        let Backend::Udev(udev) = &mut self.backend else { return };
+        if udev.session_check || !udev.session.is_active() {
+            return;
+        }
+        let timer = Timer::from_duration(SESSION_CHECK_INTERVAL);
+        udev.session_check = self.loop_handle.insert_source(timer, |_, _, state| state.check_session()).is_ok();
+    }
+
+    fn check_session(&mut self) -> TimeoutAction {
+        let Backend::Udev(udev) = &mut self.backend else { return TimeoutAction::Drop };
+        let removed = std::mem::take(&mut udev.removed_inputs);
+        if udev.session.is_active() {
+            if udev.devices.values().any(|d| !is_master(d.drm.device())) {
+                // Another VT has the GPU after all.
+                udev.interrupted = true;
+                udev.removed_inputs = removed;
+                return TimeoutAction::ToDuration(SESSION_CHECK_INTERVAL);
+            }
+            // Unplugged devices are gone from /dev, and some are left.
+            let revoked = removed.iter().any(|name| Path::new("/dev/input").join(name).exists());
+            if udev.interrupted || (revoked && udev.input_devices.is_empty()) {
+                tracing::info!("the session was away for a moment, taking the devices back");
+                self.handle_session_event(SessionEvent::PauseSession);
+                self.handle_session_event(SessionEvent::ActivateSession);
+            }
+        }
+        let Backend::Udev(udev) = &mut self.backend else { return TimeoutAction::Drop };
+        udev.session_check = false;
+        TimeoutAction::Drop
+    }
+
     fn handle_session_event(&mut self, event: SessionEvent) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         match event {
             SessionEvent::PauseSession => {
                 tracing::info!("session paused (another VT is active)");
+                udev.interrupted = false;
                 udev.libinput.suspend();
                 for device in udev.devices.values_mut() {
                     device.drm.pause();
@@ -1017,8 +1067,13 @@ impl Ri3 {
                 for (node, device) in &mut udev.devices {
                     // Start from a clean state: the other DRM master (X, another compositor, the console) may have
                     // left any CRTC set up, including ones ri3 does not drive. Costs one modeset.
-                    if let Err(err) = device.drm.lock().activate(true) {
-                        tracing::error!(%node, %err, "could not reactivate the GPU");
+                    let activated = device.drm.lock().activate(true);
+                    if let Err(err) = activated {
+                        if is_master(device.drm.device()) {
+                            tracing::error!(%node, %err, "could not reactivate the GPU");
+                        } else {
+                            udev.interrupted = true; // Away again already.
+                        }
                     }
                     for conn in device.connectors.values_mut() {
                         conn.frame = FrameState::Idle;
@@ -1038,6 +1093,7 @@ impl Ri3 {
                 // The user came back; do not show them black monitors.
                 self.user_activity(true);
                 self.needs_redraw = true;
+                self.check_session_soon();
             }
         }
     }
@@ -1046,7 +1102,7 @@ impl Ri3 {
     pub fn udev_render_pending(&mut self) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let mark_all = std::mem::take(&mut self.needs_redraw);
-        if !udev.session.is_active() {
+        if !udev.session.is_active() || udev.interrupted {
             return; // Resuming redraws everything.
         }
         let mut ready = Vec::new();
