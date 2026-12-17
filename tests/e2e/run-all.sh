@@ -27,4 +27,5 @@ run lock 1280x720 test.config $(agent lock)
 run idle 1280x720 test.config $(agent idle)
 run screencopy 1280x720 test.config
 run clipboard 1280x720 test.config
+run input 1280x720 input.config $(agent input)
 run mouse 1280x720 mouse.config $(agent mouse)

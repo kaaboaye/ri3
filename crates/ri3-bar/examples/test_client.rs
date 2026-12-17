@@ -7,6 +7,8 @@
 //!     test_client power on|off|get   set (or show) every output's power mode, print `power <output> on|off`
 //!     test_client inhibit TITLE      a window with an idle inhibitor, until killed
 //!     test_client activate TITLE     a window that asks to be activated (xdg-activation) after a second
+//!     test_client wlr-shot N         N frames of the first output through wlr-screencopy (`copy_with_damage`
+//!                                    after the first), printing size, format, top-left pixel and frame times
 
 use std::time::Duration;
 
@@ -35,6 +37,10 @@ use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
 };
+use wayland_protocols_wlr::screencopy::v1::client::{
+    zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
+    zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+};
 use wayland_protocols_wlr::output_power_management::v1::client::{
     zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1,
     zwlr_output_power_v1::{self, ZwlrOutputPowerV1},
@@ -48,7 +54,7 @@ fn say(line: &str) {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | inhibit TITLE | activate TITLE");
+    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | inhibit TITLE | activate TITLE | wlr-shot N");
     std::process::exit(2);
 }
 
@@ -71,6 +77,19 @@ struct App {
     activation: Option<ActivationState>,
     // power
     power: Vec<(ZwlrOutputPowerV1, String)>,
+    // wlr-shot
+    shot: Option<Shot>,
+}
+
+struct Shot {
+    manager: ZwlrScreencopyManagerV1,
+    output: wl_output::WlOutput,
+    frames_left: u32,
+    /// Format and size offered for shm buffers.
+    format: Option<(wl_shm::Format, u32, u32, u32)>,
+    buffer: Option<(smithay_client_toolkit::shm::slot::Buffer, u32)>,
+    started: std::time::Instant,
+    first: bool,
 }
 
 fn main() {
@@ -97,6 +116,7 @@ fn main() {
         window: None,
         activation: None,
         power: Vec::new(),
+        shot: None,
     };
     // Output names arrive with the first events.
     event_loop.dispatch(Duration::from_millis(200), &mut app).expect("dispatch");
@@ -106,6 +126,13 @@ fn main() {
     match (args.first().map(String::as_str), args.get(1)) {
         (Some("lock"), Some(file)) => app.start_lock(&globals, &qh, file.clone()),
         (Some("power"), Some(mode)) => app.start_power(&globals, &qh, mode),
+        (Some("wlr-shot"), Some(n)) => {
+            let manager: ZwlrScreencopyManagerV1 = globals.bind(&qh, 1..=3, Noop).expect("wlr screencopy manager");
+            let output = app.outputs.outputs().next().expect("an output");
+            let frames = n.parse().unwrap_or_else(|_| usage());
+            app.shot = Some(Shot { manager, output, frames_left: frames, format: None, buffer: None, started: std::time::Instant::now(), first: true });
+            app.next_shot(&qh);
+        }
         (Some("inhibit"), Some(title)) => {
             app.start_window(&globals, &qh, title);
             let manager: ZwpIdleInhibitManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("idle inhibit manager");
@@ -136,7 +163,10 @@ fn main() {
         _ => usage(),
     }
     while !app.exit {
-        event_loop.dispatch(Duration::from_millis(100), &mut app).expect("dispatch");
+        // The compositor going away ends the client quietly.
+        if event_loop.dispatch(Duration::from_millis(100), &mut app).is_err() {
+            break;
+        }
     }
     let _ = conn.roundtrip();
 }
@@ -216,6 +246,70 @@ impl App {
         buffer.attach_to(surface).expect("attach");
         surface.damage_buffer(0, 0, w, h);
         surface.commit();
+    }
+}
+
+impl App {
+    fn next_shot(&mut self, qh: &QueueHandle<App>) {
+        let Some(shot) = self.shot.as_mut() else { return };
+        if shot.frames_left == 0 {
+            self.exit = true;
+            return;
+        }
+        shot.frames_left -= 1;
+        shot.format = None;
+        shot.manager.capture_output(0, &shot.output, qh, ShotData);
+    }
+}
+
+struct ShotData;
+
+impl Dispatch2<ZwlrScreencopyFrameV1, App> for ShotData {
+    fn event(&self, app: &mut App, frame: &ZwlrScreencopyFrameV1, event: zwlr_screencopy_frame_v1::Event, _: &Connection, qh: &QueueHandle<App>) {
+        use zwlr_screencopy_frame_v1::Event;
+        let Some(shot) = app.shot.as_mut() else { return };
+        match event {
+            Event::Buffer { format, width, height, stride } => {
+                if let (Ok(format), None) = (format.into_result(), shot.format) {
+                    shot.format = Some((format, width, height, stride));
+                }
+            }
+            Event::BufferDone => {
+                let (format, w, h, stride) = shot.format.expect("a buffer format");
+                let pool = app.pool.get_or_insert_with(|| SlotPool::new((stride * h) as usize, &app.shm).expect("pool"));
+                let (buffer, _) = pool.create_buffer(w as i32, h as i32, stride as i32, format).expect("buffer");
+                if shot.first {
+                    frame.copy(buffer.wl_buffer());
+                } else {
+                    frame.copy_with_damage(buffer.wl_buffer());
+                }
+                shot.buffer = Some((buffer, w));
+            }
+            Event::Ready { .. } => {
+                let (format, w, h, _) = shot.format.unwrap();
+                let pixel = match (&shot.buffer, &mut app.pool) {
+                    (Some((buffer, _)), Some(pool)) => buffer.canvas(pool).map(|c| format!("{:02x}{:02x}{:02x}", c[2], c[1], c[0])),
+                    _ => None,
+                };
+                say(&format!(
+                    "frame {}x{} {:?} top-left {} after {} ms",
+                    w,
+                    h,
+                    format,
+                    pixel.unwrap_or_default(),
+                    shot.started.elapsed().as_millis()
+                ));
+                shot.first = false;
+                shot.buffer = None;
+                frame.destroy();
+                app.next_shot(qh);
+            }
+            Event::Failed => {
+                say("frame failed");
+                app.exit = true;
+            }
+            _ => {}
+        }
     }
 }
 

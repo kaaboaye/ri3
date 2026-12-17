@@ -12,7 +12,7 @@
 
 use ri3_config::config::{Binding, Modifiers};
 use ri3_tree::con::Orientation;
-use crate::tree_mouse_stub::{BindingScope, Click, ClickDest, ClickInput, ClickOutcome, Corner, Drop, TreeMouse};
+use ri3_tree::mouse::{BindingScope, Click, ClickDest, ClickInput, ClickOutcome, Corner, DropTarget};
 use ri3_tree::{ConId, Owner, Rect};
 use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime};
 use smithay::input::pointer::{AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, RelativeMotionEvent};
@@ -55,7 +55,7 @@ enum DragKind {
     /// Dragging the boundary between two tiling containers; applied on release, like i3.
     TilingResize { first: ConId, second: ConId, orientation: Orientation, initial: i32, position: i32 },
     /// Moving a tiling container to a drop target.
-    TilingDrag { con: ConId, swap: bool, drop: Option<Drop> },
+    TilingDrag { con: ConId, swap: bool, drop: Option<DropTarget> },
 }
 
 enum Routed {
@@ -79,19 +79,6 @@ fn i3_button(code: u32) -> u32 {
 
 fn point(p: Point<f64, Logical>) -> (i32, i32) {
     (p.x.floor() as i32, p.y.floor() as i32)
-}
-
-fn scope_of(binding: &Binding) -> BindingScope {
-    BindingScope { border: binding.border, whole_window: binding.whole_window, exclude_titlebar: binding.exclude_titlebar }
-}
-
-/// Whether a binding with `scope` runs for a click on `dest` (i3's check in `route_click`).
-fn scope_applies(scope: &BindingScope, dest: ClickDest) -> bool {
-    match dest {
-        ClickDest::Decoration => !scope.exclude_titlebar,
-        ClickDest::Inside => scope.whole_window,
-        ClickDest::Border => scope.border,
-    }
 }
 
 impl Ri3 {
@@ -286,7 +273,7 @@ impl Ri3 {
         if !release
             && code != 0
             && let Some(armed) = self.match_mouse_binding(button, &mods, true)
-            && scope_applies(&scope_of(&armed), click.dest)
+            && BindingScope::from(&armed).applies_to(click.dest)
         {
             // A `--release` binding for this button runs on release, whatever happens to the modifiers.
             self.mouse.armed.retain(|(b, ..)| *b != code);
@@ -300,7 +287,7 @@ impl Ri3 {
         };
         let location = self.seat.get_pointer().unwrap().current_location();
         let (x, y) = point(location);
-        let outcome = self.tree.route_click(click, &input, binding.as_ref().map(scope_of), x, y);
+        let outcome = self.tree.route_click(click, &input, binding.as_ref().map(BindingScope::from), x, y);
         let routed = match outcome {
             ClickOutcome::RunBinding => {
                 if let Some(binding) = binding {
@@ -528,7 +515,9 @@ impl Ri3 {
         self.overlays.clear();
         self.backend.set_cursor(CursorImageStatus::default_named());
         self.apply_layout();
-        self.mouse.hover = None;
+        // What is under the pointer now counts as entered, without focusing it (no EnterNotify in i3 either).
+        let (x, y) = point(self.seat.get_pointer().unwrap().current_location());
+        self.mouse.hover = Some(self.tree.hover_target(x, y));
         self.refresh_pointer_focus();
         self.needs_redraw = true;
     }
@@ -545,17 +534,5 @@ mod tests {
         assert_eq!(i3_button(0x111), 3);
         assert_eq!(i3_button(0x113), 8);
         assert_eq!(i3_button(0x114), 9);
-    }
-
-    #[test]
-    fn binding_scopes() {
-        let plain = BindingScope { border: false, whole_window: false, exclude_titlebar: false };
-        assert!(scope_applies(&plain, ClickDest::Decoration));
-        assert!(!scope_applies(&plain, ClickDest::Inside));
-        assert!(!scope_applies(&plain, ClickDest::Border));
-        let all = BindingScope { border: true, whole_window: true, exclude_titlebar: true };
-        assert!(!scope_applies(&all, ClickDest::Decoration));
-        assert!(scope_applies(&all, ClickDest::Inside));
-        assert!(scope_applies(&all, ClickDest::Border));
     }
 }

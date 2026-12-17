@@ -21,7 +21,6 @@ mod render;
 mod screencopy;
 mod state;
 mod text;
-mod tree_mouse_stub;
 mod windows;
 mod xwayland;
 

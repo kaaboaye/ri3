@@ -100,6 +100,7 @@ impl SessionLockHandler for Ri3 {
         tracing::info!("locking the session");
         self.lock.locked = true;
         self.lock.pending = Some((confirmation, Vec::new()));
+        self.cancel_mouse_drag();
         self.lock_input();
         self.needs_redraw = true;
         if self.space.outputs().next().is_none() {
