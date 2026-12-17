@@ -958,11 +958,7 @@ impl Ri3 {
             }
         }
         if self.space.outputs().next() == Some(output) {
-            for window in self.windows.all() {
-                if self.space.element_location(window).is_none() {
-                    window.send_frame(output, time, throttle, |_, _| None);
-                }
-            }
+            self.send_hidden_frames();
         }
         if let Backend::Udev(udev) = &self.backend
             && let CursorImageStatus::Surface(surface) = &udev.cursor_status
