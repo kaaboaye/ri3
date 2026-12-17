@@ -84,7 +84,7 @@ Log out and pick **ri3** on the login screen (or try it from a text console firs
 
 ## Status and limitations
 
-ri3 has been the author's daily desktop since 2026-12-17 on Arch/Manjaro with an AMD GPU. It was written in a few days, largely by AI agents, and tested with unit tests, headless e2e scenarios and a QEMU VM suite for the `udev` backend.
+ri3 is its author's daily desktop. It is tested with unit tests, headless e2e scenarios and a QEMU VM suite for the `udev` backend.
 
 Current limitations:
 
@@ -92,7 +92,7 @@ Current limitations:
 - **Missing display features:** no color management or HDR, no custom modes (`mode --custom`), no adaptive sync (VRR), no pointer in screenshots, no dmabuf screencopy.
 - **X11 limitations:** X11 apps are blurry on scaled monitors; XEmbed tray icons are not supported (StatusNotifierItem only); a few X11/EWMH requests (`sticky`, `_NET_WM_DESKTOP`, `_NET_CURRENT_DESKTOP`, `_NET_CLOSE_WINDOW`) are still missing.
 - **Missing Wayland protocols:** `gamma-control` (night light), `ext-workspace`, `security-context` (Flatpak isolation), `pointer-gestures`, `tablet-v2`, `xdg-toplevel-drag` and `xdg-session-management` are not implemented yet. See [docs/protocols.md](docs/protocols.md) for the full list.
-- **Hardware coverage:** daily use has been on AMD graphics; NVIDIA, Intel and multi-GPU dock setups have not been tested on real hardware.
+- **Hardware coverage:** real hardware so far means one desktop; most GPUs (NVIDIA, Intel) and multi-GPU dock setups have not been tried.
 
 ## License
 
