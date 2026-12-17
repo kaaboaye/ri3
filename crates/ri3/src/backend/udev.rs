@@ -1078,6 +1078,10 @@ impl Ri3 {
         }
         udev.outputs.retain(|o| o != &conn.output);
         udev.rendered_since_cleanup.remove(&OutputId { node, crtc });
+        if let Some(keeper) = &mut self.keeper {
+            keeper.lost_output = true;
+        }
+        crate::layer_shell::close_layers(&conn.output);
         conn.output.leave_all();
         self.space.unmap_output(&conn.output);
         drop(conn.surface);

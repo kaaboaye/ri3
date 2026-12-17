@@ -25,6 +25,9 @@ pub const SEAT_ENV: &str = "RI3_KEEPER_SEAT_FD";
 /// Set when another ri3 is still running: this one gets ready, says [`ToKeeper::Prepared`] and goes on with
 /// [`ToCompositor::TakeOver`].
 pub const WAIT_ENV: &str = "RI3_KEEPER_WAIT";
+/// Set by keepers that leave monitors alone which were unplugged. Older ones bind them again for the apps, which ends
+/// GTK ones, so ri3 does not restart under those after a monitor went away.
+pub const FORGETS_ENV: &str = "RI3_KEEPER_FORGETS_OUTPUTS";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToCompositor {

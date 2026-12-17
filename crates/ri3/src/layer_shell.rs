@@ -110,6 +110,16 @@ where
     }
 }
 
+/// Tells bars, wallpapers and notifications on `output` that their place is gone. They open again when there is another
+/// monitor, or this one comes back.
+pub fn close_layers(output: &Output) {
+    let mut map = layer_map_for_output(output);
+    for layer in map.layers().cloned().collect::<Vec<_>>() {
+        layer.layer_surface().send_close();
+        map.unmap_layer(&layer);
+    }
+}
+
 impl Ri3 {
     /// The smithay output of the user's focused workspace.
     pub fn focused_output(&self) -> Option<Output> {

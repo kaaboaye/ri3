@@ -81,6 +81,7 @@ impl Ri3 {
         for output in self.backend.outputs() {
             let config = self.output_config_for(&output);
             if !self.backend.apply_output_config(&output, &config) {
+                crate::layer_shell::close_layers(&output);
                 self.space.unmap_output(&output);
                 continue;
             }

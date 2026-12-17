@@ -454,6 +454,45 @@ def power(run):
     vm.monitors[1].plug(0, 0)
 
 
+def asleep(run):
+    """The only monitor falls asleep while locked, disconnects and comes back, as DisplayPort ones do, and ri3 restarts."""
+    vm = run.vm
+    run.start(BAR, program="ri3-session")
+    run.msg("exec env G_SLICE=always-malloc MALLOC_PERTURB_=153 gtk3-demo --run=menus")
+    run.check("a GTK app opens", run.wait(lambda: len(run.windows()) >= 1), run.windows())
+    run.color_window("red", "aa0000")
+    apps = lambda: sorted(run.sh("ps -o comm= -C gtk3-demo,foot,ri3-bar").split())
+    before, windows = apps(), sorted(run.windows())
+    bar = lambda: vm.shot().pixel(400, vm.shot().height - 5)
+    run.eventually("the bar is there", bar, "123456")
+    for time_ in ("once", "again"):
+        run.msg(f"exec swaylock -c {LOCK_COLOR} --no-unlock-indicator")
+        run.eventually(f"{time_}: locked", lambda: run.shows(LOCK_COLOR, at_least=99))
+        run.msg("'output * power off'")
+        run.eventually("the monitor is off", lambda: run.crtcs()[0], False)
+        vm.monitors[0].plug(0, 0)
+        time.sleep(0.5)
+        vm.monitors[0].plug(1280, 800)
+        time.sleep(0.5)
+        vm.move(5, 5)
+        run.eventually("it is back, still locked", lambda: run.shows(LOCK_COLOR, at_least=99))
+        vm.key("ret")
+        vm.type("x\n")
+        run.eventually("unlocked", lambda: run.shows("aa0000", at_least=30))
+        run.eventually("the bar is back", bar, "123456")
+        run.check("all windows are", sorted(run.windows()) == windows, run.windows())
+        run.check("no app ended", apps() == before, apps())
+        old = run.sh("pgrep -x ri3")
+        run.msg("restart")
+        run.wait(lambda: run.sh("pgrep -x ri3") not in ("", old))
+        time.sleep(1.5)
+        run.check("after a restart all apps are still there", apps() == before, apps())
+        run.check("with their windows", sorted(run.windows()) == windows, run.windows())
+        run.eventually("and the bar", bar, "123456")
+        run.eventually("and the picture", lambda: run.shows("aa0000", at_least=30))
+    run.stop()
+
+
 def vt_switch(run):
     """Leaving for another console and coming back."""
     vm = run.vm
@@ -985,7 +1024,7 @@ END""", root=True)
     run.stop()
 
 
-SCENARIOS = [desktop, monitors, drag, input_method, shortcuts, hotplug, power, vt_switch, lock, scanout, fullscreen,
+SCENARIOS = [desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch, lock, scanout, fullscreen,
              second_gpu, crash, restart, restart_input, restart_plain, restart_away, restart_never, display_manager,
              start_errors]
 

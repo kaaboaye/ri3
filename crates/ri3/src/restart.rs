@@ -60,6 +60,10 @@ pub struct Keeper {
     pub waits: bool,
     /// The keeper can start the next ri3 while this one runs.
     replaces: bool,
+    /// See [`control::FORGETS_ENV`].
+    forgets_outputs: bool,
+    /// A monitor was disconnected since the keeper started.
+    pub lost_output: bool,
     /// The next ri3 is getting ready.
     replacing: bool,
     /// A restart was asked for while another virtual terminal was active.
@@ -97,6 +101,9 @@ struct Saved {
     /// Whether NumLock and CapsLock are on.
     #[serde(default)]
     key_locks: Option<(bool, bool)>,
+    /// See [`Keeper::lost_output`].
+    #[serde(default)]
+    lost_output: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +151,8 @@ impl Keeper {
             notice: take(control::NOTICE_ENV),
             waits: take(control::WAIT_ENV).is_some(),
             replaces: seat.is_some(),
+            forgets_outputs: take(control::FORGETS_ENV).is_some(),
+            lost_output: false,
             seat,
             replacing: false,
             when_back: false,
@@ -250,6 +259,9 @@ impl Ri3 {
         self.lock.locked = saved.locked;
         self.sessions.adopt(saved.sessions);
         self.env_before = saved.env_before;
+        if let Some(keeper) = &mut self.keeper {
+            keeper.lost_output |= saved.lost_output;
+        }
         if let Some(position) = saved.pointer {
             self.seat.get_pointer().unwrap().set_location(position.into());
         }
@@ -349,6 +361,7 @@ impl Ri3 {
             locked: self.lock.locked,
             sessions: self.sessions.save(),
             env_before: self.env_before.clone(),
+            lost_output: self.keeper.as_ref().is_some_and(|k| k.lost_output),
             areas: self.areas_to_save(),
             pointer: self.seat.get_pointer().map(|p| p.current_location().into()),
             bars: self.bars_to_save(),
@@ -368,6 +381,12 @@ impl Ri3 {
             tracing::info!("not started by ri3-session: restart only reloads the config");
             return self.reload_config();
         };
+        if keeper.lost_output && !keeper.forgets_outputs {
+            tracing::error!("not restarting: this ri3-session is too old to do that after a monitor was disconnected");
+            self.show_message("ri3 did not restart: after a monitor was disconnected that would close your apps. \
+                               Log out and in once, then it works again.");
+            return self.reload_config();
+        }
         if !self.backend.is_active() {
             // The next ri3 could not do anything before the user is back, and nobody sees a difference until then.
             tracing::info!("restarting once this virtual terminal is active again");

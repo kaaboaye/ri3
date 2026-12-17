@@ -593,6 +593,38 @@ fn a_missing_global_takes_its_objects_along() {
     assert_eq!(w.server(), [""; 0]);
 }
 
+/// A monitor that falls asleep disconnects and comes back as another global.
+#[test]
+fn a_monitor_that_was_unplugged_stays_silent() {
+    let mut w = World::new();
+    w.more.push((30, "wl_output", 4));
+    w.announce(&[(30, "wl_output", 4)]);
+    w.request(2, "bind", &[n(30), s("wl_output"), n(4), new(9)]);
+    w.server();
+    w.client();
+    w.event(2, "global_remove", &[n(30)]);
+    w.more = vec![(31, "wl_output", 4)];
+    w.announce(&w.more.clone());
+    assert_eq!(w.client(), ["wl_registry@2.global_remove(30)", r#"wl_registry@2.global(31, "wl_output", 4)"#]);
+    w.request(2, "bind", &[n(31), s("wl_output"), n(4), new(10)]);
+    w.server();
+
+    for _ in 0..2 {
+        let asked = w.restart();
+        let outputs: Vec<_> = asked.iter().filter(|l| l.contains("wl_output")).collect();
+        assert_eq!(outputs.len(), 1, "only the one that is plugged in is bound again: {asked:#?}");
+        assert!(!w.client().iter().any(|l| l.contains("global")), "for the client nothing changed");
+        let output = w.on_server(10);
+        w.event(output, "scale", &[n(2)]);
+        assert_eq!(w.client(), ["wl_output@10.scale(2)"]);
+    }
+    // The client may still let go of the old one.
+    w.request(9, "release", &[]);
+    assert_eq!(w.server(), [""; 0]);
+    w.client();
+    assert!(w.connection.client.get(9).is_none(), "its id is free again");
+}
+
 #[test]
 fn explicit_sync_goes_with_the_contents() {
     const SYNC: (u32, &str, u32) = (7, "wp_linux_drm_syncobj_manager_v1", 1);

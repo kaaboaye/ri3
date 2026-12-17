@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use drm::control::Device as _;
 use ri3_keeper::control::{
-    DISPLAY_ENV, FromSeat, NOTICE_ENV, SEAT_ENV, SOCKET_ENV, STATE_ENV, ToCompositor, WAIT_ENV, X11_ENV, send,
+    DISPLAY_ENV, FORGETS_ENV, FromSeat, NOTICE_ENV, SEAT_ENV, SOCKET_ENV, STATE_ENV, ToCompositor, WAIT_ENV, X11_ENV, send,
 };
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
@@ -189,6 +189,7 @@ impl Supervisor {
             .env(STATE_ENV, self.state.as_raw_fd().to_string())
             .env(SEAT_ENV, their_seat.as_raw_fd().to_string())
             .env(DISPLAY_ENV, &self.display)
+            .env(FORGETS_ENV, "1")
             .envs(waits.then_some((WAIT_ENV, "1")))
             .envs(self.x11_display.map(|display| (X11_ENV, display.to_string())))
             .envs(self.notice.map(|notice| (NOTICE_ENV, notice)));

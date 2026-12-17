@@ -38,8 +38,7 @@ tell the developer what to try, remove the worktree.
 ## Waiting for the developer
 
 - Do windows feel as quick as on i3, once the latency work is live?
-- Log out and in once, then restart twice with $mod+Shift+r: the monitor should not go dark anymore. `~/.xsession-errors`
-  says `the monitors go on as they are`, or why not.
+- Log out and in once for the new `ri3-session`, see the first entry of "Done lately".
 - Try on the real hardware: suspend and wake up (blocked while agents work, the app running them asks for that), the second
   monitor, sharing a window group in a call.
 - One line about ri3 in the global instructions of the developer's agents? (asked, no answer yet)
@@ -57,6 +56,7 @@ tell the developer what to try, remove the worktree.
 - `Failed to render texture …, import for wrong devices` in the log now and then: a window's contents were not drawn for a
   frame. Found by `./health` on 2026-12-17.
 - `vt_switch` failed once at its first step (Mod+Return opened no terminal), not seen again in 40 runs.
+- `second_gpu` failed once in the VM: the new GPU could not be read yet when it was announced.
 - Chromium puts its "press Esc" hint off center when a window in tabs goes fullscreen.
 - Every ri3 that starts under `ri3-session` leaves one defunct `Xwayland` child.
 - Programs started after the first login complain that they cannot reach the accessibility bus: it still belongs to the X
@@ -73,6 +73,9 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-17 **Apps died at a restart after the monitor had been asleep** (all GTK ones, Chromium, Thunderbird), and the bar
+  was missing after waking up. `ri3-session` brought the unplugged monitor back for the apps, and bars were never told that
+  their monitor went. VM scenario `asleep`. Under a `ri3-session` from before this, ri3 refuses to restart then.
 - 2026-12-17 The picture of what is dragged, drag and drop from and to X11 apps, Escape cancels it. Input methods
   (fcitx5 tried) and text from dictation tools: [docs/running.md](docs/running.md#input-methods-dictation-and-programs-that-type)
   says how. Remote desktops get all keys, Super+Escape takes them back; for X11 ones from the next login on.

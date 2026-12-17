@@ -51,6 +51,10 @@ struct Global {
     server_name: Option<u32>,
     interface: &'static Interface,
     version: u32,
+    /// The client was told that it is gone, for example a monitor that was unplugged. Its place stays taken: nothing the
+    /// client still has of it may ever speak again. GTK frees a monitor without destroying its `wl_output`, so an event
+    /// for that one is the end of the app.
+    removed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,7 +410,9 @@ impl Connection {
             }
             ("wl_registry", "global_remove") => {
                 let name = args.first().and_then(Arg::number);
-                let Some(global) = self.globals.iter().find(|g| g.server_name == name) else { return Ok(()) };
+                // Every registry of the client hears of it, so it is looked up until the next restart.
+                let Some(global) = self.globals.iter_mut().find(|g| g.server_name == name) else { return Ok(()) };
+                global.removed = true;
                 args = vec![Arg::Number(global.name)];
             }
             ("wl_buffer", "release") => {
@@ -526,7 +532,9 @@ impl Connection {
             if self.phase == Phase::Globals {
                 return;
             }
-        } else if let Some(known) = self.globals.iter_mut().find(|g| g.server_name.is_none() && g.interface.name == interface.name) {
+        } else if let Some(known) =
+            self.globals.iter_mut().find(|g| g.server_name.is_none() && !g.removed && g.interface.name == interface.name)
+        {
             // The same global of the previous compositor; outputs are matched in their order.
             known.server_name = Some(*server_name);
             known.version = version;
@@ -534,7 +542,7 @@ impl Connection {
         } else {
             let taken = |name: u32| self.globals.iter().any(|g| g.name == name);
             let name = if taken(*server_name) { self.globals.iter().map(|g| g.name).max().unwrap_or(0) + 1 } else { *server_name };
-            self.globals.push(Global { name, server_name: Some(*server_name), interface, version });
+            self.globals.push(Global { name, server_name: Some(*server_name), interface, version, removed: false });
         }
         let Some(global) = self.globals.iter().find(|g| g.server_name == Some(*server_name)) else { return };
         let args =
@@ -762,8 +770,11 @@ impl Connection {
 
     /// The new compositor's globals are known: make all objects.
     fn globals_known(&mut self) {
-        let gone: Vec<u32> = self.globals.iter().filter(|g| g.server_name.is_none()).map(|g| g.name).collect();
-        self.globals.retain(|g| g.server_name.is_some());
+        let mut gone = Vec::new();
+        for global in self.globals.iter_mut().filter(|g| g.server_name.is_none() && !g.removed) {
+            global.removed = true;
+            gone.push(global.name);
+        }
         let mut objects: Vec<Rc<Object>> = self.client.iter().cloned().collect();
         objects.sort_by_key(|o| o.order);
         for registry in objects.iter().filter(|o| o.is("wl_registry")) {
