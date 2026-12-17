@@ -81,6 +81,9 @@ enum Source {
     Listener,
     /// The running ri3: its messages, what it asks of the seat, its end.
     Control,
+    /// Room for messages that wait for the running or the next ri3.
+    ControlRoom,
+    NextControlRoom,
     SeatRequest,
     Ended,
     /// The one that will replace it.
@@ -109,6 +112,12 @@ impl Session {
             fds.push(fd);
         };
         watch(Source::Listener, self.listener.socket.as_fd());
+        let mut writable = Vec::new();
+        for (compositor, source) in [(&self.supervisor.running, Source::ControlRoom), (&self.supervisor.next, Source::NextControlRoom)] {
+            if let Some(control) = compositor.as_ref().filter(|c| c.has_outbox()).and_then(|c| c.control.as_ref()) {
+                writable.push((source, control.as_fd()));
+            }
+        }
         if let Some(running) = &self.supervisor.running {
             running.control.iter().for_each(|socket| watch(Source::Control, socket.as_fd()));
             running.seat.iter().for_each(|socket| watch(Source::SeatRequest, socket.as_fd()));
@@ -143,6 +152,10 @@ impl Session {
                 fds.push(socket.as_fd());
             }
         }
+        for (source, fd) in writable {
+            sources.push((source, PollFlags::OUT));
+            fds.push(fd);
+        }
         let mut polled: Vec<PollFd<'_>> =
             fds.iter().zip(&sources).map(|(fd, (_, flags))| PollFd::from_borrowed_fd(*fd, *flags)).collect();
         let timeout = timeout.map(|t| Timespec { tv_sec: t.as_secs() as i64, tv_nsec: t.subsec_nanos().into() });
@@ -164,6 +177,16 @@ impl Session {
         }
         if happened.contains(&Source::SeatRequest) {
             self.seat_request();
+        }
+        if happened.contains(&Source::ControlRoom)
+            && let Some(running) = &mut self.supervisor.running
+        {
+            running.flush();
+        }
+        if happened.contains(&Source::NextControlRoom)
+            && let Some(next) = &mut self.supervisor.next
+        {
+            next.flush();
         }
         if happened.contains(&Source::Control) {
             self.control();
@@ -250,6 +273,7 @@ impl Session {
             Some(ToKeeper::Restart) => self.supervisor.restart_wanted = true,
             Some(ToKeeper::ManagesX11) => self.with_xwayland(|display, server| server.present_windows(display)),
             Some(ToKeeper::Replace) => self.supervisor.start_next(),
+            Some(ToKeeper::Alive) => running.alive(),
             Some(ToKeeper::Prepared) | None => {}
         }
     }
@@ -413,5 +437,22 @@ impl Session {
             }
         }
         self.supervisor.check_deadline(now);
+        if self.supervisor.take_hung() {
+            self.end_stuck_xwayland();
+        }
+    }
+
+    /// Ends Xwayland if it does not answer either, when ri3 was ended because it did not: the next ri3 would wait for it
+    /// as well. The next X11 app starts a new one.
+    fn end_stuck_xwayland(&mut self) {
+        let Some(x11) = self.x11.as_mut().filter(|x| x.server.as_ref().is_some_and(|s| s.is_ready())) else { return };
+        let answers = x11::connect(x11.display).is_ok_and(|conn| {
+            use x11rb::protocol::xproto::ConnectionExt as _;
+            conn.get_input_focus().is_ok_and(|cookie| cookie.reply().is_ok())
+        });
+        if !answers {
+            log("Xwayland does not answer either, ending it");
+            x11.stop();
+        }
     }
 }

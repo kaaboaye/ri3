@@ -719,6 +719,21 @@ def xwayland_stuck(run):
                        "Event thread exited", "lost the connection to Xwayland", "import for wrong devices"])
 
 
+def hung(run):
+    """ri3 stops answering: ri3-session replaces it, and the apps are still there."""
+    run.start(BAR, program="ri3-session")
+    run.color_window("red", "aa0000", "cat >/tmp/kept")
+    old = run.sh("pgrep -x ri3")
+    run.sh(f"kill -STOP {old}")
+    run.eventually("a new ri3", lambda: run.sh("pgrep -x ri3") not in ("", old), timeout=20)
+    run.eventually("the window is on the monitor again", lambda: run.shows("aa0000", at_least=50), timeout=10)
+    run.check("ri3-session says why", "has not answered for 10 seconds" in run.log())
+    run.vm.type("alive\n")
+    run.eventually("typing reaches it", lambda: run.sh("tail -n1 /tmp/kept"), "alive")
+    run.eventually("there is one bar", lambda: run.sh("pgrep -c -x i3bar"), "1")
+    run.stop()
+
+
 def wait_restart(run, end):
     """Does something that ends ri3 and waits for the next one's desktop."""
     old, desktops = run.sh("pgrep -x ri3"), run.log().count("desktop is back")
@@ -1299,9 +1314,9 @@ END""", root=True)
     run.stop()
 
 
-SCENARIOS = [xwayland_stuck, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch, lock, scanout,
-             fullscreen, second_gpu, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain, restart_away,
-             restart_never, app_shortcuts, screenshots, display_manager, start_errors]
+SCENARIOS = [xwayland_stuck, hung, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch, lock,
+             scanout, fullscreen, second_gpu, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain,
+             restart_away, restart_never, app_shortcuts, screenshots, display_manager, start_errors]
 
 
 def main():

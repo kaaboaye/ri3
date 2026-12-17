@@ -83,6 +83,9 @@ Once, after trying it: put the programs into `dist/` and add ri3 to the sessions
 - If the new version does not start, the running one goes on and says so. If ri3 crashes, it is started again, which takes
   a moment longer; the last picture stays meanwhile. After several crashes in a minute it starts without the old layout,
   then in the last version that worked. If nothing helps, the session ends and the console or login screen is back.
+- If ri3 stops answering for 10 seconds, ri3-session ends it and starts it again in the same way, and says so. If
+  Xwayland does not answer either, it is ended too: X11 apps lose their windows, and the next one starts a new Xwayland.
+  ri3 itself ends an Xwayland that it has waited for for 3 seconds, so that the rest of the desktop goes on.
 - A locked screen stays locked. Monitors that are off stay off. On another virtual terminal, the restart waits until you
   are back.
 

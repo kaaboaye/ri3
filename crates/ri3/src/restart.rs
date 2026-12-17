@@ -203,6 +203,8 @@ impl Ri3 {
             Ok(PostAction::Continue)
         })?;
         keeper.tell(ToKeeper::Ready);
+        // This version answers pings.
+        keeper.tell(ToKeeper::Alive);
         Ok(())
     }
 
@@ -225,6 +227,11 @@ impl Ri3 {
                 }
             }
             (Some(ToCompositor::Leave), _) => self.leave_soon(),
+            (Some(ToCompositor::Ping), _) => {
+                if let Some(keeper) = &self.keeper {
+                    keeper.tell(ToKeeper::Alive);
+                }
+            }
             (Some(ToCompositor::NoSuccessor), _) => {
                 if let Some(keeper) = &mut self.keeper {
                     keeper.replacing = false;

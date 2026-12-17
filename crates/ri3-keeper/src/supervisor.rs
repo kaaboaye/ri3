@@ -4,6 +4,7 @@
 //! When ri3 asks to be replaced, it goes on until its successor has everything ready. Then it ends, and the successor
 //! takes over. One that does not even get that far changes nothing for the user.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
@@ -17,7 +18,9 @@ use std::time::{Duration, Instant};
 use drm::control::Device as _;
 use ri3_keeper::control::{
     DISPLAY_ENV, FORGETS_ENV, FromSeat, NOTICE_ENV, SEAT_ENV, SOCKET_ENV, STATE_ENV, ToCompositor, WAIT_ENV, X11_ENV, send,
+    send_now,
 };
+use rustix::io::Errno;
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
@@ -34,6 +37,10 @@ const PROVEN: Duration = Duration::from_secs(30);
 /// More crashes than this within [`CRASH_WINDOW`] are not going to stop.
 const MAX_CRASHES: usize = 5;
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
+/// A ri3 that answers pings is asked whether it still does after this much silence…
+const PING: Duration = Duration::from_secs(5);
+/// … and ended when it does not answer within this time: the apps are kept, and the next one shows them.
+const HUNG: Duration = Duration::from_secs(10);
 
 pub struct Supervisor {
     arguments: Vec<OsString>,
@@ -58,6 +65,10 @@ pub struct Supervisor {
     /// For the user, shown by the next ri3.
     notice: Option<&'static str>,
     limit: Rlimit,
+    /// The running ri3 was ended because it did not answer.
+    hung: bool,
+    /// … and the session has not looked after Xwayland since.
+    hung_news: bool,
 }
 
 /// A ri3 process.
@@ -75,6 +86,14 @@ pub struct Compositor {
     pub ready: bool,
     /// It waits for its turn.
     prepared: bool,
+    /// Messages that did not fit into its socket yet, in order: a ri3 that hangs must not stop the keeper too.
+    outbox: VecDeque<(String, Option<OwnedFd>)>,
+    /// It said it answers pings.
+    answers: bool,
+    /// When it was asked whether it is alive and has not answered yet.
+    pinged: Option<Instant>,
+    /// When it last said something.
+    heard: Instant,
 }
 
 /// What happens after ri3 ended.
@@ -88,12 +107,46 @@ pub enum Next {
 }
 
 impl Compositor {
-    fn tell(&self, message: &ToCompositor, fd: Option<&OwnedFd>) {
-        if let Some(control) = &self.control
-            && let Err(err) = send(control, &message.encode(), fd)
-        {
-            log(&format!("cannot reach ri3: {err}"));
+    fn tell(&mut self, message: &ToCompositor, fd: Option<&OwnedFd>) {
+        let Some(control) = &self.control else { return };
+        if self.outbox.is_empty() {
+            match send_now(control, &message.encode(), fd) {
+                Ok(()) => return,
+                Err(Errno::AGAIN) => {}
+                Err(err) => return log(&format!("cannot reach ri3: {err}")),
+            }
         }
+        match fd.map(|fd| fd.try_clone()).transpose() {
+            Ok(fd) => self.outbox.push_back((message.encode(), fd)),
+            Err(err) => log(&format!("cannot keep a message for ri3: {err}")),
+        }
+    }
+
+    /// Whether messages wait for room in its socket.
+    pub fn has_outbox(&self) -> bool {
+        !self.outbox.is_empty()
+    }
+
+    /// Sends the messages that waited, as far as there is room now.
+    pub fn flush(&mut self) {
+        let Some(control) = &self.control else { return self.outbox.clear() };
+        while let Some((text, fd)) = self.outbox.front() {
+            match send_now(control, text, fd.as_ref()) {
+                Ok(()) => drop(self.outbox.pop_front()),
+                Err(Errno::AGAIN) => return,
+                Err(err) => {
+                    log(&format!("cannot reach ri3: {err}"));
+                    return self.outbox.clear();
+                }
+            }
+        }
+    }
+
+    /// It said that it is alive.
+    pub fn alive(&mut self) {
+        self.answers = true;
+        self.pinged = None;
+        self.heard = Instant::now();
     }
 
     pub fn answer(&self, message: &FromSeat, fd: Option<&OwnedFd>) {
@@ -144,6 +197,8 @@ impl Supervisor {
             crashes: Vec::new(),
             notice: None,
             limit,
+            hung: false,
+            hung_news: false,
         })
     }
 
@@ -216,6 +271,10 @@ impl Supervisor {
             since: Instant::now(),
             ready: false,
             prepared: false,
+            outbox: VecDeque::new(),
+            answers: false,
+            pinged: None,
+            heard: Instant::now(),
         })
     }
 
@@ -226,8 +285,8 @@ impl Supervisor {
         self.notice = None;
     }
 
-    pub fn tell(&self, message: &ToCompositor, fd: Option<&OwnedFd>) {
-        if let Some(running) = &self.running {
+    pub fn tell(&mut self, message: &ToCompositor, fd: Option<&OwnedFd>) {
+        if let Some(running) = &mut self.running {
             running.tell(message, fd);
         }
     }
@@ -277,6 +336,9 @@ impl Supervisor {
     pub fn set_away(&mut self, away: bool) {
         if let Some(running) = self.running.as_mut().filter(|_| self.away && !away) {
             running.since = Instant::now();
+            // Not asked while away: it starts anew.
+            running.pinged = None;
+            running.heard = Instant::now();
         }
         self.away = away;
     }
@@ -289,15 +351,22 @@ impl Supervisor {
         let code = status.and_then(|s| s.code());
         // ri3 turns signals into exit codes, like shells do, to end without waiting for its core dump.
         let signal = status.and_then(|s| s.signal()).or(code.filter(|c| *c > 128).map(|c| c - 128));
+        // Ended for not answering: like a crash.
+        let hung = std::mem::take(&mut self.hung);
         if ready && self.restart_wanted {
             log("restarting ri3");
         } else if ready && code == Some(0) {
             return Ok(Next::Exit(ExitCode::SUCCESS));
         } else if ready {
-            log(&format!("ri3 crashed ({}), starting it again", signal.map_or(format!("exit code {}", code.unwrap_or_default()), |s| format!("signal {s}"))));
+            if hung {
+                log("starting ri3 again, which did not answer");
+                self.notice = Some("ri3 stopped answering and was started again. Your apps are still running.");
+            } else {
+                log(&format!("ri3 crashed ({}), starting it again", signal.map_or(format!("exit code {}", code.unwrap_or_default()), |s| format!("signal {s}"))));
+                self.notice = Some("ri3 crashed and was started again. Your apps are still running.");
+            }
             self.crashes.retain(|at| at.elapsed() < CRASH_WINDOW);
             self.crashes.push(Instant::now());
-            self.notice = Some("ri3 crashed and was started again. Your apps are still running.");
             match self.crashes.len() {
                 // The layout itself may be what it cannot take.
                 3 => drop(self.state.set_len(0)),
@@ -330,11 +399,38 @@ impl Supervisor {
     pub fn deadline(&self) -> Option<Instant> {
         let running = self.running.iter().filter(|c| !c.ready && !self.away).map(|c| c.since + START);
         let next = self.next.iter().filter(|c| c.is_starting()).map(|c| c.since + START);
-        running.chain(next).chain(self.leaving.map(|since| since + LEAVE)).min()
+        running.chain(next).chain(self.leaving.map(|since| since + LEAVE)).chain(self.ping_deadline()).min()
+    }
+
+    /// When to ask the running ri3 whether it is alive, or to give up on its answer. Only one that said it answers, and
+    /// not while it is replaced or the user is on another virtual terminal.
+    fn ping_deadline(&self) -> Option<Instant> {
+        if self.away || self.next.is_some() || self.leaving.is_some() {
+            return None;
+        }
+        let running = self.running.as_ref().filter(|c| c.ready && c.answers && c.control.is_some())?;
+        Some(running.pinged.map_or(running.heard + PING, |since| since + HUNG))
+    }
+
+    /// Whether ri3 was ended because it did not answer, once.
+    pub fn take_hung(&mut self) -> bool {
+        std::mem::take(&mut self.hung_news)
     }
 
     /// Ends a ri3 that does not get ready, or does not end.
     pub fn check_deadline(&mut self, now: Instant) {
+        if self.ping_deadline().is_some_and(|at| now >= at)
+            && let Some(running) = &mut self.running
+        {
+            if running.pinged.is_none() {
+                running.pinged = Some(now);
+                running.tell(&ToCompositor::Ping, None);
+            } else if !self.hung {
+                log(&format!("ri3 has not answered for {} seconds, ending it", HUNG.as_secs()));
+                (self.hung, self.hung_news) = (true, true);
+                running.kill();
+            }
+        }
         let away = self.away;
         if let Some(running) = self.running.as_mut().filter(|c| !c.ready && !away && now >= c.since + START) {
             log("ri3 takes too long to start");

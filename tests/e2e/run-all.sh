@@ -13,7 +13,7 @@ names=""
 # windows: the others do without Xwayland, as there are just 33 displays for all ri3s in here, agent sessions included.
 # `$wrapper` is put in front of ri3.
 wrapper=""
-x11="xwayland xwayland-stuck drag fullscreen move restart restart-input shortcuts window-list"
+x11="xwayland xwayland-stuck hung drag fullscreen move restart restart-input shortcuts window-list"
 run() { # name outputs config [ri3 options…]
     name=$1 outputs=$2 config=$3
     shift 3
@@ -82,6 +82,7 @@ run fullscreen 1280x720,1920x1080 fullscreen.config $(agent fullscreen)
 # Under ri3-session, which keeps the apps while ri3 restarts.
 RI3_E2E_PROGRAM=ri3-session run fullscreen-video 1280x720,1920x1080 fullscreen.config $(agent fullscreen-video)
 RI3_E2E_PROGRAM=ri3-session run restart 1280x720 test.config
+RI3_E2E_PROGRAM=ri3-session run hung 1280x720 test.config
 RI3_E2E_PROGRAM=ri3-session run bar-crash 1280x720 bar.config
 RI3_E2E_PROGRAM=ri3-session run restart-input 1280x720 input-method.config
 mkdir -p /tmp/ri3-upgrade && cp target/debug/ri3 target/debug/ri3-nagbar /tmp/ri3-upgrade/

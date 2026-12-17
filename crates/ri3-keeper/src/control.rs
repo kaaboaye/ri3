@@ -49,6 +49,8 @@ pub enum ToCompositor {
     TakeOver,
     /// The next ri3 did not start. This one stays.
     NoSuccessor,
+    /// Asks a ri3 that said [`ToKeeper::Alive`] whether it still is.
+    Ping,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +65,9 @@ pub enum ToKeeper {
     Replace,
     /// Ready to take over.
     Prepared,
+    /// The answer to [`ToCompositor::Ping`], and, once after `Ready`, that pings are answered. Older versions of ri3 do not
+    /// answer and are not asked.
+    Alive,
 }
 
 /// What ri3 asks the keeper, which holds the seat: the access to the GPUs and input devices. Answered in order.
@@ -104,6 +109,7 @@ impl ToCompositor {
             ToCompositor::Leave => "leave".into(),
             ToCompositor::TakeOver => "take-over".into(),
             ToCompositor::NoSuccessor => "no-successor".into(),
+            ToCompositor::Ping => "ping".into(),
         }
     }
 
@@ -117,6 +123,7 @@ impl ToCompositor {
             "leave" => Some(ToCompositor::Leave),
             "take-over" => Some(ToCompositor::TakeOver),
             "no-successor" => Some(ToCompositor::NoSuccessor),
+            "ping" => Some(ToCompositor::Ping),
             _ => None,
         }
     }
@@ -130,6 +137,7 @@ impl ToKeeper {
             ToKeeper::ManagesX11 => "manages-x11",
             ToKeeper::Replace => "replace",
             ToKeeper::Prepared => "prepared",
+            ToKeeper::Alive => "alive",
         }
     }
 
@@ -140,6 +148,7 @@ impl ToKeeper {
             "manages-x11" => Some(ToKeeper::ManagesX11),
             "replace" => Some(ToKeeper::Replace),
             "prepared" => Some(ToKeeper::Prepared),
+            "alive" => Some(ToKeeper::Alive),
             _ => None,
         }
     }
@@ -196,14 +205,24 @@ impl FromSeat {
     }
 }
 
+/// Sends a message, and waits for room in the socket if there is none.
 pub fn send(socket: impl AsFd, text: &str, fd: Option<&OwnedFd>) -> rustix::io::Result<()> {
+    send_with(socket, text, fd, SendFlags::NOSIGNAL)
+}
+
+/// Sends a message if there is room for it now, else fails with `EAGAIN`.
+pub fn send_now(socket: impl AsFd, text: &str, fd: Option<&OwnedFd>) -> rustix::io::Result<()> {
+    send_with(socket, text, fd, SendFlags::NOSIGNAL | SendFlags::DONTWAIT)
+}
+
+fn send_with(socket: impl AsFd, text: &str, fd: Option<&OwnedFd>, flags: SendFlags) -> rustix::io::Result<()> {
     let fds = fd.map(|fd| [fd.as_fd()]);
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut ancillary = SendAncillaryBuffer::new(&mut space);
     if let Some(fds) = &fds {
         ancillary.push(SendAncillaryMessage::ScmRights(fds));
     }
-    sendmsg(socket, &[IoSlice::new(text.as_bytes())], &mut ancillary, SendFlags::NOSIGNAL)?;
+    sendmsg(socket, &[IoSlice::new(text.as_bytes())], &mut ancillary, flags)?;
     Ok(())
 }
 
