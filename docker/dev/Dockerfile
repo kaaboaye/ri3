@@ -29,6 +29,11 @@ RUN pacman -S --noconfirm --needed fcitx5 fcitx5-hangul && pacman -Scc --noconfi
 # A real client of the GlobalShortcuts portal.
 RUN pacman -S --noconfirm --needed electron && pacman -Scc --noconfirm
 
+# Real clients of the smaller protocols and of X11's EWMH: night light, workspaces in another bar, remote control, Vulkan
+# on the CPU (Mesa's WSI asks for fifo and commit-timing), wmctrl and xdotool, and a pretended touchpad in the VM.
+RUN pacman -S --noconfirm --needed wlsunset waybar wayvnc vulkan-tools vulkan-swrast wmctrl xdotool xorg-xprop \
+        python-libevdev && pacman -Scc --noconfirm
+
 ARG UID=1000
 ARG GID=1000
 RUN groupadd -g ${GID} dev && useradd -m -u ${UID} -g ${GID} dev \
