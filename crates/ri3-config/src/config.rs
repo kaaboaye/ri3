@@ -13,6 +13,7 @@ mod binding;
 mod color;
 mod directives;
 mod include;
+mod output;
 #[cfg(test)]
 mod tests;
 
@@ -23,6 +24,10 @@ use std::time::Duration;
 pub use bar::{BarBinding, BarColorClass, BarColors, BarConfig, BarHiddenState, BarMode, BarPadding, BarPosition};
 pub use binding::{Binding, BindingInput, DEFAULT_MODE, Mode, Modifiers};
 pub use color::{ClientColors, Color, ColorClass};
+pub use output::{
+    AvailableMode, OutputConfig, OutputMode, OutputScale, OutputTransform, Placement, arrange_outputs, logical_size,
+    resolve_output_config, select_mode,
+};
 
 use crate::criteria::Criteria;
 use crate::parser::ConfigError;
@@ -88,6 +93,8 @@ pub struct Config {
     pub ipc_kill_timeout: Duration,
     /// `bar { … }` blocks, in config order.
     pub bars: Vec<BarConfig>,
+    /// `output <name> …` (ri3 extension, sway's syntax), one entry per name in the order first seen.
+    pub outputs: Vec<OutputConfig>,
 }
 
 impl Default for Config {
@@ -127,6 +134,7 @@ impl Default for Config {
             ipc_socket: None,
             ipc_kill_timeout: Duration::from_secs(10),
             bars: Vec::new(),
+            outputs: Vec::new(),
         }
     }
 }

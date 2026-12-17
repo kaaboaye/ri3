@@ -62,6 +62,8 @@ state INITIAL:
       -> COLOR_SINGLE
   colorclass = 'client.focused_inactive', 'client.focused_tab_title', 'client.focused', 'client.unfocused', 'client.urgent', 'client.placeholder'
       -> COLOR_BORDER
+  # ri3 extensions (not in i3) come last, so i3's tokens keep their order in error messages.
+  'output'                                 -> OUTPUT
 
 # We ignore comments and 'set' lines (variables).
 state IGNORE_LINE:
@@ -766,3 +768,48 @@ state BAR_COLORS_TEXT:
       -> call cfg_bar_color($colorclass, $border, $background, NULL); BAR_COLORS
   text = word
       -> call cfg_bar_color($colorclass, $border, $background, $text); BAR_COLORS
+
+# ri3 extension (not in i3): monitor setup with sway's syntax. Options can be combined on one line and lines
+# for the same output add up.
+# output <name|*> [mode|resolution|res [--custom] <width>x<height>[@<rate>[Hz]]] [position|pos <x> <y>]
+#                 [scale <factor>] [transform normal|90|180|270|flipped|flipped-90|flipped-180|flipped-270]
+#                 [enable|disable]
+state OUTPUT:
+  output = word
+      -> call cfg_output($output); OUTPUT_OPTION
+
+state OUTPUT_OPTION:
+  end
+      -> INITIAL
+  'mode', 'resolution', 'res'
+      -> OUTPUT_MODE
+  'position', 'pos'
+      -> OUTPUT_POSITION
+  'scale'
+      -> OUTPUT_SCALE
+  'transform'
+      -> OUTPUT_TRANSFORM
+  enabled = 'enable', 'disable'
+      -> call cfg_output_enable($enabled); OUTPUT_OPTION
+
+state OUTPUT_MODE:
+  custom = '--custom'
+      ->
+  mode = word
+      -> call cfg_output_mode($custom, $mode); OUTPUT_OPTION
+
+state OUTPUT_POSITION:
+  x = number
+      -> OUTPUT_POSITION_Y
+
+state OUTPUT_POSITION_Y:
+  y = number
+      -> call cfg_output_position(&x, &y); OUTPUT_OPTION
+
+state OUTPUT_SCALE:
+  scale = word
+      -> call cfg_output_scale($scale); OUTPUT_OPTION
+
+state OUTPUT_TRANSFORM:
+  transform = word
+      -> call cfg_output_transform($transform); OUTPUT_OPTION

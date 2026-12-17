@@ -9,7 +9,7 @@ use super::{
     AssignTarget, Assignment, BarConfig, Binding, Border, BorderStyle, Color, Config, DEFAULT_MODE, DefaultOrientation,
     Diagnostic, Exec, FocusOnWindowActivation, FocusWrapping, ForWindow, GapsKind, HideEdgeBorders, LoadError,
     LoadResult, Mode, Modifiers, MouseWarping, PopupDuringFullscreen, Problem, Size, SmartGaps, TilingDrag, TitleAlign,
-    WorkspaceConfig, WorkspaceLayout, include,
+    WorkspaceConfig, WorkspaceLayout, include, output,
 };
 use crate::criteria::Criteria;
 use crate::parser::{Call, ConfigEvent, parse_config_located};
@@ -35,6 +35,8 @@ pub(super) struct Loader {
     /// Index into `config.workspaces` of the `workspace <name> output …` line being parsed, which calls
     /// `cfg_workspace` once per output.
     workspace: Option<usize>,
+    /// Index into `config.outputs` of the `output <name> …` line being parsed.
+    output: Option<usize>,
 }
 
 impl Loader {
@@ -316,6 +318,9 @@ impl Loader {
                     }
                     config.bars.push(bar);
                 }
+            }
+            output_directive if output_directive.starts_with("cfg_output") => {
+                output::apply(config, &mut self.output, call, problems);
             }
             bar_directive if bar_directive.starts_with("cfg_bar_") => {
                 if let Some(bar) = &mut self.bar {
