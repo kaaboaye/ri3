@@ -23,8 +23,10 @@ struct WindowIdData(WindowId);
 pub struct Windows {
     by_id: HashMap<WindowId, Window>,
     next_id: u64,
-    /// Toplevels created but not yet managed (they have not done their initial commit).
+    /// Toplevels created but not yet managed: they have not done their initial commit.
     pending: Vec<Window>,
+    /// Toplevels that did, waiting for the end of the event loop iteration.
+    new: Vec<Window>,
     /// Managed Wayland windows that have drawn something.
     with_content: HashSet<WindowId>,
     /// Override-redirect X11 windows (menus, tooltips), bottom to top: not in the tree, drawn above everything
@@ -45,7 +47,7 @@ impl Windows {
 
     /// The managed or pending window whose (root) surface is `surface`, Wayland or X11.
     pub fn find_by_surface(&self, surface: &WlSurface) -> Option<Window> {
-        self.by_id.values().chain(self.pending.iter()).find(|w| w.wl_surface().is_some_and(|s| *s == *surface)).cloned()
+        self.by_id.values().chain(&self.pending).chain(&self.new).find(|w| w.wl_surface().is_some_and(|s| *s == *surface)).cloned()
     }
 
     /// The managed window of an X11 surface.
@@ -86,6 +88,12 @@ fn toplevel_info(toplevel: &ToplevelSurface) -> WindowInfo {
     }
 }
 
+fn toplevel_parent(toplevel: &ToplevelSurface) -> Option<WlSurface> {
+    with_states(toplevel.wl_surface(), |states| {
+        states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap().parent.clone()
+    })
+}
+
 impl Ri3 {
     /// Registers a new toplevel; it is managed on its initial commit, when its app id and title are known.
     pub fn add_toplevel(&mut self, window: Window) {
@@ -93,21 +101,22 @@ impl Ri3 {
         self.windows.pending.push(window);
     }
 
-    /// Called on every toplevel commit: manages it the first time.
-    pub fn manage_if_pending(&mut self, surface: &WlSurface) {
-        let Some(pos) = self.windows.pending.iter().position(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
-        else {
-            return;
-        };
-        let window = self.windows.pending.remove(pos);
-        let toplevel = window.toplevel().unwrap().clone();
+    /// Called on every toplevel commit. The initial one announces the window, but clients may still describe it
+    /// right after (portal dialogs name their parent then), so it is managed once all their requests are read.
+    pub fn toplevel_announced(&mut self, surface: &WlSurface) {
+        let is_it = |w: &mut Window| w.toplevel().is_some_and(|t| t.wl_surface() == surface);
+        self.windows.new.extend(self.windows.pending.extract_if(.., is_it));
+    }
 
-        let mut info = toplevel_info(&toplevel);
-        let parent = with_states(toplevel.wl_surface(), |states| {
-            states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap().parent.clone()
-        });
-        info.transient_for = parent.and_then(|p| self.windows.find_by_surface(&p)).and_then(|w| Windows::id_of(&w));
-        self.manage_window(window, info);
+    /// Manages the windows announced since the last call.
+    pub fn manage_new_toplevels(&mut self) {
+        for window in std::mem::take(&mut self.windows.new) {
+            let Some(toplevel) = window.toplevel().cloned() else { continue };
+            let mut info = toplevel_info(&toplevel);
+            let parent = toplevel_parent(&toplevel).and_then(|p| self.windows.find_by_surface(&p));
+            info.transient_for = parent.and_then(|w| Windows::id_of(&w));
+            self.manage_window(window, info);
+        }
     }
 
     /// Puts a new window (Wayland or X11) into the tree and lays it out.
@@ -127,6 +136,7 @@ impl Ri3 {
 
     pub fn remove_toplevel(&mut self, surface: &ToplevelSurface) {
         self.windows.pending.retain(|w| w.toplevel().is_none_or(|t| t != surface));
+        self.windows.new.retain(|w| w.toplevel().is_none_or(|t| t != surface));
         let Some(window) = self.windows.find_by_surface(surface.wl_surface()) else { return };
         self.unmanage(&window);
     }
@@ -167,6 +177,22 @@ impl Ri3 {
             w.class = fresh.class;
             w.instance = fresh.instance;
         });
+        self.apply_layout();
+    }
+
+    /// A window got another parent. One that has not drawn anything yet opens like any other dialog.
+    pub fn toplevel_parent_changed(&mut self, surface: &ToplevelSurface) {
+        let Some(window) = self.windows.find_by_surface(surface.wl_surface()) else { return };
+        let Some(con) = Windows::id_of(&window).and_then(|id| self.tree.find_window(id)) else { return };
+        let parent = toplevel_parent(surface).and_then(|p| self.windows.find_by_surface(&p));
+        let transient_for = parent.and_then(|w| Windows::id_of(&w));
+        self.tree.update_window(con, |w| {
+            w.transient_for = transient_for;
+            w.window_type = Some(if transient_for.is_some() { "dialog" } else { "normal" }.into());
+        });
+        if transient_for.is_some() && !self.tree.get(con).drawn {
+            self.tree.float_automatically(con, &Owner::User);
+        }
         self.apply_layout();
     }
 

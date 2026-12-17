@@ -279,6 +279,7 @@ impl Ri3 {
 
     /// Runs after every event loop iteration.
     pub fn after_dispatch(&mut self) {
+        self.manage_new_toplevels();
         let effects = self.tree.take_effects();
         if !effects.is_empty() {
             self.apply_effects(effects);
@@ -512,21 +513,53 @@ impl Ri3 {
         }
     }
 
-    /// `sh -c command` with the session environment: our Wayland socket, Xwayland's display, the IPC socket.
+    /// `sh -c command` in the session environment.
     pub fn session_command(&self, command: &str) -> std::process::Command {
         let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(command)
-            .env("WAYLAND_DISPLAY", &self.socket_name)
-            .env("XDG_SESSION_TYPE", "wayland")
-            .env("XDG_CURRENT_DESKTOP", "ri3")
-            .env(ri3_ipc::SOCKET_ENV, &self.ipc_socket)
-            .env(ri3_ipc::RI3_SOCKET_ENV, &self.ipc_socket);
-        match self.xwayland.display {
-            Some(display) => cmd.env("DISPLAY", format!(":{display}")),
-            None => cmd.env_remove("DISPLAY"),
-        };
+        cmd.arg("-c").arg(command).env_remove("DISPLAY").envs(self.session_env());
         cmd
+    }
+
+    /// What programs of this session need to find it: our Wayland socket, Xwayland's display, the IPC socket.
+    fn session_env(&self) -> Vec<(&'static str, OsString)> {
+        let mut env: Vec<(&'static str, OsString)> = vec![
+            ("WAYLAND_DISPLAY", self.socket_name.clone()),
+            ("XDG_SESSION_TYPE", "wayland".into()),
+            ("XDG_CURRENT_DESKTOP", "ri3".into()),
+            (ri3_ipc::SOCKET_ENV, self.ipc_socket.clone().into()),
+            (ri3_ipc::RI3_SOCKET_ENV, self.ipc_socket.clone().into()),
+        ];
+        if let Some(display) = self.xwayland.display {
+            env.push(("DISPLAY", format!(":{display}").into()));
+        }
+        if let Some(name) = &self.agent_name {
+            // Chromium and Chrome run once per profile: with the user's profile they would open the page in the
+            // user's running browser instead of here. Kept per session name, so logins survive.
+            env.push(("CHROME_CONFIG_HOME", crate::agent::session_state_dir(name).join("config").into()));
+        }
+        env
+    }
+
+    /// Gives the session environment to programs D-Bus starts on demand, like the portal behind Chromium's file
+    /// chooser. Otherwise they open their windows wherever D-Bus itself was started, for an agent session in the
+    /// user's ri3. Only for a bus that belongs to this session: an agent's private one, or the user's on real
+    /// hardware (where systemd's user services get it too).
+    pub fn export_session_env(&self) {
+        let systemd = matches!(self.backend, Backend::Udev(_));
+        if !systemd && std::env::var_os(crate::agent::PRIVATE_BUS_ENV).is_none() {
+            return;
+        }
+        let mut cmd = std::process::Command::new("dbus-update-activation-environment");
+        cmd.args(systemd.then_some("--systemd"));
+        for (name, value) in self.session_env() {
+            let mut assignment = OsString::from(format!("{name}="));
+            assignment.push(value);
+            cmd.arg(assignment);
+        }
+        match cmd.status() {
+            Ok(status) if status.success() => {}
+            result => tracing::warn!(?result, "could not update D-Bus's environment; portals may not work"),
+        }
     }
 
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {

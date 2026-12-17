@@ -5,7 +5,11 @@ at it):
     ./dev sh -c 'target/debug/ri3 --backend headless --headless-outputs 1280x720 \
         -c /src/tests/e2e/test.config --exec /src/tests/e2e/commands.sh'
 
-Screenshots land in `target/e2e/`.
+`./dev tests/e2e/run-all.sh` runs all of them side by side (under a minute) and ends with a summary. Scripts check
+themselves (`ok`/`FAIL` lines) or print what happened, which is compared with `expected/NAME`; after an intended
+change, copy the new output from `target/e2e/out/NAME`.
+
+Screenshots and logs land in `target/e2e/`.
 
 `bar.sh` needs `-c /src/tests/e2e/bar.config` and the layer-shell test client from
 `./dev cargo build --workspace --examples`.

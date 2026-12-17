@@ -175,6 +175,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     if xwayland {
         state.start_xwayland();
     }
+    state.export_session_env();
 
     state.apply_layout();
     state.run_startup_execs(true);

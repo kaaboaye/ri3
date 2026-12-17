@@ -133,6 +133,16 @@ impl Tree {
         true
     }
 
+    /// Makes a window float because of what it is (a dialog), like new windows that are known to be one.
+    pub fn float_automatically(&mut self, con: ConId, owner: &Owner) -> bool {
+        let changed = self.floating_enable(con, true, owner);
+        if changed {
+            self.get_mut(con).floating = FloatingState::AutoOn;
+            self.get_mut(con).border_width = self.settings.default_floating_border_width;
+        }
+        changed
+    }
+
     /// What a floating window without a position is centered over: the window it belongs to (a dialog's parent),
     /// or its workspace.
     fn floating_home(&self, con: ConId, ws: ConId) -> Rect {

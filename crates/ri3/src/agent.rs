@@ -26,6 +26,9 @@ use crate::state::Ri3;
 /// Screenshots are scaled down to fit this size, as computer-use models expect.
 pub const SCREENSHOT_MAX: (u32, u32) = (1280, 800);
 
+/// Set for a session's ri3 when its D-Bus session bus is its own.
+pub const PRIVATE_BUS_ENV: &str = "RI3_PRIVATE_BUS";
+
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
@@ -78,6 +81,14 @@ fn error(message: impl Into<String>) -> Value {
 /// The socket of the agent session called `name`.
 pub fn session_socket(name: &str) -> PathBuf {
     runtime_dir().join(format!("agent-{name}.sock"))
+}
+
+/// Where a session keeps what should outlive it, like browser profiles:
+/// `$XDG_STATE_HOME/ri3/sessions/NAME`.
+pub fn session_state_dir(name: &str) -> PathBuf {
+    let state = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = || std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state"));
+    state.or_else(home).unwrap_or_else(std::env::temp_dir).join("ri3/sessions").join(name)
 }
 
 fn valid_session_name(name: &str) -> bool {
@@ -262,14 +273,13 @@ impl Ri3 {
         self.tree.settings.assign.push(Assignment { criteria, target: AssignTarget::Workspace(workspace.clone()) });
 
         let exe = std::env::current_exe().map_err(|e| format!("cannot find the ri3 binary: {e}"))?;
-        // A private D-Bus session keeps portals (file chooser) and notifications inside the session.
-        let mut cmd = if which("dbus-run-session") {
-            let mut c = Command::new("dbus-run-session");
-            c.arg("--").arg(&exe);
-            c
-        } else {
-            Command::new(&exe)
-        };
+        // A private D-Bus session keeps portals (file chooser) and notifications inside the session. Without it
+        // they would show up in the user's, so there is no fallback.
+        if !which("dbus-run-session") {
+            return Err("agent sessions need dbus-run-session (package dbus)".into());
+        }
+        let mut cmd = Command::new("dbus-run-session");
+        cmd.arg("--").arg(&exe).env(PRIVATE_BUS_ENV, "1");
         // Its own process group, so stopping the session reaches everything started in it.
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         cmd.arg("--agent")

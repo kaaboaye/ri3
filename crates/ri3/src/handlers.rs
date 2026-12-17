@@ -64,7 +64,7 @@ impl CompositorHandler for Ri3 {
         }
         handle_xdg_commit(&mut self.popups, surface);
         self.layer_surface_commit(surface);
-        self.manage_if_pending(surface);
+        self.toplevel_announced(surface);
         self.needs_redraw = true;
     }
 }
@@ -192,6 +192,10 @@ impl XdgShellHandler for Ri3 {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.remove_toplevel(&surface);
+    }
+
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        self.toplevel_parent_changed(&surface);
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {

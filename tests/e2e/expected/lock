@@ -1,0 +1,13 @@
+unlocked: 1280x720 242424:96%, 285577:3%, 4c7899:0%
+locked: 1280x720 ff00ff:100%
+locker 1 saw: focus locked key s key e key c key r key e key t key  
+locker-dead: 1280x720 000000:100%
+new-locker: 1280x720 ff00ff:100%
+locker 2 saw: locked focus unlocked 
+after-unlock: 1280x720 242424:96%, 285577:3%, 4c7899:0%
+the app got: before after 
+swaylock -f exit 0
+swaylock: 1280x720 0000ff:100%
+swaylock-first-key: 1280x720 0000ff:99%, 00003f:1%, 337d00:0%
+swaylock-backspace: 1280x720 0000ff:99%, ad7b73:1%, e5a445:0%
+ri3 exited with 0

@@ -30,6 +30,7 @@ run smoke 1280x720 test.config
 run layout 1280x720 test.config
 run commands 1280x720 test.config
 run agent 1920x1080 test.config
+run upload 1920x1080 test.config
 run xwayland 1280x720 test.config
 run bar 1280x720 bar.config
 run outputs 1920x1080,1280x720 outputs.config
@@ -45,8 +46,14 @@ wait
 
 for name in $names; do
     echo "===== $name"
+    # Scenarios that print what happened instead of checking it themselves are compared with a recorded run.
+    if [ -f "tests/e2e/expected/$name" ] && ! diff "tests/e2e/expected/$name" "$out/$name" >"$out/$name.diff"; then
+        echo "FAIL output differs from tests/e2e/expected/$name" >>"$out/$name"
+        cat "$out/$name.diff" >>"$out/$name"
+    fi
     cat "$out/$name"
 done
+rm -f "$out"/*.diff
 failed=$(grep -lE '^FAIL|exited with [^0]' "$out"/* | xargs -rn1 basename | tr '\n' ' ')
 panicked=$(grep -l 'panicked at' target/e2e/*.log | xargs -rn1 basename | tr '\n' ' ')
 echo "===== ${failed:+failed: $failed}${panicked:+panics: $panicked}"
