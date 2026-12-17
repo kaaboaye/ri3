@@ -10,8 +10,9 @@ fails=0
 
 msg() { $M -s "$SOCK" "$@"; }
 win() { xdotool search --name "^$1\$" 2>/dev/null | head -1; }
-wait_win() { for _ in $(seq 50); do [ -n "$(win "$1")" ] && return; sleep 0.1; done; }
-settle() { sleep 0.4; }
+# Generous: a busy machine may take seconds to start an xterm, and a workspace left empty is gone.
+wait_win() { for _ in $(seq 200); do [ -n "$(win "$1")" ] && return; sleep 0.1; done; }
+settle() { sleep 0.6; }
 # Where a window is, as the tree says: workspace, output, floating, sticky, fullscreen, urgent.
 where() {
     msg -t get_tree | python3 -c '
