@@ -140,6 +140,8 @@ exec 3>"$work/cmd"
 wait_for "$msg -t screencast | jq -e '.picker != null'" 100 || { fail "the picker did not open"; finish; }
 echo "picker offers:"
 $msg -t screencast | jq -r '.picker.candidates[] | "  \(.hint)  \(.kind)  \(.label)  (\(.detail))"'
+sleep 0.2
+/src/target/debug/ri3-agent user-screenshot -o "$out/screencast-picker.png" >/dev/null
 $msg -t screencast "{\"action\":\"pick\",\"con_id\":$group}" | jq -e .success >/dev/null || fail "pick"
 wait_for "grep -q '^started' $work/client.out" 100 || { fail "the cast did not start: $(cat "$work/client.out")"; finish; }
 grep '^started' "$work/client.out"

@@ -368,7 +368,7 @@ impl Scene<'_> {
     }
 }
 
-fn push_decos<R>(renderer: &mut R, decos: Vec<Deco>, elements: &mut Vec<OutputElements<R>>)
+pub fn push_decos<R>(renderer: &mut R, decos: Vec<Deco>, elements: &mut Vec<OutputElements<R>>)
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + Texture + 'static,

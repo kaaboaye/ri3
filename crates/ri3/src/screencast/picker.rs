@@ -6,18 +6,17 @@
 use std::collections::HashMap;
 
 use smithay::backend::renderer::element::Kind;
-use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
 use smithay::input::keyboard::Keysym;
 use smithay::output::Output;
-use smithay::utils::{Logical, Point, Rectangle, Scale};
+use smithay::utils::{Logical, Point, Scale};
 
 use ri3_tree::Rect;
 
 use super::target::{Candidate, Kind as CandidateKind};
-use crate::render::{Origin, OutputElements};
-use crate::text::Text;
+use crate::render::{Deco, Origin, OutputElements, push_decos};
+use crate::text::{Text, TextBuffer};
 
 const DIM: [f32; 4] = [0.0, 0.0, 0.0, 0.5];
 const PANEL: [f32; 4] = [0.133, 0.133, 0.133, 1.0];
@@ -55,21 +54,26 @@ pub struct Picker {
     pub selected: usize,
     /// The output showing the list.
     list_output: String,
-    /// Clickable areas from the last frame (absolute logical coordinates) and the candidate each chooses.
-    targets: Vec<(Rect, usize)>,
+    title: String,
+    /// Clickable areas of each output's last frame, front to back (absolute logical coordinates), and the
+    /// candidate each chooses.
+    targets: HashMap<String, Vec<(Rect, usize)>>,
     /// Color buffers kept between frames, so only what changed is drawn again.
     solids: HashMap<(String, u32), SolidColorBuffer>,
 }
 
 impl Picker {
-    pub fn new(session: String, candidates: Vec<Candidate>, list_output: String) -> Picker {
+    /// `app_id` may be empty (apps outside a sandbox often have none); `selected` is highlighted first.
+    pub fn new(session: String, app_id: &str, candidates: Vec<Candidate>, selected: usize, list_output: String) -> Picker {
+        let app = if app_id.is_empty() { "an app" } else { app_id };
         Picker {
             session,
             candidates,
             typed: String::new(),
-            selected: 0,
+            selected,
             list_output,
-            targets: Vec::new(),
+            title: format!("Share with {app}: press a key or click. Arrows and Enter work too, Escape cancels."),
+            targets: HashMap::new(),
             solids: HashMap::new(),
         }
     }
@@ -114,7 +118,7 @@ impl Picker {
     /// A click at an absolute logical position.
     pub fn click(&self, at: Point<f64, Logical>) -> Action {
         let (x, y) = (at.x.floor() as i32, at.y.floor() as i32);
-        let hit = self.targets.iter().find(|(r, _)| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
+        let hit = self.targets.values().flatten().find(|(r, _)| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
         match hit {
             Some(&(_, i)) => Action::Choose(i),
             None => Action::None,
@@ -148,144 +152,124 @@ impl Picker {
         R::TextureId: Send + Clone + Texture + 'static,
     {
         let name = output.name();
-        if name == self.list_output {
-            self.targets.clear();
-        }
-        let mut front: Vec<OutputElements<R>> = Vec::new();
-        let mut solids: Vec<SolidColorRenderElement> = Vec::new();
-        let mut texts: Vec<(crate::text::TextBuffer, Rect)> = Vec::new();
-        let mut key = 0u32;
-        let mut next_key = || {
-            key += 1;
-            key
-        };
+        let mut next_key = 0u32..;
+        let mut key = || next_key.next().expect("endless");
+        let mut targets: Vec<(Rect, usize)> = Vec::new();
+        let mut elements: Vec<OutputElements<R>> = Vec::new();
 
-        // The list of everything, on the output that had the focus.
+        // In front: the list of everything, on the output that had the focus.
         if name == self.list_output {
+            let mut layer = Layer::default();
             let line = text.font_height(font) + 8;
             let width = (output_rect.width - 80).clamp(200, 900);
-            let max_rows = ((output_rect.height - 80) / line - 2).max(1) as usize;
-            let rows = self.candidates.len().min(max_rows);
-            let height = line * (rows as i32 + 2) + 8;
+            let rows = self.candidates.len().min(((output_rect.height - 80) / line - 2).max(1) as usize);
+            let height = line * (rows as i32 + 1) + 16;
             let panel = Rect::new(
                 output_rect.x + (output_rect.width - width) / 2,
                 output_rect.y + (output_rect.height - height) / 2,
                 width,
                 height,
             );
-            let title = "Share with an app: press a key, click, or use the arrows and Enter. Escape cancels.";
-            texts.push((text_or_skip(text, title, font, WHITE, (width - 24, line), origin.scale), Rect::new(panel.x + 12, panel.y + 4, width - 24, line)));
-            // Keep the selected row in view.
-            let first = self.selected.saturating_sub(rows.saturating_sub(1));
+            let title = Rect::new(panel.x + 12, panel.y + 4, width - 24, line);
+            layer.text(text.render(&self.title, font, WHITE, title.width, title.height, origin.scale), title);
+            // The label and what it is share the width 3:2; long lists scroll to the selected row.
+            let detail_x = panel.x + width * 3 / 5;
+            let first = (self.selected + 1).saturating_sub(rows);
             for (row, i) in (first..self.candidates.len()).take(rows).enumerate() {
                 let c = self.candidates[i].clone();
-                let y = panel.y + 4 + line * (row as i32 + 1) + line / 2;
+                let y = panel.y + 12 + line * (row as i32 + 1);
                 let row_rect = Rect::new(panel.x + 4, y, width - 8, line);
                 if i == self.selected {
-                    let selected = self.solid(output, next_key(), row_rect, SELECTED_ROW, origin);
-                    solids.extend(selected);
+                    layer.solids.extend(self.solid(output, key(), row_rect, SELECTED_ROW, origin));
                 }
-                let indent = 16 * c.depth as i32;
-                let hint_x = panel.x + 12;
-                texts.push((text_or_skip(text, &c.hint, Some(BADGE_FONT), kind_color(c.kind), (40, line), origin.scale), Rect::new(hint_x, y, 40, line)));
-                let label_x = hint_x + 48 + indent;
-                let label_width = ((width - (label_x - panel.x)) * 3 / 5).max(40);
-                texts.push((text_or_skip(text, &c.label, font, WHITE, (label_width, line), origin.scale), Rect::new(label_x, y, label_width, line)));
-                let detail_x = label_x + label_width + 12;
-                let detail_width = (panel.x + width - 12 - detail_x).max(10);
+                let label_x = panel.x + 60 + 16 * c.depth as i32;
                 let detail = format!("{} · {}", c.kind.name(), c.detail);
-                texts.push((text_or_skip(text, &detail, font, GREY, (detail_width, line), origin.scale), Rect::new(detail_x, y, detail_width, line)));
-                self.targets.push((row_rect, i));
+                for (string, font, color, x, end) in [
+                    (&c.hint, Some(BADGE_FONT), kind_color(c.kind), panel.x + 12, panel.x + 56),
+                    (&c.label, font, WHITE, label_x, detail_x - 12),
+                    (&detail, font, GREY, detail_x, panel.x + width - 12),
+                ] {
+                    let at = Rect::new(x, y, end - x, line);
+                    layer.text(text.render(string, font, color, at.width, at.height, origin.scale), at);
+                }
+                targets.push((row_rect, i));
             }
-            let border = 2;
-            solids.extend(self.solid(output, next_key(), panel, PANEL, origin));
-            let outer = Rect::new(panel.x - border, panel.y - border, panel.width + 2 * border, panel.height + 2 * border);
-            solids.extend(self.solid(output, next_key(), outer, BORDER, origin));
+            layer.solids.extend(self.solid(output, key(), panel, PANEL, origin));
+            let outer = Rect::new(panel.x - 2, panel.y - 2, panel.width + 4, panel.height + 4);
+            layer.solids.extend(self.solid(output, key(), outer, BORDER, origin));
+            layer.push_to(renderer, origin, &mut elements);
         }
 
-        // Hint badges and outlines of what is on this output. Nested candidates share the top-left corner, so
-        // their badges move right with depth; windows get theirs in the middle.
-        let on_this_output: Vec<usize> = (0..self.candidates.len())
-            .filter(|&i| {
-                let c = &self.candidates[i];
-                c.output.as_deref() == Some(name.as_str()) && c.on_screen.is_some()
-            })
+        // Behind it: hint badges and outlines of what is visible here. Nested candidates share the top-left
+        // corner, so their badges move right with depth; windows get theirs in the middle of their top edge.
+        let visible: Vec<(usize, Candidate, Rect)> = self
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.output.as_deref() == Some(name.as_str()))
+            .filter_map(|(i, c)| Some((i, c.clone(), c.on_screen?)))
             .collect();
+        let mut badges = Layer::default();
         let badge_h = text.font_height(Some(BADGE_FONT)) + 6;
-        for &i in &on_this_output {
-            let c = self.candidates[i].clone();
-            let r = c.on_screen.expect("filtered");
+        for (i, c, r) in &visible {
             let badge_w = 14 + 10 * c.hint.len() as i32;
-            let badge = if c.kind == CandidateKind::Window {
-                Rect::new(r.x + (r.width - badge_w) / 2, r.y + (r.height - badge_h) / 2, badge_w, badge_h)
-            } else {
-                Rect::new(r.x + 8 + (badge_w + 6) * c.depth as i32, r.y + 8, badge_w, badge_h)
+            let x = match c.kind {
+                CandidateKind::Window => r.x + (r.width - badge_w) / 2,
+                _ => r.x + 8 + (badge_w + 6) * c.depth as i32,
             };
-            let color = kind_color(c.kind);
-            texts.push((text_or_skip(text, &c.hint, Some(BADGE_FONT), WHITE, (badge_w - 8, badge_h - 2), origin.scale), Rect::new(badge.x + 5, badge.y + 1, badge_w - 8, badge_h - 2)));
-            solids.extend(self.solid(output, next_key(), Rect::new(badge.x + 2, badge.y + 2, badge.width - 4, badge.height - 4), PANEL, origin));
-            solids.extend(self.solid(output, next_key(), badge, color, origin));
-            self.targets.push((badge, i));
+            let badge = Rect::new(x, r.y + 8, badge_w, badge_h);
+            let inside = Rect::new(badge.x + 2, badge.y + 2, badge.width - 4, badge.height - 4);
+            let letter = Rect::new(badge.x + 7, badge.y + 1, badge.width - 8, badge.height - 2);
+            badges.text(text.render(&c.hint, Some(BADGE_FONT), WHITE, letter.width, letter.height, origin.scale), letter);
+            badges.solids.extend(self.solid(output, key(), inside, PANEL, origin));
+            badges.solids.extend(self.solid(output, key(), badge, kind_color(c.kind), origin));
+            targets.push((badge, *i));
         }
-        for &i in &on_this_output {
-            let c = &self.candidates[i];
-            let r = c.on_screen.expect("filtered");
-            let (w, color) = if i == self.selected { (4, WHITE) } else { (2, kind_color(c.kind)) };
-            let inset = if c.kind == CandidateKind::Output { 0 } else { 1 };
-            let r = Rect::new(r.x + inset, r.y + inset, r.width - 2 * inset, r.height - 2 * inset);
+        badges.push_to(renderer, origin, &mut elements);
+
+        let mut back = Layer::default();
+        // Outlines of nested candidates touch: the selected one first (in front), then from the inside out.
+        let selected = self.selected;
+        let selected_first = visible.iter().filter(|(i, ..)| *i == selected).chain(visible.iter().rev());
+        for (i, c, r) in selected_first {
+            let (w, color) = if *i == selected { (4, WHITE) } else { (2, kind_color(c.kind)) };
             for edge in [
                 Rect::new(r.x, r.y, r.width, w),
                 Rect::new(r.x, r.y + r.height - w, r.width, w),
                 Rect::new(r.x, r.y + w, w, r.height - 2 * w),
                 Rect::new(r.x + r.width - w, r.y + w, w, r.height - 2 * w),
             ] {
-                solids.extend(self.solid(output, next_key(), edge, color, origin));
+                back.solids.extend(self.solid(output, key(), edge, color, origin));
             }
         }
-        solids.extend(self.solid(output, next_key(), output_rect, DIM, origin));
+        back.solids.extend(self.solid(output, key(), output_rect, DIM, origin));
+        back.push_to(renderer, origin, &mut elements);
 
-        for (buffer, at) in texts {
-            if buffer.size.0 <= 0 {
-                continue;
-            }
-            let src = Rectangle::from_size((buffer.size.0 as f64, buffer.size.1 as f64).into());
-            let element = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                origin.point(at.x, at.y).to_f64(),
-                &buffer.buffer,
-                None,
-                Some(src),
-                Some((at.width, at.height).into()),
-                Kind::Unspecified,
-            );
-            if let Ok(e) = element {
-                front.push(OutputElements::Text(e));
-            }
-        }
-        front.extend(solids.into_iter().map(OutputElements::Solid));
-        front
+        self.targets.insert(name, targets);
+        elements
     }
 }
 
-/// Rendered text, or an empty buffer (skipped when drawing) if there is nothing to draw.
-fn text_or_skip(
-    text: &mut Text,
-    s: &str,
-    font: Option<&str>,
-    color: [f32; 4],
-    (width, height): (i32, i32),
-    scale: f64,
-) -> crate::text::TextBuffer {
-    text.render(s, font, color, width, height, scale).unwrap_or_else(|| crate::text::TextBuffer {
-        buffer: smithay::backend::renderer::element::memory::MemoryRenderBuffer::new(
-            smithay::backend::allocator::Fourcc::Argb8888,
-            (1, 1),
-            1,
-            smithay::utils::Transform::Normal,
-            None,
-        ),
-        size: (0, 0),
-    })
+/// Text in front of solid rectangles, each front to back.
+#[derive(Default)]
+struct Layer {
+    texts: Vec<(TextBuffer, Rect)>,
+    solids: Vec<SolidColorRenderElement>,
+}
+
+impl Layer {
+    fn text(&mut self, buffer: Option<TextBuffer>, at: Rect) {
+        self.texts.extend(buffer.map(|b| (b, at)));
+    }
+
+    fn push_to<R>(self, renderer: &mut R, origin: Origin, elements: &mut Vec<OutputElements<R>>)
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + Texture + 'static,
+    {
+        let decos = self.texts.into_iter().map(|(buffer, at)| Deco::Text(buffer, origin.point(at.x, at.y), (at.width, at.height)));
+        push_decos(renderer, decos.chain(self.solids.into_iter().map(Deco::Solid)).collect(), elements);
+    }
 }
 
 #[cfg(test)]
@@ -308,7 +292,7 @@ mod tests {
                 on_screen: None,
             })
             .collect();
-        Picker::new("s".into(), candidates, "OUT".into())
+        Picker::new("s".into(), "", candidates, 0, "OUT".into())
     }
 
     #[test]
@@ -343,7 +327,7 @@ mod tests {
     #[test]
     fn clicks_hit_rows_and_badges() {
         let mut p = picker(2);
-        p.targets = vec![(Rect::new(10, 10, 100, 20), 1)];
+        p.targets.insert("OUT".into(), vec![(Rect::new(10, 10, 100, 20), 1)]);
         assert_eq!(p.click((50.0, 15.0).into()), Action::Choose(1));
         assert_eq!(p.click((5.0, 15.0).into()), Action::None);
     }

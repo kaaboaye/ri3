@@ -39,13 +39,13 @@ use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, Mode, PostAction, RegistrationToken};
 use smithay::utils::{Clock, Logical, Monotonic, Point, Rectangle, SERIAL_COUNTER};
 
-use ri3_tree::Rect;
+use ri3_tree::{Owner, Rect};
 
 use self::capture::{CastRender, Geometry, OffscreenPicture, Outcome, Pointer, Source};
 use self::picker::Action;
 use self::portal::{Portal, SourceOptions, StartOutcome, StreamInfo, ToCompositor};
 use self::stream::{CastStream, PipeWire, State};
-use self::target::{OutputInfo, Target};
+use self::target::{Kind, OutputInfo, Target};
 use crate::backend::RendererJob;
 use crate::backend::cursor::CursorTheme;
 use crate::render::Scene;
@@ -267,7 +267,17 @@ impl Ri3 {
             return;
         }
         let list_output = self.focused_output().map(|o| o.name()).unwrap_or_default();
-        self.screencast.picker = Some(Picker::new(request.session.clone(), candidates, list_output));
+        // Sharing the group one is working in is the common case: highlight the innermost one around the focus.
+        let focused = self.tree.focused(&Owner::User);
+        let selected = candidates
+            .iter()
+            .rposition(|c| match c.target {
+                Target::Con(con) => c.kind == Kind::Group && focused.is_some_and(|f| self.tree.has_ancestor(f, con)),
+                Target::Output(_) => false,
+            })
+            .unwrap_or(0);
+        let picker = Picker::new(request.session.clone(), &request.app_id, candidates, selected, list_output);
+        self.screencast.picker = Some(picker);
         self.screencast.picking = Some(request);
         self.needs_redraw = true;
     }
@@ -316,6 +326,11 @@ impl Ri3 {
         match event {
             InputEvent::Keyboard { event, .. } => {
                 let keyboard = self.seat.get_keyboard().unwrap();
+                // Switching VTs and the emergency exit keep working.
+                let mods = keyboard.modifier_state();
+                if mods.ctrl && mods.alt {
+                    return Some(InputEvent::Keyboard { event });
+                }
                 let pressed = event.state() == KeyState::Pressed;
                 let serial = SERIAL_COUNTER.next_serial();
                 let sym = keyboard.input::<Keysym, _>(self, event.key_code(), event.state(), serial, Event::time(&event), |_, _, handle| {
