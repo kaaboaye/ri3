@@ -284,8 +284,11 @@ impl Ri3 {
         // Only the answer to the latest size says what the window makes of it.
         let asked = toplevel.with_committed_state(|state| state.and_then(|s| s.size));
         let latest = toplevel.with_pending_state(|state| state.size);
+        // A layout that waits for its turn may give it another size, for example the end of a resize by mouse.
+        let queued = self.layouts.transactions.latest().placement(id).filter(|p| !p.natural_size);
+        let superseded = queued.is_some_and(|p| asked != Some((p.rect.width, p.rect.height).into()));
         let size = window.geometry().size;
-        if asked == latest && self.tree.window_drew(con, size.w, size.h) {
+        if asked == latest && !superseded && self.tree.window_drew(con, size.w, size.h) {
             self.apply_layout();
         }
     }
