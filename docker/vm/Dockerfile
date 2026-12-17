@@ -11,6 +11,7 @@ RUN echo 'Server = https://archive.archlinux.org/packages/.all' >>/etc/pacman.d/
         linux busybox qemu-system-x86 qemu-ui-egl-headless \
         qemu-hw-display-virtio-gpu-gl qemu-hw-display-virtio-gpu-pci-gl \
         qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci \
+        lightdm lightdm-gtk-greeter zsh xorg-xrdb numlockx \
     && pacman -Scc --noconfirm
 
 COPY mkinitramfs.sh init /vm/

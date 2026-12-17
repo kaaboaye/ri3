@@ -32,7 +32,7 @@ pub fn listen(
     explicit: Option<&Path>,
     process: u32,
 ) -> io::Result<PathBuf> {
-    let dir = runtime_dir();
+    let dir = ri3_ipc::runtime_dir();
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     remove_dead_sockets(&dir);
@@ -86,10 +86,6 @@ fn remove_dead_sockets(dir: &Path) {
 }
 
 /// `$XDG_RUNTIME_DIR/ri3`, where ri3 keeps its sockets.
-pub fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("ri3")
-}
-
 /// Writes a whole message, temporarily blocking (replies and events are small except screenshots).
 fn send(stream: &UnixStream, message_type: u32, payload: &[u8]) -> io::Result<()> {
     stream.set_nonblocking(false)?;
@@ -196,6 +192,7 @@ impl Ri3 {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default(),
+                docs: self.guide.as_ref().map(|p| p.display().to_string()),
             }),
             Some(MessageType::GetBindingModes) => {
                 let mut modes = vec!["default".to_string()];

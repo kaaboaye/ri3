@@ -1,0 +1,120 @@
+# You are in a ri3 session
+
+This guide is for AI agents (and scripts) that look at the desktop they run on. It comes with the ri3 that runs here
+and matches its version.
+
+**ri3 is a Wayland compositor that behaves like the i3 window manager.** It reads i3's config, takes i3's commands and
+speaks i3's IPC protocol, so what you know about i3 4.25 applies to windows, workspaces, bindings and the bar. It is
+*not* i3 (there is no X server behind the screen) and not sway (no `swaymsg`, no `get_inputs`), though its monitor and
+input settings use sway's syntax.
+
+How to tell: `XDG_CURRENT_DESKTOP=ri3`, and `i3-msg -t get_version` says `4.25.1 (ri3 …)`. `I3SOCK` and `WAYLAND_DISPLAY`
+are set in everything ri3 starts. From outside (ssh, cron) find them:
+
+    export I3SOCK=$(ls "${XDG_RUNTIME_DIR}"/ri3/ipc-socket.* | head -1)
+    export WAYLAND_DISPLAY=wayland-1      # the suffix of ${XDG_RUNTIME_DIR}/ri3/bin-wayland-1
+    export PATH="${XDG_RUNTIME_DIR}/ri3/bin-${WAYLAND_DISPLAY}:${PATH}"
+
+## Somebody is sitting at this screen
+
+Focus, keyboard, pointer and clipboard are the user's. `focus`, `workspace`, opening windows and typing with `wtype`
+interrupt them, so do that only if it is what they asked for. Looking (`get_tree`, `grim`) disturbs nobody, but shows
+their private windows.
+
+**To operate an app or a browser yourself, use an agent session**: a desktop of your own with its own pointer, keyboard
+focus, clipboard and windows. The user sees it as one window on its own workspace and can step in.
+
+    ri3-agent session start NAME                    # also finds a running one; pick a name for the task
+    export RI3_AGENT_SESSION=NAME
+    ri3-agent launch chromium https://example.com   # its own browser profile, kept for this NAME
+    ri3-agent screenshot                            # prints the path of a PNG to look at
+    ri3-agent left_click 640 400                    # pixels of that screenshot
+    ri3-agent type 'some text'                      # secrets: … | ri3-agent type --stdin
+    ri3-agent key ctrl+l
+    ri3-agent windows
+    ri3-agent session stop NAME                     # when you are done
+
+- `ri3-agent --help` lists all actions, `ri3-agent mcp` is the same as an MCP server.
+- `user_in_control`: the user is in your session right now, for example to log in for you. Wait, then try again.
+- File choosers and dialogs open inside the session; type a path into them.
+
+## Which tools work
+
+| to | use | does not work here |
+| --- | --- | --- |
+| list windows, workspaces, monitors | `ri3-msg -t get_tree`, `get_workspaces`, `get_outputs` (JSON); i3ipc libraries | `wmctrl`, `xdotool search`, `xprop`, `xwininfo`, `xrandr`: they only see X11 apps |
+| screenshot of the user's screen | `grim FILE.png`, `grim -o DP-1 FILE.png`, `grim -g "X,Y WxH" FILE.png`, region picked by the user: `slurp` | `maim`, `scrot`, `import`: black pictures |
+| clipboard | `wl-copy`, `wl-paste` (`-l` lists the types); `xclip` and `xsel` work too | |
+| type or press keys in the user's windows | `wtype TEXT`, `wtype -M ctrl v -m ctrl` | `xdotool`: X11 apps only |
+| monitors: mode, scale, position | `output` lines in the config; `wlr-randr` for a try | `xrandr`, `autorandr` |
+| monitors on/off | `ri3-msg 'output * power off'` (`on`) | `xset dpms` |
+| keyboard layout, mouse, touchpad | `input` lines in the config | `setxkbmap`, `xmodmap`, `xinput`, `xset r` |
+| lock | `swaylock -f`, `loginctl lock-session` if swayidle runs (`i3lock` starts swaylock here) | `xss-lock`, `xautolock` |
+| idle time, video keeps the screen on | `swayidle`; apps inhibit it themselves | `xset s`, `xprintidle` |
+| wallpaper | `swaybg` | `feh --bg-fill`, `nitrogen`, `xsetroot` |
+| menus | `rofi` (2.0 or later), `fuzzel` | `dmenu` runs on X11 |
+| record or share the screen | the desktop portal (Chromium, Firefox, OBS), `wf-recorder` | `ffmpeg -f x11grab`, `simplescreenrecorder` |
+| tray icons | StatusNotifierItem (`nm-applet --indicator`) | X11 tray icons |
+
+X11 apps run through Xwayland (`DISPLAY` is set), so X11 tools start and may even succeed without any effect on the
+screen. Do not conclude from them that a window or monitor is missing.
+
+Windows with their place, for `focus`, `grim -g` and so on (coordinates are the same everywhere; on a monitor with scale
+1.5 they are 1/1.5 of its pixels):
+
+    ri3-msg -t get_tree | jq -r '.. | objects | select(.app_id? or .window?) |
+        "\(.id)\t\(.app_id // .window_properties.class)\t\(.rect.x),\(.rect.y) \(.rect.width)x\(.rect.height)\t\(.name)"'
+
+`window` is a number for X11 windows and null for Wayland ones, which have an `app_id` instead.
+
+## Commands
+
+`ri3-msg COMMAND` runs any i3 command and prints `[{"success":true}]` or the error (`i3-msg` is the same program here):
+
+    ri3-msg '[con_id=94]' focus
+    ri3-msg '[app_id="thunderbird"] move container to workspace 4'     # also: class, title, workspace, con_mark …
+    ri3-msg 'exec --no-startup-id foot'     # started by ri3, so it outlives your shell; opens on the user's workspace
+
+`ri3-msg -t subscribe -m '["window","workspace"]'` follows events. `restart` is safe: ri3 starts anew (also into a new
+version) and all apps stay open. `exit` ends the session and with it every app, probably including you. Never kill
+`ri3`, `ri3-session` or `Xwayland`.
+
+## Configuration
+
+ri3 reads the first of `~/.config/ri3/config`, `~/.config/i3/config` (and i3's other places); `ri3-msg -t get_version`
+names the file in `loaded_config_file_name`. Usually the ri3 one has `include ~/.config/i3/config` and the differences
+below, so i3 and ri3 share everything else: change bindings, colors and the bar in the i3 file, and monitors, input
+devices, idle and locking in the ri3 one.
+
+    ri3 -C                 # check it: errors, and lines that use X11-only programs with what to use instead
+    ri3-msg reload         # apply it; `exec` lines only run at login, `exec_always` ones now too
+
+Beyond i3's syntax:
+
+    output DP-1 mode 2560x1440@144Hz position 0 0
+    output DP-3 mode 3840x2160@60Hz scale 1.5 position 2560 0
+    input type:keyboard {
+        xkb_layout pl
+        xkb_numlock enabled
+        repeat_delay 250
+        repeat_rate 40
+    }
+    input type:touchpad tap enabled
+    primary_selection disabled          # no middle click paste
+
+- Monitors go by the kernel's names (`DP-1`, see `ri3-msg -t get_outputs`); names from `xrandr` on amdgpu and others
+  (`DisplayPort-0`) are understood too. `scale` makes things larger. Do not set `Xft.dpi` as well.
+- A binding in a file replaces the same key's binding in the files it includes. `exec` lines add up; those that only start
+  X11 tools like `xrandr`, `xset` or `xss-lock` are skipped.
+- `,` and `;` end an i3 command, also inside `exec`, unless the whole command is in double quotes.
+
+## When something is wrong
+
+- ri3 logs to its standard error: under LightDM that is `~/.xsession-errors`, under SDDM
+  `~/.local/share/sddm/wayland-session.log`, under GDM `journalctl --user -b`.
+- An error in the config shows as a red bar at the top, and in `ri3 -C`.
+- An app is blurry: it runs on X11 (it has a `window` number). Chromium, Electron, GTK and Qt apps run on Wayland by
+  themselves; check for an `--ozone-platform=x11`, `GDK_BACKEND=x11` or `QT_QPA_PLATFORM=xcb`.
+- A service cannot open windows or the portal does not answer: `systemctl --user show-environment` has to have this
+  session's `WAYLAND_DISPLAY`; `systemctl --user restart` what started before ri3.
+- Everything is black or shows the lock screen in screenshots: the session is locked. Only the user can unlock it.

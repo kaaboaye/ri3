@@ -96,6 +96,10 @@ of a user: while ri3 runs next to an X session, they open their windows in ri3. 
 exits; after a crash, run `dbus-update-activation-environment --systemd DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP` and
 `systemctl --user unset-environment WAYLAND_DISPLAY` in the X session.
 
+`RI3_DOCS` is the path of [a guide for AI agents](for-agents.md) that look around on the desktop they run on:
+`$XDG_RUNTIME_DIR/ri3/AGENTS.md`, written by ri3 when it starts. `ri3-msg -t get_version`, the `--help` of ri3's programs
+and `ri3 --guide` lead to it too.
+
 `i3-msg`, `i3-nagbar`, `i3-sensible-terminal` and the like lead to ri3's versions in programs ri3 starts: a directory
 with these names comes first in their `PATH`.
 
@@ -202,8 +206,9 @@ the config (sway's syntax, applied on `reload` too) turns the latter off, so a m
 sessions are separate displays: nothing in them can capture your screen or read your clipboard.
 
     # maim | xclip -selection clipboard -t image/png, and maim -s for a region
-    bindsym Print exec grim - | wl-copy
-    bindsym $mod+Shift+s exec grim -g "$(slurp)" - | wl-copy
+    # Escape while choosing the region leaves the clipboard as it was.
+    bindsym Print exec grim - | wl-copy -t image/png
+    bindsym $mod+Shift+s exec region=$(slurp) && grim -g "$region" - | wl-copy -t image/png
 
 `wtype` and other programs that type (dictation, on-screen keyboards) work through `zwp_virtual_keyboard_v1`, though
 not in agent sessions.
@@ -234,9 +239,9 @@ Programs can start before or after it. X11 tray icons (what `i3bar` shows) do no
 
 | program | on ri3 |
 | --- | --- |
-| nm-applet | `exec nm-applet --indicator`; without `--indicator` it only tries an X11 icon |
+| nm-applet | `exec nm-applet`: ri3 adds the `--indicator` it needs, without which it only tries an X11 icon |
 | blueman-applet | `exec blueman-applet`, nothing to set up |
-| pasystray | only if built with libappindicator (its `configure` enables that when the library is there). Arch's and Manjaro's package is not, and crashes as a Wayland client. Rebuild the package with `libappindicator-gtk3` installed, or bind the volume keys to `wpctl`/`pactl` and use `pavucontrol` |
+| pasystray | only if built with libappindicator (its `configure` enables that when the library is there). Arch's and Manjaro's package is not and would crash as a Wayland client, so ri3 does not start it then. Rebuild the package with `libappindicator-gtk3` installed, or bind the volume keys to `wpctl`/`pactl` and use `pavucontrol` |
 
 An icon that does not appear: `busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher
 org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems` lists what has registered. Programs may hide their icon

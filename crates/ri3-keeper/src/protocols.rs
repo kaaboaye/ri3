@@ -46,8 +46,8 @@ use wayland_protocols_wlr::{
     screencopy::v1::client::zwlr_screencopy_manager_v1, virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1,
 };
 
-/// The interface of a global. Clients only see globals the keeper knows: it has to understand every message.
-pub fn global(name: &str) -> Option<&'static Interface> {
+/// The globals clients see. Others are hidden: the keeper has to understand every message.
+fn globals() -> &'static [&'static Interface] {
     static GLOBALS: std::sync::LazyLock<Vec<&'static Interface>> = std::sync::LazyLock::new(|| {
         vec![
             wl_compositor::WlCompositor::interface(),
@@ -106,7 +106,12 @@ pub fn global(name: &str) -> Option<&'static Interface> {
             zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1::interface(),
         ]
     });
-    GLOBALS.iter().copied().find(|i| i.name == name)
+    &GLOBALS
+}
+
+/// The interface of a global.
+pub fn global(name: &str) -> Option<&'static Interface> {
+    globals().iter().copied().find(|i| i.name == name)
 }
 
 /// How to remember a request that neither creates nor destroys an object.
@@ -140,6 +145,8 @@ pub fn keep(interface: &str, request: &'static str) -> Keep {
         // Belong to the event they answer.
         ("wl_pointer", "set_cursor") | ("wp_cursor_shape_device_v1", "set_shape") => Keep::Nothing,
         ("wl_data_device", "start_drag") | ("wl_data_offer" | "zwp_primary_selection_offer_v1", _) => Keep::Nothing,
+        // Keeping the pipe in `receive` would hide from the client that it has read everything.
+        ("ext_data_control_offer_v1" | "zwlr_data_control_offer_v1", _) => Keep::Nothing,
         ("wl_data_device" | "zwp_primary_selection_device_v1", "set_selection") => Keep::Nothing,
         ("xdg_wm_base", "pong") => Keep::Nothing,
         ("xdg_surface" | "zwlr_layer_surface_v1" | "ext_session_lock_surface_v1", "ack_configure") => Keep::Nothing,
@@ -180,6 +187,8 @@ pub fn farewell(interface: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use wayland_client::backend::protocol::ArgumentType;
+
     use super::*;
 
     /// Every message name used in this file exists, so typos do not go unnoticed.
@@ -222,6 +231,37 @@ mod tests {
             let event = farewell(name).unwrap();
             assert!(interface.events.iter().any(|e| e.name == event), "{name} has no event {event}");
         }
+    }
+
+    /// A descriptor the keeper holds on to stays open, so whoever reads the other end never sees it close.
+    #[test]
+    fn requests_with_descriptors_are_not_kept() {
+        fn visit(interface: &'static Interface, seen: &mut Vec<&'static str>, kept: &mut Vec<(&'static str, &'static str)>) {
+            if seen.contains(&interface.name) {
+                return;
+            }
+            seen.push(interface.name);
+            for request in interface.requests {
+                let creates = request.signature.iter().any(|t| matches!(t, ArgumentType::NewId));
+                let has_fd = request.signature.iter().any(|t| matches!(t, ArgumentType::Fd));
+                if has_fd && !creates && !matches!(keep(interface.name, request.name), Keep::Nothing) {
+                    kept.push((interface.name, request.name));
+                }
+            }
+            for message in interface.requests.iter().chain(interface.events) {
+                if let Some(child) = message.child_interface {
+                    visit(child, seen, kept);
+                }
+            }
+        }
+        let (mut seen, mut kept) = (Vec::new(), Vec::new());
+        for interface in globals() {
+            visit(interface, &mut seen, &mut kept);
+        }
+        assert!(seen.contains(&"ext_data_control_offer_v1") && seen.contains(&"wl_data_offer"));
+        kept.sort();
+        // Memory, which nobody waits for: a buffer's planes and color tables.
+        assert_eq!(kept, [("zwlr_gamma_control_v1", "set_gamma"), ("zwp_linux_buffer_params_v1", "add")]);
     }
 
     #[test]

@@ -78,7 +78,8 @@ wait_restart "$old"
 tree >"$E/restart-tree-2"
 check "the same tree" "$(diff "$E/restart-tree-1" "$E/restart-tree-2" && echo same)" same
 check "the same binding mode" "$($M -t get_binding_state | python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])')" resize
-check "the clipboard is still there" "$(timeout 2 wl-paste 2>/dev/null)" copied
+check "the clipboard is still there" "$(timeout 2 wl-paste -n 2>/dev/null; echo "exit status $?")" "copied
+exit status 0"
 changes "animations go on" 1
 same_picture "still windows look the same" 4 1 2
 goes_on "apps went on" "$work/counter"

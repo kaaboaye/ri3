@@ -278,14 +278,14 @@ fn main() {
     props.insert(*pw::keys::MEDIA_TYPE, "Video");
     props.insert(*pw::keys::MEDIA_CATEGORY, "Capture");
     props.insert(*pw::keys::MEDIA_ROLE, "Screen");
-    let stream = pw::stream::StreamRc::new(core.clone(), "ri3-e2e-consumer", props).unwrap();
+    let stream = pw::stream::StreamRc::new(core, "ri3-e2e-consumer", props).unwrap();
     let gpu = options.dmabuf.then(open_gpu);
     let modifiers: Vec<i64> = gpu
         .iter()
         .flat_map(|gpu| gpu.dmabuf_formats().iter().filter(|f| f.code == Fourcc::Xrgb8888).map(|f| f.modifier).collect::<Vec<_>>())
         .map(|modifier| u64::from(modifier) as i64)
         .collect();
-    let frames = Rc::new(RefCell::new(Frames { gpu, out: options.out.clone(), ..Default::default() }));
+    let frames = Rc::new(RefCell::new(Frames { gpu, out: options.out, ..Default::default() }));
 
     let _listener = stream
         .add_local_listener::<()>()
@@ -373,7 +373,6 @@ fn main() {
         let _ = tx.send("quit".into());
     });
     let _commands = rx.attach(mainloop.loop_(), {
-        let frames = frames.clone();
         let mainloop = mainloop.clone();
         move |line| {
             let mut words = line.split_whitespace();

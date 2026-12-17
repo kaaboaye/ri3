@@ -8,6 +8,7 @@ pub mod client;
 pub mod reply;
 
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 
 pub const MAGIC: &[u8; 6] = b"i3-ipc";
 pub const HEADER_LEN: usize = MAGIC.len() + 8;
@@ -16,6 +17,24 @@ pub const EVENT_MASK: u32 = 1 << 31;
 /// Environment variables clients read to find the socket. i3 clients (i3-msg, i3ipc libraries) use `I3SOCK`.
 pub const SOCKET_ENV: &str = "I3SOCK";
 pub const RI3_SOCKET_ENV: &str = "RI3SOCK";
+/// Environment variable with the [`guide_path`], for agents that look at their environment to find out where they are.
+pub const GUIDE_ENV: &str = "RI3_DOCS";
+
+/// The directory for the sockets of ri3 and its agent sessions.
+pub fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("ri3")
+}
+
+/// The guide for AI agents (docs/for-agents.md), which a running ri3 puts next to its socket.
+pub fn guide_path() -> PathBuf {
+    runtime_dir().join("AGENTS.md")
+}
+
+/// The end of a `--help` text, which leads to the guide if a ri3 runs here.
+pub fn guide_hint() -> String {
+    let path = guide_path();
+    if path.is_file() { format!("\n\nHow to work in a ri3 session: {}", path.display()) } else { String::new() }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]

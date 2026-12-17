@@ -41,6 +41,10 @@
 5.  ri3 can be replaced by a new version while I work. `restart` (and a crash) keeps all apps running and puts
     their windows back where they were, like `restart` in i3.
 
+Any agent, also one that just works in a terminal, finds out where it is from [docs/for-agents.md](docs/for-agents.md):
+what ri3 is, which tools work and how not to disturb the user. It is compiled into ri3, which puts it next to its socket
+as `AGENTS.md` and points `$RI3_DOCS` there.
+
 ### Computer Use API
 
 - One protocol: JSON messages on IPC sockets. `session start|stop|list` go to my ri3; actions go to the session's
@@ -74,7 +78,7 @@ Cargo workspace. Heavy dependencies stay in one crate so the rest compiles in se
 | `ri3` | the compositor: backends, rendering, input, Xwayland, IPC server, agent sessions, screen casting | smithay, pipewire, zbus |
 | `ri3-keeper` | `ri3-session`: keeps apps connected while ri3 restarts | none |
 | `ri3-msg` | `i3-msg` compatible client | none |
-| `ri3-compat` | stand-ins for programs i3 configs start: `i3-sensible-terminal` and its siblings, `i3lock` | none |
+| `ri3-compat` | stand-ins for programs i3 configs start: `i3-sensible-terminal` and its siblings, `i3lock`, tray applets | none |
 | `ri3-agent` | Computer Use CLI and MCP server | none |
 | `ri3-bar` | i3bar as a layer-shell panel: workspace buttons, binding mode, i3bar protocol status line, tray; `ri3-nagbar` | sctk, pango, zbus |
 

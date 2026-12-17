@@ -92,7 +92,7 @@ fn main() -> ExitCode {
 
     match action.as_str() {
         "-h" | "--help" | "help" => {
-            println!("{USAGE}");
+            println!("{USAGE}{}", ri3_ipc::guide_hint());
             return ExitCode::SUCCESS;
         }
         "session" => {

@@ -12,6 +12,7 @@ mod fences;
 mod focus;
 mod foreign_toplevel;
 mod frames;
+mod guide;
 mod handlers;
 mod input;
 mod input_config;
@@ -75,11 +76,14 @@ pub enum BackendKind {
     Udev,
 }
 
+const USAGE: &str = "\
+usage: ri3 [--backend udev|headless|headless-gpu|nested|winit] [--headless-outputs WxH[,WxH…]] [-c CONFIG] [--exec COMMAND]
+           [--agent NAME] [--ipc-socket PATH] [--no-xwayland]
+       ri3 [-c CONFIG] -C    check the config
+       ri3 --guide           how to work in a ri3 session, for AI agents and scripts";
+
 fn usage() -> ! {
-    eprintln!(
-        "usage: ri3 [--backend udev|headless|headless-gpu|nested|winit] [--headless-outputs WxH[,WxH…]] [-c CONFIG] [-C] [--exec COMMAND]\n\
-         \x20          [--agent NAME] [--ipc-socket PATH] [--no-xwayland]"
-    );
+    eprintln!("{USAGE}");
     std::process::exit(2);
 }
 
@@ -158,6 +162,14 @@ fn parse_options() -> Options {
                 println!("ri3 version {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
+            "--guide" => {
+                print!("{}", guide::TEXT);
+                std::process::exit(0);
+            }
+            "-h" | "--help" => {
+                println!("ri3 is a Wayland compositor that works like i3.\n\n{USAGE}{}", ri3_ipc::guide_hint());
+                std::process::exit(0);
+            }
             _ => usage(),
         }
     }
@@ -230,6 +242,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(dir) = &state.stand_ins {
             let _ = std::fs::remove_dir_all(dir);
         }
+        guide::remove(&state.ipc_socket);
         environment::restore_session_env(std::mem::take(&mut state.env_before));
     }
     Ok(())

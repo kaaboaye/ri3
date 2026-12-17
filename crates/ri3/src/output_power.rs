@@ -52,7 +52,7 @@ fn mode(on: bool) -> Mode {
 impl Ri3 {
     /// Turns `output` on or off and tells every client watching it.
     pub fn set_output_power(&mut self, output: &Output, on: bool) {
-        if self.output_power.is_off(output) == !on {
+        if self.output_power.is_off(output) != on {
             return;
         }
         tracing::info!(output = %output.name(), on, "output power");

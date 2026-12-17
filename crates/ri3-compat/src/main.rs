@@ -1,16 +1,17 @@
 //! Stand-ins for programs i3 configs and scripts start, so they work on ri3 as they are: `i3-sensible-terminal`,
-//! `i3-sensible-editor`, `i3-sensible-pager` and `i3lock`. Which one it is comes from the name it is started by;
+//! `i3-sensible-editor`, `i3-sensible-pager`, `i3lock`, `nm-applet` and `pasystray`. Which one it is comes from the name it is started by;
 //! ri3 puts links with these names on the `PATH` of everything it starts (see `ri3/src/stand_ins.rs`).
 //!
 //! The first three do what i3's shell scripts do, which may not be installed: they run the first program of a list
 //! that exists.
 
 mod i3lock;
+mod tray;
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 /// Terminals in the order of i3-sensible-terminal, but first the ones that run on Wayland.
@@ -54,17 +55,28 @@ const EDITORS: [&str; 13] =
 
 const PAGERS: [&str; 4] = ["less", "most", "w3m", "i3-sensible-editor"];
 
+fn is_executable(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// The executables called `name` in `PATH`, in its order.
+fn in_path(name: &OsStr) -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).map(|dir| dir.join(name)).filter(|p| is_executable(p)).collect()
+}
+
 /// Whether `PATH` has an executable called `program` (or `program` is the path of one), like `command -v`.
 fn is_installed(program: &OsStr) -> bool {
-    let is_executable =
-        |path: &Path| path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-    if program.is_empty() {
-        return false;
-    }
     if program.as_encoded_bytes().contains(&b'/') {
         return is_executable(Path::new(program));
     }
-    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| is_executable(&dir.join(program))))
+    !program.is_empty() && !in_path(program).is_empty()
+}
+
+/// The program called `name` that this one stands in for.
+fn find_real(name: &str) -> Option<PathBuf> {
+    let this = std::env::current_exe().ok();
+    in_path(OsStr::new(name)).into_iter().find(|p| p.canonicalize().ok() != this)
 }
 
 /// Replaces this process; only returns if that fails.
@@ -126,10 +138,13 @@ fn main() -> ExitCode {
             swaylock.args(args);
             exec(swaylock)
         }
+        Some("nm-applet") => tray::nm_applet(args),
+        Some("pasystray") => tray::pasystray(args),
         _ => {
             eprintln!(
                 "ri3-compat stands in for other programs on ri3, depending on the name it is started by:\n\
-                 i3-sensible-terminal, i3-sensible-editor, i3-sensible-pager, i3lock (runs swaylock)"
+                 i3-sensible-terminal, i3-sensible-editor, i3-sensible-pager, i3lock (runs swaylock),\n\
+                 nm-applet (with --indicator), pasystray (only if it can show its icon)"
             );
             ExitCode::from(2)
         }

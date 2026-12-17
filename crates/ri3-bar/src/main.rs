@@ -123,7 +123,7 @@ fn main() {
     for _ in 0..2 {
         queue.roundtrip(&mut app).unwrap_or_else(|e| fail(e));
     }
-    WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).unwrap_or_else(|e| fail(e.error));
+    WaylandSource::new(conn, queue).insert(event_loop.handle()).unwrap_or_else(|e| fail(e.error));
 
     let stream = events.stream.try_clone().unwrap_or_else(|e| fail(e));
     event_loop

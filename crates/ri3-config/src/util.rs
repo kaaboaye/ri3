@@ -66,7 +66,7 @@ pub(crate) fn atoi(s: &str) -> i64 {
 /// `0..=i32::MAX`. Named workspaces have no number.
 pub(crate) fn ws_name_to_number(name: &str) -> Option<u32> {
     let (value, _) = strtol(name, 10)?;
-    u32::try_from(value).ok().filter(|&n| n <= i32::MAX as u32)
+    u32::try_from(value).ok().filter(|&n| i32::try_from(n).is_ok())
 }
 
 /// `s` without `prefix`, which is matched case-insensitively like `strncasecmp` (e.g. `Button3` → `3`).

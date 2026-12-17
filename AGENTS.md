@@ -15,6 +15,8 @@ Read README.md first: it holds the product decisions and the crate layout.
   old version wrote the file the new one reads.
 - Never point a test or a nested ri3 at the host's real session (its Wayland socket or `:0`) except through
   `RI3_NESTED=1`, which only opens a window.
+- `docs/for-agents.md` is what AI agents on a ri3 desktop read (ri3 carries it along). It has to stand on its own, without
+  links into this repository. Keep it true when commands, tools or paths change.
 
 ## Disk hygiene (this is the developer's personal machine)
 - Clean up when something actually grows, without micromanaging: `./dev cargo clean` once `target/` passes ~15 GB.

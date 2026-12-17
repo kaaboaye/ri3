@@ -68,6 +68,9 @@ impl Ri3 {
         if std::env::var_os("ELECTRON_OZONE_PLATFORM_HINT").is_none() {
             env.push(("ELECTRON_OZONE_PLATFORM_HINT", "auto".into()));
         }
+        if let Some(guide) = &self.guide {
+            env.push((ri3_ipc::GUIDE_ENV, guide.clone().into()));
+        }
         if let Some(display) = self.xwayland.display {
             env.push(("DISPLAY", format!(":{display}").into()));
         }

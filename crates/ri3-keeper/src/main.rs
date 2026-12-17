@@ -154,7 +154,7 @@ impl Session {
         {
             return Ok(Some(code));
         }
-        self.check_deadlines()?;
+        self.check_deadlines();
         self.connect_window_manager();
         if self.restoring && self.ready && self.clients.values().all(|c| c.restoring.is_none()) {
             self.restoring = false;
@@ -305,7 +305,7 @@ impl Session {
         clients.flatten().chain(self.supervisor.deadline()).min()
     }
 
-    fn check_deadlines(&mut self) -> Result<(), String> {
+    fn check_deadlines(&mut self) {
         let now = Instant::now();
         let is_over = |since: Option<Instant>, limit: Duration| since.is_some_and(|since| now >= since + limit);
         for id in self.clients.keys().copied().collect::<Vec<_>>() {
@@ -317,7 +317,7 @@ impl Session {
                 self.clients.remove(&id);
             }
         }
-        self.supervisor.check_deadline(now)
+        self.supervisor.check_deadline(now);
     }
 }
 

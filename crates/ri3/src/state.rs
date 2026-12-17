@@ -46,6 +46,8 @@ pub struct Ri3 {
     pub ipc_socket: PathBuf,
     /// The directory with `i3-msg`, `i3-nagbar` and so on that comes first in the `PATH` of what ri3 starts.
     pub stand_ins: Option<PathBuf>,
+    /// The guide for AI agents.
+    pub guide: Option<PathBuf>,
 
     pub space: Space<Window>,
     pub popups: PopupManager,
@@ -176,6 +178,7 @@ impl Ri3 {
         let process = if keeper.is_some() { std::os::unix::process::parent_id() } else { std::process::id() };
         let ipc_socket = crate::ipc::listen(&loop_handle, options.ipc_socket.as_deref(), process)?;
         let stand_ins = crate::stand_ins::install(&socket_name);
+        let guide = crate::guide::install();
 
         let mut space = Space::default();
         let backend = match options.backend {
@@ -228,6 +231,7 @@ impl Ri3 {
             socket_name,
             ipc_socket,
             stand_ins,
+            guide,
             space,
             popups: PopupManager::default(),
             popup_grab: Default::default(),

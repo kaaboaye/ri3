@@ -3,16 +3,12 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use ri3_ipc::MessageType;
+use ri3_ipc::{MessageType, runtime_dir};
 use ri3_ipc::client::Client;
 use serde_json::{Value, json};
 
 /// Environment variable naming the session to act on when `--session` is not given.
 pub const SESSION_ENV: &str = "RI3_AGENT_SESSION";
-
-fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("ri3")
-}
 
 pub fn session_socket(name: &str) -> PathBuf {
     runtime_dir().join(format!("agent-{name}.sock"))

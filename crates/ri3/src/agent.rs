@@ -21,7 +21,7 @@ use smithay::input::pointer::AxisFrame;
 use smithay::utils::{Logical, Point};
 
 use crate::backend::Screenshot;
-use crate::ipc::runtime_dir;
+use ri3_ipc::runtime_dir;
 use crate::state::Ri3;
 
 /// Screenshots are scaled down to fit this size, as computer-use models expect.

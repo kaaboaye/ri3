@@ -198,7 +198,7 @@ impl Supervisor {
     }
 
     /// Ends a ri3 that does not get ready.
-    pub fn check_deadline(&mut self, now: Instant) -> Result<(), String> {
+    pub fn check_deadline(&mut self, now: Instant) {
         if self.deadline().is_some_and(|at| now >= at)
             && let Some(process) = &mut self.process
         {
@@ -206,7 +206,6 @@ impl Supervisor {
             let _ = process.kill();
             self.started = now;
         }
-        Ok(())
     }
 
     /// Tells clients' GPUs that buffers ri3 will not give back anymore are free.

@@ -53,6 +53,9 @@ pub struct Version {
     pub patch: u32,
     pub human_readable: String,
     pub loaded_config_file_name: String,
+    /// ri3 extension: the guide for AI agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

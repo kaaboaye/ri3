@@ -27,7 +27,7 @@ use smithay::desktop::Window;
 use smithay::desktop::space::RenderZindex;
 use smithay::reexports::wayland_server::{Client, DisplayHandle};
 use smithay::reexports::x11rb::connection::Connection as _;
-use smithay::reexports::x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _};
+use smithay::reexports::x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, PropMode};
 use smithay::reexports::x11rb::rust_connection::RustConnection;
 use smithay::utils::{Logical, Rectangle, Scale};
 use smithay::wayland::selection::SelectionTarget;
@@ -78,6 +78,21 @@ impl XConnection {
         let conn = connect(display)?;
         let wm_window_role = conn.intern_atom(false, b"WM_WINDOW_ROLE")?.reply()?.atom;
         Ok(XConnection { conn, wm_window_role })
+    }
+
+    /// Puts ri3's name where X11 programs like `wmctrl -m` look for the window manager's, instead of smithay's.
+    fn set_window_manager_name(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let atom = |name: &[u8]| -> Result<Atom, Box<dyn std::error::Error>> {
+            Ok(self.conn.intern_atom(false, name)?.reply()?.atom)
+        };
+        let root = self.conn.setup().roots.first().ok_or("no screen")?.root;
+        let check = atom(b"_NET_SUPPORTING_WM_CHECK")?;
+        let reply = self.conn.get_property(false, root, check, AtomEnum::WINDOW, 0, 1)?.reply()?;
+        let window = reply.value32().and_then(|mut v| v.next()).ok_or("no window manager")?;
+        let (name, utf8) = (atom(b"_NET_WM_NAME")?, atom(b"UTF8_STRING")?);
+        self.conn.change_property(PropMode::REPLACE, window, name, utf8, 8, 3, b"ri3")?;
+        self.conn.flush()?;
+        Ok(())
     }
 
     /// A text property (`STRING` or `UTF8_STRING`); unset and empty are both `None`.
@@ -278,7 +293,12 @@ impl Ri3 {
         }
         // Xwayland accepts clients now that the window manager owns WM_S0, so this does not block for long.
         match XConnection::connect(display_number) {
-            Ok(conn) => self.xwayland.conn = Some(conn),
+            Ok(conn) => {
+                if let Err(err) = conn.set_window_manager_name() {
+                    tracing::debug!(?err, "X11 programs see another name for the window manager");
+                }
+                self.xwayland.conn = Some(conn);
+            }
             Err(err) => tracing::warn!(?err, "no second X11 connection: no window_role, machine, `kill client`"),
         }
         tracing::info!(display = format!(":{display_number}"), "Xwayland is ready");

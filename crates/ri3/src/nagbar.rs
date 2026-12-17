@@ -58,7 +58,7 @@ impl Ri3 {
 
     /// Writes `lines` to a file and returns the button that shows it.
     fn show_errors_button(&self, name: &str, lines: &[String]) -> Option<Button> {
-        let path = crate::ipc::runtime_dir().join(format!("{name}-{}", self.socket_name.display()));
+        let path = ri3_ipc::runtime_dir().join(format!("{name}-{}", self.socket_name.display()));
         match std::fs::write(&path, lines.join("\n") + "\n") {
             Ok(()) => Some(("show errors", format!("i3-sensible-pager {}", shell_quote(&path.display().to_string())))),
             Err(err) => {

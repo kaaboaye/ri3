@@ -253,7 +253,7 @@ mod tests {
         let home = std::env::var("HOME").unwrap_or_else(|_| "~".into());
         assert_eq!(words("~/x"), [(format!("{home}/x"), false)]);
         assert_eq!(words("a~/x"), [("a~/x".into(), false)]);
-        assert_eq!(words("${HOME}/y $HOME"), [(format!("{home}/y"), false), (home.clone(), false)]);
+        assert_eq!(words("${HOME}/y $HOME"), [(format!("{home}/y"), false), (home, false)]);
         assert_eq!(words("'$HOME'"), [("$HOME".into(), false)]);
         assert_eq!(words("$RI3_SURELY_UNSET_VARIABLE"), [(String::new(), false)]);
         assert_eq!(words("cost$"), [("cost$".into(), false)]);

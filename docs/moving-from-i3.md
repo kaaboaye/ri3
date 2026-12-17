@@ -41,8 +41,8 @@ page lists what takes their place. How to start ri3 is in [running.md](running.m
        bindsym $mod+Shift+o exec swaylock -f -c 1a1a1a && ri3-msg -q 'output * power off'
 
        # Screenshots, instead of maim and xclip
-       bindsym Print exec grim - | wl-copy
-       bindsym $mod+Shift+s exec grim -g "$(slurp)" - | wl-copy
+       bindsym Print exec grim - | wl-copy -t image/png
+       bindsym $mod+Shift+s exec region=$(slurp) && grim -g "$region" - | wl-copy -t image/png
 
 ## How ri3 reads an i3 config
 
@@ -68,7 +68,8 @@ page lists what takes their place. How to start ri3 is in [running.md](running.m
   everything ri3 starts: it puts a directory with these names first in their `PATH`
   (`$XDG_RUNTIME_DIR/ri3/bin-wayland-1`). i3 does not have to be installed. `$TERMINAL` picks the terminal, as in i3.
   In the same way `i3lock` runs swaylock with the same options, for scripts that lock the screen; without swaylock it
-  shows a message that the screen is **not** locked.
+  shows a message that the screen is **not** locked. `nm-applet` gets the `--indicator` it needs to show its icon, and
+  `pasystray` only starts if it can show one (see [tray](running.md#tray)).
 - **Errors** in the config show up in a red bar at the top, like in i3, with a button to edit the file. ri3 runs with
   the rest of the config.
 
@@ -93,7 +94,7 @@ page lists what takes their place. How to start ri3 is in [running.md](running.m
 | `dex --autostart --environment i3` | the same |
 | polkit-gnome and other polkit agents, dunst, playerctl, pactl, blueman | the same |
 | `i3status \| script`, `killall -SIGUSR1 i3status` | the same |
-| tray applets | `nm-applet --indicator`, `blueman-applet`; pasystray only knows the X11 tray, see [tray](running.md#tray) |
+| tray applets | `nm-applet` and `blueman-applet` the same; pasystray only knows the X11 tray, see [tray](running.md#tray) |
 
 ## Scaling
 

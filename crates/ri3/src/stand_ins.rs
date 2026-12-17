@@ -11,7 +11,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// The name programs are started by, and the program.
-const STAND_INS: [(&str, &str); 10] = [
+const STAND_INS: [(&str, &str); 13] = [
     ("i3-msg", "ri3-msg"),
     ("i3-nagbar", "ri3-nagbar"),
     ("i3bar", "ri3-bar"),
@@ -19,6 +19,9 @@ const STAND_INS: [(&str, &str); 10] = [
     ("i3-sensible-editor", "ri3-compat"),
     ("i3-sensible-pager", "ri3-compat"),
     ("i3lock", "ri3-compat"),
+    ("nm-applet", "ri3-compat"),
+    ("pasystray", "ri3-compat"),
+    ("ri3", "ri3"),
     ("ri3-msg", "ri3-msg"),
     ("ri3-nagbar", "ri3-nagbar"),
     ("ri3-agent", "ri3-agent"),
@@ -36,7 +39,7 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
 pub fn install(wayland_socket: &OsStr) -> Option<PathBuf> {
     let mut name = OsString::from("bin-");
     name.push(wayland_socket);
-    let dir = crate::ipc::runtime_dir().join(name);
+    let dir = ri3_ipc::runtime_dir().join(name);
     let result = std::fs::create_dir_all(&dir).and_then(|()| {
         for (name, program) in STAND_INS {
             let link = dir.join(name);

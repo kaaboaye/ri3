@@ -10,7 +10,7 @@ fn window_named(f: &Fixture, name: &str) -> ConId {
 
 /// The names of the windows a group shows, front to back.
 fn shown(f: &Fixture, group: ConId) -> Vec<String> {
-    let name = |id| f.name(f.tree.find_window(id).unwrap()).to_string();
+    let name = |id| f.name(f.tree.find_window(id).unwrap());
     f.tree.group(group).unwrap().windows.iter().map(|(id, _)| name(*id)).collect()
 }
 

@@ -31,6 +31,10 @@ LOCK_COLOR = "4050a0"
 # Harmless messages of smithay: ri3's GPU access comes from logind, and modes are released twice.
 EXPECTED_LOG = [
     "Unable to become drm master", "Failed to destroy old mode property blob",
+    # A source was removed by the one handled before it, when both had something to say.
+    "Received an event for non-existent source",
+    # The bus connection closes while zbus listens on it, at the end.
+    "Failed to parse `NameLost` signal",
     # About vkms.
     "failed to create signaled syncobj", "this GPU cannot render; its monitors are drawn by the primary GPU",
 ]
@@ -461,7 +465,7 @@ def crash(run):
     run.eventually("and back", run.active_vt, "tty1")
     run.start()
     run.check("ri3 starts again", run.primary_plane_owner() == "ri3")
-    sockets = run.sh("ls -d /run/user/1000/ri3/*.*").split()
+    sockets = run.sh("ls -d /run/user/1000/ri3/ipc-socket.*").split()
     run.check("the dead one's socket is cleaned up", len(sockets) == 1, sockets)
     run.stop()
 
@@ -507,6 +511,54 @@ def restart(run):
     run.check("the windows are gone with it", run.sh("pgrep foot") == "", run.sh("pgrep -a foot"))
 
 
+def display_manager(run):
+    """LightDM: logging in through its session wrapper, locking, logging out."""
+    vm, config, log = run.vm, "/home/dev/.config/ri3", "/home/dev/.xsession-errors"
+    run.sh("echo dev:secret | chpasswd; usermod -s /usr/bin/zsh dev", root=True)
+    run.sh("sed 's|^Exec=.*|Exec=/src/target/debug/ri3-session --backend udev|' contrib/ri3.desktop"
+           " >/usr/share/wayland-sessions/ri3.desktop", root=True)
+    run.sh(f"mkdir -p {config}; echo 'export FROM_PROFILE=1' >/home/dev/.zprofile")
+    run.sh("printf '[Seat:*]\nuser-session=ri3\n' >/etc/lightdm/lightdm.conf.d/60-session.conf", root=True)
+    run.write(f"{config}/config", CONFIG + "exec env >/tmp/env.new && mv /tmp/env.new /tmp/env")
+    try:
+        run.sh("systemctl start lightdm", root=True)
+        greeter = lambda: vm.shot().share("ffffff") > 3  # Its white box on black.
+        run.check("the login screen shows up", run.wait(greeter, 20))
+        time.sleep(1.5)  # It takes the keyboard a moment after it is drawn.
+        vm.type("secret\n")
+        run.check("ri3 starts", run.wait(lambda: run.sh("cat /tmp/env 2>/dev/null"), 15), run.sh(f"tail -20 {log}"))
+        env = run.sh("cat /tmp/env")
+        for variable in ("XDG_CURRENT_DESKTOP=ri3", "XDG_SESSION_TYPE=wayland", "WAYLAND_DISPLAY=wayland-", "FROM_PROFILE=1",
+                         "RI3_DOCS=/run/user/1000/ri3/AGENTS.md", "PATH=/run/user/1000/ri3/bin-"):
+            run.check(f"programs get {variable}", variable in env, env)
+        run.check("ri3 drives the monitor", run.primary_plane_owner() == "ri3", run.primary_plane_owner())
+        run.check("its log is where the docs say", "ri3 is running" in run.sh(f"cat {log}"))
+        vm.key("mod-ret")
+        run.eventually("Mod+Return opens a terminal", lambda: len(run.windows()), 1)
+        run.check("typing reaches it", run.typed("hello"))
+        run.msg(f"exec swaylock -c {LOCK_COLOR} --no-unlock-indicator")
+        run.eventually("locked", lambda: run.shows(LOCK_COLOR, at_least=99))
+        vm.type("wrong\n")
+        time.sleep(0.3)
+        run.check("a wrong password does not unlock", run.shows(LOCK_COLOR, at_least=99))
+        run.wait(lambda: False, 2.5)  # PAM makes one wait after a wrong password.
+        vm.type("secret\n")
+        run.eventually("the password does", lambda: run.shows("242424"))
+        vm.key("ctrl-alt-backspace")
+        run.check("logging out leads back to the login screen",
+                  run.wait(lambda: not run.sh("pgrep -x ri3") and greeter(), 15))
+    finally:
+        run.sh(f"cp {log} /tmp/ri3.log")
+        run.sh("systemctl stop lightdm; passwd -d dev; usermod -s /bin/bash dev; rm /usr/share/wayland-sessions/ri3.desktop", root=True)
+        run.sh(f"rm -rf {config} /home/dev/.dmrc /home/dev/.zprofile")
+        # It took the console's place.
+        run.sh("systemctl start getty@tty1", root=True)
+        vm.key("ctrl-alt-f1")
+        run.eventually("the console is back", run.active_vt, "tty1")
+        run.wait_shell("tty1")
+        vm.type("cd /src\n")
+
+
 def start_errors(run):
     """Starting where ri3 cannot run, or not yet."""
     vm = run.vm
@@ -538,7 +590,8 @@ END""", root=True)
     run.stop()
 
 
-SCENARIOS = [desktop, monitors, hotplug, power, vt_switch, lock, scanout, second_gpu, crash, restart, start_errors]
+SCENARIOS = [desktop, monitors, hotplug, power, vt_switch, lock, scanout, second_gpu, crash, restart,
+             display_manager, start_errors]
 
 
 def main():

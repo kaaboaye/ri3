@@ -190,7 +190,7 @@ fn new_head(dh: &DisplayHandle, manager: &ZwlrOutputManagerV1, output: &Output) 
     if version >= 2 {
         head.make(properties.make.clone());
         head.model(properties.model.clone());
-        head.serial_number(properties.serial_number.clone());
+        head.serial_number(properties.serial_number);
     }
     if version >= 4 {
         head.adaptive_sync(zwlr_output_head_v1::AdaptiveSyncState::Disabled);

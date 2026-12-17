@@ -123,8 +123,11 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                 "protocolVersion": request["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "ri3-agent", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Computer use in an isolated ri3 agent session. Start with session_start, \
-                                 then take a screenshot; coordinates are pixels of the latest screenshot.",
+                "instructions": format!(
+                    "Computer use in an isolated ri3 agent session. Start with session_start, \
+                     then take a screenshot; coordinates are pixels of the latest screenshot.{}",
+                    ri3_ipc::guide_hint()
+                ),
             }))),
             "ping" => Some(Ok(json!({}))),
             "tools/list" => Some(Ok(json!({ "tools": tools() }))),

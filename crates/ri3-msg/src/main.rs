@@ -7,9 +7,23 @@ use std::process::ExitCode;
 use ri3_ipc::client::{Client, socket_path_from_env};
 use ri3_ipc::{EVENT_MASK, MessageType};
 
+const USAGE: &str = "usage: ri3-msg [-q] [-r] [-m] [-s socket] [-t type] [message]";
+
 fn usage() -> ExitCode {
-    eprintln!("usage: ri3-msg [-q] [-r] [-m] [-s socket] [-t type] [message]");
+    eprintln!("{USAGE}");
     ExitCode::from(2)
+}
+
+fn help() -> ExitCode {
+    println!(
+        "{USAGE}\n\n\
+         Runs an i3 command in ri3 (`ri3-msg 'workspace 3'`) or asks for something:\n\
+         \x20 -t get_tree | get_workspaces | get_outputs | get_marks | get_config | get_version |\n\
+         \x20    get_bar_config | get_binding_modes | get_binding_state | send_tick | screencast\n\
+         \x20 -t subscribe -m '[\"window\",\"workspace\"]'    follow events{}",
+        ri3_ipc::guide_hint()
+    );
+    ExitCode::SUCCESS
 }
 
 fn message_type(name: &str) -> Option<u32> {
@@ -51,7 +65,7 @@ fn main() -> ExitCode {
                 Some(t) => kind = t,
                 None => return usage(),
             },
-            "-h" | "--help" => return usage(),
+            "-h" | "--help" => return help(),
             "-v" | "--version" => {
                 println!("ri3-msg {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
