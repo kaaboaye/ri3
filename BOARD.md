@@ -14,13 +14,12 @@ Goal of the three latency agents: no action slower than on i3, every operation, 
 | what | where | notes |
 | --- | --- | --- |
 | Small protocols of group 2 and the X11 requests i3 answers (sticky, `_NET_WM_DESKTOP`, EWMH lists for wmctrl/xdotool, fullscreen X11 windows on their monitor) | subagent "małe protokoły" | |
-| As quick as i3, A: from a command to the finished picture (first change 5–10 ms vs 1 ms; focus, tab, workspace finished after 17 ms vs 2–5 ms) | subagents (GPT-6.3 Astra), (Opus) | each model on each area, on their own; results are ideas first, merged only what is measured |
+| As quick as i3, A: from a command to the finished picture (first change 5–10 ms vs 1 ms; focus, tab, workspace finished after 17 ms vs 2–5 ms) | subagents (Opus), (Gemini); Astra done | each model on each area, on their own; results are ideas first, merged only what is measured. Astra (no commits): layout changes wait 5–8 ms for the windows before the first frame (i3 shows at once, windows catch up); focus, tab and workspace need a second frame for the client's redraw, which waits for the next refresh. Gemini tries an i3-like variant behind a switch: the new layout at once, windows swapped in as they redraw |
 | As quick as i3, B: opening windows (GTK terminal 54 ms vs 22 ms) | subagents (Gemini 4 Neon), (Astra) | |
 | As quick as i3, C: real monitors and keyboard (key press to picture, vblank, udev), a fair comparison with i3 | subagents (Opus), (Gemini) | |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
-Still to start when the first three latency agents are done (disk: each worktree takes 10–14 GB): A with Gemini,
-B with Opus, C with Astra.
+Still to start when the first latency agents are done (disk: each worktree takes 10–14 GB): B with Opus, C with Astra.
 
 Each branch has its own worktree and subagent thread. When one is done: review, rebase onto `main`, all checks, `./update`,
 tell the developer what to try, remove the worktree.
