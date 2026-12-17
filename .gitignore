@@ -3,3 +3,4 @@
 /target
 /.claude/worktrees
 /dist
+__pycache__/

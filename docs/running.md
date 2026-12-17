@@ -356,7 +356,8 @@ for. Times are milliseconds from the cause:
      {"window":"foot#2","drew":7.0}],"shown":7.1,"presented":14.9}
 
 `windows` had to draw a new size and did so after `drew`; the new layout was ready at `shown` and on the monitor at
-`presented`. ri3 always keeps this list, it costs nothing. `tests/perf/README.md` is about comparing ri3 with i3.
+`presented`. ri3 did not wait for a window that drew later than `shown`: it was slow the last time, or took longer than
+30 ms. ri3 always keeps this list, it costs nothing. `tests/perf/README.md` is about comparing ri3 with i3.
 
 ## What is tested and what is not
 

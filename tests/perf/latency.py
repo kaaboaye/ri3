@@ -2,7 +2,7 @@
 """How quickly i3 and ri3 answer the same commands with the same programs on the screen. See README.md.
 
     ./dev cargo build --release --workspace --bins
-    ./dev tests/perf/latency.py [--rounds N] [--load] [--clients fast,xfce4,slow] [--only i3|ri3] [--programs DIR]
+    ./dev tests/perf/latency.py [--rounds N] [--load] [--clients fast,xfce4,slow] [--only i3|ri3] [--before DIR]
     ./dev tests/perf/latency.py --backend headless-gpu --only ri3     ri3 drawn by the GPU, by ri3's own account
     latency.py --here                                                 the ri3 this runs in (opens windows!)
 """
@@ -21,10 +21,9 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SIZE = (1920, 1080)
-# Equal shares of the machine for each of the two, so they can be measured side by side under the same conditions:
-# the processors of the window manager and its clients, and the one that watches.
-PROCESSORS = {"i3": ("0-3", 8), "ri3": ("4-7", 9)}
+# Equal shares of the machine, so all can be measured side by side under the same conditions: the processors of the
+# window manager and its clients, and the one that watches. "before" is another build of ri3 (--before).
+PROCESSORS = {"i3": ("0-3", 12), "ri3": ("4-7", 13), "before": ("8-11", 14)}
 BUSY_LOOPS = 6
 CONFIG = """
 font pango:DejaVu Sans Mono 10
@@ -78,9 +77,9 @@ class Ipc:
 class Framebuffer:
     """Watches the memory the screen is drawn into, which nobody has to be asked for."""
 
-    def __init__(self, path, ipc):
+    def __init__(self, path, size, ipc):
         self.ipc = ipc
-        width, height = SIZE
+        width, height = map(int, size.split("x"))
         with open(path, "rb") as file:
             self.memory = mmap.mmap(file.fileno(), 0, prot=mmap.PROT_READ)
         start, stride = 0, width * 4
@@ -136,10 +135,10 @@ class Timings:
             now = time.monotonic()
             seen = []
             for change in self.ipc.request(TIMINGS):
-                at = now - change["ago"] / 1000
-                times = [change.get("presented")] + [w["drew"] for w in change.get("windows", [])]
-                # Windows count once the layout is there.
-                seen += [at + max(t, change.get("shown", 0)) / 1000 for t in times if t is not None]
+                at, shown = now - change["ago"] / 1000, change.get("shown", 0)
+                # Windows that drew in time are part of the layout's picture.
+                late = [w["drew"] for w in change.get("windows", []) if (w["drew"] or 0) > shown]
+                seen += [at + t / 1000 for t in [change.get("presented"), *late] if t is not None]
             if now - max(seen, default=begun) > (quiet if seen and max(seen) > sent else 2):
                 break
         return ((min(seen) - begun) * 1000, (max(seen) - sent) * 1000) if seen and max(seen) > sent else None
@@ -155,19 +154,22 @@ class Desktop:
         with open(self.text, "w") as file:
             file.write("#!/bin/sh\nseq -s ' ' 3000\nexec sleep 1000\n")
         os.chmod(self.text, 0o755)
-        # GTK's scrollbars fade for half a second after everything that matters is there.
-        os.makedirs(f"{directory}/config.d/gtk-3.0", exist_ok=True)
-        with open(f"{directory}/config.d/gtk-3.0/settings.ini", "w") as file:
-            file.write("[Settings]\ngtk-enable-animations=0\n")
+        # GTK's scrollbars fade for half a second after everything that matters is there. It looks for this setting in
+        # one place on X11 and in another on Wayland.
+        for path, text in (("gtk-3.0/settings.ini", "[Settings]\ngtk-enable-animations=0\n"),
+                           ("glib-2.0/settings/keyfile", "[org/gnome/desktop/interface]\nenable-animations=false\n")):
+            os.makedirs(os.path.dirname(f"{directory}/config.d/{path}"), exist_ok=True)
+            with open(f"{directory}/config.d/{path}", "w") as file:
+                file.write(text)
         page = f"{directory}/page.html"
         with open(page, "w") as file:
             file.write("<body style='background:#223; color:#ccc'>" + "<p>Some text that wraps. " * 400)
-        self.chromium = f"--user-data-dir={directory}/chromium --no-first-run --app=file://{page}"
+        self.chromium = f"--user-data-dir={directory}/chromium --no-first-run --no-sandbox --disable-gpu --app=file://{page}"
 
     def run(self, command, **environment):
         processors = PROCESSORS[self.which][0]
         env = {**os.environ, "XDG_RUNTIME_DIR": self.directory, "NO_AT_BRIDGE": "1",
-               "XDG_CONFIG_HOME": f"{self.directory}/config.d", **environment}
+               "XDG_CONFIG_HOME": f"{self.directory}/config.d", "GSETTINGS_BACKEND": "keyfile", **environment}
         log = open(f"{self.directory}/log", "a")
         process = subprocess.Popen(["taskset", "-c", processors, *command], env=env, stdin=subprocess.DEVNULL, stdout=log,
                                    stderr=log, start_new_session=True)
@@ -187,20 +189,20 @@ class Desktop:
         with open(config, "w") as file:
             file.write(CONFIG + (f"ipc-socket {path}\n" if self.which == "i3" else "") + self.options.config)
         if self.which == "i3":
-            self.run(["Xvfb", ":77", "-screen", "0", "{}x{}x24".format(*SIZE), "-fbdir", self.directory])
+            self.run(["Xvfb", ":77", "-screen", "0", f"{self.options.size}x24", "-fbdir", self.directory])
             while not os.path.exists("/tmp/.X11-unix/X77"):
                 time.sleep(0.05)
             self.run(["dbus-run-session", "--", "i3", "-c", config], DISPLAY=":77", WAYLAND_DISPLAY="")
             self.ipc = self.connect(path)
-            self.watcher = Framebuffer(f"{self.directory}/Xvfb_screen0", self.ipc)
+            self.watcher = Framebuffer(f"{self.directory}/Xvfb_screen0", self.options.size, self.ipc)
         else:
-            program = f"{self.options.programs}/{self.options.program}"
-            size = self.options.size or "{}x{}".format(*SIZE)
-            self.run(["dbus-run-session", "--", program, "--backend", self.options.backend, "--headless-outputs", size, "-c",
+            programs = self.options.before if self.which == "before" else self.options.programs
+            program = f"{programs}/{self.options.program}"
+            self.run(["dbus-run-session", "--", program, "--backend", self.options.backend, "--headless-outputs", self.options.size, "-c",
                       config, "--ipc-socket", path], RI3_HEADLESS_FRAMEBUFFERS=self.directory)
             self.ipc = self.connect(path)
             in_memory = self.options.backend == "headless" and not self.options.timings
-            self.watcher = Framebuffer(f"{self.directory}/HEADLESS-1", self.ipc) if in_memory else Timings(self.ipc)
+            self.watcher = Framebuffer(f"{self.directory}/HEADLESS-1", self.options.size, self.ipc) if in_memory else Timings(self.ipc)
         time.sleep(1)
 
     def stop(self):
@@ -237,7 +239,7 @@ class Bench:
         raise RuntimeError(f"{self.desktop.which}: {self.windows()} windows instead of {count}")
 
     def program(self, commands):
-        command = commands[self.desktop.which == "ri3"]
+        command = commands[self.desktop.which != "i3"]
         return "exec --no-startup-id " + command.format(text=self.desktop.text, chromium=self.desktop.chromium)
 
     def measure(self, operation, *commands):
@@ -332,9 +334,9 @@ def child(options):
         bench = Bench(desktop, lambda result: print(json.dumps(result), flush=True))
         for clients in options.clients.split(","):
             bench.run(clients, options.rounds)
-    except Exception:
-        print(open(f"{directory}/log").read()[-3000:], file=sys.stderr)
-        raise
+    except (RuntimeError, AssertionError, OSError) as err:
+        log = open(f"{directory}/log").read().splitlines()[-8:]
+        sys.exit("\n".join([line[:200] for line in log] + [f"{options.child}: {err}"]))
     finally:
         desktop.stop()
         shutil.rmtree(directory, ignore_errors=True)
@@ -354,14 +356,15 @@ class Here:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--clients", default="fast,xfce4,slow", help=", ".join(CLIENTS))
     parser.add_argument("--load", action="store_true", help=f"with {BUSY_LOOPS} busy loops on the 4 processors of each")
-    parser.add_argument("--only", choices=["i3", "ri3"])
+    parser.add_argument("--only", choices=list(PROCESSORS))
+    parser.add_argument("--before", help="also measure the ri3 in this directory, to compare with an older build")
     parser.add_argument("--programs", default="/src/target/release", help="where ri3 is")
     parser.add_argument("--program", default="ri3-session", help="or ri3, without the process that keeps apps")
     parser.add_argument("--backend", default="headless")
-    parser.add_argument("--size", help="of the output, for backends without a file to look at")
+    parser.add_argument("--size", default="1920x1080", help="of the screen")
     parser.add_argument("--config", default="", help="more lines for the config")
     parser.add_argument("--timings", action="store_true", help="by ri3's own account")
     parser.add_argument("--json", help="also write all results to this file")
@@ -377,7 +380,7 @@ def main():
         for clients in options.clients.split(","):
             bench.run(clients, options.rounds)
     else:
-        desktops = [options.only] if options.only else ["i3", "ri3"]
+        desktops = [options.only] if options.only else ["i3", "ri3"] + ["before"] * bool(options.before)
         arguments = [sys.executable, os.path.abspath(__file__), *sys.argv[1:], "--child"]
         children = [subprocess.Popen([*arguments, desktop], stdout=subprocess.PIPE, text=True) for desktop in desktops]
         for process in children:
