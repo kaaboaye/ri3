@@ -1,0 +1,5 @@
+before rofi: two
+picked one in rofi -show window: one
+started in rofi -show run: started-by-rofi
+after Escape the keyboard is back with started-by-rofi
+ri3 exited with 0
