@@ -331,7 +331,12 @@ impl Ri3 {
         let client = toplevel.wl_surface().client()?;
         let id = client.get_data::<ClientState>()?.keeper_id?;
         let of_client = |t: &&ToplevelSurface| t.wl_surface().client().is_some_and(|c| c.id() == client.id());
-        let mut windows = self.xdg_shell_state.toplevel_surfaces().iter().filter(of_client);
+        // Only windows ri3 manages count, and this one: apps also have toplevels they never show or have hidden (Chromium
+        // does), which come back in another order or not at all.
+        let managed = |t: &&ToplevelSurface| {
+            *t == toplevel || self.windows.find_by_surface(t.wl_surface()).and_then(|w| Windows::id_of(&w)).is_some()
+        };
+        let mut windows = self.xdg_shell_state.toplevel_surfaces().iter().filter(of_client).filter(managed);
         Some(Place::Wayland { client: id, index: windows.position(|t| t == toplevel)? })
     }
 
