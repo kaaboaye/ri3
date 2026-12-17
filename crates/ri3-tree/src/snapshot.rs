@@ -154,15 +154,10 @@ impl Tree {
                 }
             }
         }
-        match global {
-            // A container across all outputs: each output shows its part of it.
-            Some(con) if !self.is_floating(con) => self.push_items(con, &mut items),
-            Some(_) => {}
-            None => items.extend(ws.into_iter().flat_map(|ws| {
-                let mut tiling = Vec::new();
-                self.push_items(ws, &mut tiling);
-                tiling
-            })),
+        // Like i3, which raises it above everything: a fullscreen container shows wherever it is in the tree, also
+        // when it is floating. Across all outputs, each one shows its part of it.
+        if let Some(con) = fullscreen.or(ws) {
+            self.push_items(con, &mut items);
         }
         let name = self.get(output).name().to_string();
         OutputLayout { output, name, rect, fullscreen: fullscreen.is_some(), items }

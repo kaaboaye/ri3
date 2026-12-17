@@ -8,6 +8,7 @@
 mod criteria;
 mod drag;
 mod focus;
+mod fullscreen;
 mod gaps;
 mod groups;
 mod isolation;

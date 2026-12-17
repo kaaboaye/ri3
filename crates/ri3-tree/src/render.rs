@@ -338,10 +338,7 @@ impl Tree {
         self.get_mut(root).rect = root_rect;
 
         let global = self.fullscreen_con(root, FullscreenMode::Global);
-        if let Some(f) = global {
-            self.get_mut(f).rect = root_rect;
-            self.render_con(f);
-        } else {
+        if global.is_none() {
             for &o in &outputs {
                 let area = usable.iter().find(|(id, _)| *id == o).map(|(_, r)| *r);
                 self.render_output(o, area);
@@ -363,6 +360,12 @@ impl Tree {
         for &o in &outputs {
             let area = usable.iter().find(|(id, _)| *id == o).map(|(_, r)| *r);
             self.render_hidden_workspaces(o, area);
+        }
+
+        // Last, as it may be on a workspace that is not shown.
+        if let Some(f) = global {
+            self.get_mut(f).rect = root_rect;
+            self.render_con(f);
         }
     }
 
@@ -633,13 +636,13 @@ impl Tree {
     }
 
     /// Whether a window is actually visible: mapped, and the selected child of every tabbed/stacked
-    /// ancestor.
+    /// ancestor, up to a fullscreen one: that covers everything, also the selected tab next to it.
     pub fn is_window_visible(&self, id: ConId) -> bool {
         if !self.get(id).mapped {
             return false;
         }
         let mut child = id;
-        while let Some(parent) = self.get(child).parent {
+        while let Some(parent) = self.get(child).parent.filter(|_| self.get(child).fullscreen == FullscreenMode::None) {
             let p = self.get(parent);
             if matches!(p.layout, Layout::Tabbed | Layout::Stacked) {
                 let selected = p.focus.iter().copied().find(|&c| self.get(c).kind != ConKind::FloatingCon);
