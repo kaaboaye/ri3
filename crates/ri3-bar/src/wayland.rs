@@ -1,7 +1,12 @@
-//! The Wayland side: one layer-shell surface per output the bar is on, drawn into shm buffers, and pointer input.
+//! The Wayland side: one layer-shell surface per output the bar is on, drawn into shm buffers at the monitor's
+//! resolution, and pointer input.
 
+use pangocairo::cairo::ImageSurface;
 use ri3_ipc::reply::{BarMode, BarPosition, Rect};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::dispatch2::Dispatch2;
+use smithay_client_toolkit::error::GlobalError;
+use smithay_client_toolkit::globals::ProvidesBoundGlobal;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
@@ -15,7 +20,12 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
-use wayland_client::{Connection, QueueHandle};
+use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
 use crate::app::App;
 use crate::layout::BarLayout;
@@ -27,6 +37,7 @@ pub struct OutputBar {
     /// The output's rect, for the global coordinates of click events.
     pub rect: Rect,
     pub layer: LayerSurface,
+    pub resolution: Resolution,
     /// Size from the last configure; nothing is drawn before the first.
     pub size: Option<(i32, i32)>,
     /// What was drawn last, for clicks.
@@ -41,16 +52,69 @@ struct SurfaceParams {
     height: i32,
 }
 
+/// At what scale a surface is drawn. Fractional scales need both protocols; without them the compositor
+/// scales, and its integer scales are used.
+pub struct Resolution {
+    pub scale: f64,
+    viewport: Option<WpViewport>,
+    fractional: Option<WpFractionalScaleV1>,
+}
+
+impl Resolution {
+    /// Puts `image`, drawn at this scale, on a surface of `size` logical pixels. The caller commits.
+    pub fn attach(
+        &self,
+        pool: &mut SlotPool,
+        surface: &wl_surface::WlSurface,
+        size: (i32, i32),
+        image: &mut ImageSurface,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (width, height) = (image.width(), image.height());
+        let stride = width * 4;
+        let (buffer, canvas) = pool.create_buffer(width, height, stride, wl_shm::Format::Argb8888)?;
+        let src_stride = image.stride() as usize;
+        let data = image.data()?;
+        // cairo's ARGB32 is premultiplied native-endian ARGB: wl_shm's Argb8888 on little-endian machines.
+        for (row, dst) in canvas.chunks_exact_mut(stride as usize).take(height as usize).enumerate() {
+            dst.copy_from_slice(&data[row * src_stride..row * src_stride + stride as usize]);
+        }
+        buffer.attach_to(surface)?;
+        match &self.viewport {
+            Some(viewport) => viewport.set_destination(size.0, size.1),
+            None => surface.set_buffer_scale(self.scale as i32),
+        }
+        surface.damage_buffer(0, 0, width, height);
+        Ok(())
+    }
+}
+
+impl Drop for Resolution {
+    fn drop(&mut self) {
+        if let Some(viewport) = &self.viewport {
+            viewport.destroy();
+        }
+        if let Some(fractional) = &self.fractional {
+            fractional.destroy();
+        }
+    }
+}
+
 pub struct Wl {
     pub qh: QueueHandle<App>,
     registry: RegistryState,
     outputs: OutputState,
-    seats: SeatState,
-    compositor: CompositorState,
+    pub seats: SeatState,
+    pub compositor: CompositorState,
     layer_shell: LayerShell,
-    shm: Shm,
+    /// For menus.
+    pub wm_base: Option<WmBase>,
+    viewporter: Option<WpViewporter>,
+    fractional_scales: Option<WpFractionalScaleManagerV1>,
+    pub shm: Shm,
     pool: SlotPool,
     pointer: Option<wl_pointer::WlPointer>,
+    /// The seat of `pointer`.
+    pub seat: Option<wl_seat::WlSeat>,
     /// Discrete scroll not yet turned into button clicks (touchpads scroll in small steps).
     scroll: (f64, f64),
     pub bars: Vec<OutputBar>,
@@ -68,13 +132,26 @@ impl Wl {
             seats: SeatState::new(globals, qh),
             compositor: CompositorState::bind(globals, qh)?,
             layer_shell: LayerShell::bind(globals, qh).map_err(|e| format!("the compositor has no layer shell: {e}"))?,
+            wm_base: globals.bind(qh, 1..=6, AnswerPings).ok().map(WmBase),
+            viewporter: globals.bind(qh, 1..=1, NoEvents).ok(),
+            fractional_scales: globals.bind(qh, 1..=1, NoEvents).ok(),
             shm,
             pool,
             pointer: None,
+            seat: None,
             scroll: (0.0, 0.0),
             bars: Vec::new(),
             params: None,
         })
+    }
+
+    /// Prepares `surface` to be drawn at its output's scale, which is `scale` until the compositor says otherwise.
+    /// Popups have to have their parent already.
+    pub fn resolution(&self, surface: &wl_surface::WlSurface, scale: f64) -> Resolution {
+        let viewport = self.viewporter.as_ref().map(|v| v.get_viewport(surface, &self.qh, NoEvents));
+        let manager = self.fractional_scales.as_ref().filter(|_| viewport.is_some());
+        let fractional = manager.map(|m| m.get_fractional_scale(surface, &self.qh, ScaleOf(surface.clone())));
+        Resolution { scale, viewport, fractional }
     }
 
     /// The `wl_output` of an i3 output: by name, or by position if the compositor sends no names.
@@ -127,9 +204,12 @@ impl App {
             layer.set_size(0, params.height as u32);
             layer.set_exclusive_zone(if params.mode == BarMode::Dock { params.height } else { 0 });
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            let resolution = self.wl.resolution(layer.wl_surface(), 1.0);
             layer.commit();
-            self.wl.bars.push(OutputBar { output: name, rect, layer, size: None, layout: BarLayout::default() });
+            let layout = BarLayout::default();
+            self.wl.bars.push(OutputBar { output: name, rect, layer, resolution, size: None, layout });
         }
+        self.update_tray();
     }
 
     /// Redraws every configured bar.
@@ -144,22 +224,24 @@ impl App {
     fn draw_bar(&mut self, i: usize) -> Result<(), Box<dyn std::error::Error>> {
         let Some((width, height)) = self.wl.bars[i].size else { return Ok(()) };
         let output = self.wl.bars[i].output.clone();
-        let (layout, mut image) = self.render(&output, width, height)?;
-        let stride = width * 4;
-        let (buffer, canvas) = self.wl.pool.create_buffer(width, height, stride, wl_shm::Format::Argb8888)?;
-        let src_stride = image.stride() as usize;
-        let data = image.data()?;
-        // cairo's ARGB32 is premultiplied native-endian ARGB: wl_shm's Argb8888 on little-endian machines.
-        for (row, dst) in canvas.chunks_exact_mut(stride as usize).take(height as usize).enumerate() {
-            dst.copy_from_slice(&data[row * src_stride..row * src_stride + stride as usize]);
-        }
+        let (layout, mut image) = self.render(&output, width, height, self.wl.bars[i].resolution.scale)?;
         let bar = &mut self.wl.bars[i];
-        let surface = bar.layer.wl_surface();
-        buffer.attach_to(surface)?;
-        surface.damage_buffer(0, 0, width, height);
+        bar.resolution.attach(&mut self.wl.pool, bar.layer.wl_surface(), (width, height), &mut image)?;
         bar.layer.commit();
         bar.layout = layout;
         Ok(())
+    }
+
+    /// The compositor draws `surface` at another scale now.
+    fn set_scale(&mut self, surface: &wl_surface::WlSurface, scale: f64) {
+        let Some(i) = self.bar_for_surface(surface) else { return self.set_menu_scale(surface, scale) };
+        if std::mem::replace(&mut self.wl.bars[i].resolution.scale, scale) == scale {
+            return;
+        }
+        self.update_tray();
+        if let Err(err) = self.draw_bar(i) {
+            eprintln!("ri3-bar: drawing failed: {err}");
+        }
     }
 
     fn bar_for_surface(&self, surface: &wl_surface::WlSurface) -> Option<usize> {
@@ -168,7 +250,11 @@ impl App {
 }
 
 impl CompositorHandler for App {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, scale: i32) {
+        if self.wl.viewporter.is_none() || self.wl.fractional_scales.is_none() {
+            self.set_scale(surface, f64::from(scale.max(1)));
+        }
+    }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
@@ -212,6 +298,7 @@ impl SeatHandler for App {
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
         if capability == Capability::Pointer && self.wl.pointer.is_none() {
             self.wl.pointer = self.wl.seats.get_pointer(qh, &seat).ok();
+            self.wl.seat = Some(seat);
         }
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
@@ -242,10 +329,18 @@ const SCROLL_STEP: f64 = 15.0;
 impl PointerHandler for App {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for event in events {
-            let Some(bar) = self.bar_for_surface(&event.surface) else { continue };
+            let Some(bar) = self.bar_for_surface(&event.surface) else {
+                self.menu_pointer(event);
+                continue;
+            };
             let (x, y) = event.position;
             match event.kind {
-                PointerEventKind::Press { button, .. } => self.click(bar, x, y, x11_button(button), false),
+                PointerEventKind::Press { button, serial, .. } => {
+                    self.tray.serial = serial;
+                    if !self.press_closes_menu(bar, x) {
+                        self.click(bar, x, y, x11_button(button), false);
+                    }
+                }
                 PointerEventKind::Release { button, .. } => self.click(bar, x, y, x11_button(button), true),
                 PointerEventKind::Axis { horizontal, vertical, .. } => {
                     // Buttons 4/5 scroll up/down, 6/7 left/right, like X11.
@@ -277,6 +372,44 @@ impl PointerHandler for App {
 impl ShmHandler for App {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.wl.shm
+    }
+}
+
+/// User data of protocol objects that never send anything.
+struct NoEvents;
+
+impl<I: Proxy> Dispatch2<I, App> for NoEvents {
+    fn event(&self, _: &mut App, _: &I, _: I::Event, _: &Connection, _: &QueueHandle<App>) {}
+}
+
+/// What popups are made with. smithay-client-toolkit's `XdgShell` is for programs that also have windows.
+pub struct WmBase(XdgWmBase);
+
+impl<const VERSION: u32> ProvidesBoundGlobal<XdgWmBase, VERSION> for WmBase {
+    fn bound_global(&self) -> Result<XdgWmBase, GlobalError> {
+        Ok(self.0.clone())
+    }
+}
+
+struct AnswerPings;
+
+impl Dispatch2<XdgWmBase, App> for AnswerPings {
+    fn event(&self, _: &mut App, wm_base: &XdgWmBase, event: xdg_wm_base::Event, _: &Connection, _: &QueueHandle<App>) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+/// User data of a `wp_fractional_scale_v1`: its surface.
+struct ScaleOf(wl_surface::WlSurface);
+
+impl Dispatch2<WpFractionalScaleV1, App> for ScaleOf {
+    fn event(&self, app: &mut App, _: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+        // In 120ths.
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            app.set_scale(&self.0, f64::from(scale.max(1)) / 120.0);
+        }
     }
 }
 

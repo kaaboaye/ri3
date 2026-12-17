@@ -1,7 +1,7 @@
 //! Where everything goes on the bar, computed like i3bar's `draw_bars` (`i3bar/src/xcb.c`), without drawing:
-//! workspace buttons and the binding mode indicator from the left, the status line right-aligned, blocks
-//! switched to their `short_text` (then clipped on the left) when it does not fit. Also the reverse: what a
-//! click at some x hits.
+//! workspace buttons and the binding mode indicator from the left, the tray at the right end, the status line
+//! right-aligned next to it, blocks switched to their `short_text` (then clipped on the left) when it does not
+//! fit. Also the reverse: what a click at some x hits.
 
 use crate::protocol::{Align, Block, MinWidth};
 
@@ -11,8 +11,10 @@ pub const WS_HOFF: i32 = 4;
 pub const WS_VOFF: i32 = 3;
 /// Space between two buttons.
 pub const WS_SPACING: i32 = 1;
-/// Space between the status line and the buttons.
+/// Space between the status line and the buttons, and between it and the tray.
 pub const SB_HOFF: i32 = 4;
+/// More space between the status line and the tray.
+pub const TRAY_LOFF: i32 = 2;
 /// Vertical space between the bar's edge and a separator line.
 pub const SEP_VOFF: i32 = 4;
 
@@ -28,6 +30,11 @@ pub fn bar_height(font_height: i32, height: u32, padding_top: i32, padding_botto
         return height as i32;
     }
     default + padding_top + padding_bottom
+}
+
+/// The size of tray icons: what `tray_padding` leaves of the bar's height.
+pub fn tray_icon_size(bar_height: i32, tray_padding: i32) -> i32 {
+    (bar_height - 2 * tray_padding).max(1)
 }
 
 /// A workspace button or the binding mode indicator.
@@ -82,6 +89,17 @@ pub struct BarLayout {
     pub workspaces: Vec<Button>,
     pub mode: Option<Button>,
     pub status: Option<StatusLayout>,
+    pub tray: Option<TrayLayout>,
+}
+
+/// The tray, if it has icons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayLayout {
+    /// Left edges of the icons.
+    pub icons: Vec<i32>,
+    /// Their width and height, and their distance from the bar's top, its right end and each other.
+    pub size: i32,
+    pub padding: i32,
 }
 
 /// What the layout needs to know.
@@ -98,6 +116,10 @@ pub struct Input<'a> {
     pub blocks: &'a [Block],
     /// Width of the `separator_symbol`, if one is set.
     pub separator_symbol: Option<i32>,
+    /// How many icons the tray on this bar has.
+    pub tray_icons: usize,
+    pub tray_icon_size: i32,
+    pub tray_padding: i32,
 }
 
 /// What a click hit.
@@ -109,6 +131,7 @@ pub enum Hit {
     Block { index: usize, relative_x: i32, width: i32 },
     /// The status line, but between blocks.
     Status,
+    Tray(usize),
     Nothing,
 }
 
@@ -233,15 +256,24 @@ pub fn layout(input: &Input, measure: &dyn Measure) -> BarLayout {
         x += width;
     }
 
+    let mut tray_width = 0;
+    if input.tray_icons > 0 {
+        let step = input.tray_icon_size + input.tray_padding;
+        let left = input.bar_width - input.tray_icons as i32 * step;
+        tray_width = input.bar_width - left + TRAY_LOFF + SB_HOFF;
+        let icons = (0..input.tray_icons).map(|i| left + i as i32 * step).collect();
+        result.tray = Some(TrayLayout { icons, size: input.tray_icon_size, padding: input.tray_padding });
+    }
+
     if !input.blocks.is_empty() {
         let hoff = if x > 0 { SB_HOFF } else { 0 };
-        let max_width = (input.bar_width - x - hoff).max(0);
+        let max_width = (input.bar_width - x - tray_width - hoff).max(0);
         let (blocks, width) = status_layout(input.blocks, max_width, input.separator_symbol, measure);
         let visible_width = width.min(max_width);
         result.status = Some(StatusLayout {
             blocks,
             width,
-            x: input.bar_width - visible_width - input.padding_right,
+            x: input.bar_width - tray_width - visible_width - input.padding_right,
             visible_width,
             clip_left: (width - max_width).max(0),
         });
@@ -252,6 +284,12 @@ pub fn layout(input: &Input, measure: &dyn Measure) -> BarLayout {
 impl BarLayout {
     /// What is at `x` on the bar.
     pub fn hit(&self, x: i32) -> Hit {
+        // The space after an icon belongs to it, so the last one can be hit at the screen's edge.
+        if let Some(tray) = &self.tray
+            && let Some(i) = tray.icons.iter().position(|&left| x >= left && x < left + tray.size + tray.padding)
+        {
+            return Hit::Tray(i);
+        }
         if let Some(status) = &self.status
             && x >= status.x
             && x < status.x + status.visible_width
@@ -277,6 +315,21 @@ impl BarLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty bar without a tray.
+    const EMPTY: Input = Input {
+        bar_width: 0,
+        padding_left: 0,
+        padding_right: 0,
+        workspaces: &[],
+        mode: None,
+        min_width: 0,
+        blocks: &[],
+        separator_symbol: None,
+        tray_icons: 0,
+        tray_icon_size: 0,
+        tray_padding: 0,
+    };
 
     /// Every character is 7 px wide; markup tags count as nothing.
     struct Mono;
@@ -318,6 +371,7 @@ mod tests {
             min_width: 0,
             blocks: &[],
             separator_symbol: None,
+            ..EMPTY
         };
         let l = layout(&input, &Mono);
         assert_eq!(l.workspaces, [Button { x: 2, width: 17, text_width: 7 }, Button { x: 20, width: 24, text_width: 14 }]);
@@ -346,6 +400,7 @@ mod tests {
             min_width: 0,
             blocks: &blocks,
             separator_symbol: None,
+            ..EMPTY
         };
         let l = layout(&input, &Mono);
         let s = l.status.clone().unwrap();
@@ -381,6 +436,7 @@ mod tests {
             min_width: 0,
             blocks: &blocks,
             separator_symbol: Some(7),
+            ..EMPTY
         };
         let s = layout(&input, &Mono).status.unwrap();
         // 14 + 2 + 1 borders = 17 wide, 13 padding: 6 before, 7 after.
@@ -410,6 +466,7 @@ mod tests {
             min_width: 0,
             blocks: &blocks,
             separator_symbol: None,
+            ..EMPTY
         };
         // Full: 70 + 9 + 70 + 9 + 70 = 228 > 120; both "n" blocks switch: 7 + 9 + 7 + 9 + 70 = 102.
         let s = layout(&input, &Mono).status.unwrap();
@@ -425,6 +482,35 @@ mod tests {
     }
 
     #[test]
+    fn the_tray_moves_the_status_line_left() {
+        let blocks = [block("abc")];
+        let mut input = Input {
+            bar_width: 500,
+            padding_right: 5,
+            workspaces: &[7],
+            blocks: &blocks,
+            tray_icons: 2,
+            tray_icon_size: tray_icon_size(23, 2),
+            tray_padding: 2,
+            ..EMPTY
+        };
+        let l = layout(&input, &Mono);
+        let tray = l.tray.clone().unwrap();
+        assert_eq!((tray.icons, tray.size), (vec![458, 479], 19));
+        // Like i3bar: 2 + 4 px between the tray and the status line.
+        assert_eq!(l.status.clone().unwrap().x, 500 - 42 - 6 - 21 - 5);
+        assert_eq!((l.hit(457), l.hit(458), l.hit(478)), (Hit::Nothing, Hit::Tray(0), Hit::Tray(0)));
+        assert_eq!((l.hit(479), l.hit(499)), (Hit::Tray(1), Hit::Tray(1)));
+
+        // 17 px of buttons and 4 + 42 + 6 px leave 16 px of the 21.
+        input.bar_width = 85;
+        input.padding_right = 0;
+        let status = layout(&input, &Mono).status.unwrap();
+        assert_eq!((status.x, status.visible_width, status.clip_left), (21, 16, 5));
+        assert_eq!(tray_icon_size(10, 8), 1);
+    }
+
+    #[test]
     fn empty_blocks_take_no_space() {
         let blocks = [block("a"), block(""), block("b")];
         let input = Input {
@@ -436,6 +522,7 @@ mod tests {
             min_width: 0,
             blocks: &blocks,
             separator_symbol: None,
+            ..EMPTY
         };
         let s = layout(&input, &Mono).status.unwrap();
         assert_eq!(s.blocks.len(), 2);

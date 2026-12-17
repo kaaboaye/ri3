@@ -1847,7 +1847,10 @@ dependencies = [
 name = "ri3-bar"
 version = "0.1.0"
 dependencies = [
+ "futures-channel",
+ "futures-core",
  "pangocairo",
+ "ri3-icons",
  "ri3-ipc",
  "rustix 1.1.6",
  "serde",
@@ -1856,6 +1859,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "zbus",
 ]
 
 [[package]]

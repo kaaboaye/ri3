@@ -1,6 +1,11 @@
 //! Drawing a bar with cairo and pango, the way i3bar draws it (`draw_bars`, `draw_button`, `draw_statusline`).
+//!
+//! Positions are logical pixels; the images have the monitor's resolution, with rectangles and icons on whole
+//! pixels of it.
 
 use pangocairo::{cairo, pango};
+
+use ri3_icons::Image;
 
 use crate::config::{ButtonColors, Colors, Rgba};
 use crate::layout::{BarLayout, Button, Measure, SEP_VOFF};
@@ -40,6 +45,11 @@ impl Font {
         Font { description, height, measure }
     }
 
+    /// Measures for drawing at `scale`: hinted glyphs are not exactly twice as wide at scale 2.
+    pub fn set_scale(&self, scale: f64) {
+        self.measure.set_matrix(cairo::Matrix::new(scale, 0.0, 0.0, scale, 0.0, 0.0));
+    }
+
     fn layout(&self, cr: &cairo::Context, text: &str, markup: bool) -> pango::Layout {
         let layout = pangocairo::functions::create_layout(cr);
         layout.set_font_description(Some(&self.description));
@@ -54,7 +64,7 @@ impl Font {
 
     /// Draws `text` at `(x, y)` like libi3's `draw_text_pango`: one line, ellipsized to `max_width`, vertically
     /// centred on a line of the font.
-    fn draw(&self, cr: &cairo::Context, text: &str, markup: bool, color: Rgba, (x, y): (i32, i32), max_width: i32) {
+    pub fn draw(&self, cr: &cairo::Context, text: &str, markup: bool, color: Rgba, (x, y): (i32, i32), max_width: i32) {
         if max_width <= 0 {
             return;
         }
@@ -76,17 +86,60 @@ impl Measure for Font {
     }
 }
 
-fn set_color(cr: &cairo::Context, c: Rgba) {
+pub fn set_color(cr: &cairo::Context, c: Rgba) {
     cr.set_source_rgba(c.0, c.1, c.2, c.3);
 }
 
-fn rect(cr: &cairo::Context, color: Rgba, x: i32, y: i32, w: i32, h: i32) {
+pub fn rect(cr: &cairo::Context, color: Rgba, x: i32, y: i32, w: i32, h: i32) {
     if w <= 0 || h <= 0 {
         return;
     }
+    let ((x0, y0), (x1, y1)) = (device(cr, x, y), device(cr, x + w, y + h));
+    let matrix = cr.matrix();
+    cr.identity_matrix();
     set_color(cr, color);
-    cr.rectangle(f64::from(x), f64::from(y), f64::from(w), f64::from(h));
+    cr.rectangle(x0, y0, x1 - x0, y1 - y0);
     let _ = cr.fill();
+    cr.set_matrix(matrix);
+}
+
+/// The whole pixel of the image nearest to a logical position.
+fn device(cr: &cairo::Context, x: i32, y: i32) -> (f64, f64) {
+    let (x, y) = cr.user_to_device(f64::from(x), f64::from(y));
+    (x.round(), y.round())
+}
+
+/// An icon for cairo, which uses the same pixel format.
+pub fn icon_surface(icon: Image) -> Option<cairo::ImageSurface> {
+    let size = icon.size as i32;
+    cairo::ImageSurface::create_for_data(icon.bgra, cairo::Format::ARgb32, size, size, size * 4).ok()
+}
+
+/// Draws an icon centred on a square of `size` logical pixels, without scaling: it has been loaded for this scale.
+pub fn icon(cr: &cairo::Context, icon: &cairo::ImageSurface, x: i32, y: i32, size: i32, alpha: f64) {
+    let ((x0, y0), (x1, y1)) = (device(cr, x, y), device(cr, x + size, y + size));
+    let (dx, dy) = ((x1 - x0 - f64::from(icon.width())) / 2.0, (y1 - y0 - f64::from(icon.height())) / 2.0);
+    let matrix = cr.matrix();
+    cr.identity_matrix();
+    if cr.set_source_surface(icon, x0 + dx.floor(), y0 + dy.floor()).is_ok() {
+        let _ = cr.paint_with_alpha(alpha);
+    }
+    cr.set_matrix(matrix);
+}
+
+/// A new image for `width`×`height` logical pixels at `scale`, and a context to draw on it.
+pub fn canvas(width: i32, height: i32, scale: f64) -> Result<(cairo::ImageSurface, cairo::Context), cairo::Error> {
+    let (w, h) = physical_size(width, height, scale);
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)?;
+    let cr = cairo::Context::new(&surface)?;
+    cr.scale(scale, scale);
+    Ok((surface, cr))
+}
+
+/// The size of an image for `width`×`height` logical pixels, as `wp-fractional-scale-v1` rounds it.
+pub fn physical_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    let size = |v: i32| ((f64::from(v) * scale).round() as i32).max(1);
+    (size(width), size(height))
 }
 
 /// A button label.
@@ -100,6 +153,7 @@ pub struct Label<'a> {
 pub struct Scene<'a> {
     pub width: i32,
     pub height: i32,
+    pub scale: f64,
     /// This bar's output has the focused workspace.
     pub focused: bool,
     pub colors: &'a Colors,
@@ -109,6 +163,8 @@ pub struct Scene<'a> {
     pub mode: Option<Label<'a>>,
     pub blocks: &'a [Block],
     pub separator_symbol: Option<&'a str>,
+    /// The tray's icons; items without one leave a gap.
+    pub tray: Vec<Option<&'a cairo::ImageSurface>>,
 }
 
 /// i3bar's `draw_button`: a 1 px border inset by 1 px from the bar's edges, the label centred.
@@ -123,11 +179,9 @@ fn draw_button(cr: &cairo::Context, font: &Font, bar_height: i32, button: &Butto
 
 /// Draws `scene` into a new ARGB32 image.
 pub fn draw(scene: &Scene) -> Result<cairo::ImageSurface, cairo::Error> {
-    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, scene.width, scene.height)?;
-    let cr = cairo::Context::new(&surface)?;
+    let (surface, cr) = canvas(scene.width, scene.height, scene.scale)?;
     let c = scene.colors;
-    let (bar_bg, bar_fg, sep_fg) =
-        if scene.focused { (c.focus_bar_bg, c.focus_bar_fg, c.focus_sep_fg) } else { (c.bar_bg, c.bar_fg, c.sep_fg) };
+    let (bar_bg, bar_fg, sep_fg) = c.bar(scene.focused);
     cr.set_operator(cairo::Operator::Source);
     rect(&cr, bar_bg, 0, 0, scene.width, scene.height);
     cr.set_operator(cairo::Operator::Over);
@@ -192,6 +246,14 @@ pub fn draw(scene: &Scene) -> Result<cairo::ImageSurface, cairo::Error> {
             }
         }
         cr.restore()?;
+    }
+
+    if let Some(tray) = &scene.layout.tray {
+        for (x, surface) in tray.icons.iter().zip(&scene.tray) {
+            if let Some(surface) = surface {
+                icon(&cr, surface, *x, tray.padding, tray.size, 1.0);
+            }
+        }
     }
     drop(cr);
     surface.flush();

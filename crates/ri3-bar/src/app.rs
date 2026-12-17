@@ -15,8 +15,10 @@ use crate::config::{ButtonColors, Colors, workspace_label};
 use crate::draw::{self, Font, Label};
 use crate::ipc::Ipc;
 use crate::layout::{self, BarLayout, Hit, Measure};
+use crate::popup::OpenMenu;
 use crate::protocol::{Block, Click, Update};
 use crate::status::{self, Status};
+use crate::tray_icons::TrayIcons;
 use crate::wayland::Wl;
 
 pub struct App {
@@ -38,6 +40,9 @@ pub struct App {
     pub blocks: Vec<Block>,
     status: Option<Status>,
     status_source: Option<RegistrationToken>,
+    pub tray: TrayIcons,
+    /// The tray menu on the screen.
+    pub menu: Option<OpenMenu>,
     pub wl: Wl,
     pub exit: bool,
 }
@@ -70,6 +75,8 @@ impl App {
             blocks: Vec::new(),
             status: None,
             status_source: None,
+            tray: TrayIcons::default(),
+            menu: None,
             wl,
             exit: false,
         }
@@ -240,6 +247,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.menu = None;
         self.stop_status();
     }
 
@@ -250,11 +258,13 @@ impl App {
     }
 
     /// Lays out and draws the bar of `output`.
-    pub fn render(&self, output: &str, width: i32, height: i32) -> Result<(BarLayout, pangocairo::cairo::ImageSurface), pangocairo::cairo::Error> {
+    pub fn render(&self, output: &str, width: i32, height: i32, scale: f64) -> Result<(BarLayout, pangocairo::cairo::ImageSurface), pangocairo::cairo::Error> {
+        self.font.set_scale(scale);
         let workspaces = if self.config.workspace_buttons { self.workspaces_on(output) } else { Vec::new() };
         let labels: Vec<String> = workspaces.iter().map(|w| workspace_label(&self.config, &w.name, w.num)).collect();
         let widths: Vec<i32> = labels.iter().map(|l| self.font.text_width(l, true)).collect();
         let mode = self.binding_mode.as_ref().filter(|_| self.config.binding_mode_indicator);
+        let tray = if self.tray_output() == Some(output) { self.tray.icons() } else { Vec::new() };
         let input = layout::Input {
             bar_width: width,
             padding_left: self.config.padding.x,
@@ -264,6 +274,9 @@ impl App {
             min_width: self.config.workspace_min_width as i32,
             blocks: &self.blocks,
             separator_symbol: self.config.separator_symbol.as_deref().map(|s| self.font.text_width(s, false)),
+            tray_icons: tray.len(),
+            tray_icon_size: self.tray_icon_size(),
+            tray_padding: self.config.tray_padding as i32,
         };
         let bar_layout = layout::layout(&input, &self.font);
         let c = &self.colors;
@@ -281,6 +294,7 @@ impl App {
         let scene = draw::Scene {
             width,
             height,
+            scale,
             focused: self.workspaces.iter().any(|w| w.focused && w.output == output),
             colors: c,
             font: &self.font,
@@ -293,6 +307,7 @@ impl App {
             mode: mode.map(|(name, markup)| Label { text: name, markup: *markup, colors: c.binding_mode }),
             blocks: &self.blocks,
             separator_symbol: self.config.separator_symbol.as_deref(),
+            tray,
         };
         let image = draw::draw(&scene)?;
         Ok((bar_layout, image))
@@ -311,6 +326,12 @@ impl App {
         let hit = b.layout.hit(x);
         let output = b.output.clone();
         let origin = (b.rect.x, b.rect.y);
+        if let Hit::Tray(index) = hit {
+            if !release {
+                self.tray_click(bar, index, button, (x, y));
+            }
+            return;
+        }
 
         // The status line belongs to the status command when it takes clicks.
         if let Some(status) = &mut self.status
