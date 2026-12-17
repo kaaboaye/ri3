@@ -90,6 +90,7 @@ To keep monitors from blanking for 1–2 seconds during a restart, `ri3-session`
 2. **Nested window and VM testing:**
    - `RI3_NESTED=1 ./dev target/debug/ri3` opens ri3 in a window on your current Wayland or X11 desktop.
    - `tests/vm/run.sh` boots a QEMU virtual machine with systemd-logind, virtio-gpu and virtual monitors to test the `udev` backend and `ri3-session` restarts (see [tests/vm/README.md](../tests/vm/README.md)).
-3. **Reference checkouts:** For compatibility work, i3 4.25.1 is expected at `./i3` and smithay v0.7.1 (including `anvil`) at `./refs/smithay`. Both directories are gitignored.
+3. **Reference checkouts:** For compatibility work, i3 4.25.1 is expected at `./i3` and the smithay ri3 builds on (including `anvil`) at `./refs/smithay`. Both directories are gitignored.
+   - ri3 uses smithay's `master` from a fork that carries fixes not upstream yet; [smithay.md](smithay.md) lists them and how to move to a newer smithay.
    - `crates/ri3-config/specs/*.spec` are copied from `i3/parser-specs` and drive the config and command parsers at runtime.
 4. **Licensing rules:** ri3 is MIT-licensed. i3 (BSD-3-Clause), sway, wlroots and smithay (MIT) are permissively licensed; any code ported from them must keep its copyright notice. niri and cosmic-comp are GPL-3.0: read them for ideas only, never copy code.
