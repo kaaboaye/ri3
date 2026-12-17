@@ -11,7 +11,6 @@ urgent. Finished things move to the end and are deleted after a while.
 
 | what | where | notes |
 | --- | --- | --- |
-| MCP second round: `batch`, structured errors, who is in control, typing the output of `op read` without the model seeing it, emoji through text-input | subagent "sesje agentów", second task | |
 | Small protocols of group 2 and the X11 requests i3 answers (sticky, `_NET_WM_DESKTOP`, EWMH lists for wmctrl/xdotool, fullscreen X11 windows on their monitor) | subagent "małe protokoły" | |
 | A stopped Xwayland freezes ri3; ri3-session does not notice a hung ri3 | bug hunter, next | watchdog in ri3, ping from ri3-session (that part from the next login) |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
@@ -68,6 +67,9 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-17 MCP and `ri3-agent`: `batch` (a list of actions in one call, ends with a screenshot), error codes,
+  `session_status` and `wait_for_control`, `type` with `from_command` (e.g. `op read`) so secrets never reach the model,
+  emoji in Chromium through text-input.
 - 2026-12-17 Text could not be selected (and so not copied) in GTK 3 apps such as xfce4-terminal with `primary_selection
   disabled`: ri3 took the selection away. Now apps just do not get the protocol, like in sway. Windows of one size float
   also when they tell their size with their first picture (GTK 4; ttser's correction window). Reported by ttser's agent,
