@@ -59,6 +59,13 @@ pub struct Ri3 {
     /// The active binding mode.
     pub binding_mode: String,
     pub ipc_clients: IpcClients,
+    /// Set when this ri3 is an agent session.
+    pub agent_name: Option<String>,
+    /// In an agent session: the user is in it (its window has the user's keyboard focus), so agent input
+    /// is refused.
+    pub user_in_control: bool,
+    /// Agent sessions started from this (the user's) ri3.
+    pub sessions: crate::agent::Sessions,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -93,7 +100,7 @@ impl Ri3 {
         seat.add_pointer();
 
         let socket_name = Self::listen_wayland(display, &loop_handle)?;
-        let ipc_socket = crate::ipc::listen(&loop_handle)?;
+        let ipc_socket = crate::ipc::listen(&loop_handle, options.ipc_socket.as_deref())?;
 
         let mut space = Space::default();
         let backend = match options.backend {
@@ -103,10 +110,17 @@ impl Ri3 {
                 &options.headless_outputs,
             )?),
             BackendKind::Winit => Backend::Winit(crate::backend::winit::init(&dh, &loop_handle, &mut space)?),
+            BackendKind::Nested => {
+                let title = match &options.agent {
+                    Some(name) => format!("ri3 agent: {name}"),
+                    None => "ri3".to_string(),
+                };
+                Backend::Nested(crate::backend::nested::Nested::new(&dh, &loop_handle, &mut space, &title)?)
+            }
         };
 
-        // Headless outputs have no vblank: drive frames from a timer.
-        if let Backend::Headless(_) = backend {
+        // Headless and nested outputs have no vblank: drive frames from a timer.
+        if matches!(backend, Backend::Headless(_) | Backend::Nested(_)) {
             loop_handle.insert_source(Timer::immediate(), |_, _, state| {
                 state.render();
                 TimeoutAction::ToDuration(Duration::from_millis(16))
@@ -114,7 +128,10 @@ impl Ri3 {
         }
 
         let text = Text::default();
-        let config = crate::config::load(options.config.as_deref());
+        let config = match (&options.agent, &options.config) {
+            (Some(_), None) => crate::config::load_agent(),
+            _ => crate::config::load(options.config.as_deref()),
+        };
         let settings = Settings::from_config(&config.config, text.deco_height(config.config.font.as_deref()));
         let colors = crate::config::colors(&config.config);
 
@@ -152,6 +169,9 @@ impl Ri3 {
             config_path_override: options.config.clone(),
             binding_mode: "default".into(),
             ipc_clients: IpcClients::default(),
+            agent_name: options.agent.clone(),
+            user_in_control: false,
+            sessions: Default::default(),
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
@@ -191,6 +211,9 @@ impl Ri3 {
         }
         for event in self.tree.take_events() {
             self.broadcast(event.event_type, &event.payload);
+        }
+        if let Backend::Nested(nested) = &self.backend {
+            nested.flush();
         }
         self.space.refresh();
         self.popups.cleanup();

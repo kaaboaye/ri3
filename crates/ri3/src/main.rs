@@ -1,5 +1,6 @@
 //! ri3: an i3-compatible tiling Wayland compositor.
 
+mod agent;
 mod backend;
 mod bindings;
 mod config;
@@ -25,17 +26,23 @@ pub struct Options {
     pub config: Option<PathBuf>,
     /// Command to start once the compositor is up (handy for tests).
     pub startup_command: Option<String>,
+    /// Run as the agent session with this name (implies the nested backend unless another is given).
+    pub agent: Option<String>,
+    /// Where to create the IPC socket instead of the default per-process path.
+    pub ipc_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
     Headless,
+    Nested,
     Winit,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ri3 [--backend headless|winit] [--headless-outputs WxH[,WxH…]] [-c CONFIG] [--exec COMMAND]"
+        "usage: ri3 [--backend headless|nested|winit] [--headless-outputs WxH[,WxH…]] [-c CONFIG] [--exec COMMAND]\n\
+         \x20          [--agent NAME] [--ipc-socket PATH]"
     );
     std::process::exit(2);
 }
@@ -55,17 +62,24 @@ fn parse_options() -> Options {
         headless_outputs: vec![(1920, 1080)],
         config: None,
         startup_command: None,
+        agent: None,
+        ipc_socket: None,
     };
+    let mut backend_given = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--backend" => {
+                backend_given = true;
                 options.backend = match args.next().as_deref() {
                     Some("headless") => BackendKind::Headless,
+                    Some("nested") => BackendKind::Nested,
                     Some("winit") => BackendKind::Winit,
                     _ => usage(),
                 }
             }
+            "--agent" => options.agent = Some(args.next().unwrap_or_else(|| usage())),
+            "--ipc-socket" => options.ipc_socket = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--headless-outputs" => {
                 let spec = args.next().unwrap_or_else(|| usage());
                 options.headless_outputs = spec.split(',').map(|s| parse_size(s).unwrap_or_else(|| usage())).collect();
@@ -78,6 +92,9 @@ fn parse_options() -> Options {
             }
             _ => usage(),
         }
+    }
+    if options.agent.is_some() && !backend_given {
+        options.backend = BackendKind::Nested;
     }
     options
 }

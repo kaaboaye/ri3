@@ -1,6 +1,7 @@
 //! Display backends: where outputs come from and how they are drawn.
 
 pub mod headless;
+pub mod nested;
 pub mod winit;
 
 use smithay::backend::allocator::Fourcc;
@@ -16,6 +17,7 @@ pub const CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 pub enum Backend {
     Headless(headless::Headless),
+    Nested(nested::Nested),
     Winit(winit::WinitBackend),
 }
 
@@ -23,6 +25,7 @@ impl Backend {
     pub fn render(&mut self, scene: &mut Scene) {
         match self {
             Backend::Headless(b) => b.render(scene),
+            Backend::Nested(b) => b.render(scene),
             Backend::Winit(b) => b.render(scene),
         }
         scene.finish_frame();
@@ -32,6 +35,7 @@ impl Backend {
     pub fn screenshot(&mut self, scene: &mut Scene, output: &Output) -> Result<Screenshot, String> {
         match self {
             Backend::Headless(b) => capture(&mut b.renderer, scene, output),
+            Backend::Nested(b) => capture(&mut b.renderer, scene, output),
             Backend::Winit(b) => b.screenshot(scene, output),
         }
     }
@@ -39,6 +43,7 @@ impl Backend {
     pub fn outputs(&self) -> Vec<Output> {
         match self {
             Backend::Headless(b) => b.outputs(),
+            Backend::Nested(b) => vec![b.output().clone()],
             Backend::Winit(b) => vec![b.output().clone()],
         }
     }

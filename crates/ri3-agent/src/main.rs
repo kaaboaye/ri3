@@ -1,55 +1,215 @@
-//! `ri3-agent`: Computer Use for AI agents. Early version: screenshots only.
+//! `ri3-agent`: Computer Use for AI agents in ri3.
 //!
-//!     ri3-agent screenshot [-o FILE.png] [--output NAME]
+//! Every agent works in its own session: a separate ri3 shown as a window on its own workspace in the user's
+//! ri3, with its own keyboard/pointer focus, clipboard and D-Bus, so it never disturbs the user.
+//!
+//!     ri3-agent session start NAME | stop NAME | list
+//!     ri3-agent [--session NAME] ACTION [ARGS…]       (or set RI3_AGENT_SESSION)
+//!     ri3-agent [--session NAME] mcp                  (MCP server on stdio)
 
+mod actions;
+mod mcp;
+mod session;
+
+use std::io::Read;
 use std::process::ExitCode;
 
-use base64::Engine;
-use ri3_ipc::MessageType;
-use ri3_ipc::client::Client;
+use serde_json::{Value, json};
+
+const USAGE: &str = "\
+usage: ri3-agent session start NAME | session stop NAME | session list
+       ri3-agent [--session NAME] ACTION [ARGS...]
+       ri3-agent [--session NAME] mcp
+
+actions (coordinates are pixels of the session's screenshots):
+  screenshot [-o FILE]                 save a PNG and print its path and size
+  zoom X0 Y0 X1 Y1 [-o FILE]           full-resolution crop of a region
+  left_click|right_click|middle_click|double_click|triple_click [X Y] [--mod ctrl+shift]
+  left_click_drag X0 Y0 X1 Y1
+  mouse_move X Y
+  left_mouse_down|left_mouse_up [X Y]
+  cursor_position
+  scroll X Y up|down|left|right [AMOUNT]
+  type TEXT...                         type text (any Unicode)
+  type --stdin                         type text read from stdin (keeps secrets out of command lines)
+  key COMBO [--repeat N]               e.g. Return, ctrl+l, ctrl+shift+t
+  hold_key COMBO SECONDS
+  wait SECONDS
+  launch COMMAND...                    start a program in the session
+  windows                              list the session's windows
+
+  user-screenshot [-o FILE]            screenshot of the user's own screen (not a session; for tests)
+
+The session comes from --session or $RI3_AGENT_SESSION.";
+
+fn fail(message: impl std::fmt::Display) -> ExitCode {
+    eprintln!("ri3-agent: {message}");
+    ExitCode::FAILURE
+}
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ri3-agent screenshot [-o FILE.png] [--output NAME]");
+    eprintln!("{USAGE}");
     ExitCode::from(2)
 }
 
+fn num(s: Option<&String>) -> Option<i64> {
+    s?.parse().ok()
+}
+
+fn print_reply(reply: &Value) -> ExitCode {
+    println!("{reply}");
+    if reply["success"] == true { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// Saves the image of a screenshot/zoom reply and replaces the data with the file path.
+fn save_image(reply: Value, file: Option<String>, session: &str) -> ExitCode {
+    if reply["success"] != true {
+        return print_reply(&reply);
+    }
+    let png = match session::decode_png(&reply) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let path = file.map(Into::into).unwrap_or_else(|| session::default_screenshot_path(session));
+    if let Err(e) = std::fs::write(&path, png) {
+        return fail(format!("{}: {e}", path.display()));
+    }
+    print_reply(&json!({ "success": true, "file": path, "width": reply["width"], "height": reply["height"] }))
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(action) = args.first() else { return usage() };
-    match action.as_str() {
-        "screenshot" => {
-            let mut file = "screenshot.png".to_string();
-            let mut output = None;
-            let mut rest = args[1..].iter();
-            while let Some(arg) = rest.next() {
-                match arg.as_str() {
-                    "-o" => file = rest.next().cloned().unwrap_or(file),
-                    "--output" => output = rest.next().cloned(),
-                    _ => return usage(),
-                }
-            }
-            let request = serde_json::json!({ "action": "screenshot", "output": output });
-            let reply = match Client::connect_env().and_then(|mut c| {
-                c.request_json::<serde_json::Value>(MessageType::Ri3Agent, request.to_string().as_bytes())
-            }) {
-                Ok(r) => r,
-                Err(err) => {
-                    eprintln!("ri3-agent: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            if reply["success"] != true {
-                eprintln!("ri3-agent: {}", reply["error"].as_str().unwrap_or("failed"));
-                return ExitCode::FAILURE;
-            }
-            let png = base64::engine::general_purpose::STANDARD.decode(reply["png"].as_str().unwrap_or("")).unwrap();
-            if let Err(err) = std::fs::write(&file, png) {
-                eprintln!("ri3-agent: {file}: {err}");
-                return ExitCode::FAILURE;
-            }
-            println!("{}", serde_json::json!({ "file": file, "width": reply["width"], "height": reply["height"] }));
-            ExitCode::SUCCESS
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut session = std::env::var(session::SESSION_ENV).ok();
+    if let Some(i) = args.iter().position(|a| a == "--session") {
+        if i + 1 >= args.len() {
+            return usage();
         }
-        _ => usage(),
+        session = Some(args.remove(i + 1));
+        args.remove(i);
+    }
+    let Some(action) = args.first().cloned() else { return usage() };
+    let rest = &args[1..];
+
+    match action.as_str() {
+        "-h" | "--help" | "help" => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        "session" => {
+            let reply = match (rest.first().map(String::as_str), rest.get(1)) {
+                (Some("start"), Some(name)) => session::start(name),
+                (Some("stop"), Some(name)) => session::to_main(json!({ "action": "session_stop", "name": name })),
+                (Some("list"), None) => session::to_main(json!({ "action": "session_list" })),
+                _ => return usage(),
+            };
+            return match reply {
+                Ok(r) => print_reply(&r),
+                Err(e) => fail(e),
+            };
+        }
+        "mcp" => return mcp::serve(session),
+        "user-screenshot" => {
+            let file = rest.iter().position(|a| a == "-o").and_then(|i| rest.get(i + 1)).cloned();
+            return match session::to_main(json!({ "action": "screenshot" })) {
+                Ok(reply) => save_image(reply, file, "user"),
+                Err(e) => fail(e),
+            };
+        }
+        _ => {}
+    }
+
+    let Some(session) = session else {
+        return fail("no session: pass --session NAME or set RI3_AGENT_SESSION");
+    };
+    let mut output_file = None;
+    let mut rest: Vec<String> = rest.to_vec();
+    if let Some(i) = rest.iter().position(|a| a == "-o") {
+        if i + 1 >= rest.len() {
+            return usage();
+        }
+        output_file = Some(rest.remove(i + 1));
+        rest.remove(i);
+    }
+
+    let params = match action.as_str() {
+        "screenshot" | "cursor_position" | "windows" => json!({}),
+        "zoom" => match (num(rest.first()), num(rest.get(1)), num(rest.get(2)), num(rest.get(3))) {
+            (Some(a), Some(b), Some(c), Some(d)) => json!({ "region": [a, b, c, d] }),
+            _ => return usage(),
+        },
+        "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" | "left_mouse_down"
+        | "left_mouse_up" => {
+            let mut p = json!({});
+            let mut rest = rest.clone();
+            if let Some(i) = rest.iter().position(|a| a == "--mod") {
+                if i + 1 >= rest.len() {
+                    return usage();
+                }
+                p["text"] = json!(rest.remove(i + 1));
+                rest.remove(i);
+            }
+            match (num(rest.first()), num(rest.get(1))) {
+                (Some(x), Some(y)) => p["coordinate"] = json!([x, y]),
+                (None, None) if rest.is_empty() => {}
+                _ => return usage(),
+            }
+            p
+        }
+        "mouse_move" => match (num(rest.first()), num(rest.get(1))) {
+            (Some(x), Some(y)) => json!({ "coordinate": [x, y] }),
+            _ => return usage(),
+        },
+        "left_click_drag" => match (num(rest.first()), num(rest.get(1)), num(rest.get(2)), num(rest.get(3))) {
+            (Some(a), Some(b), Some(c), Some(d)) => json!({ "start_coordinate": [a, b], "coordinate": [c, d] }),
+            _ => return usage(),
+        },
+        "scroll" => match (num(rest.first()), num(rest.get(1)), rest.get(2)) {
+            (Some(x), Some(y), Some(dir)) => {
+                json!({ "coordinate": [x, y], "scroll_direction": dir, "scroll_amount": num(rest.get(3)).unwrap_or(3) })
+            }
+            _ => return usage(),
+        },
+        "type" => {
+            if rest.first().map(String::as_str) == Some("--stdin") {
+                let mut text = String::new();
+                if let Err(e) = std::io::stdin().read_to_string(&mut text) {
+                    return fail(e);
+                }
+                json!({ "text": text })
+            } else if rest.is_empty() {
+                return usage();
+            } else {
+                json!({ "text": rest.join(" ") })
+            }
+        }
+        "key" => {
+            let Some(combo) = rest.first() else { return usage() };
+            let repeat = match rest.iter().position(|a| a == "--repeat") {
+                Some(i) => num(rest.get(i + 1)).unwrap_or(1),
+                None => 1,
+            };
+            json!({ "text": combo, "repeat": repeat })
+        }
+        "hold_key" => match (rest.first(), rest.get(1).and_then(|s| s.parse::<f64>().ok())) {
+            (Some(combo), Some(secs)) => json!({ "text": combo, "duration": secs }),
+            _ => return usage(),
+        },
+        "wait" => match rest.first().and_then(|s| s.parse::<f64>().ok()) {
+            Some(secs) => json!({ "duration": secs }),
+            None => return usage(),
+        },
+        "launch" => {
+            if rest.is_empty() {
+                return usage();
+            }
+            json!({ "command": rest.join(" ") })
+        }
+        _ => return usage(),
+    };
+
+    match actions::run(&session, &action, &params) {
+        Ok(reply) if matches!(action.as_str(), "screenshot" | "zoom") => save_image(reply, output_file, &session),
+        Ok(reply) => print_reply(&reply),
+        Err(e) => fail(e),
     }
 }

@@ -17,6 +17,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 png = "0.18"
 base64 = "0.22"
 pangocairo = "0.22"
+smithay-client-toolkit = "0.21"
+wayland-client = "0.31"
 
 [dependencies.smithay]
 git = "https://github.com/Smithay/smithay"

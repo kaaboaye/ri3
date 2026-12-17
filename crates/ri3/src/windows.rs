@@ -69,6 +69,7 @@ fn toplevel_info(toplevel: &ToplevelSurface) -> WindowInfo {
 impl Ri3 {
     /// Registers a new toplevel; it is managed on its initial commit, when its app id and title are known.
     pub fn add_toplevel(&mut self, window: Window) {
+        tracing::debug!("new toplevel");
         self.windows.pending.push(window);
     }
 

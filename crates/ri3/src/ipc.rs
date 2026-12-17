@@ -7,7 +7,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 
-use base64::Engine;
 use ri3_ipc::{Decoder, EventType, MessageType, reply};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction};
@@ -28,12 +27,11 @@ struct IpcClient {
 }
 
 /// Creates the socket and serves it from the event loop. Returns its path.
-pub fn listen(loop_handle: &LoopHandle<'static, Ri3>) -> io::Result<PathBuf> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let dir = runtime.join("ri3");
+pub fn listen(loop_handle: &LoopHandle<'static, Ri3>, explicit: Option<&std::path::Path>) -> io::Result<PathBuf> {
+    let dir = runtime_dir();
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let path = dir.join(format!("ipc-socket.{}", std::process::id()));
+    let path = explicit.map(PathBuf::from).unwrap_or_else(|| dir.join(format!("ipc-socket.{}", std::process::id())));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
     listener.set_nonblocking(true)?;
@@ -58,6 +56,11 @@ pub fn listen(loop_handle: &LoopHandle<'static, Ri3>) -> io::Result<PathBuf> {
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
     Ok(path)
+}
+
+/// `$XDG_RUNTIME_DIR/ri3`, where ri3 keeps its sockets.
+pub fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("ri3")
 }
 
 /// Writes a whole message, temporarily blocking (replies and events are small except screenshots).
@@ -209,33 +212,6 @@ impl Ri3 {
             Some(MessageType::Ri3Agent) => json(&self.handle_agent_request(payload)),
             // SYNC is an X11 mechanism.
             Some(MessageType::Sync) | None => json(&reply::Success { success: false }),
-        }
-    }
-
-    fn handle_agent_request(&mut self, payload: &[u8]) -> serde_json::Value {
-        let request: serde_json::Value = match serde_json::from_slice(payload) {
-            Ok(v) => v,
-            Err(err) => return serde_json::json!({ "success": false, "error": format!("invalid JSON: {err}") }),
-        };
-        match request["action"].as_str() {
-            Some("screenshot") => {
-                let wanted = request["output"].as_str();
-                let output = self.space.outputs().find(|o| wanted.is_none_or(|w| o.name() == w)).cloned();
-                let Some(output) = output else {
-                    return serde_json::json!({ "success": false, "error": "no such output" });
-                };
-                let (mut scene, backend) = self.scene();
-                match backend.screenshot(&mut scene, &output) {
-                    Ok(shot) => serde_json::json!({
-                        "success": true,
-                        "width": shot.width,
-                        "height": shot.height,
-                        "png": base64::engine::general_purpose::STANDARD.encode(shot.to_png()),
-                    }),
-                    Err(err) => serde_json::json!({ "success": false, "error": err }),
-                }
-            }
-            other => serde_json::json!({ "success": false, "error": format!("unknown action {other:?}") }),
         }
     }
 }

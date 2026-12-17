@@ -8,6 +8,9 @@ use ri3_tree::Settings;
 use crate::render::{ColorClass, Colors};
 use crate::state::Ri3;
 
+/// Config of agent sessions: every app gets the whole screen (tabbed), which keeps screenshots readable.
+pub const AGENT_CONFIG: &str = "font pango:DejaVu Sans 10\nworkspace_layout tabbed\n";
+
 /// i3's stock config, used when no config file exists.
 const DEFAULT_CONFIG: &str = include_str!("../../ri3-config/tests/fixtures/i3-etc-config");
 
@@ -42,6 +45,11 @@ pub fn find_config(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     candidates.push("/etc/i3/config".into());
     candidates.into_iter().find(|p| p.is_file())
+}
+
+pub fn load_agent() -> LoadedConfig {
+    let result = Config::from_str(AGENT_CONFIG, "<agent>");
+    LoadedConfig { config: result.config, path: None, raw: AGENT_CONFIG.to_string(), files: Vec::new() }
 }
 
 pub fn load(explicit: Option<&Path>) -> LoadedConfig {
@@ -125,7 +133,7 @@ impl Ri3 {
 
     pub fn reload_config(&mut self) {
         let explicit = self.config_path_override.clone();
-        let loaded = load(explicit.as_deref());
+        let loaded = if self.agent_name.is_some() && explicit.is_none() { load_agent() } else { load(explicit.as_deref()) };
         self.apply_config(loaded);
         self.run_startup_execs(false);
         self.apply_layout();
