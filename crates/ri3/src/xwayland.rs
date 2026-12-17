@@ -156,7 +156,8 @@ pub fn configure(surface: &X11Surface, rect: Rect, visible: bool, fullscreen: bo
     }
 }
 
-/// Override-redirect windows that overlap `output` (in global coordinates), front to back.
+/// Override-redirect windows that overlap `output` (in global coordinates), front to back, as the output at `origin`
+/// shows them.
 pub fn unmanaged_elements<R>(
     windows: &Windows,
     renderer: &mut R,
@@ -177,8 +178,7 @@ where
             && loc.y < output.y + output.height
             && loc.y + size.h > output.y;
         if overlaps {
-            let at = origin.point(loc.x, loc.y);
-            let scale = Scale::from(origin.scale);
+            let (at, scale) = (origin.point(loc.x, loc.y), Scale::from(origin.scale));
             elements.extend(window.render_elements::<WaylandSurfaceRenderElement<R>>(renderer, at, scale, 1.0));
         }
     }
