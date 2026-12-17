@@ -346,6 +346,17 @@ ends a cast.
 If no picker appears, check that ri3 logged `screen cast portal on the session bus`, and what
 `journalctl --user -u xdg-desktop-portal -b` says.
 
+## When something feels slow
+
+`ri3-msg -t timings | jq -c '.[]'` lists the last changes of the layout, the newest at the end, with what each waited
+for. Times are milliseconds from the cause:
+
+    {"cause":"resize set width 70 ppt","ago":4236.0,"asked":0.1,"windows":[{"window":"t3code#1","drew":61.0},
+     {"window":"foot#2","drew":7.0}],"shown":7.1,"presented":14.9}
+
+`windows` had to draw a new size and did so after `drew`; the new layout was ready at `shown` and on the monitor at
+`presented`. ri3 always keeps this list, it costs nothing. `tests/perf/README.md` is about comparing ri3 with i3.
+
 ## What is tested and what is not
 
 `tests/vm/run.sh` runs this backend in a virtual machine (see [its README](../tests/vm/README.md)): login on a console,

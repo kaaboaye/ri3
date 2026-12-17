@@ -88,6 +88,7 @@ impl Ri3 {
 
         let layout = self.tree.snapshot(&self.screencast.groups());
         if layout != **self.layouts.transactions.latest() {
+            self.timings.queued();
             self.layouts.transactions.queue(Rc::new(layout));
             self.start_layouts();
         } else if !self.layouts.transactions.is_in_flight() {
@@ -102,6 +103,8 @@ impl Ri3 {
     fn start_layouts(&mut self) {
         while let Some(layout) = self.layouts.transactions.take_next() {
             let resized = self.configure_windows(&layout);
+            let names: Vec<_> = resized.iter().map(|(id, _)| (*id, self.name_in_timings(*id))).collect();
+            self.timings.asked(&names);
             let deadline = Instant::now() + self.layouts.timeout;
             if !self.layouts.transactions.begin(layout, resized, deadline) {
                 self.arm_layout_timer();
@@ -162,8 +165,11 @@ impl Ri3 {
     /// Counts a window as ready for the layout once the GPU finished its first contents for it.
     fn window_ready(&mut self, window: WindowId) {
         let Some(first) = self.layouts.held.iter().find(|c| c.window == window) else { return };
-        if first.fences.is_empty() && self.layouts.transactions.drew(window, first.serial) {
-            self.finish_layout_soon();
+        if first.fences.is_empty() {
+            self.timings.drew(window);
+            if self.layouts.transactions.drew(window, first.serial) {
+                self.finish_layout_soon();
+            }
         }
     }
 
@@ -218,6 +224,7 @@ impl Ri3 {
 
     /// Puts the windows where the current layout has them.
     pub fn show_layout(&mut self) {
+        self.timings.shown();
         let layout = self.layouts.current();
         let placements: HashMap<WindowId, &Placement> = layout.windows.iter().map(|p| (p.window, p)).collect();
         // Back to front, floating windows above the tiling ones of every output.
@@ -285,6 +292,9 @@ impl Ri3 {
         // Only the answer to the latest size says what the window makes of it.
         let asked = toplevel.with_committed_state(|state| state.and_then(|s| s.size));
         let latest = toplevel.with_pending_state(|state| state.size);
+        if asked == latest {
+            self.timings.drew(id);
+        }
         // A layout that waits for its turn may give it another size, for example the end of a resize by mouse.
         let queued = self.layouts.transactions.latest().placement(id).filter(|p| !p.natural_size);
         let superseded = queued.is_some_and(|p| asked != Some((p.rect.width, p.rect.height).into()));

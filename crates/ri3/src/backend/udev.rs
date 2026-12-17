@@ -1310,6 +1310,7 @@ impl Ri3 {
         match outcome {
             RenderOutcome::Skipped => {}
             RenderOutcome::Queued(states) => {
+                self.timings.rendered(true);
                 let feedback = self.take_presentation_feedback(&output, &states);
                 self.send_buffer_hints(id, &output, &states);
                 let locked = self.lock.locked;
@@ -1323,6 +1324,7 @@ impl Ri3 {
                 self.send_frame_callbacks(&output);
             }
             RenderOutcome::NoDamage => {
+                self.timings.rendered(false);
                 // The monitor already shows this picture.
                 if self.lock.locked {
                     self.lock_frame_done(&output);
@@ -1371,14 +1373,15 @@ impl Ri3 {
             conn.redraw = true;
         }
         conn.frame = FrameState::Idle;
+        let vblank = metadata.and_then(|m| match m.time {
+            DrmEventTime::Monotonic(time) => Some((time, m.sequence)),
+            DrmEventTime::Realtime(_) => None,
+        });
+        self.timings.presented(vblank.map_or(Duration::ZERO, |(time, _)| frame_time().saturating_sub(time)));
         let (feedback, output, redraw) = (conn.feedback.take(), conn.output.clone(), conn.redraw);
         let locked = std::mem::take(&mut conn.locked_frame);
         if let Some(feedback) = feedback {
-            let vblank = metadata.and_then(|m| match m.time {
-                DrmEventTime::Monotonic(time) => Some((time.into(), m.sequence)),
-                DrmEventTime::Realtime(_) => None,
-            });
-            self.presented(&output, feedback, vblank);
+            self.presented(&output, feedback, vblank.map(|(time, sequence)| (time.into(), sequence)));
         }
         if locked {
             self.lock_frame_done(&output);

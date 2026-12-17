@@ -1,3 +1,26 @@
+How quickly ri3 answers, next to the real i3 (release builds, about a minute):
+
+    ./dev cargo build --release --workspace --bins
+    ./dev tests/perf/latency.py                        i3 and ri3, with three kinds of windows
+    ./dev tests/perf/latency.py --load --clients slow  while other programs keep the processors busy
+    ./dev tests/perf/latency.py --help
+
+It sends both the same commands over IPC, with the same programs on the screen, and watches the picture change. Each
+operation has two times: until something changes at all, and until nothing changes any more.
+
+- i3 runs on Xvfb and ri3 under `ri3-session` on the headless backend. Both draw with the CPU into memory the benchmark
+  reads directly (`Xvfb -fbdir`, `RI3_HEADLESS_FRAMEBUFFERS`), so watching costs neither of them anything.
+- They run at the same time, each on four processors of its own, so both meet the same conditions. Run it while nothing
+  else is busy, or compare only numbers from the same run.
+- Not in the numbers: the keyboard, the GPU, and the monitor, which shows a finished picture up to one refresh later
+  with either. ri3 draws at most 60 times a second here, as on a monitor; X11 draws at any time.
+- The picture is looked at about every 0.5 ms, in every eighth row.
+- `fast` compares foot with xterm, because foot needs Wayland. The other programs are the same on both sides.
+
+`--backend headless-gpu --only ri3` draws with the GPU. Its memory cannot be watched, so the times are what ri3 says
+itself: `ri3-msg -t timings`. That works on any running ri3, also on real hardware, where it includes the wait for the
+monitor. `latency.py --here` runs the whole benchmark on the ri3 it is started in.
+
 Resource benchmark: CPU, memory and wakeups of ri3 (release build) in typical situations.
 
     ./dev cargo build --release --workspace

@@ -61,6 +61,8 @@ impl Ri3 {
         let (mut scene, backend) = self.scene();
         backend.render(&mut scene);
         self.needs_redraw = false;
+        self.timings.rendered(true);
+        self.timings.presented(Duration::ZERO);
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
             self.lock_frame_done(&output);
             let feedback = self.take_presentation_feedback(&output, &RenderElementStates::default());

@@ -62,6 +62,8 @@ pub struct Ri3 {
     pub icons: crate::icons::Icons,
     /// The layout on screen, and the one waiting for its windows.
     pub layouts: crate::layout::Layouts,
+    /// How long the last changes took to get there.
+    pub timings: crate::timings::Timings,
     /// `ri3-session`, if it started this ri3: apps survive a restart then.
     pub keeper: Option<crate::restart::Keeper>,
     /// What the user's services had in their environment before ri3, to put it back at the end.
@@ -250,6 +252,7 @@ impl Ri3 {
             text,
             icons: Default::default(),
             layouts: Default::default(),
+            timings: Default::default(),
             keeper,
             env_before: Vec::new(),
             handover: None,
@@ -386,6 +389,7 @@ impl Ri3 {
 
     /// Runs an i3 command string for the user (key bindings, `i3-msg`) and returns i3's per-command results.
     pub fn run_user_command(&mut self, input: &str) -> Vec<ri3_ipc::reply::CommandResult> {
+        self.timings.cause(input);
         let outcome = self.tree.run_command_str(input, &Owner::User);
         self.apply_effects(outcome.effects);
         self.apply_layout();

@@ -56,6 +56,8 @@ pub enum MessageType {
     Ri3Agent = 0x7269_0001,
     /// ri3 extension: screen cast state and the share picker's choice (JSON in, JSON out).
     Ri3ScreenCast = 0x7269_0010,
+    /// ri3 extension: how long the last changes of the layout took to get on screen (JSON out).
+    Ri3Timings = 0x7269_0020,
 }
 
 impl MessageType {
@@ -77,6 +79,7 @@ impl MessageType {
             12 => GetBindingState,
             0x7269_0001 => Ri3Agent,
             0x7269_0010 => Ri3ScreenCast,
+            0x7269_0020 => Ri3Timings,
             _ => return None,
         })
     }

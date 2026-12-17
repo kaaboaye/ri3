@@ -19,7 +19,8 @@ fn help() -> ExitCode {
         "{USAGE}\n\n\
          Runs an i3 command in ri3 (`ri3-msg 'workspace 3'`) or asks for something:\n\
          \x20 -t get_tree | get_workspaces | get_outputs | get_marks | get_config | get_version |\n\
-         \x20    get_bar_config | get_binding_modes | get_binding_state | send_tick | screencast\n\
+         \x20    get_bar_config | get_binding_modes | get_binding_state | send_tick | screencast |\n\
+         \x20    timings\n\
          \x20 -t subscribe -m '[\"window\",\"workspace\"]'    follow events{}",
         ri3_ipc::guide_hint()
     );
@@ -43,6 +44,8 @@ fn message_type(name: &str) -> Option<u32> {
         "get_binding_state" => GetBindingState,
         // ri3 extension: screen casts and the share picker (`ri3-msg -t screencast '{"action":"pick","hint":"c"}'`).
         "screencast" => Ri3ScreenCast,
+        // ri3 extension: how long the last changes took to get on screen, and what they waited for.
+        "timings" => Ri3Timings,
         _ => return None,
     };
     Some(t as u32)

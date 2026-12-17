@@ -1,6 +1,7 @@
 //! Outputs without a screen, drawn by the CPU (pixman) or by a GPU through its render node. For tests,
 //! benchmarks and machines without a monitor.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use smithay::backend::allocator::Fourcc;
@@ -20,6 +21,10 @@ use super::gpu::Gpus;
 use super::{CLEAR_COLOR, RendererJob};
 use crate::render::Scene;
 use crate::state::Ri3;
+
+/// Names a directory where the CPU draws its outputs into files, `HEADLESS-1` and so on: rows of BGRX pixels without
+/// anything around them. Other programs can watch the screen there without asking ri3 (`tests/perf/latency.py`).
+const FRAMEBUFFERS_ENV: &str = "RI3_HEADLESS_FRAMEBUFFERS";
 
 pub struct Headless {
     outputs: Vec<Output>,
@@ -41,12 +46,12 @@ struct Screen<B> {
 
 impl<B> Screen<B> {
     fn create<R: Offscreen<B>>(renderer: &mut R, outputs: &[Output]) -> Result<Vec<Screen<B>>, String> {
-        let screen = |output: &Output| {
-            let size = output.current_mode().map(|mode| (mode.size.w, mode.size.h)).unwrap_or_default();
-            let buffer = renderer.create_buffer(Fourcc::Abgr8888, size.into()).map_err(|err| format!("{err:?}"))?;
-            Ok(Screen { buffer, damage_tracker: OutputDamageTracker::from_output(output), rendered_once: false })
-        };
-        outputs.iter().map(screen).collect()
+        let mut buffer = |size: (i32, i32)| renderer.create_buffer(Fourcc::Abgr8888, size.into()).map_err(|err| format!("{err:?}"));
+        outputs.iter().map(|output| Ok(Screen::new(output, buffer(size(output))?))).collect()
+    }
+
+    fn new(output: &Output, buffer: B) -> Screen<B> {
+        Screen { buffer, damage_tracker: OutputDamageTracker::from_output(output), rendered_once: false }
     }
 
     fn render<R>(&mut self, renderer: &mut R, scene: &mut Scene, output: &Output)
@@ -94,7 +99,13 @@ impl Headless {
             Painter::Gpu { gpus: Box::new(gpus), device, screens }
         } else {
             let mut renderer = PixmanRenderer::new()?;
-            let screens = Screen::create(&mut renderer, &outputs)?;
+            let screens = match std::env::var_os(FRAMEBUFFERS_ENV) {
+                Some(dir) => outputs
+                    .iter()
+                    .map(|output| Ok(Screen::new(output, shared_framebuffer(&Path::new(&dir).join(output.name()), size(output))?)))
+                    .collect::<Result<_, String>>()?,
+                None => Screen::create(&mut renderer, &outputs)?,
+            };
             Painter::Cpu { renderer, screens }
         };
         Ok(Headless { outputs, painter })
@@ -140,6 +151,28 @@ impl Headless {
             Painter::Cpu { .. } => None,
             Painter::Gpu { device, .. } => Some(device.clone()),
         }
+    }
+}
+
+/// An output's size in pixels.
+fn size(output: &Output) -> (i32, i32) {
+    output.current_mode().map(|mode| (mode.size.w, mode.size.h)).unwrap_or_default()
+}
+
+/// An image whose pixels are the contents of a new file.
+fn shared_framebuffer(path: &Path, (width, height): (i32, i32)) -> Result<pixman::Image<'static, 'static>, String> {
+    use rustix::mm::{MapFlags, ProtFlags, mmap};
+    let failed = |err: &dyn std::fmt::Display| format!("{}: {err}", path.display());
+    let stride = width as usize * 4;
+    let len = stride * height as usize;
+    let file = File::options().read(true).write(true).create(true).truncate(true).open(path).map_err(|err| failed(&err))?;
+    file.set_len(len as u64).map_err(|err| failed(&err))?;
+    // Safety: a fresh mapping as large as the image says, and never unmapped.
+    unsafe {
+        let pixels = mmap(std::ptr::null_mut(), len, ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED, &file, 0)
+            .map_err(|err| failed(&err))?;
+        pixman::Image::from_raw_mut(pixman::FormatCode::X8R8G8B8, width as usize, height as usize, pixels.cast(), stride, false)
+            .map_err(|_| failed(&"pixman does not take it"))
     }
 }
 

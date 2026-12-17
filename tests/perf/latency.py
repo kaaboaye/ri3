@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""How quickly i3 and ri3 answer the same commands with the same programs on the screen. See README.md.
+
+    ./dev cargo build --release --workspace --bins
+    ./dev tests/perf/latency.py [--rounds N] [--load] [--clients fast,xfce4,slow] [--only i3|ri3] [--programs DIR]
+    ./dev tests/perf/latency.py --backend headless-gpu --only ri3     ri3 drawn by the GPU, by ri3's own account
+    latency.py --here                                                 the ri3 this runs in (opens windows!)
+"""
+import argparse
+import json
+import mmap
+import os
+import shutil
+import signal
+import socket
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SIZE = (1920, 1080)
+# Equal shares of the machine for each of the two, so they can be measured side by side under the same conditions:
+# the processors of the window manager and its clients, and the one that watches.
+PROCESSORS = {"i3": ("0-3", 8), "ri3": ("4-7", 9)}
+BUSY_LOOPS = 6
+CONFIG = """
+font pango:DejaVu Sans Mono 10
+focus_follows_mouse no
+default_border normal 2
+"""
+RUN_COMMAND, GET_TREE, TIMINGS = 0, 4, 0x7269_0020
+
+# What is on the screen: the windows side by side, the last one with the focus, which is the one that is moved around.
+# `open` is the program started for "open". (title, i3's command, ri3's command); {text} fills a terminal.
+FOOT = ("xterm -e {text}", "foot {text}")
+XFCE4 = ("xfce4-terminal -x {text}",) * 2
+SLOW = (f"{HERE}/slow_client.py",) * 2
+CLIENTS = {
+    "fast": ("terminals that draw at once (foot on ri3, xterm on i3)", [FOOT, FOOT], FOOT, 0.12),
+    "xfce4": ("xfce4-terminal", [XFCE4, XFCE4], XFCE4, 0.15),
+    "slow": ("a terminal next to a window that needs 150 ms to draw", [SLOW, FOOT], FOOT, 0.35),
+    "chromium": ("a terminal next to Chromium", [("chromium {chromium}",) * 2, FOOT], FOOT, 0.35),
+}
+
+
+class Ipc:
+    """A connection to the window manager."""
+
+    def __init__(self, path):
+        self.socket = socket.socket(socket.AF_UNIX)
+        self.socket.connect(path)
+
+    def send(self, kind, payload=""):
+        payload = payload.encode()
+        self.socket.sendall(b"i3-ipc" + struct.pack("=II", len(payload), kind) + payload)
+
+    def read(self, count):
+        data = b""
+        while len(data) < count:
+            more = self.socket.recv(count - len(data))
+            if not more:
+                raise ConnectionError("the window manager is gone")
+            data += more
+        return data
+
+    def receive(self):
+        size, _ = struct.unpack("=II", self.read(14)[6:])
+        return json.loads(self.read(size))
+
+    def request(self, kind, payload=""):
+        self.send(kind, payload)
+        return self.receive()
+
+
+class Framebuffer:
+    """Watches the memory the screen is drawn into, which nobody has to be asked for."""
+
+    def __init__(self, path, ipc):
+        self.ipc = ipc
+        width, height = SIZE
+        with open(path, "rb") as file:
+            self.memory = mmap.mmap(file.fileno(), 0, prot=mmap.PROT_READ)
+        start, stride = 0, width * 4
+        if len(self.memory) != stride * height:  # Xvfb's file has a header (XWD, big-endian) and a color table.
+            header = struct.unpack(">25I", self.memory[:100])
+            start, stride = header[0] + header[19] * 12, header[12]
+        self.rows = [slice(start + y * stride, start + (y + 1) * stride) for y in range(3, height, 8)]
+
+    def look(self):
+        return [self.memory[row] for row in self.rows]
+
+    def watch(self, commands, pause, quiet):
+        """Sends commands; returns when the picture first changed after the first one, and when it changed last, counted
+        from the last one (in ms)."""
+        picture = self.look()
+        begun = sent = time.monotonic()
+        pending = list(commands)
+        self.ipc.send(RUN_COMMAND, pending.pop(0))
+        first = last = None
+        while True:
+            now = time.monotonic()
+            if pending and now - sent >= pause:
+                sent = now
+                self.ipc.send(RUN_COMMAND, pending.pop(0))
+            new = self.look()
+            if new != picture:
+                last, picture = time.monotonic(), new
+                first = first or last
+            if not pending and now - (last or begun) > (quiet if last and last > sent else 2):
+                break
+            time.sleep(0.0002)
+        for _ in commands:
+            self.ipc.receive()
+        return ((first - begun) * 1000, (last - sent) * 1000) if last and last > sent else None
+
+
+class Timings:
+    """Asks ri3 when it had a change on the monitor (`ri3-msg -t timings`). Where the picture is out of reach."""
+
+    def __init__(self, ipc):
+        self.ipc = ipc
+
+    def watch(self, commands, pause, quiet):
+        self.ipc.request(TIMINGS, "clear")
+        begun = time.monotonic()
+        for i, command in enumerate(commands):
+            if i:
+                time.sleep(pause)
+            sent = time.monotonic()
+            self.ipc.request(RUN_COMMAND, command)
+        while True:
+            time.sleep(quiet / 3)
+            now = time.monotonic()
+            seen = []
+            for change in self.ipc.request(TIMINGS):
+                at = now - change["ago"] / 1000
+                times = [change.get("presented")] + [w["drew"] for w in change.get("windows", [])]
+                # Windows count once the layout is there.
+                seen += [at + max(t, change.get("shown", 0)) / 1000 for t in times if t is not None]
+            if now - max(seen, default=begun) > (quiet if seen and max(seen) > sent else 2):
+                break
+        return ((min(seen) - begun) * 1000, (max(seen) - sent) * 1000) if seen and max(seen) > sent else None
+
+
+class Desktop:
+    """A window manager with nothing else on its screen."""
+
+    def __init__(self, which, options, directory):
+        self.which, self.options, self.directory = which, options, directory
+        self.processes = []
+        self.text = f"{directory}/text"
+        with open(self.text, "w") as file:
+            file.write("#!/bin/sh\nseq -s ' ' 3000\nexec sleep 1000\n")
+        os.chmod(self.text, 0o755)
+        page = f"{directory}/page.html"
+        with open(page, "w") as file:
+            file.write("<body style='background:#223; color:#ccc'>" + "<p>Some text that wraps. " * 400)
+        self.chromium = f"--user-data-dir={directory}/chromium --no-first-run --app=file://{page}"
+
+    def run(self, command, **environment):
+        processors = PROCESSORS[self.which][0]
+        env = {**os.environ, "XDG_RUNTIME_DIR": self.directory, "NO_AT_BRIDGE": "1", **environment}
+        log = open(f"{self.directory}/log", "a")
+        process = subprocess.Popen(["taskset", "-c", processors, *command], env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                   stderr=log, start_new_session=True)
+        self.processes.append(process)
+        return process
+
+    def connect(self, path):
+        for _ in range(200):
+            try:
+                return Ipc(path)
+            except OSError:
+                time.sleep(0.05)
+        sys.exit(f"{self.which} does not start:\n{open(self.directory + '/log').read()}")
+
+    def start(self):
+        config, path = f"{self.directory}/config", f"{self.directory}/ipc"
+        with open(config, "w") as file:
+            file.write(CONFIG + (f"ipc-socket {path}\n" if self.which == "i3" else "") + self.options.config)
+        if self.which == "i3":
+            self.run(["Xvfb", ":77", "-screen", "0", "{}x{}x24".format(*SIZE), "-fbdir", self.directory])
+            while not os.path.exists("/tmp/.X11-unix/X77"):
+                time.sleep(0.05)
+            self.run(["dbus-run-session", "--", "i3", "-c", config], DISPLAY=":77", WAYLAND_DISPLAY="")
+            self.ipc = self.connect(path)
+            self.watcher = Framebuffer(f"{self.directory}/Xvfb_screen0", self.ipc)
+        else:
+            program = f"{self.options.programs}/{self.options.program}"
+            size = self.options.size or "{}x{}".format(*SIZE)
+            self.run(["dbus-run-session", "--", program, "--backend", self.options.backend, "--headless-outputs", size, "-c",
+                      config, "--ipc-socket", path], RI3_HEADLESS_FRAMEBUFFERS=self.directory)
+            self.ipc = self.connect(path)
+            in_memory = self.options.backend == "headless" and not self.options.timings
+            self.watcher = Framebuffer(f"{self.directory}/HEADLESS-1", self.ipc) if in_memory else Timings(self.ipc)
+        time.sleep(1)
+
+    def stop(self):
+        for process in reversed(self.processes):
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait(5)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                process.kill()
+
+
+class Bench:
+    """The operations, on one desktop."""
+
+    def __init__(self, desktop, emit):
+        self.desktop, self.emit = desktop, emit
+
+    def command(self, command):
+        for result in self.desktop.ipc.request(RUN_COMMAND, command):
+            if not result["success"]:
+                raise RuntimeError(f"{self.desktop.which}: {command}: {result}")
+
+    def windows(self):
+        def count(node):
+            own = node.get("window") or node.get("app_id") or (node.get("window_properties") or {}).get("class")
+            return bool(own) + sum(map(count, node["nodes"] + node["floating_nodes"]))
+        return count(self.desktop.ipc.request(GET_TREE))
+
+    def wait_windows(self, count):
+        for _ in range(400):
+            if self.windows() == count:
+                return
+            time.sleep(0.025)
+        raise RuntimeError(f"{self.desktop.which}: {self.windows()} windows instead of {count}")
+
+    def program(self, commands):
+        command = commands[self.desktop.which == "ri3"]
+        return "exec --no-startup-id " + command.format(text=self.desktop.text, chromium=self.desktop.chromium)
+
+    def measure(self, operation, *commands):
+        times = self.desktop.watcher.watch(commands, 0.03, self.quiet)
+        self.emit({"desktop": self.desktop.which, "clients": self.clients, "operation": operation, "times": times})
+
+    def run(self, clients, rounds):
+        self.clients = clients
+        _, windows, opened, self.quiet = CLIENTS[clients]
+        count = self.windows()
+        assert count == 0, "an empty desktop"
+        self.command("workspace 2")
+        self.command(self.program(opened))
+        self.wait_windows(1)
+        self.command("workspace 1")
+        for i, commands in enumerate(windows):
+            self.command(self.program(commands))
+            self.wait_windows(i + 2)
+        self.command("mark it")
+        time.sleep(1.5)
+        count = len(windows) + 1
+        for number in range(rounds + 1):
+            # The first round warms up caches and is not counted.
+            measure = self.measure if number else lambda _, *commands: self.desktop.watcher.watch(commands, 0.03, self.quiet)
+            measure("open", self.program(opened))
+            self.wait_windows(count + 1)
+            measure("close", "kill")
+            self.wait_windows(count)
+            self.command("[con_mark=it] focus")
+            time.sleep(0.1)
+            measure("resize", "resize set width 70 ppt")
+            measure("resize", "resize set width 50 ppt")
+            measure("swap", "move left")
+            measure("swap", "move right")
+            measure("focus", "focus left")
+            measure("focus", "focus right")
+            measure("split direction", "layout toggle split")
+            measure("split direction", "layout toggle split")
+            measure("to tabs", "layout tabbed")
+            measure("switch tab", "focus left")
+            measure("switch tab", "focus right")
+            measure("to tabs", "layout splith")
+            measure("float", "floating enable")
+            measure("float", "floating disable")
+            measure("switch workspace", "workspace 2")
+            measure("switch workspace", "workspace 1")
+            measure("send away", "move container to workspace 2")
+            measure("send away", "[con_mark=it] move container to workspace 1, focus")
+            measure("six quick keys", "resize set width 60 ppt", "resize set width 70 ppt", "resize set width 60 ppt",
+                    "resize set width 50 ppt", "focus left", "focus right")
+        self.command("[all] kill")
+        self.wait_windows(0)
+
+
+OPERATIONS = ["open", "close", "resize", "swap", "focus", "split direction", "to tabs", "switch tab", "float",
+              "switch workspace", "send away", "six quick keys"]
+
+
+def percentile(values, share):
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, round(share * (len(ordered) - 1)))]
+
+
+def report(results, desktops):
+    for clients in dict.fromkeys(r["clients"] for r in results):
+        print(f"\n{CLIENTS[clients][0]}, ms: first change (median) | final picture (median, p95)")
+        print(f"  {'':18}" + "".join(f"{desktop:>26}" for desktop in desktops))
+        for operation in OPERATIONS:
+            line = f"  {operation:18}"
+            for desktop in desktops:
+                key = {"desktop": desktop, "clients": clients, "operation": operation}
+                times = [r["times"] for r in results if key.items() <= r.items()]
+                seen = [t for t in times if t]
+                if not seen:
+                    line += f"{'nothing happened' if times else '':>26}"
+                    continue
+                first, last = [t[0] for t in seen], [t[1] for t in seen]
+                missed = f" -{len(times) - len(seen)}" if len(seen) < len(times) else ""
+                line += f"{statistics.median(first):>10.1f} |{statistics.median(last):>6.1f}{percentile(last, 0.95):>7.1f}{missed:1}"
+            print(line.rstrip())
+
+
+def child(options):
+    """Measures one desktop and prints the results as JSON lines."""
+    os.sched_setaffinity(0, {PROCESSORS[options.child][1]})
+    directory = tempfile.mkdtemp(prefix="ri3-latency-")
+    desktop = Desktop(options.child, options, directory)
+    try:
+        desktop.start()
+        for _ in range(BUSY_LOOPS if options.load else 0):
+            desktop.run(["sh", "-c", "while :; do :; done"])
+        bench = Bench(desktop, lambda result: print(json.dumps(result), flush=True))
+        for clients in options.clients.split(","):
+            bench.run(clients, options.rounds)
+    except Exception:
+        print(open(f"{directory}/log").read()[-3000:], file=sys.stderr)
+        raise
+    finally:
+        desktop.stop()
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+class Here:
+    """The ri3 this runs in."""
+    which = "ri3"
+
+    def __init__(self, options):
+        self.directory = tempfile.mkdtemp(prefix="ri3-latency-")
+        helper = Desktop("ri3", options, self.directory)
+        self.text, self.chromium = helper.text, helper.chromium
+        self.ipc = Ipc(os.environ["I3SOCK"])
+        self.watcher = Timings(self.ipc)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--clients", default="fast,xfce4,slow", help=", ".join(CLIENTS))
+    parser.add_argument("--load", action="store_true", help=f"with {BUSY_LOOPS} busy loops on the 4 processors of each")
+    parser.add_argument("--only", choices=["i3", "ri3"])
+    parser.add_argument("--programs", default="/src/target/release", help="where ri3 is")
+    parser.add_argument("--program", default="ri3-session", help="or ri3, without the process that keeps apps")
+    parser.add_argument("--backend", default="headless")
+    parser.add_argument("--size", help="of the output, for backends without a file to look at")
+    parser.add_argument("--config", default="", help="more lines for the config")
+    parser.add_argument("--timings", action="store_true", help="by ri3's own account")
+    parser.add_argument("--json", help="also write all results to this file")
+    parser.add_argument("--here", action="store_true", help="the ri3 this runs in, by its own account")
+    parser.add_argument("--child", help=argparse.SUPPRESS)
+    options = parser.parse_args()
+    if options.child:
+        return child(options)
+    results = []
+    if options.here:
+        desktops = ["ri3"]
+        bench = Bench(Here(options), results.append)
+        for clients in options.clients.split(","):
+            bench.run(clients, options.rounds)
+    else:
+        desktops = [options.only] if options.only else ["i3", "ri3"]
+        arguments = [sys.executable, os.path.abspath(__file__), *sys.argv[1:], "--child"]
+        children = [subprocess.Popen([*arguments, desktop], stdout=subprocess.PIPE, text=True) for desktop in desktops]
+        for process in children:
+            results += map(json.loads, process.communicate()[0].splitlines())
+        if any(process.returncode for process in children):
+            print("not everything was measured", file=sys.stderr)
+    if options.json:
+        with open(options.json, "w") as file:
+            json.dump(results, file)
+    print(f"load average {os.getloadavg()[0]:.0f} on {os.cpu_count()} processors", end="")
+    report(results, desktops)
+
+
+if __name__ == "__main__":
+    main()

@@ -209,6 +209,7 @@ impl Ri3 {
         window.user_data().insert_if_missing(|| WindowIdData(id));
         self.windows.by_id.insert(id, window);
 
+        self.timings.cause(format!("{} opens", info.class.as_deref().unwrap_or("a window")));
         info.id = Some(id);
         info.owner = Owner::User;
         let con = self.tree.manage(info);
@@ -253,6 +254,7 @@ impl Ri3 {
         if self.windows.by_id.remove(&id).is_none() {
             return;
         }
+        self.timings.cause(format!("{} closes", self.name_in_timings(id)));
         self.windows.with_content.remove(&id);
         self.shortcuts.forget(id);
         self.keep_contents(window);
@@ -267,6 +269,7 @@ impl Ri3 {
     pub fn update_toplevel_info(&mut self, surface: &ToplevelSurface) {
         let Some(window) = self.windows.find_by_surface(surface.wl_surface()) else { return };
         let Some(con) = Windows::id_of(&window).and_then(|id| self.tree.find_window(id)) else { return };
+        self.timings.cause("a title");
         let fresh = toplevel_info(surface);
         self.tree.update_window(con, |w| {
             w.title = fresh.title;
