@@ -1,6 +1,8 @@
 # Working on ri3
 
-Read README.md first: it holds the product decisions and the crate layout.
+Read README.md first: it holds the product decisions and the crate layout. Then [BOARD.md](BOARD.md): what is reported,
+being worked on and next. Put every new report of the developer there at once, and keep it true in the same commit as the
+work (subagents leave it to whoever merges their branch).
 
 ## Workflow
 - Single developer, no PRs: commit small, tested steps straight to `main` and push.

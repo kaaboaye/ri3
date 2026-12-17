@@ -1,8 +1,8 @@
 # What ri3 offers to apps, and what is missing
 
 Compared in December 2026 with the sources of sway, labwc, river, Hyprland, jay, niri and cosmic-comp ("of 7" below), and
-with what the programs on the developer's machine ask for (the interface names in Chromium, Chrome, T3 Code, GTK 3 and 4,
-Qt 6, SDL 3, Mesa, Xwayland, Thunderbird).
+with what common programs ask for (the interface names in Chromium, Chrome, an Electron app, GTK 3 and 4, Qt 6, SDL 3, Mesa,
+Xwayland, Thunderbird).
 
 A protocol is done when every request does something sensible. Announcing one and ignoring a request is worse than not
 having it: the app believes it worked. smithay's handler traits have empty default methods, so nothing warns about that
@@ -20,7 +20,7 @@ replaced at login, so a protocol that is new there works from the next login on.
 | `text-input-v3`, `input-method-v2` | 7 of 7 | asked for by 6 of the programs. Emoji and IME input; dictation can insert text in any language without a keyboard layout | yes |
 | Portal `GlobalShortcuts` | Hyprland | keys an app gets everywhere, press and release: push-to-talk | - |
 | Portal `Screenshot`, with `PickColor` | sway, Hyprland | without it screenshot and color tools of apps and Flatpaks fail | - |
-| `keyboard-shortcuts-inhibit`, `xwayland-keyboard-grab` | 4 of 7 | remote desktops and virtual machines (Remmina) get Mod+… themselves | the first |
+| `keyboard-shortcuts-inhibit`, `xwayland-keyboard-grab` | 4 of 7 | remote desktops and virtual machines get Mod+… themselves | the first |
 | X11: sticky, `_NET_WM_DESKTOP`, `_NET_CURRENT_DESKTOP`, `_NET_CLOSE_WINDOW` from clients | i3 | i3 answers these | - |
 | **2. Small, smithay has most of it** | | | |
 | `gamma-control` | 6 of 7 | night light (gammastep, wlsunset) | yes |

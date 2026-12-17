@@ -1,0 +1,64 @@
+# Board
+
+Everything that was reported or planned and is not finished, so nothing gets lost between sessions. Agents: read this
+first, and change it in the same commit as the work. Keep it short; details belong in docs/ or the commit. The repository
+is public: nothing private in here. Newest reports go to the top of their column.
+
+States: **now** somebody works on it · **next** in this order · **waiting** for the developer · **later** known, not
+urgent. Finished things move to the end and are deleted after a while.
+
+## Now
+
+| what | where | notes |
+| --- | --- | --- |
+| Managing windows feels slower than i3: opening, moving, closing | branch `perf-latency-benchmark-vs-i3` | in final tests. Layouts wait 30 ms at most instead of 200, and not for slow apps; benchmark next to the real i3; `ri3-msg -t timings`. Before merging: drop the committed `tests/perf/__pycache__` |
+| A hot reload leaves the monitor dark for 2 s (1.4 s of it the monitor finding its signal again) | branch `seamless-restart-no-dark-screen` | never lose the signal, no mode set. The part in `ri3-session` works from the next login on |
+| Nothing under the pointer while dragging; text-input and input-method; shortcuts for remote desktops | branch `ri3-dnd-icon-text-input-shortcuts-inhibit` | |
+| Portals: GlobalShortcuts (push-to-talk on a single key), Screenshot, PickColor | branch `portal-global-shortcuts-screenshot` | afterwards install the changed `contrib/ri3.portal` and `ri3-portals.conf` |
+
+Each branch has its own worktree and subagent thread. When one is done: review, rebase onto `main`, all checks, `./update`,
+tell the developer what to try, remove the worktree.
+
+## Next
+
+1. The small protocols of group 2 in [docs/protocols.md](docs/protocols.md): gamma-control, ext-workspace,
+   security-context, xdg-dialog, system-bell, content-type, tearing, fifo, commit-timing, pointer-gestures,
+   virtual-pointer, capture of single windows, alpha-modifier, pointer-warp, `wl_fixes`.
+2. X11 requests i3 answers and ri3 does not: sticky, `_NET_WM_DESKTOP`, `_NET_CURRENT_DESKTOP`, `_NET_CLOSE_WINDOW`. X11
+   windows that open fullscreen go to the monitor their geometry is on.
+3. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
+4. xdg-toplevel-drag (browser tabs dragged out as windows), portals RemoteDesktop and InputCapture, tablets,
+   xdg-session-management.
+
+## Waiting for the developer
+
+- Do windows feel as quick as on i3, once the latency work is live?
+- Try on the real hardware: suspend and wake up (blocked while agents work, the app running them asks for that), the second
+  monitor, sharing a window group in a call.
+- One line about ri3 in the global instructions of the developer's agents? (asked, no answer yet)
+- pasystray shows no icon: the distribution builds it without libappindicator. Build it with, or live without?
+- The dictation tool only knows X11; the developer ports it. It can use the GlobalShortcuts portal and input-method-v2 from
+  the branches above.
+
+## Later
+
+- The layout is saved half a second after a change, so a crash right then forgets the change. `restart.sh` fails for that
+  reason now and then on a busy machine ("the same tree after a crash").
+- Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
+  `display_manager` watches for it.
+- `surface missing from known popups` in the log, a few seconds after a restart.
+- Chromium puts its "press Esc" hint off center when a window in tabs goes fullscreen.
+- Every ri3 that starts under `ri3-session` leaves one defunct `Xwayland` child.
+- Programs started after the first login complain that they cannot reach the accessibility bus: it still belongs to the X
+  session before.
+- X11 apps are blurry on scaled monitors. Icons of X11 windows from `_NET_WM_ICON`. Tooltips of tray icons.
+- smithay can deadlock when an X11 window is unmapped; ri3 works around it. Reporting it upstream needs the developer's OK.
+- Custom modes, adaptive sync, the pointer in screenshots, dmabuf screencopy.
+
+## Done lately
+
+- 2026-12-17 Fullscreen of windows in tabs, stacks and splits (black before); apps can make themselves fullscreen (YouTube's
+  `f`, F11). Confirmed by the developer.
+- 2026-12-17 Automatic login starts ri3. Screen locking, screenshots, suspend lock in the developer's config.
+- 2026-12-17 `wl-paste` and clipboard managers hung under `ri3-session`.
+- 2026-12-17 A guide for AI agents on a ri3 desktop; nm-applet's icon; stricter clippy pass.
