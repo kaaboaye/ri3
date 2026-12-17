@@ -15,6 +15,7 @@ As a program it controls a VM that stays up, to look around by hand (from outsid
 import collections
 import json
 import os
+import select
 import socket
 import struct
 import subprocess
@@ -152,6 +153,8 @@ class Monitor:
             self.sock.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, self.width, self.height))
             covered = 0
             while covered < self.width * self.height:
+                if not self.buffer and not select.select([self.sock], [], [], 1)[0]:
+                    break  # QEMU forgets a request when the monitor changes at the same time.
                 size = (self.width, self.height)
                 covered += self.update()
                 if size != (self.width, self.height):

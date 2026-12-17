@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import traceback
 
@@ -49,6 +50,8 @@ class Run:
 
     def __init__(self, vm):
         self.vm, self.failures, self.scenario = vm, 0, ""
+        # Scenarios that do not care run this one.
+        self.program = os.environ.get("RI3_VM_PROGRAM", "ri3")
 
     # ----- checks -----
 
@@ -72,14 +75,15 @@ class Run:
     def sh(self, command, **options):
         return self.vm.sh(command, **options)[1].strip()
 
-    def start(self, config="", env="", wait=True, program="ri3"):
+    def start(self, config="", env="", wait=True, program=None):
         """Starts ri3 from the shell on the first console, like a user would."""
+        program = program or self.program
         self.write("/tmp/ri3.config", CONFIG + config)
         self.sh("rm -f /tmp/exit")
         self.vm.type(f"clear; {env} target/debug/{program} -c /tmp/ri3.config 2>/tmp/ri3.log; echo $? >/tmp/exit\n")
         if wait:
             # ri3-session starts Xwayland only for the first X11 app.
-            ready = "Xwayland is ready" if program == "ri3" else "ri3 is running"
+            ready = "Xwayland is ready" if program == "ri3" else "input device"
             started = self.wait(lambda: ready in self.log() or self.exit_code())
             if not started or self.exit_code():
                 raise Failed(f"ri3 did not start:\n{self.log()}")
@@ -174,6 +178,51 @@ class Run:
 
     def active_vt(self):
         return self.sh("cat /sys/class/tty/tty0/active")
+
+
+class Watch:
+    """Follows the monitors over a restart: what the kernel does to them, and every picture they show. A virtual monitor
+    is back at once after it lost its signal, a real one only seconds later, so it is not enough to look at the pictures."""
+
+    # What makes a monitor lose its picture or its signal, see kms_trace.py.
+    INTERRUPTIONS = {"virtio_gpu_crtc_atomic_disable": "turned off", "virtio_gpu_crtc_mode_set_nofb": "mode set",
+                     "virtio_gpu_crtc_atomic_enable": "turned on", "drm_fb_helper_set_par": "console shown"}
+
+    def __init__(self, run, heads=(0,)):
+        self.run, self.heads = run, heads
+        self.pictures = {head: [] for head in heads}
+        self.done = threading.Event()
+
+    def __enter__(self):
+        self.before = {head: self.run.vm.shot(head) for head in self.heads}
+        self.run.sh("python3 tests/vm/kms_trace.py start", root=True)
+        self.threads = [threading.Thread(target=self.look, args=(head,)) for head in self.heads]
+        for thread in self.threads:
+            thread.start()
+        return self
+
+    def look(self, head):
+        while not self.done.is_set():
+            self.pictures[head].append(self.run.vm.shot(head))
+
+    def __exit__(self, *_):
+        self.done.set()
+        for thread in self.threads:
+            thread.join()
+        events = json.loads(self.run.sh("python3 tests/vm/kms_trace.py stop", root=True))
+        self.interruptions = [self.INTERRUPTIONS[f] for _, _, f in events if f in self.INTERRUPTIONS]
+
+    def signal_stays(self):
+        """Nothing happened that a real monitor needs time to recover from."""
+        return not {"turned off", "mode set", "turned on"} & set(self.interruptions)
+
+    def changed(self, head=0):
+        """The largest part of the picture, in percent, that looked different at any moment."""
+        before = memoryview(self.before[head].pixels).cast("I")[::7]
+        share = lambda now: 100 * sum(map(int.__ne__, before, memoryview(now.pixels).cast("I")[::7])) / len(before)
+        # The same picture many times over is compared once.
+        different = {now.pixels: now for now in self.pictures[head] if now.pixels != self.before[head].pixels}
+        return max(map(share, different.values()), default=0)
 
 
 # ----- scenarios, each starting on the console and leaving it usable -----
@@ -513,8 +562,16 @@ def crash(run):
     run.stop()
 
 
+def wait_restart(run, end):
+    """Does something that ends ri3 and waits for the next one's desktop."""
+    old, desktops = run.sh("pgrep -x ri3"), run.log().count("desktop is back")
+    end()
+    if not run.wait(lambda: run.log().count("desktop is back") > desktops, 8):
+        raise Failed(f"ri3 did not come back (before: {old}, now: {run.sh('pgrep -x ri3')})\n{run.log()[-3000:]}")
+
+
 def restart(run):
-    """A new ri3 takes over while apps are open, also when the old one crashed."""
+    """A new ri3 takes over while apps are open, also when the old one crashed. The monitors do not notice."""
     vm = run.vm
     run.start(BAR, program="ri3-session")
     run.color_window("red", "aa0000", "cat >/tmp/kept")
@@ -522,36 +579,167 @@ def restart(run):
     run.msg("'[title=red] focus; resize set width 30 ppt'")
     run.eventually("two windows", lambda: run.shows("00aa00", at_least=60))
     run.eventually("and a bar", lambda: run.shows("123456", at_least=1))
+    vm.move(40, 40)
+    time.sleep(0.3)
 
-    def ends_and_returns(what, end, code):
-        before, old = vm.shot(), run.sh("pgrep -x ri3")
-        end()
-        run.eventually(f"{what}: another ri3 runs", lambda: run.sh("pgrep -x ri3") not in ("", old), timeout=8)
-        if what == "crash":
-            run.eventually("the user is told", lambda: run.sh("pgrep -c -x ri3-nagbar"), "1")
-            run.sh("pkill -x ri3-nagbar")
-        run.eventually("the picture is the same", lambda: vm.shot().pixels == before.pixels, timeout=8)
-        run.eventually("one bar", lambda: run.sh("pgrep -c -x i3bar"), "1")
+    def is_seamless(what, end, heads=(0,)):
+        with Watch(run, heads) as watch:
+            wait_restart(run, end)
+            time.sleep(0.2)
+        run.check(f"{what}: the monitors keep their signal and picture", watch.interruptions == [], watch.interruptions)
+        for head in heads:
+            run.check(f"{what}: monitor {head} never shows anything else", watch.changed(head) < 0.5,
+                      f"{watch.changed(head):.1f}% changed")
+
+    def types(what, code):
         vm.type(f"{code}\n")
-        run.eventually("typing reaches the window that had the focus", lambda: run.sh("tail -n1 /tmp/kept"), code)
+        run.eventually(f"{what}: typing reaches the window that had the focus", lambda: run.sh("tail -n1 /tmp/kept"), code)
         time.sleep(0.3)  # for what the terminal shows of it
 
-    ends_and_returns("restart", lambda: run.msg("restart"), "one")
-    ends_and_returns("crash", lambda: run.sh("pkill -ABRT -x ri3"), "two")
+    is_seamless("restart", lambda: run.msg("restart"))
+    run.check("one bar", run.sh("pgrep -c -x i3bar") == "1")
+    types("restart", "one")
+    run.msg("'[title=green] fullscreen enable'")
+    run.eventually("fullscreen", lambda: run.shows("00aa00", at_least=99))
+    is_seamless("restart with a fullscreen window", lambda: run.msg("restart"))
+    run.msg("'[title=green] fullscreen disable; [title=red] focus'")
+
+    vm.monitors[1].plug(1024, 768)
+    run.eventually("a second monitor", lambda: len(run.outputs()), 2)
+    run.eventually("with a bar", lambda: vm.shot(1).pixel(500, 766), "123456")
+    time.sleep(0.3)
+    is_seamless("restart with two monitors", lambda: run.msg("restart"), heads=(0, 1))
+    vm.monitors[1].plug(0, 0)
+    run.eventually("one monitor again", lambda: len(run.outputs()), 1)
+
+    before = vm.shot()
+    with Watch(run) as watch:
+        wait_restart(run, lambda: run.sh("pkill -ABRT -x ri3"))
+    run.check("crash: the monitors keep their signal and picture", watch.interruptions == [], watch.interruptions)
+    run.check("crash: they are never black", not any(p.share("000000") > 50 for p in watch.pictures[0]))
+    run.eventually("the user is told", lambda: run.sh("pgrep -c -x ri3-nagbar"), "1")
+    run.sh("pkill -x ri3-nagbar")
+    run.eventually("crash: the picture is the same", lambda: vm.shot().pixels == before.pixels)
+    types("crash", "two")
+
     run.msg(f"exec swaylock -c {LOCK_COLOR} --no-unlock-indicator")
     run.eventually("locked", lambda: run.shows(LOCK_COLOR, at_least=99))
-    shots = []
-    old = run.sh("pgrep -x ri3")
-    run.sh("pkill -ABRT -x ri3")
-    while run.sh("pgrep -x ri3") in ("", old) or len(shots) < 20:
-        shots.append(vm.shot())
-    run.check("a crash does not show the desktop behind the lock", all(s.share("00aa00") < 1 for s in shots))
-    run.eventually("it is locked again", lambda: run.shows(LOCK_COLOR, at_least=99))
+    is_seamless("restart while locked", lambda: run.msg("restart"))
+    is_seamless("crash while locked", lambda: run.sh("pkill -ABRT -x ri3"))
+    run.eventually("it is still locked", lambda: run.shows(LOCK_COLOR, at_least=99))
     vm.key("ret")
     vm.type("x\n")
     run.eventually("and can be unlocked", lambda: run.shows("00aa00", at_least=60))
     run.stop()
     run.check("the windows are gone with it", run.sh("pgrep foot") == "", run.sh("pgrep -a foot"))
+    run.check("the console is back", run.primary_plane_owner() == "[fbcon]", run.primary_plane_owner())
+
+
+def restart_input(run):
+    """Typing and moving the mouse while ri3 restarts."""
+    vm = run.vm
+    run.start(program="ri3-session")
+    run.color_window("red", "aa0000", "cat >/tmp/kept")
+
+    def type_over_restart(text):
+        """Types while ri3 restarts, until it is back."""
+        typing = threading.Event()
+
+        def restart_later():
+            typing.wait()
+            # The test driver's connection to the guest is this thread's for now, the other one only uses the keyboard.
+            wait_restart(run, lambda: run.msg("restart"))
+
+        thread = threading.Thread(target=restart_later)
+        thread.start()
+        typed = ""
+        while thread.is_alive() or len(typed) % len(text):
+            char = text[len(typed) % len(text)]
+            vm.type(char)
+            typed += char
+            typing.set()
+            time.sleep(0.02)
+        thread.join()
+        vm.type("\n")
+        return typed
+
+    for attempt in range(3):
+        typed = type_over_restart("the quick brown fox ")
+        run.eventually(f"nothing typed gets lost or doubled ({attempt + 1})", lambda: run.sh("tail -n1 /tmp/kept"), typed.strip())
+
+    def key(name, down):
+        vm.command("input-send-event", events=[{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": name}}}])
+
+    key("shift", True)
+    wait_restart(run, lambda: run.msg("restart"))
+    vm.type("held")
+    key("shift", False)
+    time.sleep(0.1)
+    vm.type("free\n")
+    run.eventually("Shift stays down for as long as it is held", lambda: run.sh("tail -n1 /tmp/kept"), "HELDfree")
+    key("z", True)
+    wait_restart(run, lambda: run.msg("restart"))
+    time.sleep(1)  # Longer than keys take to repeat.
+    key("z", False)
+    vm.type("\n")
+    run.eventually("a letter that is held does not repeat forever", lambda: len(run.sh("tail -n1 /tmp/kept")) < 100)
+    time.sleep(0.2)
+    size = run.sh("stat -c %s /tmp/kept")
+    time.sleep(0.7)
+    run.check("and is not stuck", run.sh("stat -c %s /tmp/kept") == size)
+
+    run.color_window("green", "00aa00")
+    vm.move(-3000, -3000)
+    vm.move(1000, 300)
+    time.sleep(0.3)
+    run.msg("'[title=red] focus'")
+    wait_restart(run, lambda: run.msg("restart"))
+    vm.move(0, 10)
+    run.eventually("the pointer is where it was", run.focused, "green")
+    run.stop()
+
+
+def restart_plain(run):
+    """ri3 restarts on its own: under a ri3-session from before it could hold the seat. The console shows in between,
+    but the monitors keep their signal."""
+    vm = run.vm
+    run.write("/tmp/plain-ri3", """#!/bin/sh
+eval "exec $RI3_KEEPER_SEAT_FD>&-"
+unset RI3_KEEPER_SEAT_FD RI3_KEEPER_WAIT
+exec /src/target/debug/ri3 "$@\"""")
+    run.sh("chmod +x /tmp/plain-ri3")
+    run.start(BAR, env="RI3_PROGRAM=/tmp/plain-ri3", program="ri3-session")
+    run.color_window("red", "aa0000", "cat >/tmp/kept")
+    run.eventually("and a bar", lambda: run.shows("123456", at_least=1))
+    time.sleep(0.3)
+    with Watch(run) as watch:
+        wait_restart(run, lambda: run.msg("restart"))
+    run.check("the monitors keep their signal", watch.signal_stays(), watch.interruptions)
+    run.eventually("the picture is the same", lambda: vm.shot().pixels == watch.before[0].pixels)
+    vm.type("one\n")
+    run.eventually("typing reaches the window", lambda: run.sh("tail -n1 /tmp/kept"), "one")
+    run.stop()
+
+
+def restart_never(run):
+    """No ri3 that works anymore: the picture does not stay frozen."""
+    run.start(program="ri3-session")
+    run.color_window("red", "aa0000")
+    for _ in range(5):
+        old = run.sh("pgrep -x ri3")
+        run.sh("pkill -ABRT -x ri3")
+        run.wait(lambda: run.exit_code() or run.sh("pgrep -x ri3") not in ("", old), 8)
+        run.wait(lambda: run.exit_code() or "starting" in run.log().rsplit("ri3 crashed", 1)[-1], 2)
+        run.wait(lambda: run.exit_code() or "ri3 is running" in run.log().rsplit("ri3 crashed", 1)[-1], 8)
+        time.sleep(0.3)
+    run.eventually("ri3-session gives up", run.exit_code, "1")
+    run.check("and says so", "ri3 keeps crashing" in run.log())
+    run.eventually("the console is back", run.primary_plane_owner, "[fbcon]")
+    run.check("its keyboard works", run.typed("alive"))
+    run.vm.key("ctrl-alt-f2")
+    run.eventually("consoles can be switched", run.active_vt, "tty2")
+    run.vm.key("ctrl-alt-f1")
+    run.eventually("and back", run.active_vt, "tty1")
 
 
 def display_manager(run):
@@ -634,7 +822,7 @@ END""", root=True)
 
 
 SCENARIOS = [desktop, monitors, hotplug, power, vt_switch, lock, scanout, fullscreen, second_gpu, crash, restart,
-             display_manager, start_errors]
+             restart_input, restart_plain, restart_never, display_manager, start_errors]
 
 
 def main():

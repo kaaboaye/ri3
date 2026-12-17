@@ -8,11 +8,12 @@
 //! Windows are recognized by their app's connection, which keeps its number, and their position among that
 //! app's windows: the keeper brings them back in the order they were made.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ri3_keeper::control::{self, ToCompositor, ToKeeper};
 use ri3_keeper::state;
@@ -28,11 +29,16 @@ use smithay::wayland::shell::xdg::ToplevelSurface;
 
 use crate::agent::SavedSession;
 use crate::environment::SharedEnv;
+use crate::handover::{Handover, SavedArea};
 use crate::state::{ClientState, Ri3};
 use crate::windows::Windows;
 
 /// How long after a change the layout is saved; more changes meanwhile are saved along.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// The next ri3 does not take over while a key or button is down, but waits no longer than this.
+const KEYS_UP: Duration = Duration::from_secs(2);
+const KEY_CHECK: Duration = Duration::from_millis(5);
 
 /// How long after a restart X11 windows may take to come back.
 const X11_WINDOWS: Duration = Duration::from_secs(3);
@@ -46,6 +52,14 @@ pub struct Keeper {
     pub x11_display: Option<u32>,
     /// What the user should know about this start.
     pub notice: Option<String>,
+    /// Where the keeper gives access to the hardware, for the backend to take.
+    pub seat: Option<OwnedFd>,
+    /// The previous ri3 is still running.
+    pub waits: bool,
+    /// The keeper can start the next ri3 while this one runs.
+    replaces: bool,
+    /// The next ri3 is getting ready.
+    replacing: bool,
     /// Windows of the previous ri3 that are not back yet.
     expected: Vec<SavedWindow>,
     save_scheduled: bool,
@@ -63,6 +77,11 @@ struct Saved {
     sessions: Vec<SavedSession>,
     #[serde(default)]
     env_before: SharedEnv,
+    /// What bars leave to windows on each monitor.
+    #[serde(default)]
+    areas: HashMap<String, SavedArea>,
+    #[serde(default)]
+    pointer: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,15 +117,32 @@ impl Keeper {
             smithay::reexports::rustix::io::fcntl_setfd(&fd, smithay::reexports::rustix::io::FdFlags::CLOEXEC).ok()?;
             Some(fd)
         };
+        let seat = descriptor(take(control::SEAT_ENV));
         Some(Keeper {
             control: descriptor(socket)?,
             state: descriptor(state)?.into(),
             display: display?,
             x11_display: take(control::X11_ENV).and_then(|n| n.parse().ok()),
             notice: take(control::NOTICE_ENV),
+            waits: take(control::WAIT_ENV).is_some(),
+            replaces: seat.is_some(),
+            seat,
+            replacing: false,
             expected: Vec::new(),
             save_scheduled: false,
         })
+    }
+
+    /// Waits until the previous ri3 is gone.
+    pub fn wait_for_turn(&self) -> Result<(), String> {
+        self.tell(ToKeeper::Prepared);
+        loop {
+            match control::receive(&self.control) {
+                Ok(Some((text, _))) if ToCompositor::decode(&text) == Some(ToCompositor::TakeOver) => return Ok(()),
+                Ok(Some(_)) => {}
+                _ => return Err("ri3-session is gone".into()),
+            }
+        }
     }
 
     fn tell(&self, message: ToKeeper) {
@@ -155,6 +191,13 @@ impl Ri3 {
                     keeper.tell(ToKeeper::ManagesX11);
                 }
             }
+            (Some(ToCompositor::Leave), _) => self.leave_soon(),
+            (Some(ToCompositor::NoSuccessor), _) => {
+                if let Some(keeper) = &mut self.keeper {
+                    keeper.replacing = false;
+                }
+                self.show_message("The new version of ri3 does not start, so the running one goes on. Its log says why.");
+            }
             _ => {}
         }
     }
@@ -183,12 +226,17 @@ impl Ri3 {
         self.lock.locked = saved.locked;
         self.sessions.adopt(saved.sessions);
         self.env_before = saved.env_before;
+        if let Some(position) = saved.pointer {
+            self.seat.get_pointer().unwrap().set_location(position.into());
+        }
+        self.handover = Some(Handover::new(saved.areas));
         true
     }
 
     /// All apps from before the restart are connected again.
     fn windows_are_back(&mut self) {
         self.manage_new_toplevels();
+        self.clients_are_back();
         self.stop_expecting(|place| matches!(place, Place::Wayland { .. }));
         // X11 windows appear one by one once the window manager runs.
         let _ = self.loop_handle.insert_source(Timer::from_duration(X11_WINDOWS), |_, _, state| {
@@ -272,6 +320,8 @@ impl Ri3 {
             locked: self.lock.locked,
             sessions: self.sessions.save(),
             env_before: self.env_before.clone(),
+            areas: self.areas_to_save(),
+            pointer: self.seat.get_pointer().map(|p| p.current_location().into()),
         };
         let text = serde_json::to_string(&saved).expect("plain data");
         if let Err(err) = state::write(&keeper.state, &text) {
@@ -281,11 +331,46 @@ impl Ri3 {
 
     /// The `restart` command. Without a keeper the apps would end with ri3, so then it only reloads, like sway.
     pub fn restart(&mut self) {
-        let Some(keeper) = &self.keeper else {
+        let Some(keeper) = &mut self.keeper else {
             tracing::info!("not started by ri3-session: restart only reloads the config");
             return self.reload_config();
         };
-        keeper.tell(ToKeeper::Restart);
+        if !keeper.replaces {
+            keeper.tell(ToKeeper::Restart);
+            self.leave();
+        } else if !std::mem::replace(&mut keeper.replacing, true) {
+            keeper.tell(ToKeeper::Replace);
+        }
+    }
+
+    /// The next ri3 is ready. Keys that are down now would be lost on the way, so if there are any, this waits for a
+    /// moment without one.
+    fn leave_soon(&mut self) {
+        if !self.is_key_down() {
+            return self.leave();
+        }
+        let started = Instant::now();
+        let check = self.loop_handle.insert_source(Timer::from_duration(KEY_CHECK), move |_, _, state| {
+            if state.is_key_down() && started.elapsed() < KEYS_UP {
+                return TimeoutAction::ToDuration(KEY_CHECK);
+            }
+            state.leave();
+            TimeoutAction::Drop
+        });
+        if check.is_err() {
+            self.leave();
+        }
+    }
+
+    fn is_key_down(&self) -> bool {
+        self.seat.get_keyboard().is_some_and(|k| !k.pressed_keys().is_empty())
+            || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
+            || self.mouse_dragging()
+    }
+
+    /// Saves everything and ends.
+    fn leave(&mut self) {
+        tracing::info!("making room for the next ri3");
         self.save();
         self.broadcast(ri3_ipc::EventType::Shutdown, &serde_json::json!({ "change": "restart" }));
         self.end_casts("ri3 restarts");

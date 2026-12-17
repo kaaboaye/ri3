@@ -22,6 +22,8 @@ pub struct Icons {
     worker: Option<mpsc::Sender<Key>>,
     /// Finished lookups; `None` while one is running and for applications without an icon.
     cache: HashMap<Key, Option<TextBuffer>>,
+    /// How many lookups are running.
+    running: usize,
 }
 
 impl Icons {
@@ -32,10 +34,14 @@ impl Icons {
             return icon.clone();
         }
         if let Some(worker) = &self.worker {
-            let _ = worker.send(key.clone());
+            self.running += usize::from(worker.send(key.clone()).is_ok());
             self.cache.insert(key, None);
         }
         None
+    }
+
+    pub fn are_loading(&self) -> bool {
+        self.running > 0
     }
 
     /// Starts the worker thread, if it is not running yet.
@@ -44,9 +50,11 @@ impl Icons {
             return;
         }
         let (requests, jobs) = mpsc::channel::<Key>();
-        let (results, done) = channel::channel::<(Key, ri3_icons::Image)>();
+        let (results, done) = channel::channel::<(Key, Option<ri3_icons::Image>)>();
         let inserted = loop_handle.insert_source(done, |event, _, state| {
-            if let Event::Msg((key, image)) = event {
+            let Event::Msg((key, image)) = event else { return };
+            state.icons.running = state.icons.running.saturating_sub(1);
+            if let Some(image) = image {
                 let size = (image.size as i32, image.size as i32);
                 let buffer = MemoryRenderBuffer::from_slice(&image.bgra, Fourcc::Argb8888, size, 1, Transform::Normal, None);
                 state.icons.cache.insert(key, Some(TextBuffer { buffer, size }));
@@ -56,9 +64,8 @@ impl Icons {
         let worker = std::thread::Builder::new().name("ri3-icons".into()).spawn(move || {
             let mut icons = ri3_icons::Icons::new(ri3_icons::gtk_icon_theme().as_deref());
             for (app, size) in jobs {
-                if let Some(image) = icons.for_app(&app, size)
-                    && results.send(((app, size), image)).is_err()
-                {
+                let image = icons.for_app(&app, size);
+                if results.send(((app, size), image)).is_err() {
                     return;
                 }
             }

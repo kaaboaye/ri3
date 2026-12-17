@@ -66,6 +66,8 @@ pub struct Ri3 {
     pub keeper: Option<crate::restart::Keeper>,
     /// What the user's services had in their environment before ri3, to put it back at the end.
     pub env_before: SharedEnv,
+    /// After a restart, until the desktop is complete again.
+    pub handover: Option<crate::handover::Handover>,
     /// This ri3 ends to make room for the next one.
     pub restarting: bool,
     /// Commits waiting for a GPU to finish drawing.
@@ -139,6 +141,8 @@ impl Ri3 {
         event_loop: &mut EventLoop<'static, Ri3>,
         display: Display<Ri3>,
         options: &Options,
+        mut keeper: Option<crate::restart::Keeper>,
+        prepared: crate::prepare::Prepared,
     ) -> Result<Ri3, Box<dyn std::error::Error>> {
         let dh = display.handle();
         let loop_handle = event_loop.handle();
@@ -169,10 +173,6 @@ impl Ri3 {
         seat.add_keyboard(Default::default(), 600, 25)?;
         seat.add_pointer();
 
-        let keeper = crate::restart::Keeper::from_environment();
-        if keeper.is_some() {
-            crate::crash::end_quickly();
-        }
         let socket_name = Self::listen_wayland(display, &loop_handle, keeper.as_ref())?;
         // The keeper's process id stays, so scripts find the next ri3 at the same place.
         let process = if keeper.is_some() { std::os::unix::process::parent_id() } else { std::process::id() };
@@ -191,7 +191,10 @@ impl Ri3 {
             BackendKind::Winit => {
                 Backend::Winit(Box::new(crate::backend::winit::init(&dh, &loop_handle, &mut space, &mut dmabuf_state)?))
             }
-            BackendKind::Udev => Backend::Udev(Box::new(crate::backend::udev::Udev::new(&dh, &loop_handle)?)),
+            BackendKind::Udev => {
+                let seat = keeper.as_mut().and_then(|k| k.seat.take());
+                Backend::Udev(Box::new(crate::backend::udev::Udev::new(&dh, &loop_handle, seat)?))
+            }
             BackendKind::Nested => {
                 let title = match &options.agent {
                     Some(name) => format!("ri3 agent: {name}"),
@@ -201,12 +204,7 @@ impl Ri3 {
             }
         };
 
-
-        let text = Text::default();
-        let config = match (&options.agent, &options.config) {
-            (Some(_), None) => crate::config::load_agent(),
-            _ => crate::config::load(options.config.as_deref()),
-        };
+        let crate::prepare::Prepared { config, text, .. } = prepared;
         let settings = Settings::from_config(&config.config, text.deco_height(config.config.font.as_deref()));
         let colors = crate::config::colors(&config.config);
 
@@ -245,6 +243,7 @@ impl Ri3 {
             layouts: Default::default(),
             keeper,
             env_before: Vec::new(),
+            handover: None,
             restarting: false,
             fences: Default::default(),
             closing: Default::default(),
@@ -327,6 +326,7 @@ impl Ri3 {
         if let Backend::Nested(nested) = &self.backend {
             nested.flush();
         }
+        self.continue_handover();
         self.lock_sync_outputs();
         self.update_idle_inhibit();
         self.space.refresh();

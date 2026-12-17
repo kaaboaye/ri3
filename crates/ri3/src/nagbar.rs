@@ -32,7 +32,13 @@ impl Ri3 {
     /// Shows what ri3-session has to say about this start, such as that ri3 crashed.
     pub fn show_notice(&mut self) {
         if let Some(notice) = self.keeper.as_ref().and_then(|k| k.notice.clone()) {
-            self.nagbars.notice = self.start_nagbar(&notice, &[]);
+            self.show_message(&notice);
+        }
+    }
+
+    pub fn show_message(&mut self, message: &str) {
+        if !is_running(&mut self.nagbars.notice) {
+            self.nagbars.notice = self.start_nagbar(message, &[]);
         }
     }
 

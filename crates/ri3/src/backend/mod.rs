@@ -4,7 +4,10 @@ pub mod cursor;
 pub mod gpu;
 pub mod headless;
 pub mod nested;
+mod missed_input;
 mod nested_frames;
+pub mod seat;
+mod takeover;
 pub mod udev;
 pub mod winit;
 

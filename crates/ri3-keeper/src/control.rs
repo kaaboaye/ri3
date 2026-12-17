@@ -19,6 +19,12 @@ pub const X11_ENV: &str = "RI3_KEEPER_X11";
 pub const NOTICE_ENV: &str = "RI3_KEEPER_NOTICE";
 /// The Wayland socket's name; the keeper listens on it.
 pub const DISPLAY_ENV: &str = "RI3_KEEPER_DISPLAY";
+/// Number of the inherited socket for [`ToSeat`] and [`FromSeat`]. Keepers that have it also understand
+/// [`ToKeeper::Replace`].
+pub const SEAT_ENV: &str = "RI3_KEEPER_SEAT_FD";
+/// Set when another ri3 is still running: this one gets ready, says [`ToKeeper::Prepared`] and goes on with
+/// [`ToCompositor::TakeOver`].
+pub const WAIT_ENV: &str = "RI3_KEEPER_WAIT";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToCompositor {
@@ -34,6 +40,12 @@ pub enum ToCompositor {
     Xwayland { directory: String },
     /// Xwayland is ready for a window manager, on the connection that comes along.
     WindowManager,
+    /// The next ri3 is ready: this one has to save its state and end.
+    Leave,
+    /// The ri3 that ran before is gone, and this one can go on from what it saved.
+    TakeOver,
+    /// The next ri3 did not start. This one stays.
+    NoSuccessor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +56,39 @@ pub enum ToKeeper {
     Restart,
     /// X11 windows are managed now.
     ManagesX11,
+    /// The current version of ri3 should be started and take over once it is ready.
+    Replace,
+    /// Ready to take over.
+    Prepared,
+}
+
+/// What ri3 asks the keeper, which holds the seat: the access to the GPUs and input devices. Answered in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToSeat {
+    /// Answered with [`FromSeat::Taken`].
+    Take,
+    /// Opens a device. Answered with [`FromSeat::Opened`]. A GPU gets a new connection every time, an input device
+    /// the one the previous ri3 had, with everything that was typed since.
+    Open { path: String },
+    /// Not answered.
+    Close { id: u32 },
+    /// Switches to another virtual terminal. Not answered.
+    SwitchTo { terminal: i32 },
+    /// The monitors show this ri3's picture: nothing of the previous one is needed anymore. Not answered.
+    Settled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FromSeat {
+    Taken { active: bool, name: String },
+    /// Comes with the device.
+    Opened { id: u32 },
+    /// Instead of one of the above.
+    Failed { error: i32 },
+    /// Another virtual terminal is active: the devices do not work until `Resumed`, and input devices have to be opened
+    /// again then.
+    Paused,
+    Resumed,
 }
 
 impl ToCompositor {
@@ -53,6 +98,9 @@ impl ToCompositor {
             ToCompositor::Restored => "restored".into(),
             ToCompositor::Xwayland { directory } => format!("xwayland {directory}"),
             ToCompositor::WindowManager => "window-manager".into(),
+            ToCompositor::Leave => "leave".into(),
+            ToCompositor::TakeOver => "take-over".into(),
+            ToCompositor::NoSuccessor => "no-successor".into(),
         }
     }
 
@@ -63,6 +111,9 @@ impl ToCompositor {
             "restored" => Some(ToCompositor::Restored),
             "xwayland" => Some(ToCompositor::Xwayland { directory: text.split_once(' ')?.1.to_string() }),
             "window-manager" => Some(ToCompositor::WindowManager),
+            "leave" => Some(ToCompositor::Leave),
+            "take-over" => Some(ToCompositor::TakeOver),
+            "no-successor" => Some(ToCompositor::NoSuccessor),
             _ => None,
         }
     }
@@ -74,6 +125,8 @@ impl ToKeeper {
             ToKeeper::Ready => "ready",
             ToKeeper::Restart => "restart",
             ToKeeper::ManagesX11 => "manages-x11",
+            ToKeeper::Replace => "replace",
+            ToKeeper::Prepared => "prepared",
         }
     }
 
@@ -82,6 +135,59 @@ impl ToKeeper {
             "ready" => Some(ToKeeper::Ready),
             "restart" => Some(ToKeeper::Restart),
             "manages-x11" => Some(ToKeeper::ManagesX11),
+            "replace" => Some(ToKeeper::Replace),
+            "prepared" => Some(ToKeeper::Prepared),
+            _ => None,
+        }
+    }
+}
+
+impl ToSeat {
+    pub fn encode(&self) -> String {
+        match self {
+            ToSeat::Take => "take".into(),
+            ToSeat::Open { path } => format!("open {path}"),
+            ToSeat::Close { id } => format!("close {id}"),
+            ToSeat::SwitchTo { terminal } => format!("switch-to {terminal}"),
+            ToSeat::Settled => "settled".into(),
+        }
+    }
+
+    pub fn decode(text: &str) -> Option<ToSeat> {
+        let (word, rest) = text.split_once(' ').unwrap_or((text, ""));
+        match word {
+            "take" => Some(ToSeat::Take),
+            "open" => Some(ToSeat::Open { path: rest.into() }),
+            "close" => Some(ToSeat::Close { id: rest.parse().ok()? }),
+            "switch-to" => Some(ToSeat::SwitchTo { terminal: rest.parse().ok()? }),
+            "settled" => Some(ToSeat::Settled),
+            _ => None,
+        }
+    }
+}
+
+impl FromSeat {
+    pub fn encode(&self) -> String {
+        match self {
+            FromSeat::Taken { active, name } => format!("taken {active} {name}"),
+            FromSeat::Opened { id } => format!("opened {id}"),
+            FromSeat::Failed { error } => format!("failed {error}"),
+            FromSeat::Paused => "paused".into(),
+            FromSeat::Resumed => "resumed".into(),
+        }
+    }
+
+    pub fn decode(text: &str) -> Option<FromSeat> {
+        let (word, rest) = text.split_once(' ').unwrap_or((text, ""));
+        match word {
+            "taken" => {
+                let (active, name) = rest.split_once(' ')?;
+                Some(FromSeat::Taken { active: active.parse().ok()?, name: name.into() })
+            }
+            "opened" => Some(FromSeat::Opened { id: rest.parse().ok()? }),
+            "failed" => Some(FromSeat::Failed { error: rest.parse().ok()? }),
+            "paused" => Some(FromSeat::Paused),
+            "resumed" => Some(FromSeat::Resumed),
             _ => None,
         }
     }
@@ -134,5 +240,31 @@ mod tests {
         let (text, fd) = receive(&b).unwrap().unwrap();
         assert_eq!((ToCompositor::decode(&text), fd.is_none()), (None, true));
         assert!(receive(&b).unwrap().is_none());
+    }
+
+    #[test]
+    fn seat_messages_survive_the_way() {
+        let requests = [
+            ToSeat::Take,
+            ToSeat::Open { path: "/dev/input/event4".into() },
+            ToSeat::Close { id: 7 },
+            ToSeat::SwitchTo { terminal: 3 },
+            ToSeat::Settled,
+        ];
+        for request in requests {
+            assert_eq!(ToSeat::decode(&request.encode()), Some(request));
+        }
+        let answers = [
+            FromSeat::Taken { active: true, name: "seat0".into() },
+            FromSeat::Opened { id: 7 },
+            FromSeat::Failed { error: 16 },
+            FromSeat::Paused,
+            FromSeat::Resumed,
+        ];
+        for answer in answers {
+            assert_eq!(FromSeat::decode(&answer.encode()), Some(answer));
+        }
+        assert_eq!(ToSeat::decode("something else"), None);
+        assert_eq!(FromSeat::decode("opened"), None);
     }
 }

@@ -1,5 +1,8 @@
 //! Starts ri3, and starts it again: in a new version if there is one, in the one that worked if the new one does
 //! not come up, and without the old layout if it keeps crashing.
+//!
+//! When ri3 asks to be replaced, it goes on until its successor has everything ready. Then it ends, and the successor
+//! takes over. One that does not even get that far changes nothing for the user.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -12,16 +15,20 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use drm::control::Device as _;
-use ri3_keeper::control::{DISPLAY_ENV, NOTICE_ENV, SOCKET_ENV, STATE_ENV, ToCompositor, X11_ENV, send};
+use ri3_keeper::control::{
+    DISPLAY_ENV, FromSeat, NOTICE_ENV, SEAT_ENV, SOCKET_ENV, STATE_ENV, ToCompositor, WAIT_ENV, X11_ENV, send,
+};
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, getrlimit, pidfd_open, setrlimit};
 
-use crate::{log, silence};
+use crate::log;
 
 /// ri3 has to be ready for clients within this time.
 const START: Duration = Duration::from_secs(20);
+/// A ri3 that was asked to leave has to be gone within this time.
+const LEAVE: Duration = Duration::from_secs(5);
 /// A version that ran this long works.
 const PROVEN: Duration = Duration::from_secs(30);
 /// More crashes than this within [`CRASH_WINDOW`] are not going to stop.
@@ -34,16 +41,14 @@ pub struct Supervisor {
     x11_display: Option<u32>,
     /// ri3's layout, kept while it is away.
     state: File,
-    /// Our end of the socket to ri3.
-    pub control: OwnedFd,
-    process: Option<Child>,
-    /// Readable once the process ended.
-    pub child: OwnedFd,
-    started: Instant,
-    ready: bool,
+    pub running: Option<Compositor>,
+    /// Gets ready to replace the running one.
+    pub next: Option<Compositor>,
+    /// ri3 is about to end and should be started again.
     pub restart_wanted: bool,
-    /// The running program, to go back to when a new version does not work. The file may be gone by then.
-    running: Option<File>,
+    /// When ri3 was asked to make room for the next one.
+    leaving: Option<Instant>,
+    /// The program that worked, to go back to when a new version does not. The file may be gone by then.
     proven: Option<File>,
     /// The proven version runs because the new one failed.
     fell_back: bool,
@@ -53,10 +58,57 @@ pub struct Supervisor {
     limit: Rlimit,
 }
 
+/// A ri3 process.
+pub struct Compositor {
+    process: Child,
+    /// Our ends of the sockets to it. Closed once it has nothing more to say.
+    pub control: Option<OwnedFd>,
+    pub seat: Option<OwnedFd>,
+    /// Readable once the process ended.
+    pub ended: OwnedFd,
+    program: Option<File>,
+    /// When it was started or took over.
+    since: Instant,
+    /// It takes clients.
+    pub ready: bool,
+    /// It waits for its turn.
+    prepared: bool,
+}
+
 /// What happens after ri3 ended.
 pub enum Next {
     Exit(ExitCode),
     Started,
+    /// The next one is still getting ready.
+    Soon,
+    /// The next one goes on.
+    TakesOver,
+}
+
+impl Compositor {
+    fn tell(&self, message: &ToCompositor, fd: Option<&OwnedFd>) {
+        if let Some(control) = &self.control
+            && let Err(err) = send(control, &message.encode(), fd)
+        {
+            log(&format!("cannot reach ri3: {err}"));
+        }
+    }
+
+    pub fn answer(&self, message: &FromSeat, fd: Option<&OwnedFd>) {
+        if let Some(seat) = &self.seat
+            && let Err(err) = send(seat, &message.encode(), fd)
+        {
+            log(&format!("cannot hand over a device: {err}"));
+        }
+    }
+
+    fn is_starting(&self) -> bool {
+        !self.ready && !self.prepared
+    }
+
+    fn kill(&mut self) {
+        let _ = self.process.kill();
+    }
 }
 
 /// The compositor program: next to this one, or wherever the shell finds it.
@@ -80,13 +132,10 @@ impl Supervisor {
             display: display.to_string(),
             x11_display,
             state: state.into(),
-            control: silence(),
-            process: None,
-            child: silence(),
-            started: Instant::now(),
-            ready: false,
-            restart_wanted: false,
             running: None,
+            next: None,
+            restart_wanted: false,
+            leaving: None,
             proven: None,
             fell_back: false,
             crashes: Vec::new(),
@@ -96,8 +145,35 @@ impl Supervisor {
     }
 
     pub fn start(&mut self) -> Result<(), String> {
-        let (control, theirs) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)
-            .map_err(|err| format!("socketpair: {err}"))?;
+        self.running = Some(self.spawn(false)?);
+        self.restart_wanted = false;
+        self.leaving = None;
+        Ok(())
+    }
+
+    /// Starts the ri3 that will replace the running one.
+    pub fn start_next(&mut self) {
+        if self.next.is_some() {
+            return;
+        }
+        // Somebody may have replaced the program by now.
+        self.fell_back = false;
+        match self.spawn(true) {
+            Ok(next) => self.next = Some(next),
+            Err(err) => {
+                log(&err);
+                self.tell(&ToCompositor::NoSuccessor, None);
+            }
+        }
+    }
+
+    /// `waits`: for the running ri3 to end.
+    fn spawn(&self, waits: bool) -> Result<Compositor, String> {
+        let pair = || {
+            socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)
+                .map_err(|err| format!("socketpair: {err}"))
+        };
+        let ((control, theirs), (seat, their_seat)) = (pair()?, pair()?);
         let program = match &self.proven {
             Some(file) if self.fell_back => format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()).into(),
             _ => program(),
@@ -108,10 +184,12 @@ impl Supervisor {
             .args(&self.arguments)
             .env(SOCKET_ENV, theirs.as_raw_fd().to_string())
             .env(STATE_ENV, self.state.as_raw_fd().to_string())
+            .env(SEAT_ENV, their_seat.as_raw_fd().to_string())
             .env(DISPLAY_ENV, &self.display)
+            .envs(waits.then_some((WAIT_ENV, "1")))
             .envs(self.x11_display.map(|display| (X11_ENV, display.to_string())))
             .envs(self.notice.map(|notice| (NOTICE_ENV, notice)));
-        let inherited = [theirs.as_raw_fd(), self.state.as_raw_fd()];
+        let inherited = [theirs.as_raw_fd(), their_seat.as_raw_fd(), self.state.as_raw_fd()];
         let limit = self.limit;
         // Safety: only system calls that are allowed between fork and exec.
         unsafe {
@@ -124,45 +202,86 @@ impl Supervisor {
             });
         }
         let process = command.spawn().map_err(|err| format!("cannot start {}: {err}", program.display()))?;
-        let pid = Pid::from_child(&process);
-        self.child = pidfd_open(pid, PidfdFlags::empty()).map_err(|err| format!("pidfd: {err}"))?;
-        self.running = File::open(format!("/proc/{}/exe", process.id())).ok();
-        self.control = control;
-        self.process = Some(process);
-        self.started = Instant::now();
-        self.ready = false;
-        self.restart_wanted = false;
-        Ok(())
+        let ended = pidfd_open(Pid::from_child(&process), PidfdFlags::empty()).map_err(|err| format!("pidfd: {err}"))?;
+        Ok(Compositor {
+            program: File::open(format!("/proc/{}/exe", process.id())).ok(),
+            process,
+            control: Some(control),
+            seat: Some(seat),
+            ended,
+            since: Instant::now(),
+            ready: false,
+            prepared: false,
+        })
     }
 
     pub fn is_ready(&mut self) {
-        self.ready = true;
+        if let Some(running) = &mut self.running {
+            running.ready = true;
+        }
         self.notice = None;
     }
 
-    /// The socket has nothing more to say.
-    pub fn hang_up(&mut self) {
-        self.control = silence();
+    pub fn tell(&self, message: &ToCompositor, fd: Option<&OwnedFd>) {
+        if let Some(running) = &self.running {
+            running.tell(message, fd);
+        }
     }
 
-    pub fn tell(&mut self, message: &ToCompositor, fd: Option<&OwnedFd>) {
-        if let Err(err) = send(&self.control, &message.encode(), fd) {
-            log(&format!("cannot reach ri3: {err}"));
+    /// The next ri3 has everything ready. Returns whether it takes over now, because there is no other anymore.
+    pub fn next_is_prepared(&mut self) -> bool {
+        let Some(next) = &mut self.next else { return false };
+        next.prepared = true;
+        if self.running.is_none() {
+            return self.take_over();
         }
+        self.restart_wanted = true;
+        self.leaving = Some(Instant::now());
+        self.tell(&ToCompositor::Leave, None);
+        false
+    }
+
+    /// Lets the next ri3 take over, if it is ready for that.
+    fn take_over(&mut self) -> bool {
+        let Some(mut next) = self.next.take_if(|next| next.prepared) else { return false };
+        next.tell(&ToCompositor::TakeOver, None);
+        next.since = Instant::now();
+        self.running = Some(next);
+        self.restart_wanted = false;
+        self.leaving = None;
+        true
+    }
+
+    /// The ri3 that should have been the next one ended.
+    pub fn next_ended(&mut self) -> Result<(), String> {
+        let Some(mut next) = self.next.take() else { return Ok(()) };
+        let _ = next.process.wait();
+        if self.running.is_none() {
+            // The old one crashed meanwhile.
+            return self.start();
+        }
+        if self.leaving.is_some() {
+            // It was ready, so the old one is already ending.
+            return Ok(());
+        }
+        log("the new version of ri3 does not start, the running one stays");
+        self.tell(&ToCompositor::NoSuccessor, None);
+        Ok(())
     }
 
     /// ri3 ended. Starts it again unless that was its wish.
     pub fn ended(&mut self) -> Result<Next, String> {
-        let status = self.process.take().map(|mut p| p.wait()).transpose().map_err(|err| format!("wait: {err}"))?;
+        let Some(mut ended) = self.running.take() else { return Ok(Next::Soon) };
+        let status = ended.process.wait().map(Some).map_err(|err| format!("wait: {err}"))?;
+        let ready = ended.ready;
         let code = status.and_then(|s| s.code());
         // ri3 turns signals into exit codes, like shells do, to end without waiting for its core dump.
         let signal = status.and_then(|s| s.signal()).or(code.filter(|c| *c > 128).map(|c| c - 128));
-        self.child = silence();
-        if self.ready && self.restart_wanted {
+        if ready && self.restart_wanted {
             log("restarting ri3");
-        } else if self.ready && code == Some(0) {
+        } else if ready && code == Some(0) {
             return Ok(Next::Exit(ExitCode::SUCCESS));
-        } else if self.ready {
+        } else if ready {
             log(&format!("ri3 crashed ({}), starting it again", signal.map_or(format!("exit code {}", code.unwrap_or_default()), |s| format!("signal {s}"))));
             self.crashes.retain(|at| at.elapsed() < CRASH_WINDOW);
             self.crashes.push(Instant::now());
@@ -182,9 +301,12 @@ impl Supervisor {
         } else {
             return Ok(Next::Exit(ExitCode::from(code.filter(|c| *c != 0).unwrap_or(1) as u8)));
         }
-        let worked = self.started.elapsed() >= PROVEN || self.proven.is_none();
-        if let Some(running) = self.running.take_if(|_| worked && self.ready) {
-            self.proven = Some(running);
+        let worked = ended.since.elapsed() >= PROVEN || self.proven.is_none();
+        if let Some(program) = ended.program.take_if(|_| worked && ready) {
+            self.proven = Some(program);
+        }
+        if self.next.is_some() {
+            return Ok(if self.take_over() { Next::TakesOver } else { Next::Soon });
         }
         if self.restart_wanted {
             // Somebody may have replaced the program by now.
@@ -194,17 +316,28 @@ impl Supervisor {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        (!self.ready && self.process.is_some()).then(|| self.started + START)
+        let running = self.running.iter().filter(|c| !c.ready).map(|c| c.since + START);
+        let next = self.next.iter().filter(|c| c.is_starting()).map(|c| c.since + START);
+        running.chain(next).chain(self.leaving.map(|since| since + LEAVE)).min()
     }
 
-    /// Ends a ri3 that does not get ready.
+    /// Ends a ri3 that does not get ready, or does not end.
     pub fn check_deadline(&mut self, now: Instant) {
-        if self.deadline().is_some_and(|at| now >= at)
-            && let Some(process) = &mut self.process
-        {
+        if let Some(running) = self.running.as_mut().filter(|c| !c.ready && now >= c.since + START) {
             log("ri3 takes too long to start");
-            let _ = process.kill();
-            self.started = now;
+            running.kill();
+            running.since = now;
+        }
+        if let Some(next) = self.next.as_mut().filter(|c| c.is_starting() && now >= c.since + START) {
+            log("the next ri3 takes too long to start");
+            next.kill();
+            next.since = now;
+        }
+        if self.leaving.take_if(|since| now >= *since + LEAVE).is_some()
+            && let Some(running) = &mut self.running
+        {
+            log("ri3 does not make room for the next one");
+            running.kill();
         }
     }
 
@@ -228,8 +361,8 @@ impl Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        if let Some(process) = &mut self.process {
-            let _ = process.kill();
+        for compositor in self.running.iter_mut().chain(&mut self.next) {
+            compositor.kill();
         }
         let _ = std::io::stderr().flush();
     }

@@ -12,6 +12,7 @@
 //! to the refresh rate. Frame callbacks go out whenever a connector renders.
 
 use std::collections::{HashMap, HashSet};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -36,7 +37,6 @@ use smithay::backend::renderer::damage::Error as DamageError;
 use smithay::backend::renderer::element::utils::select_dmabuf_feedback;
 use smithay::backend::renderer::element::{Kind, RenderElementStates, render_elements};
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
-use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu};
 use smithay::desktop::utils::send_frames_surface_tree;
@@ -47,7 +47,7 @@ use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay::reexports::drm::Device as _;
 use smithay::reexports::drm::control::atomic::AtomicModeReq;
-use smithay::reexports::drm::control::{AtomicCommitFlags, Device as _, ModeFlags, ModeTypeFlags, connector, crtc};
+use smithay::reexports::drm::control::{AtomicCommitFlags, Device as _, Mode, ModeFlags, ModeTypeFlags, connector, crtc};
 use smithay::reexports::input::{self as libinput, DeviceCapability, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::DisplayHandle;
@@ -62,7 +62,8 @@ use ri3_config::config::{AvailableMode, OutputConfig, select_mode};
 
 use super::cursor::CursorTheme;
 use super::gpu::{BufferHints, GpuRenderer, Gpus};
-use super::{Backend, CLEAR_COLOR};
+use super::seat::Seat;
+use super::{Backend, CLEAR_COLOR, takeover};
 use crate::outputs::{identifier, monitor_identifier};
 use crate::render::{OutputElements, Scene};
 use crate::frames::frame_time;
@@ -102,8 +103,12 @@ pub struct Udev {
     session_check: bool,
     /// Input devices (`event4`) that went away since the last check.
     removed_inputs: Vec<String>,
+    /// What the user did while the windows are not back yet after a restart.
+    pub held_input: Vec<InputEvent<LibinputInputBackend>>,
     /// The session is active as far as ri3 was told, but another VT has the GPU.
     interrupted: bool,
+    /// Monitors that go on from the previous ri3 keep its last picture until [`Ri3::show_first_picture`].
+    pub keep_pictures: bool,
     pub cursor_status: CursorImageStatus,
     cursor_theme: CursorTheme,
     planes: PlaneUse,
@@ -111,7 +116,7 @@ pub struct Udev {
     rendered_since_cleanup: HashSet<OutputId>,
     libinput: Libinput,
     /// Last, so the devices are closed before the seat is given up.
-    session: LibSeatSession,
+    session: Seat,
 }
 
 /// A GPU with display connectors.
@@ -123,6 +128,8 @@ struct Device {
     render_node: Option<DrmNode>,
     token: RegistrationToken,
     connectors: HashMap<crtc::Handle, Connector>,
+    /// What the monitors did before ri3 has not been looked at yet, see [`Ri3::take_over`].
+    untouched: bool,
 }
 
 /// A connected monitor.
@@ -133,6 +140,8 @@ struct Connector {
     global: Option<GlobalId>,
     /// What drives the monitor, while it is enabled.
     surface: Option<GbmDrmOutput>,
+    /// The monitor is enabled, but still shows what the previous ri3 drew. The mode to go on with.
+    kept: Option<Mode>,
     hints: Option<BufferHints>,
     frame: FrameState,
     /// Something changed since the last frame.
@@ -192,6 +201,16 @@ impl PlaneUse {
     }
 }
 
+/// What monitors show while their setup changes.
+type Pictures<'a> = DrmOutputRenderElements<GpuRenderer<'a>, UdevElements<GpuRenderer<'a>>>;
+
+/// A monitor's first picture.
+struct Picture<'a, 'b> {
+    scene: &'a mut Scene<'b>,
+    geometry: Rectangle<i32, Logical>,
+    pointer: Point<f64, Logical>,
+}
+
 /// Identifies the connector behind an `Output`, stored in its user data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct OutputId {
@@ -211,13 +230,13 @@ type BoxError = Box<dyn std::error::Error>;
 impl Udev {
     /// Opens the seat session and starts listening to udev, libinput and session events. GPUs are opened by
     /// [`Ri3::start_udev`] once the compositor state exists.
-    pub fn new(dh: &DisplayHandle, loop_handle: &LoopHandle<'static, Ri3>) -> Result<Udev, BoxError> {
-        let (session, notifier) = LibSeatSession::new().map_err(|err| {
-            format!(
-                "could not take over the seat through libseat ({err}). Run ri3 from a text console (VT) or a \
-                 display manager, with systemd-logind or seatd running"
-            )
-        })?;
+    /// `keeper`: where `ri3-session` gives access to the seat.
+    pub fn new(
+        dh: &DisplayHandle,
+        loop_handle: &LoopHandle<'static, Ri3>,
+        keeper: Option<OwnedFd>,
+    ) -> Result<Udev, BoxError> {
+        let (session, session_events) = Seat::take(keeper)?;
         let seat = session.seat();
         let primary_gpu = find_primary_gpu(&seat)?;
         tracing::info!(%seat, gpu = %primary_gpu, "starting on real hardware");
@@ -226,12 +245,15 @@ impl Udev {
         let udev = UdevBackend::new(&seat).map_err(|err| format!("could not talk to udev: {err}"))?;
         let initial_devices = udev.device_list().map(|(id, path)| (id, path.to_path_buf())).collect();
 
-        let mut libinput = Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
-        libinput.udev_assign_seat(&seat).map_err(|()| format!("libinput could not use seat {seat}"))?;
+        let mut libinput = Libinput::new_with_udev::<LibinputSessionInterface<Seat>>(session.clone().into());
+        if session.kept().is_none() {
+            // Opening devices the previous ri3 just closed takes a while, so it is done first.
+            libinput.udev_assign_seat(&seat).map_err(|()| format!("libinput could not use seat {seat}"))?;
+        }
         let input = LibinputInputBackend::new(libinput.clone());
 
         loop_handle.insert_source(input, |event, _, state| state.handle_libinput_event(event)).map_err(|e| e.error)?;
-        loop_handle.insert_source(notifier, |event, _, state| state.handle_session_event(event)).map_err(|e| e.error)?;
+        session_events.listen(loop_handle)?;
         loop_handle.insert_source(udev, |event, _, state| state.handle_udev_event(event)).map_err(|e| e.error)?;
 
         Ok(Udev {
@@ -247,7 +269,9 @@ impl Udev {
             input_devices: Vec::new(),
             session_check: false,
             removed_inputs: Vec::new(),
+            held_input: Vec::new(),
             interrupted: false,
+            keep_pictures: false,
             cursor_status: CursorImageStatus::default_named(),
             cursor_theme: CursorTheme::load(),
             planes: PlaneUse::from_env(),
@@ -264,8 +288,11 @@ impl Udev {
         self.outputs.clone()
     }
 
+    pub fn seat(&self) -> &Seat {
+        &self.session
+    }
+
     pub fn is_active(&self) -> bool {
-        use smithay::backend::session::Session;
         self.session.is_active()
     }
 
@@ -284,7 +311,7 @@ impl Udev {
     /// Turns the monitor behind `output` on with the configured mode, or off. Returns whether it is on.
     pub fn apply_output_config(&mut self, output: &Output, config: &OutputConfig) -> bool {
         let Some(id) = output.user_data().get::<OutputId>().copied() else { return false };
-        let primary_gpu = self.gpus.primary;
+        let (primary_gpu, keep_pictures) = (self.gpus.primary, self.keep_pictures);
         let Some(device) = self.devices.get_mut(&id.node) else { return false };
         let Some(conn) = device.connectors.get_mut(&id.crtc) else { return false };
         let name = output.name();
@@ -296,6 +323,7 @@ impl Udev {
             if let FrameState::Throttled(token) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
                 self.loop_handle.remove(token);
             }
+            conn.kept = None;
             if conn.surface.take().is_some() {
                 tracing::info!(output = %name, "disabled");
                 self.restore_modifiers(id.node);
@@ -303,33 +331,34 @@ impl Udev {
             return false;
         }
 
-        let (indices, modes) = available_modes(&conn.info);
-        let Some(index) = select_mode(&modes, config.mode.as_ref()) else {
+        let Some(drm_mode) = configured_mode(&conn.info, config) else {
             tracing::warn!(output = %name, "the monitor reports no usable modes, leaving it off");
             return false;
         };
+        let wl_mode = WlMode::from(drm_mode);
         if let Some(wanted) = &config.mode
-            && (modes[index].width, modes[index].height) != (wanted.width, wanted.height)
+            && (wl_mode.size.w, wl_mode.size.h) != (wanted.width, wanted.height)
         {
             let custom = if wanted.custom { " (custom modes are not supported yet)" } else { "" };
             tracing::warn!(output = %name, %wanted, "mode not available{custom}, using the preferred one");
         }
-        let drm_mode = conn.info.modes()[indices[index]];
-        let wl_mode = WlMode::from(drm_mode);
-        let render_node = device.render_node.unwrap_or(primary_gpu);
-        let mut renderer = match self.gpus.renderer(render_node) {
-            Ok(renderer) => renderer,
-            Err(err) => {
-                tracing::error!(output = %name, %err, "no renderer for this monitor");
-                return false;
-            }
-        };
-        let elements = DrmOutputRenderElements::<GpuRenderer<'_>, UdevElements<GpuRenderer<'_>>>::default();
-
+        if conn.kept.is_some() && keep_pictures {
+            output.change_current_state(Some(wl_mode), None, None, None);
+            conn.kept = Some(drm_mode);
+            conn.global.get_or_insert_with(|| output.create_global::<Ri3>(&self.dh));
+            return true;
+        }
         match conn.surface.as_mut() {
             Some(surface) => {
                 if output.current_mode() != Some(wl_mode) {
-                    match surface.use_mode(drm_mode, &mut renderer, &elements) {
+                    let mut renderer = match self.gpus.renderer(device.render_node.unwrap_or(primary_gpu)) {
+                        Ok(renderer) => renderer,
+                        Err(err) => {
+                            tracing::error!(output = %name, %err, "no renderer for this monitor");
+                            return false;
+                        }
+                    };
+                    match surface.use_mode(drm_mode, &mut renderer, &Pictures::default()) {
                         Ok(()) => {
                             tracing::info!(output = %name, mode = ?drm_mode, "mode changed");
                             output.change_current_state(Some(wl_mode), None, None, None);
@@ -338,61 +367,96 @@ impl Udev {
                         Err(err) => tracing::error!(output = %name, mode = ?drm_mode, ?err, "could not change mode"),
                     }
                 }
+                true
             }
             // Plugged in while the monitors are off: it is set up when they are turned on.
             None if conn.powered_off => {
                 output.change_current_state(Some(wl_mode), None, None, None);
                 conn.global.get_or_insert_with(|| output.create_global::<Ri3>(&self.dh));
+                true
             }
             None => {
                 output.change_current_state(Some(wl_mode), None, None, None);
-                let drm = device.drm.device();
-                let mut planes = match drm.planes(&id.crtc) {
-                    Ok(planes) => planes,
-                    Err(err) => {
-                        tracing::error!(output = %name, ?err, "could not query planes");
-                        return false;
-                    }
-                };
-                // Overlay planes are known to break on nvidia (anvil does the same).
-                let nvidia = drm.get_driver().is_ok_and(|driver| {
-                    driver.name().to_string_lossy().to_lowercase().contains("nvidia")
-                        || driver.description().to_string_lossy().to_lowercase().contains("nvidia")
-                });
-                let overlays = self.planes == PlaneUse::Overlays && !nvidia;
-                if !overlays {
-                    planes.overlay.clear();
-                }
-                let result = device.drm.lock().initialize_output::<_, UdevElements<GpuRenderer<'_>>>(
-                    id.crtc,
-                    drm_mode,
-                    &[conn.info.handle()],
-                    output,
-                    Some(planes),
-                    &mut renderer,
-                    &elements,
-                );
-                match result {
-                    Ok(surface) => {
-                        tracing::info!(output = %name, mode = ?drm_mode, "enabled");
-                        drop(renderer);
-                        conn.hints = surface
-                            .with_compositor(|c| self.gpus.buffer_hints(render_node, id.node, c.surface(), overlays))
-                            .inspect_err(|err| tracing::warn!(output = %name, err, "no direct scanout"))
-                            .ok();
-                        conn.surface = Some(surface);
-                        conn.global.get_or_insert_with(|| output.create_global::<Ri3>(&self.dh));
-                        conn.frame = FrameState::Idle;
-                        conn.redraw = true;
-                    }
-                    Err(err) => {
-                        tracing::error!(output = %name, mode = ?drm_mode, ?err, "could not light up the monitor");
-                        return false;
-                    }
-                }
+                self.light_up(id, drm_mode, None)
             }
         }
-        true
+    }
+
+    /// Sets up the display controller for a monitor. `picture` is what it shows first, black without one. Where the
+    /// monitor runs in this mode already, only the picture changes.
+    fn light_up(&mut self, id: OutputId, mode: Mode, picture: Option<Picture<'_, '_>>) -> bool {
+        let Udev { devices, gpus, cursor_status, cursor_theme, planes: plane_use, dh, .. } = self;
+        let Some(device) = devices.get_mut(&id.node) else { return false };
+        let Some(conn) = device.connectors.get_mut(&id.crtc) else { return false };
+        conn.kept = None;
+        let output = conn.output.clone();
+        let name = output.name();
+        let render_node = device.render_node.unwrap_or(gpus.primary);
+        let mut renderer = match gpus.renderer(render_node) {
+            Ok(renderer) => renderer,
+            Err(err) => {
+                tracing::error!(output = %name, %err, "no renderer for this monitor");
+                return false;
+            }
+        };
+        let mut pictures = Pictures::default();
+        if let Some(Picture { scene, geometry, pointer }) = picture {
+            let mut elements = pointer_elements(&mut renderer, &output, geometry, pointer, cursor_status, cursor_theme);
+            elements.extend(scene.output_elements(&mut renderer, &output).into_iter().map(UdevElements::Scene));
+            pictures.add_output(&id.crtc, CLEAR_COLOR.into(), elements);
+        }
+        let drm = device.drm.device();
+        let mut planes = match drm.planes(&id.crtc) {
+            Ok(planes) => planes,
+            Err(err) => {
+                tracing::error!(output = %name, ?err, "could not query planes");
+                return false;
+            }
+        };
+        // Overlay planes are known to break on nvidia (anvil does the same).
+        let nvidia = drm.get_driver().is_ok_and(|driver| {
+            driver.name().to_string_lossy().to_lowercase().contains("nvidia")
+                || driver.description().to_string_lossy().to_lowercase().contains("nvidia")
+        });
+        let overlays = *plane_use == PlaneUse::Overlays && !nvidia;
+        if !overlays {
+            planes.overlay.clear();
+        }
+        let connectors = [conn.info.handle()];
+        let result =
+            device.drm.lock().initialize_output(id.crtc, mode, &connectors, &output, Some(planes), &mut renderer, &pictures);
+        match result {
+            Ok(surface) => {
+                tracing::info!(output = %name, ?mode, "enabled");
+                drop((pictures, renderer));
+                conn.hints = surface
+                    .with_compositor(|c| gpus.buffer_hints(render_node, id.node, c.surface(), overlays))
+                    .inspect_err(|err| tracing::warn!(output = %name, err, "no direct scanout"))
+                    .ok();
+                conn.surface = Some(surface);
+                conn.global.get_or_insert_with(|| output.create_global::<Ri3>(dh));
+                conn.frame = FrameState::Idle;
+                conn.redraw = true;
+                true
+            }
+            Err(err) => {
+                tracing::error!(output = %name, ?mode, ?err, "could not light up the monitor");
+                false
+            }
+        }
+    }
+
+    /// Whether a monitor still shows the previous ri3's last picture.
+    pub fn keeps_a_picture(&self) -> bool {
+        self.devices.values().flat_map(|d| d.connectors.values()).any(|c| c.kept.is_some())
+    }
+
+    /// Ends the use of the GPUs so that the monitors go on showing the last picture, for the next ri3.
+    pub fn leave_pictures(&mut self) {
+        for device in self.devices.values_mut() {
+            device.drm.pause();
+            takeover::leave_picture(device.drm.device());
+        }
     }
 
     /// DPMS: an output that is off keeps its mode and place, but its CRTC is disabled until it draws again.
@@ -421,7 +485,7 @@ impl Udev {
 
     /// Whether any monitor is lit.
     pub fn any_enabled(&self) -> bool {
-        self.devices.values().flat_map(|d| d.connectors.values()).any(|c| c.surface.is_some())
+        self.devices.values().flat_map(|d| d.connectors.values()).any(|c| c.surface.is_some() || c.kept.is_some())
     }
 
     /// After a monitor is gone: the others may have had to do with simpler framebuffers to fit it into the memory
@@ -433,8 +497,7 @@ impl Udev {
             return;
         }
         let Ok(mut renderer) = self.gpus.renderer(device.render_node.unwrap_or(self.gpus.primary)) else { return };
-        let black = DrmOutputRenderElements::<GpuRenderer<'_>, UdevElements<GpuRenderer<'_>>>::default();
-        if let Err(err) = device.drm.lock().try_to_restore_modifiers(&mut renderer, &black) {
+        if let Err(err) = device.drm.lock().try_to_restore_modifiers(&mut renderer, &Pictures::default()) {
             tracing::warn!(%node, ?err, "could not restore the framebuffer formats");
         }
     }
@@ -600,7 +663,7 @@ fn not_permitted(err: &SwapBuffersError) -> bool {
 
 /// The primary GPU's render node: `RI3_DRM_DEVICE` (e.g. `/dev/dri/card1`) if set, else the seat's boot GPU,
 /// else any GPU.
-fn find_primary_gpu(seat: &str) -> Result<DrmNode, String> {
+pub fn find_primary_gpu(seat: &str) -> Result<DrmNode, String> {
     let render_node = |node: DrmNode| node.node_with_type(NodeType::Render).and_then(Result::ok).unwrap_or(node);
     if let Ok(path) = std::env::var("RI3_DRM_DEVICE") {
         let node = DrmNode::from_path(&path).map_err(|err| format!("RI3_DRM_DEVICE={path}: {err}"))?;
@@ -613,6 +676,13 @@ fn find_primary_gpu(seat: &str) -> Result<DrmNode, String> {
         .and_then(|path| DrmNode::from_path(path).ok())
         .map(render_node)
         .ok_or_else(|| format!("no GPU found on {seat}"))
+}
+
+/// The mode `config` asks for, or the one closest to it.
+fn configured_mode(info: &connector::Info, config: &OutputConfig) -> Option<Mode> {
+    let (indices, modes) = available_modes(info);
+    let index = select_mode(&modes, config.mode.as_ref())?;
+    Some(info.modes()[indices[index]])
 }
 
 /// The connector's progressive modes, with their indices into `info.modes()`. Interlaced modes are left out:
@@ -732,6 +802,16 @@ impl Ri3 {
         Ok(())
     }
 
+    /// Opens the input devices `ri3-session` kept.
+    pub fn start_input(&mut self) -> Result<(), BoxError> {
+        let Backend::Udev(udev) = &mut self.backend else { return Ok(()) };
+        if udev.session.kept().is_some() {
+            let seat = udev.session.seat();
+            udev.libinput.udev_assign_seat(&seat).map_err(|()| format!("libinput could not use seat {seat}"))?;
+        }
+        Ok(())
+    }
+
     fn device_added(&mut self, node: DrmNode, path: &Path) -> Result<(), String> {
         let Backend::Udev(udev) = &mut self.backend else { return Ok(()) };
         let fd = udev
@@ -739,7 +819,8 @@ impl Ri3 {
             .open(path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK)
             .map_err(|err| format!("could not open it: {err}"))?;
         let fd = DrmDeviceFd::new(DeviceFd::from(fd));
-        let (mut drm, notifier) = DrmDevice::new(fd.clone(), true).map_err(|err| format!("DRM: {err}"))?;
+        // The monitors stay as they are until `take_over`.
+        let (mut drm, notifier) = DrmDevice::new(fd.clone(), false).map_err(|err| format!("DRM: {err}"))?;
         let gbm = GbmDevice::new(fd).map_err(|err| format!("GBM: {err}"))?;
 
         let renderer = (|| -> Result<DrmNode, String> {
@@ -788,7 +869,7 @@ impl Ri3 {
                 DrmEvent::Error(err) => tracing::error!(%node, ?err, "DRM error"),
             })
             .map_err(|err| err.error.to_string())?;
-        let device = Device { drm, scanner: DrmScanner::new(), render_node, token, connectors: HashMap::new() };
+        let device = Device { drm, scanner: DrmScanner::new(), render_node, token, connectors: HashMap::new(), untouched: true };
         udev.devices.insert(node, device);
         tracing::info!(%node, path = %path.display(), ?render_node, "GPU added");
         self.device_changed(node);
@@ -855,8 +936,63 @@ impl Ri3 {
                 _ => {}
             }
         }
+        self.take_over(node);
         if changed {
             self.configure_outputs();
+        }
+    }
+
+    /// Before ri3 sets up anything on a GPU: if its monitors already do what ri3 would make them do, they go on
+    /// without losing their signal. Otherwise everything is turned off first, so nothing is in the way.
+    fn take_over(&mut self, node: DrmNode) {
+        let Backend::Udev(udev) = &self.backend else { return };
+        let Some(device) = udev.devices.get(&node).filter(|d| d.untouched) else { return };
+        let monitors = device.connectors.iter().filter(|(_, conn)| !conn.powered_off);
+        let wanted: HashMap<crtc::Handle, (connector::Handle, Mode)> = monitors
+            .filter_map(|(crtc, conn)| {
+                let config = self.output_config_for(&conn.output);
+                let mode = configured_mode(&conn.info, &config).filter(|_| config.enabled != Some(false))?;
+                Some((*crtc, (conn.info.handle(), mode)))
+            })
+            .collect();
+        let misfit = takeover::misfit(device.drm.device(), &wanted, udev.planes == PlaneUse::Overlays);
+        let Backend::Udev(udev) = &mut self.backend else { return };
+        let Some(device) = udev.devices.get_mut(&node) else { return };
+        device.untouched = false;
+        if let Some(reason) = misfit {
+            tracing::info!(%node, reason, "setting up the monitors from scratch");
+            if let Err(err) = device.drm.device_mut().reset_state() {
+                tracing::error!(%node, ?err, "could not turn the monitors off");
+            }
+            return;
+        }
+        let drm = device.drm.device();
+        let lit: Vec<crtc::Handle> =
+            wanted.keys().copied().filter(|crtc| drm.get_crtc(*crtc).is_ok_and(|info| info.mode().is_some())).collect();
+        tracing::info!(%node, monitors = lit.len(), "the monitors go on as they are");
+        for crtc in lit {
+            if let Some(conn) = device.connectors.get_mut(&crtc) {
+                conn.kept = Some(wanted[&crtc].1);
+            }
+        }
+    }
+
+    /// Replaces the previous ri3's last picture on the monitors that still show it.
+    pub fn show_first_picture(&mut self) {
+        let Backend::Udev(udev) = &mut self.backend else { return };
+        udev.keep_pictures = false;
+        let kept: Vec<(OutputId, Output, Mode)> = udev
+            .devices
+            .iter()
+            .flat_map(|(&node, d)| d.connectors.iter().map(move |(&crtc, conn)| (OutputId { node, crtc }, conn)))
+            .filter_map(|(id, conn)| Some((id, conn.output.clone(), conn.kept?)))
+            .collect();
+        let pointer = self.seat.get_pointer().map(|p| p.current_location()).unwrap_or_default();
+        for (id, output, mode) in kept {
+            let Some(geometry) = self.space.output_geometry(&output) else { continue };
+            let (mut scene, backend) = self.scene();
+            let Backend::Udev(udev) = backend else { return };
+            udev.light_up(id, mode, Some(Picture { scene: &mut scene, geometry, pointer }));
         }
     }
 
@@ -897,6 +1033,7 @@ impl Ri3 {
             output: output.clone(),
             global: None,
             surface: None,
+            kept: None,
             hints: None,
             frame: FrameState::Idle,
             redraw: true,
@@ -979,8 +1116,12 @@ impl Ri3 {
         udev.devices.keys().copied().find(|node| node.dev_id() == device_id)
     }
 
-    fn handle_libinput_event(&mut self, mut event: InputEvent<LibinputInputBackend>) {
+    pub fn handle_libinput_event(&mut self, mut event: InputEvent<LibinputInputBackend>) {
         let Backend::Udev(udev) = &mut self.backend else { return };
+        if self.handover.is_some() && !matches!(event, InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }) {
+            udev.held_input.push(event);
+            return;
+        }
         match &mut event {
             InputEvent::DeviceAdded { device } => {
                 if device.has_capability(DeviceCapability::Keyboard) {
@@ -1044,7 +1185,7 @@ impl Ri3 {
         TimeoutAction::Drop
     }
 
-    fn handle_session_event(&mut self, event: SessionEvent) {
+    pub fn handle_session_event(&mut self, event: SessionEvent) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         match event {
             SessionEvent::PauseSession => {

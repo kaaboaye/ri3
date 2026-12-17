@@ -140,7 +140,11 @@ impl Ri3 {
                 // Picks up output size changes.
                 map.arrange();
                 let zone = map.non_exclusive_zone();
-                Some((con, Rect::new(geo.loc.x + zone.loc.x, geo.loc.y + zone.loc.y, zone.size.w, zone.size.h)))
+                let now = Rect::new(geo.loc.x + zone.loc.x, geo.loc.y + zone.loc.y, zone.size.w, zone.size.h);
+                // Right after a restart the bars are not back yet.
+                let whole = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
+                let before = self.handover.as_ref().and_then(|h| h.area(&output.name(), whole));
+                Some((con, before.unwrap_or(now)))
             })
             .collect()
     }

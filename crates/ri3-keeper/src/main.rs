@@ -2,20 +2,22 @@
 //! Takes the same arguments as ri3 and passes them on. See the library for how it works.
 
 mod listener;
+mod seat;
 mod supervisor;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, poll};
-use ri3_keeper::control::{self, ToCompositor, ToKeeper};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use ri3_keeper::control::{self, FromSeat, ToCompositor, ToKeeper, ToSeat};
 use ri3_keeper::relay::{Client, Closed};
 use ri3_keeper::x11::{self, X11, Xwayland};
 
 use crate::listener::Listener;
+use crate::seat::SeatHolder;
 use crate::supervisor::{Next, Supervisor};
 
 /// How long windows may take to get their size back before they are shown without it.
@@ -27,6 +29,8 @@ struct Session {
     listener: Listener,
     x11: Option<X11>,
     supervisor: Supervisor,
+    /// The seat, once a ri3 asked for it.
+    seat: Option<SeatHolder>,
     clients: HashMap<u64, Client>,
     last_id: u64,
     /// ri3 takes clients.
@@ -62,8 +66,8 @@ fn run(arguments: Vec<OsString>) -> Result<ExitCode, String> {
     };
     let mut supervisor = Supervisor::new(arguments, &listener.name, x11.as_ref().map(|x| x.display))?;
     supervisor.start()?;
-    let mut session =
-        Session { listener, x11, supervisor, clients: HashMap::new(), last_id: 0, ready: false, restoring: false };
+    let clients = HashMap::new();
+    let mut session = Session { listener, x11, supervisor, seat: None, clients, last_id: 0, ready: false, restoring: false };
     loop {
         if let Some(code) = session.turn()? {
             return Ok(code);
@@ -75,8 +79,15 @@ fn run(arguments: Vec<OsString>) -> Result<ExitCode, String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Listener,
+    /// The running ri3: its messages, what it asks of the seat, its end.
     Control,
-    Child,
+    SeatRequest,
+    Ended,
+    /// The one that will replace it.
+    NextControl,
+    NextEnded,
+    /// The seat's service.
+    Seat,
     /// An X11 app wants to connect, which starts Xwayland.
     X11App,
     /// Xwayland is ready, or ended.
@@ -90,14 +101,27 @@ enum Source {
 impl Session {
     /// Waits for something to happen and handles it. Returns the exit code at the end.
     fn turn(&mut self) -> Result<Option<ExitCode>, String> {
-        let mut sources = vec![(Source::Listener, PollFlags::IN), (Source::Control, PollFlags::IN), (Source::Child, PollFlags::IN)];
-        let mut fds: Vec<BorrowedFd<'_>> =
-            vec![self.listener.socket.as_fd(), self.supervisor.control.as_fd(), self.supervisor.child.as_fd()];
+        let timeout = self.deadline().map(|at| at.saturating_duration_since(Instant::now()));
+        let mut sources = Vec::new();
+        let mut fds: Vec<BorrowedFd<'_>> = Vec::new();
+        let mut watch = |source, fd| {
+            sources.push((source, PollFlags::IN));
+            fds.push(fd);
+        };
+        watch(Source::Listener, self.listener.socket.as_fd());
+        if let Some(running) = &self.supervisor.running {
+            running.control.iter().for_each(|socket| watch(Source::Control, socket.as_fd()));
+            running.seat.iter().for_each(|socket| watch(Source::SeatRequest, socket.as_fd()));
+            watch(Source::Ended, running.ended.as_fd());
+        }
+        if let Some(next) = &self.supervisor.next {
+            next.control.iter().for_each(|socket| watch(Source::NextControl, socket.as_fd()));
+            watch(Source::NextEnded, next.ended.as_fd());
+        }
+        if let Some(seat) = self.seat.as_mut().and_then(SeatHolder::fd) {
+            watch(Source::Seat, seat);
+        }
         if let Some(x11) = &self.x11 {
-            let mut watch = |source, fd| {
-                sources.push((source, PollFlags::IN));
-                fds.push(fd);
-            };
             watch(Source::StandIn, x11.stand_ins.as_fd());
             match &x11.server {
                 Some(server) => {
@@ -121,7 +145,6 @@ impl Session {
         }
         let mut polled: Vec<PollFd<'_>> =
             fds.iter().zip(&sources).map(|(fd, (_, flags))| PollFd::from_borrowed_fd(*fd, *flags)).collect();
-        let timeout = self.deadline().map(|at| at.saturating_duration_since(Instant::now()));
         let timeout = timeout.map(|t| Timespec { tv_sec: t.as_secs() as i64, tv_nsec: t.subsec_nanos().into() });
         match poll(&mut polled, timeout.as_ref()) {
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
@@ -136,6 +159,12 @@ impl Session {
         for id in ids {
             self.with_client(id, Client::transfer);
         }
+        if happened.contains(&Source::Seat) {
+            self.seat_news();
+        }
+        if happened.contains(&Source::SeatRequest) {
+            self.seat_request();
+        }
         if happened.contains(&Source::Control) {
             self.control();
         }
@@ -149,10 +178,16 @@ impl Session {
                 self.introduce(self.last_id);
             }
         }
-        if happened.contains(&Source::Child)
+        if happened.contains(&Source::Ended)
             && let Some(code) = self.compositor_ended()?
         {
             return Ok(Some(code));
+        }
+        if happened.contains(&Source::NextControl) {
+            self.next_control();
+        }
+        if happened.contains(&Source::NextEnded) {
+            self.supervisor.next_ended()?;
         }
         self.check_deadlines();
         self.connect_window_manager();
@@ -197,8 +232,9 @@ impl Session {
     /// Messages from ri3.
     fn control(&mut self) {
         // At the end of the connection the child's exit tells the rest.
-        let Ok(Some((text, _))) = control::receive(&self.supervisor.control) else {
-            self.supervisor.hang_up();
+        let Some(running) = &mut self.supervisor.running else { return };
+        let Some((text, _)) = running.control.as_ref().and_then(|c| control::receive(c).ok().flatten()) else {
+            running.control = None;
             return;
         };
         match ToKeeper::decode(&text) {
@@ -213,7 +249,57 @@ impl Session {
             }
             Some(ToKeeper::Restart) => self.supervisor.restart_wanted = true,
             Some(ToKeeper::ManagesX11) => self.with_xwayland(|display, server| server.present_windows(display)),
-            None => {}
+            Some(ToKeeper::Replace) => self.supervisor.start_next(),
+            Some(ToKeeper::Prepared) | None => {}
+        }
+    }
+
+    /// Messages from the ri3 that gets ready.
+    fn next_control(&mut self) {
+        let Some(next) = &mut self.supervisor.next else { return };
+        let Some((text, _)) = next.control.as_ref().and_then(|c| control::receive(c).ok().flatten()) else {
+            next.control = None;
+            return;
+        };
+        if ToKeeper::decode(&text) == Some(ToKeeper::Prepared) {
+            // Its windows come back once it takes clients.
+            self.restoring |= self.supervisor.next_is_prepared();
+        }
+    }
+
+    /// ri3 wants something from the seat.
+    fn seat_request(&mut self) {
+        let Some(running) = &mut self.supervisor.running else { return };
+        let Some((text, _)) = running.seat.as_ref().and_then(|s| control::receive(s).ok().flatten()) else {
+            running.seat = None;
+            return;
+        };
+        let Some(request) = ToSeat::decode(&text) else { return };
+        if request == ToSeat::Take && self.seat.is_none() {
+            match SeatHolder::new() {
+                Ok(seat) => self.seat = Some(seat),
+                Err(error) => return running.answer(&FromSeat::Failed { error }, None),
+            }
+        }
+        let Some(seat) = &mut self.seat else { return };
+        match request {
+            ToSeat::Take => running.answer(&seat.state(), None),
+            ToSeat::Open { path } => match seat.open(&path) {
+                Ok((id, device)) => running.answer(&FromSeat::Opened { id }, Some(device)),
+                Err(error) => running.answer(&FromSeat::Failed { error }, None),
+            },
+            ToSeat::Close { id } => seat.close(id),
+            ToSeat::SwitchTo { terminal } => seat.switch_to(terminal),
+            ToSeat::Settled => seat.settled(),
+        }
+    }
+
+    fn seat_news(&mut self) {
+        let Some(seat) = &mut self.seat else { return };
+        for news in seat.dispatch() {
+            if let Some(running) = &self.supervisor.running {
+                running.answer(&news, None);
+            }
         }
     }
 
@@ -284,6 +370,9 @@ impl Session {
 
     fn compositor_ended(&mut self) -> Result<Option<ExitCode>, String> {
         self.with_xwayland(|display, server| server.release_windows(display));
+        if let Some(seat) = &mut self.seat {
+            seat.compositor_ended();
+        }
         let next = self.supervisor.ended()?;
         self.ready = false;
         for id in self.clients.keys().copied().collect::<Vec<_>>() {
@@ -291,10 +380,11 @@ impl Session {
         }
         match next {
             Next::Exit(code) => Ok(Some(code)),
-            Next::Started => {
+            Next::Started | Next::TakesOver => {
                 self.restoring = true;
                 Ok(None)
             }
+            Next::Soon => Ok(None),
         }
     }
 
@@ -319,9 +409,4 @@ impl Session {
         }
         self.supervisor.check_deadline(now);
     }
-}
-
-/// A descriptor that never gets readable, for when there is nothing to watch.
-fn silence() -> OwnedFd {
-    rustix::event::eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd")
 }

@@ -14,6 +14,7 @@ mod foreign_toplevel;
 mod frames;
 mod guide;
 mod handlers;
+mod handover;
 mod input;
 mod input_config;
 mod icons;
@@ -27,6 +28,7 @@ mod output_management;
 mod output_power;
 mod outputs;
 mod popups;
+mod prepare;
 mod protocols;
 mod render;
 mod restart;
@@ -45,6 +47,7 @@ use std::process::ExitCode;
 
 use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
 
+use crate::backend::Backend;
 use crate::state::Ri3;
 
 #[derive(Debug)]
@@ -209,11 +212,23 @@ fn main() -> ExitCode {
 }
 
 fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
+    let keeper = restart::Keeper::from_environment();
+    if keeper.is_some() {
+        crash::end_quickly();
+    }
+    let waits = keeper.as_ref().is_some_and(|k| k.waits);
+    let prepared = prepare::Prepared::new(options, waits);
+    if let Some(keeper) = keeper.as_ref().filter(|_| waits) {
+        keeper.wait_for_turn()?;
+    }
     let mut event_loop: EventLoop<Ri3> = EventLoop::try_new()?;
     let display: Display<Ri3> = Display::new()?;
     let xwayland = options.xwayland;
-    let mut state = Ri3::new(&mut event_loop, display, options)?;
+    let mut state = Ri3::new(&mut event_loop, display, options, keeper, prepared)?;
     let restored = state.restore();
+    if restored && let Backend::Udev(udev) = &mut state.backend {
+        udev.keep_pictures = true;
+    }
     state.apply_input_config();
     state.wait_for_session(&mut event_loop)?;
     state.start_backend()?;
@@ -233,11 +248,19 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         state.spawn(command);
     }
     state.listen_to_keeper()?;
+    state.start_input()?;
+    state.start_handover();
 
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;
     state.stop_bars();
     state.stop_nagbars();
-    if !state.restarting {
+    if state.restarting {
+        // Closing everything in order would take the picture off the monitors.
+        if let Backend::Udev(udev) = &mut state.backend {
+            udev.leave_pictures();
+            std::mem::forget(state);
+        }
+    } else {
         // Nothing that ri3 started is left to use it.
         if let Some(dir) = &state.stand_ins {
             let _ = std::fs::remove_dir_all(dir);

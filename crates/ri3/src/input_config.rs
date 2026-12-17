@@ -82,6 +82,10 @@ fn device_types(device: &libinput::Device) -> Vec<&'static str> {
     types
 }
 
+pub fn is_mouse(device: &libinput::Device) -> bool {
+    device_types(device).contains(&"pointer")
+}
+
 /// Sets what the device supports of `settings`; libinput keeps its defaults for the rest.
 fn configure_libinput(device: &mut libinput::Device, settings: &InputSettings) {
     let name = device.name().to_string();
