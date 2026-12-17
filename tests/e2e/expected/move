@@ -1,7 +1,7 @@
 not started: numlockx xss-lock xsetroot xset xmousepasteblock xrandr picom 
 errors on the screen: 0
 keypad and AltGr+s: 17ś
-clipboard: clipboard, primary selection: Nothing is copied
+clipboard: clipboard, primary selection: selected
 Print copied PNG
 before sleeping: 'sleep', 'swayidle', 'Swayidle is preventing sleep', 'delay'
 going to sleep: screen 1a1a1a, inhibitors: none

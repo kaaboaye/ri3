@@ -234,7 +234,9 @@ locker crashes the session stays locked and black; start a new one, e.g. from an
 work through wlr-screencopy and ext-image-copy-capture. The pointer is not included. Clipboard tools work without a
 focused window: `wl-copy`/`wl-paste` (also `--primary`), clipboard managers (`cliphist`, `clipman`, `wl-paste
 --watch`). X11 apps share the clipboard and the primary selection with Wayland apps. `primary_selection disabled` in
-the config (sway's syntax, applied on `reload` too) turns the latter off, so a middle click pastes nothing. Agent
+the config (sway's syntax) turns the latter off, so a middle click pastes nothing: like in sway, apps do not get the
+protocol for it (after a `reload`, apps started from then on), and X11 apps do not get what Wayland apps select. Selecting
+text and copying it with Ctrl+C or Ctrl+Shift+C works as always. Agent
 sessions are separate displays: nothing in them can capture your screen or read your clipboard.
 
     # maim | xclip -selection clipboard -t image/png, and maim -s for a region

@@ -68,6 +68,10 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-17 Text could not be selected (and so not copied) in GTK 3 apps such as xfce4-terminal with `primary_selection
+  disabled`: ri3 took the selection away. Now apps just do not get the protocol, like in sway. Windows of one size float
+  also when they tell their size with their first picture (GTK 4; ttser's correction window). Reported by ttser's agent,
+  with its patch. Not yet: pasting 64 kB or more from Wayland into X11 GTK 3 apps stops (smithay's XWM, INCR).
 - 2026-12-17 Portals GlobalShortcuts (keys that work everywhere, press and release: push-to-talk; the user agrees on the
   screen or with `bindsym KEY global APP SHORTCUT`), Screenshot and PickColor. Arch's Chromium needs a desktop file named
   `org.chromium.Chromium.desktop` for them, see docs/running.md.

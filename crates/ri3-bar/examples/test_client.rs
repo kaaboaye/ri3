@@ -8,6 +8,7 @@
 //!     test_client keys TITLE         a window that prints what its keyboard does: `focus` with the keys held then,
 //!                                    `key <keysym>`, `up <keysym>` and `leave`
 //!     test_client inhibit TITLE      a window with an idle inhibitor, until killed
+//!     test_client fixed TITLE        a window of one size only, which it names with its first picture (GTK 4 does)
 //!     test_client shortcuts TITLE    a window that wants all keys (keyboard-shortcuts-inhibit), prints `active`,
 //!                                    `inactive` and every key
 //!     test_client activate TITLE     a window that asks to be activated (xdg-activation) after a second
@@ -94,6 +95,8 @@ struct App {
     says_keys: bool,
     activation: Option<ActivationState>,
     says_sizes: bool,
+    /// The one size it can have, told with its first picture like GTK 4 does.
+    fixed: Option<(u32, u32)>,
     // power
     power: Vec<(ZwlrOutputPowerV1, String)>,
     // wlr-shot
@@ -136,6 +139,7 @@ fn main() {
         says_keys: false,
         activation: None,
         says_sizes: false,
+        fixed: None,
         power: Vec::new(),
         shot: None,
     };
@@ -156,6 +160,10 @@ fn main() {
         }
         (Some("keys"), Some(title)) => {
             app.says_keys = true;
+            app.start_window(&globals, &qh, title);
+        }
+        (Some("fixed"), Some(title)) => {
+            app.fixed = Some((620, 240));
             app.start_window(&globals, &qh, title);
         }
         (Some("inhibit"), Some(title)) => {
@@ -398,7 +406,12 @@ impl WindowHandler for App {
     }
 
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window, configure: WindowConfigure, _: u32) {
-        let (w, h) = (configure.new_size.0.map_or(200, |w| w.get()), configure.new_size.1.map_or(150, |h| h.get()));
+        let (mut w, mut h) = (configure.new_size.0.map_or(200, |w| w.get()), configure.new_size.1.map_or(150, |h| h.get()));
+        if let Some(size) = self.fixed {
+            window.set_min_size(Some(size));
+            window.set_max_size(Some(size));
+            (w, h) = size;
+        }
         if self.says_sizes {
             say(&format!("{w}x{h}{}", if configure.is_fullscreen() { " fullscreen" } else { "" }));
         }

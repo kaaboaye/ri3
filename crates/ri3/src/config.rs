@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use ri3_config::config::{Color, ColorClass as CfgColorClass, Config, Exec, LoadError};
 use ri3_tree::Settings;
-use smithay::wayland::selection::primary_selection::clear_primary_selection;
 
 use crate::render::{ColorClass, Colors};
 use crate::state::Ri3;
@@ -155,9 +154,7 @@ impl Ri3 {
         self.needs_redraw = true;
         self.binding_mode = "default".into();
         self.config = loaded;
-        if !self.config.config.primary_selection {
-            clear_primary_selection(&self.display_handle, &self.seat);
-        }
+        self.primary_selection_shown.store(self.config.config.primary_selection, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Runs `exec` (first start only) and `exec_always` lines.

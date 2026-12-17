@@ -308,12 +308,25 @@ impl Ri3 {
     pub fn toplevel_committed(&mut self, window: &Window, surface: &WlSurface) {
         let (Some(id), Some(toplevel)) = (Windows::id_of(window), window.toplevel()) else { return };
         if with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false) {
-            self.windows.with_content.insert(id);
+            if self.windows.with_content.insert(id) {
+                self.float_fixed_size(id, toplevel);
+            }
             self.window_drew(window);
         } else if self.windows.with_content.contains(&id) {
             let hidden = Window::new_wayland_window(toplevel.clone());
             self.unmanage(window);
             self.windows.pending.push(hidden);
+        }
+    }
+
+    /// GTK 4 names the smallest and largest size only with the first picture, when the window is managed already.
+    fn float_fixed_size(&mut self, id: WindowId, toplevel: &ToplevelSurface) {
+        let fresh = toplevel_info(toplevel);
+        let fixed = matches!((fresh.min_size, fresh.max_size), (Some(min), Some(max)) if min == max && min.0 > 0 && min.1 > 0);
+        let Some(con) = self.tree.find_window(id).filter(|&con| fixed && !self.tree.get(con).drawn) else { return };
+        self.tree.update_window(con, |w| (w.min_size, w.max_size) = (fresh.min_size, fresh.max_size));
+        if self.tree.float_automatically(con, &Owner::User) {
+            self.apply_layout();
         }
     }
 

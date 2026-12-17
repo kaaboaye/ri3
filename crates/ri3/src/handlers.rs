@@ -23,7 +23,7 @@ use smithay::wayland::output::OutputHandler;
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::data_device::{DataDeviceHandler, DataDeviceState, set_data_device_focus};
 use smithay::wayland::selection::primary_selection::{
-    PrimarySelectionHandler, PrimarySelectionState, clear_primary_selection, set_primary_focus,
+    PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
@@ -125,8 +125,7 @@ impl SelectionHandler for Ri3 {
 
     fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
         if ty == SelectionTarget::Primary && !self.config.config.primary_selection {
-            // smithay stores the selection after this returns.
-            self.loop_handle.insert_idle(|state| clear_primary_selection(&state.display_handle, &state.seat));
+            // An app that got the protocol before the config turned it off: it keeps its selection, X11 apps do not see it.
             return;
         }
         self.x11_offer_selection(ty, source.map(|s| s.mime_types()));

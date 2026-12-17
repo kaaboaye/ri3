@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType};
 use smithay::input::{Seat, SeatState};
@@ -120,6 +121,8 @@ pub struct Ri3 {
     pub seat_state: SeatState<Ri3>,
     pub data_device_state: DataDeviceState,
     pub primary_selection_state: PrimarySelectionState,
+    /// Whether apps get the primary selection protocol: `primary_selection` in the config.
+    pub primary_selection_shown: Arc<AtomicBool>,
     pub seat: Seat<Ri3>,
     pub xwayland: crate::xwayland::XwaylandState,
     /// linux-dmabuf; the backend creates the global when its renderer can import dmabufs.
@@ -169,7 +172,12 @@ impl Ri3 {
         let shm_state = ShmState::new::<Ri3>(&dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Ri3>(&dh);
         let data_device_state = DataDeviceState::new::<Ri3>(&dh);
-        let primary_selection_state = PrimarySelectionState::new::<Ri3>(&dh);
+        // Like sway, `primary_selection disabled` keeps the protocol from apps that start from then on. Taking a selection
+        // away after an app made it instead makes GTK 3 drop it, so text cannot even be selected to copy it.
+        let primary_selection_shown = Arc::new(AtomicBool::new(true));
+        let shown = primary_selection_shown.clone();
+        let primary_selection_state =
+            PrimarySelectionState::new_with_filter::<Ri3, _>(&dh, move |_| shown.load(Ordering::Relaxed));
         let xwayland = crate::xwayland::XwaylandState::new(&dh);
         let mut dmabuf_state = DmabufState::new();
         let viewporter_state = ViewporterState::new::<Ri3>(&dh);
@@ -224,6 +232,7 @@ impl Ri3 {
         };
 
         let crate::prepare::Prepared { config, text, .. } = prepared;
+        primary_selection_shown.store(config.config.primary_selection, Ordering::Relaxed);
         let settings = Settings::from_config(&config.config, text.deco_height(config.config.font.as_deref()));
         let colors = crate::config::colors(&config.config);
 
@@ -294,6 +303,7 @@ impl Ri3 {
             seat_state,
             data_device_state,
             primary_selection_state,
+            primary_selection_shown,
             seat,
             xwayland,
             dmabuf_state,
