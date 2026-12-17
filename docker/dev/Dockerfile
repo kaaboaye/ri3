@@ -18,6 +18,11 @@ RUN pacman -Syu --noconfirm --needed \
         network-manager-applet \
     && pacman -Scc --noconfirm
 
+# For tests/perf/latency.sh: the real i3 to compare with, and a terminal many i3 setups start. In a step of their own,
+# from the archive in case the mirrors have moved on, so that nothing above changes with them.
+RUN echo 'Server = https://archive.archlinux.org/packages/.all' >>/etc/pacman.d/mirrorlist \
+    && pacman -S --noconfirm --needed i3-wm xfce4-terminal && pacman -Scc --noconfirm
+
 ARG UID=1000
 ARG GID=1000
 RUN groupadd -g ${GID} dev && useradd -m -u ${UID} -g ${GID} dev \
