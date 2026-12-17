@@ -49,6 +49,7 @@ mod text;
 mod text_input;
 mod timings;
 mod virtual_keyboard;
+mod watchdog;
 mod windows;
 mod xwayland;
 
@@ -265,6 +266,10 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.start_backend()?;
     state.configure_outputs();
     if xwayland {
+        state.watchdog = watchdog::Watchdog::start();
+        if let Some(watchdog) = &state.watchdog {
+            event_loop.handle().insert_source(watchdog.heartbeat(), |_, _, _| ())?;
+        }
         state.start_xwayland();
     }
     state.export_session_env();

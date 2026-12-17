@@ -89,14 +89,14 @@ class Run:
             if not started or self.exit_code():
                 raise Failed(f"ri3 did not start:\n{self.log()}")
 
-    def stop(self):
-        """Leaves ri3 and checks that it had nothing to complain about."""
+    def stop(self, expected=()):
+        """Leaves ri3 and checks that it had nothing to complain about, but what is `expected`."""
         if self.exit_code():
             return
         self.vm.key("ctrl-alt-backspace")
         self.eventually("ri3 exits", self.exit_code, "0")
         lines = [re.sub(r"\S*Z +", "", line) for line in self.log().splitlines() if re.search(r"WARN|ERROR|panicked", line)]
-        unexpected = [line for line in lines if not any(known in line for known in EXPECTED_LOG)]
+        unexpected = [line for line in lines if not any(known in line for known in [*EXPECTED_LOG, *expected])]
         self.check("no warnings in ri3's log", not unexpected, "\n".join(unexpected))
 
     def exit_code(self):
@@ -693,6 +693,32 @@ def crash(run):
     run.stop()
 
 
+def xwayland_stuck(run):
+    """Xwayland stops answering while X11 windows change: ri3 ends it and goes on, and the next X11 app gets a new one."""
+    run.start(program="ri3-session", env="RUST_LOG=info,ri3::watchdog=debug")
+    run.color_window("red", "aa0000")
+    for i in range(8):
+        run.msg(f"'exec xterm -T x{i} -e sleep infinity'")
+    run.eventually("X11 windows", lambda: sum(title.startswith("x") for title in run.windows()), 8, timeout=10)
+    xwayland = run.sh("pgrep -x -P $(pgrep -x ri3-session) Xwayland")
+    run.sh(f"kill -STOP {xwayland}")
+    socket = "I3SOCK=$(ls /run/user/1000/ri3/ipc-socket.*)"
+    commands = "'[title=x1] fullscreen toggle; layout toggle split; focus left'"
+    answered = run.sh(f"for i in $(seq 30); do {socket} timeout 20 target/debug/ri3-msg {commands}; done")
+    run.check("ri3 answers", answered.count("true") == 90, answered)
+    if not run.eventually("it ended Xwayland", lambda: run.sh(f"ps -o stat= -p {xwayland}") in ("", "Z"), timeout=10):
+        print(run.sh("for t in /proc/$(pgrep -x ri3)/task/*; do echo $(cat $t/comm) $(cat $t/syscall); done", root=True))
+    run.check("and says why", "Xwayland does not answer" in run.log())
+    run.eventually("the user is told", lambda: run.sh("pgrep -c -x ri3-nagbar"), "1")
+    run.color_window("blue", "0000aa")
+    run.eventually("Wayland apps go on", lambda: run.shows("0000aa", at_least=20))
+    run.msg("'exec xterm -T again -e sleep infinity'")
+    run.eventually("the next X11 app gets a new Xwayland", lambda: "again" in run.windows(), timeout=10)
+    # What ending Xwayland leads to; the last one also happens without that, see BOARD.md.
+    run.stop(expected=["Xwayland does not answer", "_XWAYLAND_ALLOW_COMMITS", "Broken pipe", "Connection reset by peer",
+                       "Event thread exited", "lost the connection to Xwayland", "import for wrong devices"])
+
+
 def wait_restart(run, end):
     """Does something that ends ri3 and waits for the next one's desktop."""
     old, desktops = run.sh("pgrep -x ri3"), run.log().count("desktop is back")
@@ -1273,8 +1299,8 @@ END""", root=True)
     run.stop()
 
 
-SCENARIOS = [desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch, lock, scanout, fullscreen,
-             second_gpu, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain, restart_away,
+SCENARIOS = [xwayland_stuck, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch, lock, scanout,
+             fullscreen, second_gpu, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain, restart_away,
              restart_never, app_shortcuts, screenshots, display_manager, start_errors]
 
 

@@ -26,7 +26,7 @@ xcursor = "0.3"
 libc = "0.2"
 # Screen casting: PipeWire video streams and the xdg-desktop-portal ScreenCast backend on the session bus.
 pipewire = { version = "0.10", features = ["v0_3_49"] }
-rustix = { version = "1", features = ["fs", "mm", "net"] }
+rustix = { version = "1", features = ["fs", "mm", "net", "time"] }
 futures-channel = "0.3"
 futures-core = "0.3"
 zbus = { version = "6", default-features = false, features = ["default-rt", "service", "proxy", "tracing"] }

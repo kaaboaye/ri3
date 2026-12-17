@@ -13,7 +13,7 @@ names=""
 # windows: the others do without Xwayland, as there are just 33 displays for all ri3s in here, agent sessions included.
 # `$wrapper` is put in front of ri3.
 wrapper=""
-x11="xwayland drag fullscreen move restart restart-input shortcuts window-list"
+x11="xwayland xwayland-stuck drag fullscreen move restart restart-input shortcuts window-list"
 run() { # name outputs config [ri3 options…]
     name=$1 outputs=$2 config=$3
     shift 3
@@ -37,6 +37,7 @@ run commands 1280x720 test.config
 RI3_CONTROL_IDLE_MS=1000 run agent 1920x1080 agent.config $(agent agent)
 run upload 1920x1080 test.config
 run xwayland 1280x720 test.config
+run xwayland-stuck 1280x720 test.config
 run bar 1280x720 bar.config
 run outputs 1920x1080,1280x720 outputs.config
 run lock 1280x720 test.config $(agent lock)

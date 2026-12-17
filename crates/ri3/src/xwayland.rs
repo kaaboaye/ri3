@@ -282,6 +282,9 @@ impl Ri3 {
     }
 
     fn xwayland_ready(&mut self, socket: UnixStream, display_number: u32, client: Client) {
+        if let Some(watchdog) = &self.watchdog {
+            watchdog.watch_x11(display_number);
+        }
         match X11Wm::start_wm(self.loop_handle.clone(), &self.display_handle, socket, client) {
             Ok(wm) => self.xwayland.wm = Some(wm),
             Err(err) => {

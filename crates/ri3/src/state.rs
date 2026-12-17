@@ -67,6 +67,8 @@ pub struct Ri3 {
     pub timings: crate::timings::Timings,
     /// `ri3-session`, if it started this ri3: apps survive a restart then.
     pub keeper: Option<crate::restart::Keeper>,
+    /// Ends an Xwayland that stopped answering, see [`crate::watchdog`].
+    pub watchdog: Option<std::sync::Arc<crate::watchdog::Watchdog>>,
     /// What the user's services had in their environment before ri3, to put it back at the end.
     pub env_before: SharedEnv,
     /// After a restart, until the desktop is complete again.
@@ -272,6 +274,7 @@ impl Ri3 {
             layouts: Default::default(),
             timings: Default::default(),
             keeper,
+            watchdog: None,
             env_before: Vec::new(),
             handover: None,
             restarting: false,
@@ -356,6 +359,9 @@ impl Ri3 {
     /// Runs after every event loop iteration.
     pub fn after_dispatch(&mut self) {
         self.next_ipc_turn();
+        if self.watchdog.as_ref().is_some_and(|w| w.take_ended()) {
+            self.show_message("Xwayland stopped answering, so ri3 ended it to go on. X11 apps lost their windows.");
+        }
         self.manage_new_toplevels();
         let effects = self.tree.take_effects();
         if !effects.is_empty() {
