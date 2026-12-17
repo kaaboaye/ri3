@@ -9,6 +9,13 @@ Read README.md first: it holds the product decisions and the crate layout.
 - Never point a test or a nested ri3 at the host's real session (its Wayland socket or `:0`) except through
   `RI3_NESTED=1`, which only opens a window.
 
+## Disk hygiene (this is the developer's personal machine)
+- Clean up when something actually grows, without micromanaging: `./dev cargo clean` once `target/` passes ~15 GB.
+- After rebuilding the `ri3-dev` image, remove the previous image by its ID (`docker image rm <old id>`).
+  Never run global prunes (`docker system/image/builder prune`): other projects' images and cache live there.
+- Scratch files go in `/tmp/claude-1000/ri3`; delete them when done. Screenshots and logs from e2e runs go in
+  `target/e2e/` so `cargo clean` removes them too.
+
 ## Keeping compile times low
 - Only the `ri3` crate depends on smithay. Logic that can be tested without a display (config, commands,
   layout tree, IPC types) lives in the light crates and is unit tested there.

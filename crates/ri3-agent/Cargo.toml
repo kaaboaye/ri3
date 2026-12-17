@@ -1,0 +1,12 @@
+[package]
+name = "ri3-agent"
+description = "Computer Use for AI agents in ri3: CLI and MCP server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ri3-ipc = { path = "../ri3-ipc" }
+serde_json = "1"
+base64 = "0.22"

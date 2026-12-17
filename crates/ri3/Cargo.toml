@@ -1,0 +1,37 @@
+[package]
+name = "ri3"
+description = "i3-compatible tiling Wayland compositor with window-group sharing and agent sessions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ri3-config = { path = "../ri3-config" }
+ri3-ipc = { path = "../ri3-ipc" }
+serde = "1"
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+png = "0.18"
+base64 = "0.22"
+
+[dependencies.smithay]
+git = "https://github.com/Smithay/smithay"
+rev = "af83268ff7ff058625599378edcea95e9de3fe1f"
+default-features = false
+features = [
+    "backend_drm",
+    "backend_egl",
+    "backend_gbm",
+    "backend_libinput",
+    "backend_session_libseat",
+    "backend_udev",
+    "backend_winit",
+    "desktop",
+    "renderer_gl",
+    "renderer_multi",
+    "renderer_pixman",
+    "wayland_frontend",
+    "xwayland",
+]

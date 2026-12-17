@@ -1,0 +1,11 @@
+[package]
+name = "ri3-ipc"
+description = "i3 IPC protocol (wire format, message types, replies) shared by ri3 and its clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

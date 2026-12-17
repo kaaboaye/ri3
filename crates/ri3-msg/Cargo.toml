@@ -1,0 +1,11 @@
+[package]
+name = "ri3-msg"
+description = "Send messages to ri3 over its i3-compatible IPC (same interface as i3-msg)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ri3-ipc = { path = "../ri3-ipc" }
+serde_json = "1"
