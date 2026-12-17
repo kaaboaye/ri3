@@ -3,6 +3,7 @@
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::{read_message, write_message, MessageType, RI3_SOCKET_ENV, SOCKET_ENV};
 
@@ -25,6 +26,12 @@ impl Client {
             io::Error::new(io::ErrorKind::NotFound, format!("neither {RI3_SOCKET_ENV} nor {SOCKET_ENV} is set"))
         })?;
         Client::connect(path)
+    }
+
+    /// How long a request may take.
+    pub fn set_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream.set_write_timeout(Some(timeout))
     }
 
     /// Sends a request and waits for its reply, skipping any events in between.

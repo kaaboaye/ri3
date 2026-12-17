@@ -34,7 +34,7 @@ agent() { # name
 run smoke 1280x720 test.config
 run layout 1280x720 test.config
 run commands 1280x720 test.config
-run agent 1920x1080 test.config
+RI3_CONTROL_IDLE_MS=1000 run agent 1920x1080 agent.config $(agent agent)
 run upload 1920x1080 test.config
 run xwayland 1280x720 test.config
 run bar 1280x720 bar.config
@@ -66,6 +66,9 @@ PAGER=/src/tests/e2e/nagbar-editor.sh VISUAL=/src/tests/e2e/nagbar-editor.sh run
 run menus 1280x720 test.config $(agent menus)
 run browser 1280x720 test.config $(agent browser)
 run agent-typing 1280x720 test.config $(agent agent-typing)
+# Services a session must not start, on a bus like the user's.
+wrapper="env XDG_DATA_HOME=/tmp/ri3-e2e/session-data dbus-run-session --"
+run session 1280x720 test.config
 # The tray's icons come over D-Bus.
 wrapper="dbus-run-session --"
 run tray 1280x720 tray.config $(agent tray)

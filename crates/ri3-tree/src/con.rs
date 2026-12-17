@@ -228,6 +228,11 @@ pub struct WindowInfo {
     /// [`Tree::manage`]: crate::tree::Tree::manage
     pub fullscreen: bool,
     pub fullscreen_output: Option<String>,
+    /// It never gets the focus by opening, not even as the first window of a workspace. Only matters for
+    /// [`Tree::manage`].
+    ///
+    /// [`Tree::manage`]: crate::tree::Tree::manage
+    pub opens_unfocused: bool,
     pub pid: Option<u32>,
     pub owner: Owner,
     /// Whether this is an X11 window (shows up as `window` in IPC replies).

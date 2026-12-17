@@ -19,18 +19,18 @@ fn tools() -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "session_start",
-            "description": "Start (or reuse) an agent session: your own desktop inside ri3, on its own workspace, \
-                            isolated from the user. Do this first.",
+            "description": "Start (or reuse) an agent session: a desktop of your own (1280x800), shown to the user as a window. \
+                            Nothing in it disturbs them. Do this first.",
             "inputSchema": { "type": "object", "properties": { "name": { "type": "string", "description": "short name, e.g. \"upload-invoices\"" } }, "required": ["name"] },
         }),
         json!({
             "name": "session_stop",
-            "description": "Stop an agent session and close everything in it.",
+            "description": "Stop an agent session: closes its windows, then ends what is left. Returns once it is gone.",
             "inputSchema": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] },
         }),
         json!({
             "name": "session_list",
-            "description": "List running agent sessions.",
+            "description": "List running agent sessions, with the workspace of the user's that shows them.",
             "inputSchema": { "type": "object", "properties": {} },
         }),
     ];
@@ -40,7 +40,7 @@ fn tools() -> Vec<Value> {
         tools.push(json!({
             "name": action.name,
             "description": action.description,
-            "inputSchema": { "type": "object", "properties": properties },
+            "inputSchema": { "type": "object", "properties": properties, "required": action.required },
         }));
     }
     tools
@@ -68,8 +68,11 @@ fn call(name: &str, args: &Value, current: &mut Option<String>) -> Value {
             }
         }
         "session_stop" => {
-            let reply = session::to_main(json!({ "action": "session_stop", "name": args["name"] }));
-            match reply {
+            let Some(session_name) = args["name"].as_str() else {
+                return text_result(&json!("session_stop needs name"), true);
+            };
+            current.take_if(|current| current == session_name);
+            match session::stop(session_name) {
                 Ok(r) => text_result(&r, r["success"] != true),
                 Err(e) => text_result(&json!(e), true),
             }
@@ -96,6 +99,9 @@ fn call(name: &str, args: &Value, current: &mut Option<String>) -> Value {
                     "isError": false,
                 }),
                 Ok(reply) => text_result(&reply, reply["success"] != true),
+                Err(e) if e.starts_with("no agent session") => {
+                    text_result(&json!(format!("{e}; start it with the session_start tool")), true)
+                }
                 Err(e) => text_result(&json!(e), true),
             }
         }
@@ -124,8 +130,10 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "ri3-agent", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": format!(
-                    "Computer use in an isolated ri3 agent session. Start with session_start, \
-                     then take a screenshot; coordinates are pixels of the latest screenshot.{}",
+                    "Computer use in a ri3 agent session, a desktop of your own (1280x800) that the user sees as a window. \
+                     Start with session_start, then take a screenshot; coordinates are pixels of the screenshot. An action \
+                     that fails with user_in_control did nothing: the user is working in the session, so wait and try \
+                     again.{}",
                     ri3_ipc::guide_hint()
                 ),
             }))),

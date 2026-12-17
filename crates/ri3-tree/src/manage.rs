@@ -27,6 +27,7 @@ impl Tree {
     pub fn manage(&mut self, mut info: WindowInfo) -> ConId {
         let wants_fullscreen = std::mem::take(&mut info.fullscreen);
         let fullscreen_output = info.fullscreen_output.take();
+        let opens_unfocused = std::mem::take(&mut info.opens_unfocused);
         let owner = info.owner.clone();
         let focused = self.focused(&owner).or_else(|| {
             let o = self.outputs_of(&owner).first().copied()?;
@@ -46,7 +47,7 @@ impl Tree {
             let at = self.descend_tiling_focused(ws);
             let parent = self.parent_for_new_con(at);
             self.open_con_in(parent, Some(info.clone()))
-        } else if self.get(focused).kind == ConKind::Con && self.accepts_window(focused) {
+        } else if self.get(focused).kind == ConKind::Con && self.accepts_window(focused) && !opens_unfocused {
             self.get_mut(focused).window = Some(info.clone());
             focused
         } else {
@@ -75,6 +76,7 @@ impl Tree {
             None => {
                 set_focus = self.is_visible_workspace(ws) && self.output_of(focused) == self.output_of(ws);
             }
+            Some(_) if opens_unfocused => {}
             Some(_) => {
                 // Behind the fullscreen container in the focus stack, so it gets focus when that one leaves
                 // fullscreen.
@@ -124,6 +126,7 @@ impl Tree {
         if ws.is_none_or(|w| !self.is_visible_workspace(w)) {
             set_focus = false;
         }
+        set_focus &= !opens_unfocused;
         self.push_event(Event::window("new", nc));
         if set_focus && self.no_focus_matches(nc) && ws.is_some_and(|w| self.windows_below(w).len() != 1) {
             set_focus = false;

@@ -28,26 +28,62 @@ pub fn to_main(request: Value) -> Result<Value, String> {
 
 /// A Computer Use request to the session `name`.
 pub fn to_session(name: &str, request: Value) -> Result<Value, String> {
+    // Inside a session this is a link, whose own path may be too long for a socket.
     let path = session_socket(name);
-    let mut client = Client::connect(&path)
-        .map_err(|e| format!("no agent session {name:?} ({e}); start it with `ri3-agent session start {name}`"))?;
+    let mut client = path.canonicalize().and_then(Client::connect).map_err(|e| format!("no agent session {name:?} runs ({e})"))?;
     send(&mut client, &request)
 }
 
+/// How long a session may take to start or to stop. Its apps get a few seconds to finish.
+const PATIENCE: Duration = Duration::from_secs(20);
+const POLL: Duration = Duration::from_millis(50);
+
 /// Starts a session (or finds the running one) and waits until it accepts requests.
 pub fn start(name: &str) -> Result<Value, String> {
-    let reply = to_main(json!({ "action": "session_start", "name": name }))?;
+    let deadline = Instant::now() + PATIENCE;
+    let mut reply = to_main(json!({ "action": "session_start", "name": name }))?;
+    while reply["stopping"] == true && Instant::now() < deadline {
+        std::thread::sleep(POLL);
+        reply = to_main(json!({ "action": "session_start", "name": name }))?;
+    }
     if reply["success"] != true {
         return Ok(reply);
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if Client::connect(session_socket(name)).is_ok() {
-            return Ok(reply);
+    while Client::connect(session_socket(name)).is_err() {
+        if find(name)?.is_none() {
+            return Err(format!("session {name:?} ended at once; ri3's log says why"));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        if Instant::now() >= deadline {
+            return Err(format!("session {name:?} did not come up within {} s", PATIENCE.as_secs()));
+        }
+        std::thread::sleep(POLL);
     }
-    Err(format!("session {name:?} did not come up within 15 s"))
+    // Its window is there a moment later.
+    let window_deadline = Instant::now() + Duration::from_secs(2);
+    while reply["workspace"].is_null() && Instant::now() < window_deadline {
+        reply["workspace"] = find(name)?.map_or(Value::Null, |session| session["workspace"].clone());
+        std::thread::sleep(POLL);
+    }
+    Ok(reply)
+}
+
+/// Stops a session and waits until everything in it has ended.
+pub fn stop(name: &str) -> Result<Value, String> {
+    let reply = to_main(json!({ "action": "session_stop", "name": name }))?;
+    let deadline = Instant::now() + PATIENCE;
+    while reply["success"] == true && find(name)?.is_some() {
+        if Instant::now() >= deadline {
+            return Err(format!("session {name:?} is still stopping"));
+        }
+        std::thread::sleep(POLL);
+    }
+    Ok(reply)
+}
+
+/// A running session as the user's ri3 describes it.
+fn find(name: &str) -> Result<Option<Value>, String> {
+    let list = to_main(json!({ "action": "session_list" }))?;
+    Ok(list["sessions"].as_array().into_iter().flatten().find(|session| session["name"] == name).cloned())
 }
 
 pub fn decode_png(reply: &Value) -> Result<Vec<u8>, String> {

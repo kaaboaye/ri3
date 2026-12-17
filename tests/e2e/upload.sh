@@ -42,7 +42,7 @@ check "the page got the file" "$(windows | sed 's/ - .*//; s/ |.*//')" "got repo
 check "windows in the user's session" "$($M -t get_tree | python3 -c "
 import json, sys
 def f(n): return ([n['name']] if n.get('window_properties') else []) + sum(map(f, n['nodes'] + n['floating_nodes']), [])
-print(*sorted(f(json.load(sys.stdin))), sep=', ')")" "ri3 agent: upload, user-window"
+print(*sorted(f(json.load(sys.stdin))), sep=', ')")" "upload (agent), user-window"
 check "the user's focus" "$($M -t get_tree | python3 -c "
 import json, sys
 def f(n): return n['name'] if n['focused'] else next(filter(None, map(f, n['nodes'] + n['floating_nodes'])), None)

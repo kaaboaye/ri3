@@ -69,6 +69,10 @@ pub struct Options {
     pub startup_command: Option<String>,
     /// Run as the agent session with this name (implies the nested backend unless another is given).
     pub agent: Option<String>,
+    /// The process that looks after this agent session, if it was started by one.
+    pub supervisor: Option<i32>,
+    /// Be that process for the agent session with this name (see `agent::supervisor`).
+    pub agent_session: Option<String>,
     /// Where to create the IPC socket instead of the default per-process path.
     pub ipc_socket: Option<PathBuf>,
     /// Start Xwayland for X11 apps (on by default).
@@ -140,6 +144,8 @@ fn parse_options() -> Options {
         check_config: false,
         startup_command: None,
         agent: None,
+        supervisor: None,
+        agent_session: None,
         ipc_socket: None,
         xwayland: true,
     };
@@ -159,6 +165,8 @@ fn parse_options() -> Options {
                 }
             }
             "--agent" => options.agent = Some(args.next().unwrap_or_else(|| usage())),
+            "--supervisor" => options.supervisor = args.next().and_then(|pid| pid.parse().ok()),
+            "--agent-session" => options.agent_session = Some(args.next().unwrap_or_else(|| usage())),
             "--ipc-socket" => options.ipc_socket = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--no-xwayland" => options.xwayland = false,
             "--headless-outputs" => {
@@ -208,7 +216,12 @@ fn main() -> ExitCode {
     if options.check_config {
         return if config::check(options.config.as_deref()) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
-    match run(&options) {
+    let result = match (&options.agent_session, &options.ipc_socket) {
+        (Some(name), Some(socket)) => agent::supervisor::run(name, socket).map_err(Into::into),
+        (Some(_), None) => usage(),
+        _ => run(&options),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         // Everything (including the seat session, which gives the VT back) is dropped by now.
         Err(err) => {
@@ -241,6 +254,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         state.start_xwayland();
     }
     state.export_session_env();
+    state.clean_up_sessions();
 
     state.apply_layout();
     state.run_startup_execs(!restored);

@@ -1,116 +1,67 @@
 //! Computer Use for AI agents.
 //!
-//! In the user's ri3 this manages agent sessions: each session is a separate ri3 process (`--agent NAME`)
-//! shown as a window on its own workspace. Inside a session ri3, it performs the Computer Use actions on the
-//! session's own seat. Action names and parameters follow Anthropic's computer-use toolset; coordinates are
-//! pixels of the session's screenshots, which are scaled down to fit [`SCREENSHOT_MAX`].
+//! In the user's ri3 this manages agent sessions ([`sessions`]): each session is a separate ri3 (`--agent NAME`)
+//! shown as a window, and a process that looks after it ([`supervisor`]). Inside a session ri3, it performs the
+//! Computer Use actions on the session's own seat. Action names and parameters follow Anthropic's computer-use toolset;
+//! coordinates are pixels of the session's screenshots.
 
+pub mod control;
+mod launch;
+mod services;
+pub mod sessions;
+mod settings;
+mod shared;
+pub mod supervisor;
 mod typing;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::{Child, Command};
 
 use base64::Engine;
-use ri3_config::config::{AssignTarget, Assignment};
-use ri3_config::criteria::Criteria;
-use ri3_tree::Owner;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use smithay::backend::input::{ButtonState, InputTime, KeyState};
 use smithay::input::keyboard::{Keysym, xkb};
 use smithay::input::pointer::AxisFrame;
+use smithay::reexports::rustix::process::{Pid, Signal, getppid, kill_process};
+use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Logical, Point};
 
-use crate::backend::Screenshot;
+use crate::backend::{Backend, Screenshot};
+use ri3_config::command::KillMode;
 use ri3_ipc::runtime_dir;
+use ri3_tree::Owner;
+
 use crate::state::Ri3;
 
-/// Screenshots are scaled down to fit this size, as computer-use models expect.
-pub const SCREENSHOT_MAX: (u32, u32) = (1280, 800);
+/// The size of a session's desktop, whatever the size of its window. Web pages are made for at least this width, and
+/// screenshots show it pixel by pixel in a size that models read well.
+pub const DESKTOP: (i32, i32) = (1280, 800);
+/// Screenshots of other desktops are scaled down to fit this size.
+const SCREENSHOT_MAX: (i32, i32) = DESKTOP;
 
-/// Set for a session's ri3 when its D-Bus session bus is its own.
-pub const PRIVATE_BUS_ENV: &str = "RI3_PRIVATE_BUS";
+/// The app id of sessions' windows.
+pub const APP_ID: &str = "ri3-agent";
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 
-/// A running agent session, seen from the user's ri3.
-pub struct Session {
-    pub workspace: String,
-    pub socket: PathBuf,
-    /// Its process group.
-    pid: u32,
-    /// Not for sessions the previous ri3 started.
-    child: Option<Child>,
-}
-
-/// A session as the next ri3 finds it after a restart.
-#[derive(Serialize, Deserialize)]
-pub struct SavedSession {
-    name: String,
-    workspace: String,
-    socket: PathBuf,
-    pid: u32,
-}
-
-impl Session {
-    /// Ends the session and everything started in it (its ri3, Xwayland, D-Bus daemon and apps share one
-    /// process group): SIGTERM now, SIGKILL for whatever is left a moment later.
-    fn is_running(&mut self) -> bool {
-        match &mut self.child {
-            Some(child) => matches!(child.try_wait(), Ok(None)),
-            None => std::path::Path::new(&format!("/proc/{}", self.pid)).exists(),
-        }
-    }
-
-    fn stop(mut self) {
-        use smithay::reexports::rustix::process::{Pid, Signal, kill_process_group};
-        let pid = Pid::from_raw(self.pid as i32);
-        if let Some(pid) = pid {
-            let _ = kill_process_group(pid, Signal::TERM);
-        }
-        let _ = std::fs::remove_file(&self.socket);
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            if let Some(pid) = pid {
-                let _ = kill_process_group(pid, Signal::KILL);
-            }
-            let _ = self.child.as_mut().map(Child::wait);
-        });
-    }
-}
-
+/// What a ri3 that is an agent session knows about that.
 #[derive(Default)]
-pub struct Sessions {
-    sessions: HashMap<String, Session>,
+pub struct AgentState {
+    /// The session's first process, which ends it (see [`supervisor`]).
+    pub supervisor: Option<i32>,
+    pub control: control::UserControl,
+    pub launches: launch::Launches,
 }
 
-impl Sessions {
-    pub fn save(&self) -> Vec<SavedSession> {
-        let save = |(name, s): (&String, &Session)| SavedSession {
-            name: name.clone(),
-            workspace: s.workspace.clone(),
-            socket: s.socket.clone(),
-            pid: s.pid,
-        };
-        self.sessions.iter().map(save).collect()
-    }
+/// The title of a session's window. The name comes first, so it is seen in a narrow tab.
+pub fn window_title(name: &str, user_in_control: bool) -> String {
+    format!("{name} ({})", if user_in_control { "you are in control" } else { "agent" })
+}
 
-    /// Takes over the sessions of the previous ri3.
-    pub fn adopt(&mut self, saved: Vec<SavedSession>) {
-        for SavedSession { name, workspace, socket, pid } in saved {
-            self.sessions.insert(name, Session { workspace, socket, pid, child: None });
-        }
-    }
-
-    /// Stops every session (when ri3 exits).
-    pub fn stop_all(&mut self) {
-        for (_, session) in self.sessions.drain() {
-            session.stop();
-        }
-    }
+/// The session a window with this title belongs to. Versions before wrote `ri3 agent: NAME`.
+fn session_of_title(title: &str) -> Option<&str> {
+    title.strip_prefix("ri3 agent: ").or_else(|| title.strip_suffix(')')?.split_once(" (").map(|(name, _)| name))
 }
 
 fn error(message: impl Into<String>) -> Value {
@@ -122,16 +73,23 @@ pub fn session_socket(name: &str) -> PathBuf {
     runtime_dir().join(format!("agent-{name}.sock"))
 }
 
+/// The runtime directory (`$XDG_RUNTIME_DIR`) inside the session called `name`.
+fn session_dir(name: &str) -> PathBuf {
+    runtime_dir().join(format!("session-{name}"))
+}
+
+/// The session's Wayland socket. No display of the user's has that name, so a terminal or launcher that finds its running
+/// instance by it does not mistake the user's for one of the session.
+pub fn display_name(supervisor: i32) -> String {
+    format!("wayland-{supervisor}")
+}
+
 /// Where a session keeps what should outlive it, like browser profiles:
 /// `$XDG_STATE_HOME/ri3/sessions/NAME`.
 pub fn session_state_dir(name: &str) -> PathBuf {
     let state = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = || std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state"));
     state.or_else(home).unwrap_or_else(std::env::temp_dir).join("ri3/sessions").join(name)
-}
-
-fn valid_session_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
 fn point(v: &Value) -> Option<(f64, f64)> {
@@ -195,12 +153,11 @@ impl Ri3 {
         };
         let action = request["action"].as_str().unwrap_or("");
         match action {
-            "session_start" | "session_stop" | "session_list" if self.agent_name.is_none() => {
-                self.handle_session_request(action, &request)
-            }
-            "session_start" | "session_stop" | "session_list" => {
+            // A session's ri3 has no sessions of its own. One that only plays the agent in tests has.
+            "session_start" | "session_stop" | "session_list" if matches!(self.backend, Backend::Nested(_)) => {
                 error("this is an agent session; manage sessions through the user's ri3")
             }
+            "session_start" | "session_stop" | "session_list" => self.handle_session_request(action, &request),
             _ if self.agent_name.is_none() && action != "screenshot" => {
                 error("not an agent session: start one with `ri3-agent session start NAME`")
             }
@@ -208,108 +165,22 @@ impl Ri3 {
         }
     }
 
-    fn handle_session_request(&mut self, action: &str, request: &Value) -> Value {
-        match action {
-            "session_list" => {
-                self.reap_sessions();
-                let list: Vec<Value> = self
-                    .sessions
-                    .sessions
-                    .iter()
-                    .map(|(name, s)| json!({ "name": name, "workspace": s.workspace, "socket": s.socket }))
-                    .collect();
-                json!({ "success": true, "sessions": list })
-            }
-            "session_start" => {
-                let Some(name) = request["name"].as_str().filter(|n| valid_session_name(n)) else {
-                    return error("session names are 1-64 characters of A-Z a-z 0-9 - _ .");
-                };
-                self.reap_sessions();
-                if let Some(s) = self.sessions.sessions.get(name) {
-                    return json!({ "success": true, "name": name, "workspace": s.workspace, "socket": s.socket, "existing": true });
-                }
-                match self.start_session(name) {
-                    Ok(s) => json!({ "success": true, "name": name, "workspace": s.0, "socket": s.1 }),
-                    Err(err) => error(err),
-                }
-            }
-            "session_stop" => {
-                let name = request["name"].as_str().unwrap_or("");
-                match self.sessions.sessions.remove(name) {
-                    Some(s) => {
-                        s.stop();
-                        json!({ "success": true })
-                    }
-                    None => error(format!("no session called {name:?}")),
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    /// Forgets sessions whose process exited.
-    fn reap_sessions(&mut self) {
-        self.sessions.sessions.retain(|_, s| s.is_running());
-    }
-
-    /// Spawns `ri3 --agent NAME` inside our session; its window goes to a new workspace "N: NAME".
-    fn start_session(&mut self, name: &str) -> Result<(String, PathBuf), String> {
-        let used: Vec<String> = self.sessions.sessions.values().map(|s| s.workspace.clone()).collect();
-        let num = (11..)
-            .find(|&n| {
-                self.tree.workspace_by_number(n).is_none() && !used.iter().any(|w| ri3_tree::con::workspace_number(w) == n)
-            })
-            .unwrap();
-        let workspace = format!("{num}: {name}");
-        let socket = session_socket(name);
-        let _ = std::fs::remove_file(&socket);
-
-        let mut criteria = Criteria::default();
-        criteria.add("class", Some("^ri3-agent$"));
-        criteria.add("title", Some(&format!("^ri3 agent: {}$", regex_escape(name))));
-        self.tree.settings.assign.push(Assignment { criteria, target: AssignTarget::Workspace(workspace.clone()) });
-
-        let exe = crate::program().map_err(|e| format!("cannot find the ri3 binary: {e}"))?;
-        // A private D-Bus session keeps portals (file chooser) and notifications inside the session. Without it
-        // they would show up in the user's, so there is no fallback.
-        if !which("dbus-run-session") {
-            return Err("agent sessions need dbus-run-session (package dbus)".into());
-        }
-        let mut cmd = Command::new("dbus-run-session");
-        cmd.arg("--").arg(&exe).env(PRIVATE_BUS_ENV, "1");
-        // Its own process group, so stopping the session reaches everything started in it.
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        cmd.arg("--agent")
-            .arg(name)
-            .arg("--ipc-socket")
-            .arg(&socket)
-            .env("WAYLAND_DISPLAY", &self.socket_name)
-            .env_remove("DISPLAY")
-            .env_remove(ri3_ipc::SOCKET_ENV)
-            .env_remove(ri3_ipc::RI3_SOCKET_ENV)
-            .env_remove("DBUS_SESSION_BUS_ADDRESS");
-        let child = cmd.spawn().map_err(|e| format!("failed to start the session: {e}"))?;
-        let session = Session { workspace: workspace.clone(), socket: socket.clone(), pid: child.id(), child: Some(child) };
-        self.sessions.sessions.insert(name.to_string(), session);
-        self.save_soon();
-        Ok((workspace, socket))
-    }
-
     // ----- inside an agent session -----
 
-    fn output_size(&self) -> (i32, i32) {
-        self.space
-            .outputs()
-            .next()
-            .and_then(|o| o.current_mode())
-            .map(|m| (m.size.w, m.size.h))
-            .unwrap_or(crate::backend::nested::DEFAULT_SIZE)
+    fn desktop_size(&self) -> (i32, i32) {
+        let geometry = self.space.outputs().next().and_then(|output| self.space.output_geometry(output));
+        geometry.map_or(DESKTOP, |g| (g.size.w, g.size.h))
     }
 
-    /// Screenshot pixels per output pixel.
+    /// Screenshot pixels per logical pixel of the desktop.
     fn screenshot_scale(&self) -> f64 {
-        let (w, h) = self.output_size();
-        (SCREENSHOT_MAX.0 as f64 / w as f64).min(SCREENSHOT_MAX.1 as f64 / h as f64).min(1.0)
+        let (w, h) = self.desktop_size();
+        (f64::from(SCREENSHOT_MAX.0) / f64::from(w)).min(f64::from(SCREENSHOT_MAX.1) / f64::from(h)).min(1.0)
+    }
+
+    /// Screenshot pixels per pixel of the desktop as it is drawn, which is sharper in a large window.
+    fn scale_to_screenshot(&self, shot: &Screenshot) -> f64 {
+        self.screenshot_scale() * f64::from(self.desktop_size().0) / f64::from(shot.width)
     }
 
     fn to_output(&self, (x, y): (f64, f64)) -> Point<f64, Logical> {
@@ -324,13 +195,23 @@ impl Ri3 {
     }
 
     fn computer_use(&mut self, action: &str, r: &Value) -> Value {
-        let mutating = !matches!(action, "screenshot" | "zoom" | "cursor_position" | "windows" | "wait");
-        if mutating && self.user_in_control {
-            return error("user_in_control: the user is working in this session right now; wait and try again");
+        // Letting go of a key is allowed as well, or it would stay down for the user.
+        let mutating = !matches!(
+            action,
+            "screenshot" | "zoom" | "cursor_position" | "windows" | "wait" | "key_up" | "launch_status" | "close_windows"
+        );
+        if mutating && self.agent.control.is_active() {
+            let idle = self.agent.control.idle(std::time::Instant::now()).as_secs();
+            return error(format!(
+                "user_in_control: the user clicked or typed in this session, last {idle} s ago, and is working in it. Wait \
+                 and try again: you get control back when they leave its window, or after {} s without input. Take a new \
+                 screenshot then.",
+                control::idle_limit().as_secs()
+            ));
         }
         let result = match action {
             "screenshot" => self.capture().map(|shot| {
-                let scaled = scale_image(&shot, self.screenshot_scale());
+                let scaled = scale_image(&shot, self.scale_to_screenshot(&shot));
                 image_reply(&scaled)
             }),
             "zoom" => {
@@ -341,7 +222,7 @@ impl Ri3 {
                 match region {
                     None => Err("zoom needs region: [x0, y0, x1, y1]".into()),
                     Some((x0, y0, x1, y1)) => self.capture().map(|shot| {
-                        let s = self.screenshot_scale();
+                        let s = self.scale_to_screenshot(&shot);
                         image_reply(&crop(&shot, x0 / s, y0 / s, x1 / s, y1 / s))
                     }),
                 }
@@ -437,13 +318,16 @@ impl Ri3 {
                 None => Err(format!("{action} needs text, e.g. \"ctrl+l\"")),
             },
             "launch" => match r["command"].as_str() {
-                Some(command) => {
-                    self.spawn(command);
-                    Ok(json!({ "success": true }))
-                }
+                Some(command) => self.launch(command),
                 None => Err("launch needs command".into()),
             },
-            "windows" => Ok(self.windows_reply()),
+            "launch_status" => Ok(self.launch_status(r["launch"].as_u64())),
+            "i3_command" => match r["command"].as_str() {
+                Some(command) => Ok(self.i3_command(command)),
+                None => Err("i3_command needs command".into()),
+            },
+            "windows" => Ok(json!({ "success": true, "windows": self.windows_list() })),
+            "close_windows" => Ok(self.close_windows()),
             "wait" => Ok(json!({ "success": true })),
             other => Err(format!("unknown action {other:?}")),
         };
@@ -528,11 +412,50 @@ impl Ri3 {
         Ok(())
     }
 
-    fn windows_reply(&self) -> Value {
+    /// Runs i3 commands in this session's ri3, like `i3-msg` inside it.
+    fn i3_command(&mut self, command: &str) -> Value {
+        let results = self.run_user_command(command);
+        let failed = results.iter().find(|result| !result.success);
+        let mut reply = json!({ "success": failed.is_none(), "results": results });
+        if let Some(failed) = failed {
+            reply["error"] = json!(failed.error);
+        }
+        reply
+    }
+
+    /// Ends this session: the process it was started by closes the windows and ends the apps, and this ri3 last.
+    pub fn end_session(&mut self) {
+        match self.agent.supervisor.and_then(Pid::from_raw).filter(|pid| getppid() == Some(*pid)) {
+            Some(supervisor) => drop(kill_process(supervisor, Signal::TERM)),
+            None => self.loop_signal.stop(),
+        }
+    }
+
+    /// Asks all windows to close, as the session ends, and takes the session's own off the user's screen. The reply has
+    /// the processes they belong to.
+    fn close_windows(&mut self) -> Value {
+        if let Backend::Nested(nested) = &mut self.backend {
+            nested.hide();
+        }
+        let mut pids = Vec::new();
+        let windows: Vec<_> = self.windows.all().cloned().collect();
+        for window in windows {
+            if let Some(x11) = window.x11_surface() {
+                pids.extend(x11.pid());
+            } else if let Some(client) = window.toplevel().and_then(|t| t.wl_surface().client()) {
+                pids.extend(client.get_credentials(&self.display_handle).map(|c| c.pid as u32));
+            }
+            if let Some(id) = crate::windows::Windows::id_of(&window) {
+                self.kill_window(id, KillMode::Window);
+            }
+        }
+        json!({ "success": true, "pids": pids })
+    }
+
+    fn windows_list(&self) -> Vec<Value> {
         let s = self.screenshot_scale();
         let focused = self.tree.focused(&Owner::User);
-        let windows: Vec<Value> = self
-            .tree
+        self.tree
             .all_windows()
             .into_iter()
             .map(|con| {
@@ -554,17 +477,8 @@ impl Ri3 {
                     "rect": [(r.x as f64 * s).round(), (r.y as f64 * s).round(), (r.width as f64 * s).round(), (r.height as f64 * s).round()],
                 })
             })
-            .collect();
-        json!({ "success": true, "windows": windows })
+            .collect()
     }
-}
-
-fn regex_escape(s: &str) -> String {
-    s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("\\{c}") }).collect()
-}
-
-fn which(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|p| p.join(program).is_file()))
 }
 
 fn image_reply(shot: &Screenshot) -> Value {
@@ -617,4 +531,18 @@ fn crop(shot: &Screenshot, x0: f64, y0: f64, x1: f64, y1: f64) -> Screenshot {
         rgba.extend_from_slice(&shot.rgba[start..start + (w * 4) as usize]);
     }
     Screenshot { width: w, height: h, rgba }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_titles_lead_back_to_the_session() {
+        for user in [false, true] {
+            assert_eq!(session_of_title(&window_title("upload.1", user)), Some("upload.1"));
+        }
+        assert_eq!(session_of_title("ri3 agent: old"), Some("old"));
+        assert_eq!(session_of_title("something else"), None);
+    }
 }

@@ -218,6 +218,8 @@ impl Ri3 {
         self.timings.cause(format!("{} opens", info.class.as_deref().unwrap_or("a window")));
         info.id = Some(id);
         info.owner = Owner::User;
+        // Nothing an agent does takes the user's focus.
+        info.opens_unfocused = info.class.as_deref() == Some(crate::agent::APP_ID);
         let con = self.tree.manage(info);
         tracing::debug!(?id, ?con, "managed window");
         self.apply_layout();

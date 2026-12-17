@@ -86,15 +86,15 @@ goes_on "apps went on" "$work/counter"
 goes_on "X11 apps went on" "$work/xcounter"
 changes "X11 apps still draw" 6
 
-check "agent sessions are known" "$($A session list | grep -o '"name":"[^"]*"')" '"name":"keep"'
+check "agent sessions are known" "$($A session list | python3 -c 'import json, sys; print(*[v for s in json.load(sys.stdin)["sessions"] for v in (s["name"], s["workspace"])])')" "keep 6"
 $A --session keep type hello >/dev/null; $A --session keep key Return >/dev/null; sleep 0.3
 check "and their agents can go on" "$(cat "$work/agent")" hello
 
 # Windows react: a new size, a closed window, a new one.
 $M 'mode default; [title="^floating$"] kill; workspace 1' >/dev/null
 open new "sleep 100" 208080
-check "windows open and close" "$(tree | grep -oE ' (counter|two|three|hidden|floating|x11|new|ri3 agent: keep) ' | tr -d '\n')" \
-    " counter  two  three  new  hidden  x11  ri3 agent: keep "
+check "windows open and close" "$(tree | grep -oE ' (counter|two|three|hidden|floating|x11|new|keep \(agent\)) ' | tr -d '\n')" \
+    " counter  two  three  new  hidden  x11  keep (agent) "
 
 # A crash.
 tree >"$E/restart-tree-3"
@@ -110,8 +110,8 @@ changes "X11 apps still draw after a crash" 6
 $M 'kill' >/dev/null; sleep 0.5
 check "and can be closed" "$(kill -0 $XTERM 2>/dev/null || echo closed)" closed
 
-$A session stop keep >/dev/null; sleep 0.5
-check "sessions can be stopped" "$(tree | grep -c 'ri3 agent')" 0
+$A session stop keep >/dev/null
+check "sessions can be stopped" "$(tree | grep -c 'keep (')$(ls "$XDG_RUNTIME_DIR/ri3" | grep -c keep)" 00
 
 echo "== $fails failures"
 rm -rf "$work"

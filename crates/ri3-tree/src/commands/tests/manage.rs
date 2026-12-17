@@ -5,7 +5,7 @@ use ri3_config::criteria::Criteria;
 
 use super::Fixture;
 use crate::commands::Effect;
-use crate::con::{FloatingState, Owner};
+use crate::con::{FloatingState, Owner, WindowInfo};
 use crate::settings::Settings;
 
 fn criteria(pairs: &[(&str, &str)]) -> Criteria {
@@ -63,6 +63,35 @@ fn no_focus() {
     f.ok("workspace 2");
     let nf = f.open("nf");
     assert_eq!(f.focused(), nf);
+}
+
+#[test]
+fn opens_unfocused() {
+    let mut f = Fixture::new();
+    let quiet = |f: &mut Fixture| {
+        let info = WindowInfo { opens_unfocused: true, ..f.window_info("quiet") };
+        f.tree.manage(info)
+    };
+    // Not even as the first window, and the next one opens beside it as usual.
+    let ws = f.focused();
+    quiet(&mut f);
+    assert_eq!(f.focused(), ws);
+    let a = f.open("a");
+    assert_eq!(f.layout_of(ws), "quiet a*");
+    // Not behind a fullscreen window either, and not by taking the place of an empty container.
+    f.ok("fullscreen enable");
+    quiet(&mut f);
+    f.ok("fullscreen disable");
+    assert_eq!(f.focused(), a);
+    f.ok("open");
+    let empty = f.focused();
+    let window = quiet(&mut f);
+    assert_ne!(window, empty);
+    assert_eq!(f.focused(), empty);
+    // A rule decides otherwise.
+    f.tree.settings.for_window = vec![(class("quiet"), "focus".into())];
+    let window = quiet(&mut f);
+    assert_eq!(f.focused(), window);
 }
 
 #[test]

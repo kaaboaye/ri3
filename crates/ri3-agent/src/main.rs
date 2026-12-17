@@ -1,7 +1,7 @@
 //! `ri3-agent`: Computer Use for AI agents in ri3.
 //!
-//! Every agent works in its own session: a separate ri3 shown as a window on its own workspace in the user's
-//! ri3, with its own keyboard/pointer focus, clipboard and D-Bus, so it never disturbs the user.
+//! Every agent works in its own session: a separate ri3 shown as a window in the user's ri3, with its own
+//! keyboard/pointer focus, clipboard and D-Bus, so it never disturbs the user.
 //!
 //!     ri3-agent session start NAME | stop NAME | list
 //!     ri3-agent [--session NAME] ACTION [ARGS…]       (or set RI3_AGENT_SESSION)
@@ -35,7 +35,8 @@ actions (coordinates are pixels of the session's screenshots):
   key COMBO [--repeat N]               e.g. Return, ctrl+l, ctrl+shift+t
   hold_key COMBO SECONDS
   wait SECONDS
-  launch COMMAND...                    start a program in the session
+  launch COMMAND...                    start a program in the session; prints the windows it opened, or why it failed
+  i3_command COMMAND...                run i3 commands in the session (not in the user's ri3)
   windows                              list the session's windows
 
   user-screenshot [-o FILE]            screenshot of the user's own screen (not a session; for tests)
@@ -98,7 +99,7 @@ fn main() -> ExitCode {
         "session" => {
             let reply = match (rest.first().map(String::as_str), rest.get(1)) {
                 (Some("start"), Some(name)) => session::start(name),
-                (Some("stop"), Some(name)) => session::to_main(json!({ "action": "session_stop", "name": name })),
+                (Some("stop"), Some(name)) => session::stop(name),
                 (Some("list"), None) => session::to_main(json!({ "action": "session_list" })),
                 _ => return usage(),
             };
@@ -198,7 +199,7 @@ fn main() -> ExitCode {
             Some(secs) => json!({ "duration": secs }),
             None => return usage(),
         },
-        "launch" => {
+        "launch" | "i3_command" => {
             if rest.is_empty() {
                 return usage();
             }
@@ -210,6 +211,7 @@ fn main() -> ExitCode {
     match actions::run(&session, &action, &params) {
         Ok(reply) if matches!(action.as_str(), "screenshot" | "zoom") => save_image(reply, output_file, &session),
         Ok(reply) => print_reply(&reply),
+        Err(e) if e.starts_with("no agent session") => fail(format!("{e}; start it with `ri3-agent session start {session}`")),
         Err(e) => fail(e),
     }
 }

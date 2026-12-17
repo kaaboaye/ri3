@@ -90,7 +90,7 @@ impl Ri3 {
     /// Remembers what the user's services had before, for [`restore_session_env`].
     pub fn export_session_env(&mut self) {
         let systemd = matches!(self.backend, Backend::Udev(_));
-        if !systemd && std::env::var_os(crate::agent::PRIVATE_BUS_ENV).is_none() {
+        if !systemd && self.agent.supervisor.is_none() {
             return;
         }
         // After a restart that is already known: the services have what the previous ri3 gave them.

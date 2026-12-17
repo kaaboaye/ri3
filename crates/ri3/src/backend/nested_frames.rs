@@ -3,11 +3,10 @@
 
 use smithay::utils::{Physical, Rectangle};
 use smithay_client_toolkit::compositor::FrameCallbackData;
-use smithay_client_toolkit::shell::WaylandSurface;
-use smithay_client_toolkit::shell::xdg::window::Window;
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_shm;
+use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Dispatch, QueueHandle};
 
 type Rect = Rectangle<i32, Physical>;
@@ -65,7 +64,7 @@ impl Frames {
     }
 
     /// Shows the picture if it changed and the parent is ready for it.
-    pub fn present<D>(&mut self, picture: &Picture, pool: &mut SlotPool, window: &Window, qh: &QueueHandle<D>)
+    pub fn present<D>(&mut self, picture: &Picture, pool: &mut SlotPool, surface: &WlSurface, qh: &QueueHandle<D>)
     where
         D: Dispatch<WlCallback, FrameCallbackData> + 'static,
     {
@@ -94,7 +93,6 @@ impl Frames {
         for rect in shared.stale.drain(..) {
             copy(picture, canvas, rect);
         }
-        let surface = window.wl_surface();
         if shared.buffer.attach_to(surface).is_err() {
             return;
         }

@@ -158,8 +158,9 @@ impl Ri3 {
 
     /// Types `text` into the focused window.
     //
-    // Windows that use text-input can take whole strings, emoji included, without any keys. Once ri3 can give them some,
-    // this is the place to try it first, for everything between line ends and tabs.
+    // Text fields that use text-input (see `crate::text_input`) could take whole strings without any keys, emoji in
+    // Chromium included. Apps only hear of it while there is an input method, so the agent would have to count as one.
+    // This is the place to try that first, for everything between line ends and tabs.
     pub fn type_text(&mut self, text: &str) -> Result<(), String> {
         self.type_with_keys(&keysyms(text)?)
     }

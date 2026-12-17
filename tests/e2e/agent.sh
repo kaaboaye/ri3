@@ -1,42 +1,140 @@
 #!/bin/sh
+# An agent session is a window like any other: it opens where the user is without taking the focus, can be moved, tabbed,
+# resized and closed, and the desktop inside stays the same all the while. The user takes control by doing something in
+# it, not by passing over it. Runs as an agent session itself (see run-all.sh): ri3-agent's actions on it are the user's
+# hands.
 M=/src/target/debug/ri3-msg
-A=/src/target/debug/ri3-agent
-foot -T user-terminal sh -c 'echo user here; sleep 120' & sleep 1
-$A session start demo
-$A --session demo launch "foot -T agent-terminal sh -c 'cat'"
-sleep 2
-$A --session demo type 'Zażółć gęślą jaźń: ok!'
-$A --session demo key Return
-sleep 1
-$A --session demo windows
-$A --session demo screenshot -o /src/target/e2e/agent-session.png
-echo "user focus: $($M -t get_tree | python3 -c "
-import json,sys
-def f(n):
-    if n['focused']: return n['name']
-    for c in n['nodes']+n['floating_nodes']:
-        r=f(c)
-        if r: return r
-print(f(json.load(sys.stdin)))")"
-echo "the user's window list:"; /src/target/debug/examples/foreign_toplevels list
-$M -t get_workspaces | python3 -c "import json,sys; print([(w['name'], w['focused']) for w in json.load(sys.stdin)])"
-/src/target/debug/ri3-agent user-screenshot -o /src/target/e2e/agent-user-view.png >/dev/null
-$M 'workspace "11: demo"' >/dev/null; sleep 1
-echo "while user is in the session:"; $A --session demo key Return
-$M 'workspace 1' >/dev/null; sleep 1
-echo "after user left:"; $A --session demo key Return
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
-  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"screenshot","arguments":{"session":"demo"}}}' \
-  | $A mcp | python3 -c "
-import json,sys
-for line in sys.stdin:
-    r=json.loads(line)
-    res=r.get('result',{})
-    if 'tools' in res: print('tools:', len(res['tools']), [t['name'] for t in res['tools']][:6], '...')
-    elif 'content' in res: print('call:', [(c['type'], len(c.get('data','')) or c.get('text')) for c in res['content']])
-    else: print('init:', res.get('serverInfo'))"
-$A session list
-$A session stop demo
+R=/src/target/debug/ri3-agent
+U="$R --session agent"
+A="$R --session demo"
+E=/src/target/e2e
+fails=0
+check() { # description got want
+    if [ "$2" = "$3" ]; then echo "ok   $1: $2"; else echo "FAIL $1: got '$2', want '$3'"; fails=$((fails + 1)); fi
+}
+field() { python3 -c "import json, sys; r = json.load(sys.stdin); print(*[$1])"; }
+wait_for() { for _ in $(seq 50); do eval "$1" && return; sleep 0.1; done; echo "FAIL in vain for 5 s: $1"; fails=$((fails + 1)); }
+# Something about the user's windows: `n` is every container.
+tree() { $M -t get_tree | python3 -c "
+import json, sys
+def below(n): return [n] + [m for c in n['nodes'] + n['floating_nodes'] for m in below(c)]
+nodes = below(json.load(sys.stdin))
+print(*($1))"; }
+focused() { tree "n['name'] for n in nodes if n['focused']"; }
+# The place of the session's window.
+place() { tree "v for n in nodes if (n['name'] or '').startswith('demo (') for v in (n['rect']['x'] + n['window_rect']['x'], n['rect']['y'] + n['window_rect']['y'], n['window_rect']['width'], n['window_rect']['height'])"; }
+workspace_of() { $R session list | field "*[s['workspace'] for s in r['sessions'] if s['name'] == '$1']"; }
+# on_desktop X Y: where the user sees that place of the session's desktop, in pixels of the screenshots of 1280x720 that
+# the 1920x1080 screen gets.
+on_desktop() { # shellcheck disable=SC2046
+    python3 -c "
+import sys
+dx, dy, x, y, w, h = map(int, sys.argv[1:])
+s = min(w / 1280, h / 800)
+print(*(round(v * 2 / 3) for v in (x + (w - 1280 * s) / 2 + dx * s, y + (h - 800 * s) / 2 + dy * s)))" "$1" "$2" $(place); }
+agent() { $A "$@" | field "r['success'], r.get('error', '').split(':')[0]"; }
+near() { # X Y: whether the session's pointer is there, up to rounding
+    $A cursor_position | field "'near' if all(abs(a - b) <= 3 for a, b in zip(r['coordinate'], ($1, $2))) else r['coordinate']"; }
+size() { $A screenshot -o "$E/agent-$1.png" | field "r['width'], r['height']"; }
+# shellcheck disable=SC2046
+click() { $U "${3:-left_click}" $(on_desktop "$1" "$2") >/dev/null; }
+
+echo "== opening"
+check "starts on the user's workspace" "$($R session start demo | field "r['success'], r['workspace']")" "True 1"
+check "an empty workspace keeps the focus" "$(focused)" 1
+$A launch "foot -T inside sh -c 'stty -echo; cat >$E/agent-typed.txt'" >/dev/null
+foot -T user-terminal sh -c 'exec sleep 300' & wait_for '[ "$(focused)" = user-terminal ]'
+check "beside the next window" "$(tree "n['name'] for n in nodes if n['name'] in ('demo (agent)', 'user-terminal')")" "demo (agent) user-terminal"
+check "a second one" "$($R session start other | field "r['workspace']")" 1
+check "the focus stays" "$(focused)" user-terminal
+check "one with a rule of its own" "$($R session start elsewhere-1 | field "r['workspace']")" 9
+$R session stop elsewhere-1 >/dev/null & $R session stop other >/dev/null; wait $!
+
+echo "== passing by"
+check "the agent works" "$(agent mouse_move 100 100; agent type 'one '; near 100 100)" "$(printf 'True \nTrue \nnear')"
+# shellcheck disable=SC2046
+$U mouse_move $(on_desktop 640 400) >/dev/null
+check "focus follows the user's pointer" "$(focused)" "demo (agent)"
+check "the agent goes on" "$(agent type 'two ')" "True "
+check "with its own pointer" "$(near 100 100)" near
+$U key shift >/dev/null
+check "a lone modifier means nothing" "$(agent type 'three ')" "True "
+
+echo "== taking control"
+click 320 200
+check "a click does" "$(agent type no)" "False user_in_control"
+check "it lands where the user sees it" "$(near 320 200)" near
+check "the title says so" "$(focused)" "demo (you are in control)"
+check "looking goes on" "$($A windows | field "r['success'], len(r['windows'])")" "True 1"
+$U type 'user ' >/dev/null
+$U left_click 1200 333 >/dev/null # the terminal beside it
+check "leaving gives it back" "$(agent type 'four '; focused)" "$(printf 'True \nuser-terminal')"
+check "the title, too" "$(tree "n['name'] for n in nodes if (n['name'] or '').startswith('demo')")" "demo (agent)"
+$M '[class="ri3-agent"] focus' >/dev/null
+check "the focus alone does not" "$(agent type 'five ')" "True "
+$U key Return >/dev/null
+check "a key does" "$(agent type no)" "False user_in_control"
+check "what was typed" "$(tr '\n' '|' <"$E/agent-typed.txt")" "one two three user four five |"
+sleep 1.3
+check "and it ends when they forget about it" "$(agent type 'six '; focused)" "$(printf 'True \ndemo (agent)')"
+$M '[title="user-terminal"] focus' >/dev/null
+# shellcheck disable=SC2046
+set -- $(on_desktop 640 400)
+$U mouse_move 1200 333 >/dev/null;
+$U scroll "$1" "$2" down 1 >/dev/null
+check "scrolling does" "$(agent type no)" "False user_in_control"
+$U mouse_move 1200 333 >/dev/null
+check "until the pointer leaves" "$(agent key Return)" "True "
+
+echo "== the desktop stays the same"
+desktop="1280 800"
+check "in a tile" "$(size tile)" "$desktop"
+$M 'resize set 25 ppt' >/dev/null; $M '[class="ri3-agent"] focus, split v' >/dev/null
+foot -T below sh -c 'exec sleep 300' & wait_for '[ "$(focused)" = below ]'
+check "in a small one" "$(size small)" "$desktop"
+click 1000 100
+check "clicks are mapped" "$(near 1000 100)" near
+$M '[title="below"] focus, layout tabbed' >/dev/null; sleep 0.3
+check "in a tab behind another" "$(size tab; agent key a)" "$(printf '%s\nTrue ' "$desktop")"
+$M 'workspace 5' >/dev/null; sleep 0.3
+check "on another workspace" "$(size hidden; agent key a; workspace_of demo)" "$(printf '%s\nTrue \n1' "$desktop")"
+$M '[class="ri3-agent"] move container to workspace 5' >/dev/null
+check "moved" "$(workspace_of demo)" 5
+$M '[class="ri3-agent"] fullscreen enable' >/dev/null; sleep 0.5
+check "fullscreen" "$(size fullscreen)" "$desktop"
+# 1920x1080 is room for a scale of 1.35, sharper than the screenshot.
+check "drawn larger there" "$($A zoom 0 0 100 100 -o $E/agent-zoom.png | field "r['width'], r['height']")" "135 135"
+click 40 760
+check "clicks there" "$(near 40 760)" near
+$R user-screenshot -o "$E/agent-user-view.png" >/dev/null
+$M '[class="ri3-agent"] fullscreen disable, floating enable' >/dev/null; sleep 0.3
+check "floating" "$(size floating)" "$desktop"
+
+echo "== MCP"
+python3 - "$R" <<'PY'
+import json, subprocess, sys
+server = subprocess.Popen([sys.argv[1], "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def ask(method, **params):
+    server.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}) + "\n"); server.stdin.flush()
+    return json.loads(server.stdout.readline())["result"]
+def call(tool, /, **arguments):
+    reply = ask("tools/call", name=tool, arguments=arguments)
+    return reply["isError"], reply["content"][0].get("text") or reply["content"][0]["type"]
+ask("initialize")
+tools = {t["name"]: t["inputSchema"] for t in ask("tools/list")["tools"]}
+print("required:", *(f"{n}({', '.join(t['required'])})" for n, t in tools.items() if t.get("required")))
+print("before a session:", *call("windows"))
+print("start:", call("session_start", name="mcp")[0], call("screenshot"))
+print("launch:", *(json.loads(t)["windows"][0]["title"] if not e else t for e, t in [call("launch", command="foot -T mcp sleep 60")]))
+print("command:", *call("i3_command", command="floating enable"))
+print("stop:", call("session_stop", name="mcp")[0])
+print("after it:", *call("windows"))
+print("by its name:", *call("windows", session="mcp"))
+PY
+
+echo "== closing"
+$M '[class="ri3-agent" title="^demo "] kill' >/dev/null
+wait_for '[ "$($R session list | field "len(r[\"sessions\"])")" = 0 ]'
+check "ends the session" "$($A windows 2>&1 | cut -d'(' -f1)" 'ri3-agent: no agent session "demo" runs '
+echo "== $fails failures"
 $M exit >/dev/null

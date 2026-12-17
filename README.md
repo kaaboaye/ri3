@@ -24,19 +24,28 @@
 4.  Computer Use for AI agents. Several agents can work in parallel with the user in the same session, like
     several people sharing one computer. Example: an agent opens a website in a normal Chromium and uploads
     files through the native file chooser while I keep working.
-    - Each agent works in an agent session: a separate ri3 process (`ri3 --agent NAME`) that shows up as one
-      window in my ri3, on its own workspace numbered from 11 and named by the agent (`11: upload-invoices`), so
-      it is easy to recognize and hop into.
+    - Each agent works in an agent session: a separate ri3 (`ri3 --agent NAME`) that shows up as one window in my ri3,
+      titled with the name the agent gave it. It opens like any app, on the workspace I am looking at, and can be moved,
+      tabbed, floated and closed (which ends the session). The one difference: it never takes my focus. `assign` and
+      `for_window` rules send sessions elsewhere.
     - The session is a whole desktop of its own: its own Wayland socket, seat (keyboard focus, pointer),
-      clipboard, tiling (every app full screen, tabbed) and D-Bus session bus. Windows, popups and dialogs
-      (including the file chooser) can only appear inside it, and nothing in it can take my focus or read my
+      clipboard, tiling (every app full screen, tabbed), D-Bus session bus and runtime directory. Windows, popups and
+      dialogs (including the file chooser) can only appear inside it, and nothing in it can take my focus or read my
       screen. A crash in a session does not affect my session.
-    - Sessions draw on the CPU and keep rendering while their workspace is hidden, so screenshots work while I
-      am elsewhere or my screen is locked.
-    - I can hop into a session by switching to its workspace. While it has my keyboard focus I am in control:
-      agent actions fail with `user_in_control` until I leave, e.g. after I solved a captcha or MFA for it.
+    - That desktop always has 1280×800 pixels. Agents work from their last screenshot, so nothing may move in it when I
+      rearrange my windows, and web pages need that width. It is scaled down to fit its window, with black bars where
+      the shape differs, and drawn at a higher resolution where there is room, so it is sharp when I look closer.
+    - Sessions draw on the CPU and keep rendering while nobody sees them (in a tab behind another, on another
+      workspace), so screenshots work while I am elsewhere or my screen is locked.
+    - I take control by doing something in the window: a click, a key, scrolling. Passing over it with the pointer or
+      focusing it means nothing. While I am in control the title says so and agent actions fail with
+      `user_in_control`, e.g. while I solve a captcha or MFA for it. The agent goes on when I leave the window, or
+      after two minutes without input.
     - Apps that keep one instance per user (Chromium) run as a separate instance inside the session, with
       their own profile, kept per session name so logins survive.
+    - A session keeps access to my files and to services that work through sockets, like 1Password and ssh-agent, but
+      starts none that would get in the way of mine, and leaves nothing behind when it ends
+      ([what it shares](docs/running.md#agent-sessions)).
     - Consent is given once per agent session, not per action.
 5.  ri3 can be replaced by a new version while I work. `restart` (and a crash) keeps all apps running and puts
     their windows back where they were, like `restart` in i3.
@@ -58,11 +67,14 @@ as `AGENTS.md` and points `$RI3_DOCS` there.
 - Actions mirror Anthropic's computer-use toolset (it also covers OpenAI's and Gemini's sets): `screenshot`,
   `zoom`, `left_click`/`right_click`/`middle_click`/`double_click`/`triple_click` (with modifiers),
   `left_click_drag`, `mouse_move`, `left_mouse_down`/`left_mouse_up`, `cursor_position`, `scroll`, `type`, `key`,
-  `hold_key`, `wait`. Coordinates are pixels of the session's screenshot, which is scaled to fit 1280×800.
+  `hold_key`, `wait`. Coordinates are pixels of the session's screenshot, which shows its 1280×800 desktop.
   `type` handles any Unicode regardless of the keyboard layout (characters missing from it are typed through a
   temporary keymap).
-- ri3-specific: `session start|stop|list`, `launch` (start an app inside the session), `windows` (the
-  session's windows with app id, title, geometry, focus).
+- ri3-specific: `session start|stop|list`, `launch` (start an app inside the session; tells the windows it opened, or
+  why it failed), `i3_command` (i3 commands in the session's own ri3), `windows` (the session's windows with app id,
+  title, geometry, focus).
+- ri3 answers at once. What takes time (waiting, holding a key, watching what a launched program does, typing long
+  texts piece by piece) happens in `ri3-agent`.
 - Later: an accessibility tree with element refs (AT-SPI), wait-until-idle, per-seat clipboard access.
 
 ## Architecture
@@ -85,6 +97,11 @@ Cargo workspace. Heavy dependencies stay in one crate so the rest compiles in se
 The compositor has these backends: `udev` (real hardware: DRM/KMS, libinput, a logind/seatd session; see
 [docs/running.md](docs/running.md)), `headless` and `headless-gpu` (tests), `winit` (a window in another session, for development)
 and `nested` (agent sessions: a CPU-rendered window in the parent ri3).
+
+Every agent session has a small process of ri3 that looks after it (`ri3-supervisor`). It makes the session's runtime
+directory and bus, starts the session's ri3 and ends everything in order: windows are closed first, then apps are asked to
+end, then killed. It also does that when the session's ri3 crashes or mine is gone, and it is the parent of whatever
+loses its own, so nothing gets away.
 
 How a change gets on screen: a command or a new window changes the tree at once. The resulting layout becomes an
 immutable snapshot, its windows are asked for their new sizes, and the snapshot replaces the one on screen in a

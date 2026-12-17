@@ -92,11 +92,10 @@ pub struct Ri3 {
     pub ipc_clients: IpcClients,
     /// Set when this ri3 is an agent session.
     pub agent_name: Option<String>,
-    /// In an agent session: the user is in it (its window has the user's keyboard focus), so agent input
-    /// is refused.
-    pub user_in_control: bool,
+    /// What it knows about that.
+    pub agent: crate::agent::AgentState,
     /// Agent sessions started from this (the user's) ri3.
-    pub sessions: crate::agent::Sessions,
+    pub sessions: crate::agent::sessions::Sessions,
     /// Bar processes started for the config's `bar {}` blocks.
     pub bars: crate::bars::Bars,
     /// Messages about errors on the screen.
@@ -186,7 +185,8 @@ impl Ri3 {
         seat.add_keyboard(Default::default(), 600, 25)?;
         seat.add_pointer();
 
-        let socket_name = Self::listen_wayland(display, &loop_handle, keeper.as_ref())?;
+        let display_name = options.supervisor.map(crate::agent::display_name);
+        let socket_name = Self::listen_wayland(display, &loop_handle, keeper.as_ref(), display_name.as_deref())?;
         // The keeper's process id stays, so scripts find the next ri3 at the same place.
         let process = if keeper.is_some() { std::os::unix::process::parent_id() } else { std::process::id() };
         let ipc_socket = crate::ipc::listen(&loop_handle, options.ipc_socket.as_deref(), process)?;
@@ -210,7 +210,7 @@ impl Ri3 {
             }
             BackendKind::Nested => {
                 let title = match &options.agent {
-                    Some(name) => format!("ri3 agent: {name}"),
+                    Some(name) => crate::agent::window_title(name, false),
                     None => "ri3".to_string(),
                 };
                 Backend::Nested(Box::new(crate::backend::nested::Nested::new(&dh, &loop_handle, &mut space, &title)?))
@@ -270,7 +270,7 @@ impl Ri3 {
             binding_mode: "default".into(),
             ipc_clients: IpcClients::default(),
             agent_name: options.agent.clone(),
-            user_in_control: false,
+            agent: crate::agent::AgentState { supervisor: options.supervisor, ..Default::default() },
             sessions: Default::default(),
             bars: Default::default(),
             nagbars: Default::default(),
@@ -308,12 +308,13 @@ impl Ri3 {
         display: Display<Ri3>,
         loop_handle: &LoopHandle<'static, Ri3>,
         keeper: Option<&crate::restart::Keeper>,
+        name: Option<&str>,
     ) -> Result<OsString, Box<dyn std::error::Error>> {
         let name = match keeper {
             // It brings the clients, see `Ri3::listen_to_keeper`.
             Some(keeper) => OsString::from(&keeper.display),
             None => {
-                let socket = ListeningSocketSource::new_auto()?;
+                let socket = name.map_or_else(ListeningSocketSource::new_auto, ListeningSocketSource::with_name)?;
                 let name = socket.socket_name().to_os_string();
                 loop_handle.insert_source(socket, |stream, _, state| {
                     if let Err(err) = state.display_handle.insert_client(stream, Arc::new(ClientState::default())) {
@@ -415,6 +416,7 @@ impl Ri3 {
                         tracing::warn!(%name, "no such binding mode");
                     }
                 }
+                Effect::Exit if self.agent.supervisor.is_some() => self.end_session(),
                 Effect::Exit => {
                     self.broadcast(ri3_ipc::EventType::Shutdown, &serde_json::json!({ "change": "exit" }));
                     self.sessions.stop_all();
@@ -433,7 +435,7 @@ impl Ri3 {
         }
     }
 
-    fn kill_window(&mut self, id: ri3_tree::WindowId, mode: ri3_config::command::KillMode) {
+    pub fn kill_window(&mut self, id: ri3_tree::WindowId, mode: ri3_config::command::KillMode) {
         let Some(window) = self.windows.get(id).cloned() else { return };
         if let Some(x11) = window.x11_surface() {
             return self.kill_x11(x11, mode);

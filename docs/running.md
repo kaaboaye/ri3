@@ -284,6 +284,38 @@ like waybar's get the list of windows through wlr-foreign-toplevel-management (a
 focus, close and fullscreen windows; a window in the scratchpad counts as minimized, and minimizing one puts it there.
 An agent session is one window in that list; what is open inside it does not show up.
 
+## Agent sessions
+
+A session is a window with the app id `ri3-agent` and its name in the title: `upload-invoices (agent)`, or
+`upload-invoices (you are in control)` after you clicked, typed or scrolled in it. It opens on the workspace you are on,
+without the focus. To have them all somewhere else, or one of them:
+
+    assign [class="^ri3-agent$"] 11: agents
+    for_window [class="^ri3-agent$" title="^upload"] floating enable
+
+Closing the window ends the session and the apps in it. Browser profiles stay, in `~/.local/state/ri3/sessions/NAME`.
+
+What a session has of its own and what it shares with you:
+
+| | |
+| --- | --- |
+| home directory, network | yours |
+| environment | yours, except for what leads to your display, buses and ri3 |
+| sound, 1Password (`op`), ssh-agent, gpg-agent and other services with a socket | yours: everything in your `$XDG_RUNTIME_DIR` is linked into the session's, except for what belongs to your desktop itself (below). What appears later is linked when it appears, so 1Password may start after the session |
+| display, clipboard, keyboard focus, pointer | its own |
+| light or dark, accent color, fonts | yours, also when you change them: the session's portal asks yours |
+| D-Bus session bus | its own. It only starts the desktop portal (`xdg-desktop-portal-gtk`, for file choosers) and the accessibility bus |
+| `systemctl --user`, notifications, GNOME's virtual file systems, dconf | none. Settings can be read, not changed |
+| passwords in the keyring | none. Chromium keeps the session's profile without one |
+| recently used files in file choosers | its own |
+
+Directories in the session's `$XDG_RUNTIME_DIR` (`$XDG_RUNTIME_DIR/ri3/session-NAME`) are its own, and the sockets and
+files in them are links. So a daemon that is started a second time in the session replaces a link, not your socket. Not
+linked are your buses, Wayland sockets, systemd, dconf, the mounts of the document portal and gvfs, and the sockets
+through which VS Code and qutebrowser would open their windows on your desktop instead of in the session.
+
+Sessions need `dbus-daemon` (package dbus).
+
 ## Errors
 
 Problems in the config show in a red bar at the top, at startup and after a `reload`, with buttons to edit the file

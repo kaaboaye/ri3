@@ -27,7 +27,7 @@ use smithay::reexports::wayland_server::Resource;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::shell::xdg::ToplevelSurface;
 
-use crate::agent::SavedSession;
+use crate::agent::sessions::SavedSession;
 use crate::backend::Backend;
 use crate::bars::SavedBar;
 use crate::environment::SharedEnv;

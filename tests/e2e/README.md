@@ -45,6 +45,11 @@ real devices and agent input share one input path:
 `with-logind.sh` provides with python-dbusmock; `rofi.sh` needs rofi, `typing.sh` wtype. run-all.sh leaves out what is
 not installed. `nagbar.sh` gets `nagbar-editor.sh` as `$VISUAL` and `$PAGER` and a config with an error from run-all.sh.
 
+`agent.sh` plays the user as well as the agent: the outer ri3 runs as an agent session too, so `ri3-agent` can click and
+type in it. `agent-typing.sh` types into a page in Chromium (`agent_typing.py`). `session.sh` (what an agent session starts,
+shares and leaves behind) runs on a session bus whose `$XDG_DATA_HOME` has services that must not be started; run-all.sh
+sets both up.
+
 `tray.sh` (tray icons and their menus) also needs a private session bus, which `dbus-run-session` in front of
 `target/debug/ri3` gives it. Its items are `crates/ri3-bar/examples/tray_item.rs`, plus the real nm-applet where the
 image has it.

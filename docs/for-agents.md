@@ -21,22 +21,30 @@ Focus, keyboard, pointer and clipboard are the user's. `focus`, `workspace`, ope
 interrupt them, so do that only if it is what they asked for. Looking (`get_tree`, `grim`) disturbs nobody, but shows
 their private windows.
 
-**To operate an app or a browser yourself, use an agent session**: a desktop of your own with its own pointer, keyboard
-focus, clipboard and windows. The user sees it as one window on its own workspace and can step in.
+**To operate an app or a browser yourself, use an agent session**: a desktop of your own (1280x800) with its own pointer,
+keyboard focus, clipboard and windows. The user sees it as one window among theirs, can move it out of the way and can
+step in. It looks the same to you whatever they do with that window, also while nobody sees it.
 
     ri3-agent session start NAME                    # also finds a running one; pick a name for the task
     export RI3_AGENT_SESSION=NAME
-    ri3-agent launch chromium https://example.com   # its own browser profile, kept for this NAME
+    ri3-agent launch chromium https://example.com   # its own browser profile, kept for this NAME. Prints the window it
+                                                    # opened, or why it failed
     ri3-agent screenshot                            # prints the path of a PNG to look at
     ri3-agent left_click 640 400                    # pixels of that screenshot
     ri3-agent type 'some text'                      # secrets: … | ri3-agent type --stdin
     ri3-agent key ctrl+l
     ri3-agent windows
-    ri3-agent session stop NAME                     # when you are done
+    ri3-agent i3_command '[class="foot"] focus'     # i3 commands for the windows in your session, not for the user's
+    ri3-agent session stop NAME                     # when you are done; closes everything in it
 
 - `ri3-agent --help` lists all actions, `ri3-agent mcp` is the same as an MCP server.
-- `user_in_control`: the user is in your session right now, for example to log in for you. Wait, then try again.
+- `user_in_control`: the user clicked or typed in your session and is working in it, for example to log in for you. Wait,
+  then try again: you get control back when they leave its window, or after two minutes without input. Take a new
+  screenshot then, as they changed things. Screenshots work meanwhile.
 - File choosers and dialogs open inside the session; type a path into them.
+- Your files, `op`, ssh and gpg work in the session as outside. The keyring, `systemctl --user` and notifications do not.
+- `type` takes any text, but Chromium and Electron apps do not get emoji right yet.
+- Everything you start with `launch` ends with the session.
 
 ## Which tools work
 

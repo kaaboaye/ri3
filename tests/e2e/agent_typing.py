@@ -3,6 +3,7 @@
 
 import http.server
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -103,6 +104,8 @@ characters = [chr(c) for c in [*range(0xa1, 0xad), *range(0xae, 0x180), *range(0
                                *range(0x410, 0x450), *range(0x3042, 0x3097), *range(0x4e00, 0x4e80)]]
 types(f"{len(characters)} different characters", "".join(characters) + "„”–—…€‰™")
 types("and in another order", "".join(sorted(characters, key=lambda c: ord(c) * 7919 % 1009)))
+types("the order of many characters", "A" + "".join(chr(0x4e00 + i) for i in range(199)) + "BABA")
+types("59 characters, one of them foreign", "ąabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ123456")
 types("newlines and tabs", "jeden\tdwa\n\ttrzy\nłąka\n\n", ("Enter", "Tab"))
 # Chromium cuts characters beyond U+FFFF to 16 bits. That must not disturb what comes after.
 types("around an emoji", "lis 🦊!", known="lis \uf98a!")
@@ -111,5 +114,18 @@ types("a long text in the layout", "The quick brown fox jumps over the lazy dog.
 
 browser.terminate()
 browser.wait()
+
+# A terminal takes everything, emoji included.
+typed = f"{profile}/typed.txt"
+terminal = subprocess.Popen(["foot", "-T", "typing", "sh", "-c", f"cat >{typed}"])
+wait_for(lambda: b"typing" in subprocess.run([*AGENT, "windows"], capture_output=True).stdout, 10)
+time.sleep(0.5)
+mixed = "Zażółć gęślą jaźń 🦊👍🏽 日本語テキスト, Привет! „cudzysłów” – 10 €/h; path=/tmp/x?a=1&b=[2] "
+text = "".join(mixed + "A" + "".join(map(chr, range(0x4e00 + n, 0x4e00 + n + 70))) + "BABA\n" for n in range(0, 700, 70))
+subprocess.run([*AGENT, "type", "--stdin"], input=text.encode(), stdout=subprocess.DEVNULL)
+got = lambda: open(typed, encoding="utf-8", errors="replace").read() if os.path.exists(typed) else ""
+wait_for(lambda: len(got()) >= len(text), 10)
+check(f"a mixed text in a terminal ({len(text)} characters)", got(), text)
+terminal.terminate()
 shutil.rmtree(profile, ignore_errors=True)
 print(f"== {fails} failures")
