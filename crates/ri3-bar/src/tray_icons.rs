@@ -78,7 +78,7 @@ impl App {
     pub fn update_tray(&mut self) {
         let Some(output) = self.tray_output() else {
             if self.tray.tray.take().is_some() {
-                self.menu = None;
+                self.drop_menu();
                 self.tray.items.clear();
                 self.tray.look = None;
                 if let Some(source) = self.tray.source.take() {
@@ -107,7 +107,7 @@ impl App {
                     channel::Event::Msg(event) => app.tray_event(event),
                     // The session bus is gone, or there never was one.
                     channel::Event::Closed => {
-                        app.menu = None;
+                        app.drop_menu();
                         app.tray.items.clear();
                         app.redraw();
                     }
@@ -128,7 +128,12 @@ impl App {
                 }
                 self.tray.items.sort_by_cached_key(|i| (i.name.to_lowercase(), i.id));
             }
-            Event::Gone(id) => self.tray.items.retain(|i| i.id != id),
+            Event::Gone(id) => {
+                self.tray.items.retain(|i| i.id != id);
+                if self.menu.as_ref().is_some_and(|m| m.item == id) {
+                    self.close_menu();
+                }
+            }
             Event::Menu { item, root, opening } => {
                 if opening && self.tray.clicked == Some(item) {
                     self.open_menu(item, root);
@@ -138,7 +143,9 @@ impl App {
                 return;
             }
             Event::MenuClosed(item) => {
-                self.menu.take_if(|m| m.item == item);
+                if self.menu.as_ref().is_some_and(|m| m.item == item) {
+                    self.drop_menu();
+                }
                 return;
             }
         }
@@ -171,10 +178,10 @@ impl App {
     /// A press on bar number `bar` while a menu is open closes it. Returns whether that is all it does: a press
     /// on the menu's own icon.
     pub fn press_closes_menu(&mut self, bar: usize, x: f64) -> bool {
-        let Some(menu) = self.menu.take() else { return false };
-        self.tray.send(Command::CloseMenu);
         let hit = self.wl.bars[bar].layout.hit(x as i32);
-        matches!(hit, Hit::Tray(i) if self.tray.position(menu.item) == Some(i))
+        let Some(item) = self.menu.as_ref().map(|m| m.item) else { return false };
+        self.close_menu();
+        matches!(hit, Hit::Tray(i) if self.tray.position(item) == Some(i))
     }
 }
 

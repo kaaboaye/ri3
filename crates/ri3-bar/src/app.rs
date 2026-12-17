@@ -106,6 +106,7 @@ impl App {
             BarMode::Hide => {
                 self.config.hidden_state == BarHiddenState::Show
                     || self.visible_by_modifier
+                    || self.menu.is_some()
                     || self.workspaces.iter().any(|w| w.urgent)
                     || self.blocks.iter().any(|b| b.urgent)
                     || (self.binding_mode.is_some() && self.config.binding_mode_indicator)
@@ -247,7 +248,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
-        self.menu = None;
+        self.drop_menu();
         self.stop_status();
     }
 
@@ -319,7 +320,8 @@ impl App {
     /// `handle_button`.
     pub fn click(&mut self, bar: usize, x: f64, y: f64, button: u32, release: bool) {
         let (x, y) = (x as i32, y as i32);
-        let b = &self.wl.bars[bar];
+        // Gone if it only stayed for a menu that this click closed.
+        let Some(b) = self.wl.bars.get(bar) else { return };
         if x < self.config.padding.x {
             return;
         }

@@ -347,8 +347,8 @@ impl Host {
     }
 
     async fn add_item(&mut self, name: &str) -> zbus::Result<()> {
-        if self.items.iter().any(|i| i.is(name)) {
-            return Ok(());
+        if let Some(item) = self.items.iter().find(|i| i.is(name)) {
+            return self.fetch_properties(item.id).await;
         }
         let (service, path) = watcher::split_item(name);
         let item = Item {

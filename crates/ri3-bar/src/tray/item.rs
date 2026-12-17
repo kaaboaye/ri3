@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use ri3_icons::{Icons, Image};
-use zbus::{OwnedVariant, Variant};
+use zbus::{ObjectPath, OwnedVariant, Variant};
 
 /// D-Bus' `a{sv}`.
 pub type Vardict = HashMap<String, OwnedVariant>;
@@ -83,7 +83,7 @@ impl Properties {
             overlay: Picture::take(map, "OverlayIcon"),
             theme_path: take::<String>(map, "IconThemePath").filter(|p| p.starts_with('/')).map(PathBuf::from),
             // Qt sends `/NO_DBUSMENU` for items without a menu, others an empty path.
-            menu: menu.filter(|p| p.starts_with('/') && p != "/" && p != "/NO_DBUSMENU"),
+            menu: menu.filter(|p| p != "/" && p != "/NO_DBUSMENU" && ObjectPath::try_from(p.as_str()).is_ok()),
             item_is_menu: take(map, "ItemIsMenu").unwrap_or(false),
         }
     }
@@ -198,7 +198,7 @@ mod tests {
             ("IconPixmap", variant(vec![pixmap(2, [255, 1, 2, 3]), (4, 4, vec![0; 3])])),
             ("OverlayIconName", variant(7u32)),
             ("IconThemePath", variant("/opt/app/icons")),
-            ("Menu", variant(zbus::ObjectPath::try_from("/menu").unwrap())),
+            ("Menu", variant(ObjectPath::try_from("/menu").unwrap())),
             ("ItemIsMenu", variant(true)),
         ]));
         assert_eq!((p.id.as_str(), p.status, p.item_is_menu), ("nm-applet", Status::NeedsAttention, true));
@@ -211,9 +211,10 @@ mod tests {
 
     #[test]
     fn items_without_a_menu() {
-        for path in ["/", "/NO_DBUSMENU"] {
-            let p = Properties::parse(dict([("Menu", variant(zbus::ObjectPath::try_from(path).unwrap()))]));
-            assert_eq!(p.menu, None);
+        // The last two as text: anything goes there.
+        let path = |p| variant(ObjectPath::try_from(p).unwrap());
+        for menu in [path("/"), path("/NO_DBUSMENU"), variant(""), variant("/not a path")] {
+            assert_eq!(Properties::parse(dict([("Menu", menu)])).menu, None);
         }
         assert_eq!(Properties::parse(Vardict::new()), Properties::default());
         assert_eq!(Properties::parse(Vardict::new()).status, Status::Active);

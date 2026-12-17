@@ -77,7 +77,13 @@ impl MenuLayout {
     /// `scroll` changed so that `row` is visible in a popup `height` high, if the menu is longer than that.
     pub fn scroll_to(&self, row: usize, height: i32, scroll: i32) -> i32 {
         let Some(row) = self.rows.get(row) else { return scroll };
-        self.clamp_scroll(scroll.clamp(row.y + row.height + BORDER - height, row.y - BORDER), height)
+        let margin = self.more_height();
+        self.clamp_scroll(scroll.min(row.y - margin).max(row.y + row.height + margin - height), height)
+    }
+
+    /// The height of the arrows that show that there are more entries above or below.
+    pub fn more_height(&self) -> i32 {
+        self.icon_size * 3 / 4
     }
 
     pub fn clamp_scroll(&self, scroll: i32, height: i32) -> i32 {
@@ -156,7 +162,10 @@ mod tests {
         assert_eq!(l.height, 242);
         assert_eq!(l.scroll_to(0, 100, 50), 0);
         assert_eq!(l.scroll_to(9, 100, 0), 142);
-        assert_eq!(l.scroll_to(5, 100, 60), 60);
+        assert_eq!(l.scroll_to(5, 100, 80), 80);
+        assert_eq!(l.scroll_to(5, 100, 0), 121 + 24 + 12 - 100, "not under the arrow below");
+        assert_eq!(l.scroll_to(5, 100, 142), 121 - 12, "nor the one above");
+        assert_eq!(l.scroll_to(5, 10, 0), 121 + 24 + 12 - 10, "in a popup lower than an entry");
         assert_eq!(l.scroll_to(9, 242, 0), 0);
         assert_eq!(l.clamp_scroll(500, 100), 142);
     }

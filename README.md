@@ -67,11 +67,11 @@ Cargo workspace. Heavy dependencies stay in one crate so the rest compiles in se
 | `ri3-config` | i3 config and command parser, driven by i3's own parser specs | none |
 | `ri3-ipc` | i3 IPC wire format and message types, shared by server and clients | serde |
 | `ri3-tree` | layout tree and command semantics, layout snapshots, transactions | none |
-| `ri3-icons` | application icons from desktop files and icon themes, for titlebars | resvg |
+| `ri3-icons` | application icons from desktop files and icon themes, for titlebars and the tray | resvg |
 | `ri3` | the compositor: backends, rendering, input, Xwayland, IPC server, agent sessions, screen casting | smithay, pipewire, zbus |
 | `ri3-msg` | `i3-msg` compatible client | none |
 | `ri3-agent` | Computer Use CLI and MCP server | none |
-| `ri3-bar` | i3bar as a layer-shell panel: workspace buttons, binding mode, i3bar protocol status line | sctk, pango |
+| `ri3-bar` | i3bar as a layer-shell panel: workspace buttons, binding mode, i3bar protocol status line, tray | sctk, pango, zbus |
 
 The compositor has four backends: `udev` (real hardware: DRM/KMS, libinput, a logind/seatd session; see
 [docs/running.md](docs/running.md)), `headless` (tests), `winit` (a window in another session, for development)

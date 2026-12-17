@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use ri3_ipc::reply::BarPosition;
+use ri3_ipc::reply::{BarMode, BarPosition};
 use smithay_client_toolkit::reexports::calloop::RegistrationToken;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
@@ -33,7 +33,7 @@ const BUTTONS: [u32; 2] = [0x110, 0x111];
 pub struct OpenMenu {
     pub item: ItemId,
     /// The i3 name of the output whose bar it belongs to.
-    output: String,
+    pub output: String,
     root: Entry,
     /// The menu and its open submenus, each opened from the one before.
     levels: Vec<Level>,
@@ -89,7 +89,7 @@ impl OpenMenu {
 impl App {
     /// Shows the menu of a tray item next to its icon.
     pub fn open_menu(&mut self, item: ItemId, root: Entry) {
-        self.menu = None;
+        self.drop_menu();
         if root.entries.is_empty() {
             return self.close_menu();
         }
@@ -119,10 +119,17 @@ impl App {
 
     /// Closes the menu and tells the application.
     pub fn close_menu(&mut self) {
-        if let Some(hover) = self.menu.take().and_then(|mut m| m.hover.take()) {
-            self.loop_handle.remove(hover);
-        }
+        self.drop_menu();
         self.tray.send(Command::CloseMenu);
+    }
+
+    /// Takes the menu off the screen.
+    pub fn drop_menu(&mut self) {
+        self.cancel_hover();
+        // A bar in `hide` mode may have stayed only for the menu.
+        if self.menu.take().is_some() && self.config.mode == BarMode::Hide {
+            self.update_surfaces();
+        }
     }
 
     /// The application changed the open menu: keeps what is open and selected as far as it still exists.
@@ -264,7 +271,7 @@ impl App {
             eprintln!("ri3-bar: cannot open the submenu: {err}");
         } else if from_keyboard && let Some(menu) = &self.menu {
             let first = menu::step(menu.entries(level + 1), None, true);
-            self.select(level + 1, first);
+            self.select(level + 1, first, true);
         }
     }
 
@@ -307,12 +314,13 @@ impl App {
 
     // ----- input -----
 
-    /// Selects an entry of `level`, scrolling to it.
-    fn select(&mut self, level: usize, row: Option<usize>) {
+    /// Selects an entry of `level`. With the keyboard, `reveal` scrolls to it; entries under the pointer stay
+    /// where they are.
+    fn select(&mut self, level: usize, row: Option<usize>, reveal: bool) {
         let Some(menu) = &mut self.menu else { return };
         let l = &mut menu.levels[level];
         let scroll = match (row, l.size) {
-            (Some(row), Some((_, height))) => l.layout.scroll_to(row, height, l.scroll),
+            (Some(row), Some((_, height))) if reveal => l.layout.scroll_to(row, height, l.scroll),
             _ => l.scroll,
         };
         if (l.selected, l.scroll) != (row, scroll) {
@@ -345,7 +353,7 @@ impl App {
             let Some(menu) = &self.menu else { return };
             let open = menu.levels[parent + 1].id;
             let row = menu.entries(parent).iter().position(|e| e.id == open);
-            self.select(parent, row);
+            self.select(parent, row, false);
         }
         let Some(menu) = &self.menu else { return };
         let l = &menu.levels[level];
@@ -355,7 +363,7 @@ impl App {
             return;
         }
         self.cancel_hover();
-        self.select(level, row);
+        self.select(level, row, false);
         let timer = Timer::from_duration(HOVER_DELAY);
         let hover = self.loop_handle.insert_source(timer, move |_, _, app| {
             if let Some(menu) = &mut app.menu {
@@ -381,7 +389,7 @@ impl App {
                 // With a submenu open, the pointer is probably on its way there.
                 if self.menu.as_ref().is_some_and(|m| m.levels.len() == level + 1) {
                     self.cancel_hover();
-                    self.select(level, None);
+                    self.select(level, None, false);
                 }
             }
             PointerEventKind::Press { button, serial, .. } => {
@@ -429,7 +437,7 @@ impl App {
             _ => return,
         };
         self.cancel_hover();
-        self.select(level, row);
+        self.select(level, row, true);
     }
 }
 

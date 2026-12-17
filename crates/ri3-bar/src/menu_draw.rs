@@ -71,11 +71,12 @@ pub fn draw(scene: &Scene) -> Result<cairo::ImageSurface, cairo::Error> {
     let middle = f64::from(scene.width) / 2.0;
     let size = f64::from(l.icon_size) / 4.0;
     if scene.scroll > 0 {
-        draw::rect(&cr, background, BORDER, 0, scene.width - 2 * BORDER, l.icon_size * 3 / 4);
+        draw::rect(&cr, background, BORDER, 0, scene.width - 2 * BORDER, l.more_height());
         triangle(&cr, text, (middle, size * 1.5), size, -PI / 2.0)?;
     }
     if scene.scroll + scene.height < l.height {
-        draw::rect(&cr, background, BORDER, scene.height - l.icon_size * 3 / 4, scene.width - 2 * BORDER, l.icon_size * 3 / 4);
+        let top = scene.height - l.more_height();
+        draw::rect(&cr, background, BORDER, top, scene.width - 2 * BORDER, l.more_height());
         triangle(&cr, text, (middle, f64::from(scene.height) - size * 1.5), size, PI / 2.0)?;
     }
     for (x, y, w, h) in [

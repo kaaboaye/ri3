@@ -29,6 +29,7 @@ use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
 use crate::app::App;
 use crate::layout::BarLayout;
+use crate::tray::Command;
 
 /// The bar on one output.
 pub struct OutputBar {
@@ -177,16 +178,18 @@ impl App {
             return;
         }
         let params = SurfaceParams { position: self.config.position, mode: self.config.mode, height: self.bar_height };
-        if self.wl.params != Some(params) {
-            self.wl.bars.clear();
-            self.wl.params = Some(params);
-        }
         let wanted: Vec<(String, Rect)> = if self.visible() {
             self.outputs.iter().filter(|o| o.active && self.on_output(o)).map(|o| (o.name.clone(), o.rect)).collect()
         } else {
             Vec::new()
         };
-        self.wl.bars.retain(|b| wanted.iter().any(|(name, _)| *name == b.output));
+        let recreate = self.wl.params.replace(params) != Some(params);
+        let stays = |output: &str| !recreate && wanted.iter().any(|(name, _)| name == output);
+        // Popups go before the surface they belong to.
+        if self.menu.take_if(|m| !stays(&m.output)).is_some() {
+            self.tray.send(Command::CloseMenu);
+        }
+        self.wl.bars.retain(|b| stays(&b.output));
         for (name, rect) in wanted {
             if let Some(bar) = self.wl.bars.iter_mut().find(|b| b.output == name) {
                 bar.rect = rect;
@@ -276,6 +279,11 @@ impl OutputHandler for App {
 
 impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if let Some(bar) = self.wl.bars.iter().find(|b| &b.layer == layer)
+            && self.menu.take_if(|m| m.output == bar.output).is_some()
+        {
+            self.tray.send(Command::CloseMenu);
+        }
         self.wl.bars.retain(|b| &b.layer != layer);
     }
 

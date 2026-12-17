@@ -39,13 +39,13 @@ impl Watcher {
         Watcher { items: Vec::new(), host }
     }
 
-    /// Adds an item and asks the host to report when its bus name goes away.
+    /// Adds an item and asks the host to report when its bus name goes away. One that registers again is
+    /// announced again: it may have been set up only now.
     pub async fn add(&mut self, item: String, emitter: &SignalEmitter<'_>) {
-        if self.items.contains(&item) {
-            return;
+        if !self.items.contains(&item) {
+            let _ = self.host.unbounded_send(Input::Watch(split_item(&item).0.to_string()));
+            self.items.push(item.clone());
         }
-        let _ = self.host.unbounded_send(Input::Watch(split_item(&item).0.to_string()));
-        self.items.push(item.clone());
         let _ = Watcher::status_notifier_item_registered(emitter, &item).await;
     }
 
