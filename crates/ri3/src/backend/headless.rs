@@ -24,6 +24,8 @@ struct HeadlessOutput {
     output: Output,
     buffer: pixman::Image<'static, 'static>,
     damage_tracker: OutputDamageTracker,
+    /// The buffer holds a complete previous frame.
+    rendered_once: bool,
 }
 
 impl Headless {
@@ -47,7 +49,7 @@ impl Headless {
             space.map_output(&output, (x, 0));
             let buffer = renderer.create_buffer(Fourcc::Abgr8888, (w, h).into())?;
             let damage_tracker = OutputDamageTracker::from_output(&output);
-            outputs.push(HeadlessOutput { output, buffer, damage_tracker });
+            outputs.push(HeadlessOutput { output, buffer, damage_tracker, rendered_once: false });
             x += w;
         }
         Ok(Headless { renderer, outputs })
@@ -61,8 +63,12 @@ impl Headless {
         for o in &mut self.outputs {
             let elements = scene.output_elements(&mut self.renderer, &o.output);
             let Ok(mut framebuffer) = self.renderer.bind(&mut o.buffer) else { continue };
-            if let Err(err) = o.damage_tracker.render_output(&mut self.renderer, &mut framebuffer, 0, &elements, CLEAR_COLOR) {
+            // The buffer keeps the previous frame, so only damaged regions need repainting.
+            let age = if o.rendered_once { 1 } else { 0 };
+            if let Err(err) = o.damage_tracker.render_output(&mut self.renderer, &mut framebuffer, age, &elements, CLEAR_COLOR) {
                 tracing::warn!(?err, output = o.output.name(), "render failed");
+            } else {
+                o.rendered_once = true;
             }
         }
     }

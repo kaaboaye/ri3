@@ -36,6 +36,11 @@ use crate::text::Text;
 use crate::windows::Windows;
 use crate::{BackendKind, Options};
 
+/// Shortest time between two frames of the headless and nested backends (60 Hz).
+const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+/// How often hidden windows get frame callbacks.
+pub const HIDDEN_FRAME_INTERVAL: Duration = Duration::from_secs(1);
+
 pub struct Ri3 {
     pub start_time: Instant,
     pub display_handle: DisplayHandle,
@@ -56,6 +61,11 @@ pub struct Ri3 {
     pub text: Text,
     /// Something changed since the last frame.
     pub needs_redraw: bool,
+    /// Headless/nested: a render is scheduled on the frame timer.
+    render_scheduled: bool,
+    last_render: Instant,
+    /// The 1 Hz timer that sends frame callbacks to hidden windows is running.
+    hidden_frames_armed: bool,
 
     pub config: LoadedConfig,
     /// The `-c` path, kept for `reload`.
@@ -147,13 +157,6 @@ impl Ri3 {
             }
         };
 
-        // Headless and nested outputs have no vblank: drive frames from a timer.
-        if matches!(backend, Backend::Headless(_) | Backend::Nested(_)) {
-            loop_handle.insert_source(Timer::immediate(), |_, _, state| {
-                state.render();
-                TimeoutAction::ToDuration(Duration::from_millis(16))
-            })?;
-        }
 
         let text = Text::default();
         let config = match (&options.agent, &options.config) {
@@ -193,6 +196,9 @@ impl Ri3 {
             colors,
             text,
             needs_redraw: true,
+            render_scheduled: false,
+            last_render: Instant::now(),
+            hidden_frames_armed: false,
             config,
             config_path_override: options.config.clone(),
             binding_mode: "default".into(),
@@ -254,8 +260,12 @@ impl Ri3 {
         }
         self.space.refresh();
         self.popups.cleanup();
-        if matches!(self.backend, Backend::Udev(_)) {
-            self.udev_render_pending();
+        if self.needs_redraw {
+            match &mut self.backend {
+                Backend::Udev(_) => self.udev_render_pending(),
+                Backend::Winit(b) => b.request_redraw(),
+                Backend::Headless(_) | Backend::Nested(_) => self.schedule_render(),
+            }
         }
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!(?err, "failed to flush clients");
@@ -277,8 +287,27 @@ impl Ri3 {
         )
     }
 
+    /// Headless and nested outputs have no vblank: render once something changed, at most once per frame
+    /// interval. Nothing changes → no wakeups.
+    fn schedule_render(&mut self) {
+        if self.render_scheduled {
+            return;
+        }
+        self.render_scheduled = true;
+        let delay = (self.last_render + FRAME_INTERVAL).saturating_duration_since(Instant::now());
+        let scheduled = self.loop_handle.insert_source(Timer::from_duration(delay), |_, _, state| {
+            state.render_scheduled = false;
+            state.render();
+            TimeoutAction::Drop
+        });
+        if scheduled.is_err() {
+            self.render_scheduled = false;
+        }
+    }
+
     /// Renders all outputs and sends frame callbacks.
     pub fn render(&mut self) {
+        self.last_render = Instant::now();
         let (mut scene, backend) = self.scene();
         backend.render(&mut scene);
         self.needs_redraw = false;
@@ -289,14 +318,43 @@ impl Ri3 {
                 window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
             }
         }
-        // Hidden windows (other workspaces, background tabs) still get frame callbacks, throttled to the
-        // same rate, so clients never block waiting for one.
-        if let Some(output) = self.space.outputs().next().cloned() {
-            for window in self.windows.all() {
-                if self.space.element_location(window).is_none() {
-                    window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| None);
-                }
+        self.send_hidden_frames();
+    }
+
+    /// Windows that are not on screen (other workspaces, background tabs) get frame callbacks at most once per
+    /// [`HIDDEN_FRAME_INTERVAL`]: often enough that clients waiting for one never hang, rarely enough that
+    /// hidden animations cost (almost) nothing.
+    pub fn send_hidden_frames(&self) {
+        let Some(output) = self.space.outputs().next().cloned() else { return };
+        let elapsed = self.start_time.elapsed();
+        for window in self.windows.all() {
+            if self.space.element_location(window).is_none() {
+                window.send_frame(&output, elapsed, Some(HIDDEN_FRAME_INTERVAL), |_, _| None);
             }
+        }
+    }
+
+    fn has_hidden_windows(&self) -> bool {
+        self.windows.all().any(|w| self.space.element_location(w).is_none())
+    }
+
+    /// Keeps a 1 Hz timer for hidden windows' frame callbacks, only while there are hidden windows.
+    pub fn arm_hidden_frames(&mut self) {
+        if self.hidden_frames_armed || !self.has_hidden_windows() {
+            return;
+        }
+        self.hidden_frames_armed = true;
+        let armed = self.loop_handle.insert_source(Timer::from_duration(HIDDEN_FRAME_INTERVAL), |_, _, state| {
+            state.send_hidden_frames();
+            if state.has_hidden_windows() {
+                TimeoutAction::ToDuration(HIDDEN_FRAME_INTERVAL)
+            } else {
+                state.hidden_frames_armed = false;
+                TimeoutAction::Drop
+            }
+        });
+        if armed.is_err() {
+            self.hidden_frames_armed = false;
         }
     }
 

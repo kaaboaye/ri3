@@ -59,12 +59,8 @@ pub fn init(
             state.apply_layout();
         }
         WinitEvent::Input(event) => state.process_input_event(event),
-        WinitEvent::Redraw => {
-            state.render();
-            if let crate::backend::Backend::Winit(b) = &mut state.backend {
-                b.backend.window().request_redraw();
-            }
-        }
+        // Redraws are requested only when something changed (see `Ri3::after_dispatch`).
+        WinitEvent::Redraw => state.render(),
         WinitEvent::CloseRequested => state.loop_signal.stop(),
         _ => {}
     })?;
@@ -77,12 +73,17 @@ impl WinitBackend {
         &self.output
     }
 
+    pub fn request_redraw(&self) {
+        self.backend.window().request_redraw();
+    }
+
     pub fn render(&mut self, scene: &mut Scene) {
         let size = self.backend.window_size();
+        let age = self.backend.buffer_age().unwrap_or(0);
         {
             let Ok((renderer, mut framebuffer)) = self.backend.bind() else { return };
             let elements = scene.output_elements(renderer, &self.output);
-            if let Err(err) = self.damage_tracker.render_output(renderer, &mut framebuffer, 0, &elements, CLEAR_COLOR) {
+            if let Err(err) = self.damage_tracker.render_output(renderer, &mut framebuffer, age, &elements, CLEAR_COLOR) {
                 tracing::warn!(?err, "render failed");
             }
         }
