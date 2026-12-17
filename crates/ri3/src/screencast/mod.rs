@@ -50,7 +50,8 @@ use self::target::{Kind, OutputInfo, Target};
 use crate::backend::{AnyRenderer, RendererJob};
 use crate::backend::cursor::CursorTheme;
 use crate::render::Scene;
-use crate::state::{Ri3, frame_time};
+use crate::frames::frame_time;
+use crate::state::Ri3;
 
 /// How long a new stream may take to show up in PipeWire.
 const START_TIMEOUT: Duration = Duration::from_secs(10);

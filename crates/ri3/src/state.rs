@@ -1,22 +1,17 @@
 //! The compositor state shared by all handlers.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use smithay::backend::renderer::element::RenderElementStates;
-use smithay::desktop::utils::send_frames_surface_tree;
-use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType, layer_map_for_output};
-use smithay::output::Output;
+use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType};
 use smithay::input::{Seat, SeatState};
 use smithay::reexports::calloop::generic::Generic;
-use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction};
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
-use smithay::utils::{Clock, Logical, Monotonic, Point};
+use smithay::utils::{Logical, Point};
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::dmabuf::DmabufState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
@@ -37,12 +32,9 @@ use crate::ipc::IpcClients;
 use crate::render::{Colors, Decorations, Scene};
 use crate::text::Text;
 use crate::windows::Windows;
+use crate::environment::SharedEnv;
+use crate::frames::FrameClock;
 use crate::{BackendKind, Options};
-
-/// Shortest time between two frames of the headless and nested backends (60 Hz).
-const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
-/// How often hidden windows get frame callbacks.
-pub const HIDDEN_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Ri3 {
     pub display_handle: DisplayHandle,
@@ -82,11 +74,7 @@ pub struct Ri3 {
     pub needs_redraw: bool,
     /// Rectangles drawn above everything (drop target and resize indicators while dragging), absolute logical.
     pub overlays: Vec<(Rect, [f32; 4])>,
-    /// Headless/nested: a render is scheduled on the frame timer.
-    render_scheduled: bool,
-    last_render: Instant,
-    /// The 1 Hz timer that sends frame callbacks to hidden windows is running.
-    hidden_frames_armed: bool,
+    pub frame_clock: FrameClock,
 
     pub config: LoadedConfig,
     /// The `-c` path, kept for `reload`.
@@ -142,12 +130,6 @@ pub struct Ri3 {
     pub input: crate::input_config::InputState,
     /// Mouse bindings, drags and focus-follows-mouse.
     pub mouse: crate::mouse::Mouse,
-}
-
-/// The time in frame callbacks: the system's monotonic clock, like in other compositors, so it also goes on over
-/// a restart.
-pub fn frame_time() -> Duration {
-    Clock::<Monotonic>::new().now().into()
 }
 
 impl Ri3 {
@@ -264,9 +246,7 @@ impl Ri3 {
             closing: Default::default(),
             needs_redraw: true,
             overlays: Vec::new(),
-            render_scheduled: false,
-            last_render: Instant::now(),
-            hidden_frames_armed: false,
+            frame_clock: FrameClock::default(),
             config,
             config_path_override: options.config.clone(),
             binding_mode: "default".into(),
@@ -381,120 +361,6 @@ impl Ri3 {
         )
     }
 
-    /// Headless and nested outputs have no vblank: render once something changed, at most once per frame
-    /// interval. Nothing changes → no wakeups.
-    fn schedule_render(&mut self) {
-        if self.render_scheduled {
-            return;
-        }
-        self.render_scheduled = true;
-        let delay = (self.last_render + FRAME_INTERVAL).saturating_duration_since(Instant::now());
-        let scheduled = self.loop_handle.insert_source(Timer::from_duration(delay), |_, _, state| {
-            state.render_scheduled = false;
-            state.render();
-            TimeoutAction::Drop
-        });
-        if scheduled.is_err() {
-            self.render_scheduled = false;
-        }
-    }
-
-    /// Renders all outputs and sends frame callbacks.
-    pub fn render(&mut self) {
-        self.last_render = Instant::now();
-        if tracing::enabled!(target: "ri3::frames", tracing::Level::DEBUG) {
-            tracing::debug!(target: "ri3::frames", torn = self.layout_is_torn(), "frame");
-        }
-        let (mut scene, backend) = self.scene();
-        backend.render(&mut scene);
-        self.needs_redraw = false;
-        for output in self.space.outputs().cloned().collect::<Vec<_>>() {
-            self.lock_frame_done(&output);
-            let feedback = self.take_presentation_feedback(&output, &RenderElementStates::default());
-            self.presented(&output, feedback, None);
-            self.screencopy_frame_done(&output);
-            self.send_output_frames(&output);
-        }
-        self.send_hidden_frames();
-    }
-
-    /// Frame callbacks after `output` drew a frame, for everything visible on it: the lock surface while locked,
-    /// else its windows and layer surfaces.
-    pub fn send_output_frames(&self, output: &Output) {
-        let elapsed = frame_time();
-        let now = Some(Duration::ZERO);
-        if self.lock.locked {
-            if let Some(lock) = self.lock.surface(output) {
-                send_frames_surface_tree(lock.wl_surface(), output, elapsed, now, |_, _| Some(output.clone()));
-            }
-            return;
-        }
-        for window in self.space.elements() {
-            if self.space.outputs_for_element(window).contains(output) {
-                window.send_frame(output, elapsed, now, |_, _| Some(output.clone()));
-            }
-        }
-        for layer in layer_map_for_output(output).layers() {
-            layer.send_frame(output, elapsed, now, |_, _| Some(output.clone()));
-        }
-    }
-
-    /// Whether `output` shows nothing of ri3: its monitor is off, or another VT is active.
-    pub fn is_blank(&self, output: &Output) -> bool {
-        self.output_power.is_off(output) || !self.backend.is_active()
-    }
-
-    /// Whether the desktop on `output` cannot be seen: the session is locked or the output blank.
-    fn is_dark(&self, output: &Output) -> bool {
-        self.lock.locked || self.is_blank(output)
-    }
-
-    /// Whether nobody can see `window`: another workspace, a background tab, a locked session, a dark monitor.
-    fn is_hidden(&self, window: &Window) -> bool {
-        self.space.outputs_for_element(window).iter().all(|o| self.is_dark(o))
-    }
-
-    /// What is not on screen gets frame callbacks at most once per [`HIDDEN_FRAME_INTERVAL`]: often enough that
-    /// clients waiting for one never hang, rarely enough that hidden animations cost (almost) nothing.
-    pub fn send_hidden_frames(&self) {
-        let Some(output) = self.space.outputs().next() else { return };
-        let elapsed = frame_time();
-        let throttle = Some(HIDDEN_FRAME_INTERVAL);
-        for window in self.windows.all().filter(|w| self.is_hidden(w)) {
-            window.send_frame(output, elapsed, throttle, |_, _| None);
-        }
-        for output in self.space.outputs().filter(|o| self.is_dark(o)) {
-            for layer in layer_map_for_output(output).layers() {
-                layer.send_frame(output, elapsed, throttle, |_, _| None);
-            }
-        }
-    }
-
-    fn has_hidden_surfaces(&self) -> bool {
-        self.windows.all().any(|w| self.is_hidden(w))
-            || self.space.outputs().any(|o| self.is_dark(o) && layer_map_for_output(o).layers().next().is_some())
-    }
-
-    /// Keeps a 1 Hz timer for hidden surfaces' frame callbacks, only while there are any.
-    pub fn arm_hidden_frames(&mut self) {
-        if self.hidden_frames_armed || !self.has_hidden_surfaces() {
-            return;
-        }
-        self.hidden_frames_armed = true;
-        let armed = self.loop_handle.insert_source(Timer::from_duration(HIDDEN_FRAME_INTERVAL), |_, _, state| {
-            state.send_hidden_frames();
-            if state.has_hidden_surfaces() {
-                TimeoutAction::ToDuration(HIDDEN_FRAME_INTERVAL)
-            } else {
-                state.hidden_frames_armed = false;
-                TimeoutAction::Drop
-            }
-        });
-        if armed.is_err() {
-            self.hidden_frames_armed = false;
-        }
-    }
-
     /// Runs an i3 command string for the user (key bindings, `i3-msg`) and returns i3's per-command results.
     pub fn run_user_command(&mut self, input: &str) -> Vec<ri3_ipc::reply::CommandResult> {
         let outcome = self.tree.run_command_str(input, &Owner::User);
@@ -569,75 +435,6 @@ impl Ri3 {
         }
     }
 
-    /// `sh -c command` in the session environment.
-    pub fn session_command(&self, command: &str) -> std::process::Command {
-        let mut cmd = self.session_program(Path::new("/bin/sh"));
-        cmd.arg("-c").arg(command);
-        cmd
-    }
-
-    /// `program` in the session environment.
-    pub fn session_program(&self, program: &Path) -> std::process::Command {
-        let mut cmd = std::process::Command::new(program);
-        cmd.env_remove("DISPLAY").envs(self.session_env());
-        if let Some(dir) = &self.stand_ins {
-            cmd.env("PATH", crate::stand_ins::search_path(dir));
-        }
-        cmd
-    }
-
-    /// What programs of this session need to find it: our Wayland socket, Xwayland's display, the IPC socket.
-    fn session_env(&self) -> Vec<(&'static str, OsString)> {
-        let mut env: Vec<(&'static str, OsString)> = vec![
-            ("WAYLAND_DISPLAY", self.socket_name.clone()),
-            ("XDG_SESSION_TYPE", "wayland".into()),
-            ("XDG_CURRENT_DESKTOP", "ri3".into()),
-            (ri3_ipc::SOCKET_ENV, self.ipc_socket.clone().into()),
-            (ri3_ipc::RI3_SOCKET_ENV, self.ipc_socket.clone().into()),
-        ];
-        // Electron 28 to 37 only run on Wayland when told to; newer ones go by XDG_SESSION_TYPE.
-        if std::env::var_os("ELECTRON_OZONE_PLATFORM_HINT").is_none() {
-            env.push(("ELECTRON_OZONE_PLATFORM_HINT", "auto".into()));
-        }
-        if let Some(display) = self.xwayland.display {
-            env.push(("DISPLAY", format!(":{display}").into()));
-        }
-        if let Some(name) = &self.agent_name {
-            // Chromium and Chrome run once per profile: with the user's profile they would open the page in the
-            // user's running browser instead of here. Kept per session name, so logins survive.
-            env.push(("CHROME_CONFIG_HOME", crate::agent::session_state_dir(name).join("config").into()));
-        }
-        env
-    }
-
-    /// Gives the session environment to programs D-Bus starts on demand, like the portal behind Chromium's file
-    /// chooser. Otherwise they open their windows wherever D-Bus itself was started, for an agent session in the
-    /// user's ri3. Only for a bus that belongs to this session: an agent's private one, or the user's on real
-    /// hardware (where systemd's user services get it too).
-    ///
-    /// Remembers what the user's services had before, for [`restore_session_env`].
-    pub fn export_session_env(&mut self) {
-        let systemd = matches!(self.backend, Backend::Udev(_));
-        if !systemd && std::env::var_os(crate::agent::PRIVATE_BUS_ENV).is_none() {
-            return;
-        }
-        // After a restart that is already known: the services have what the previous ri3 gave them.
-        if systemd && self.env_before.is_empty() {
-            self.env_before = shared_env(self.session_env().into_iter().map(|(name, _)| name));
-        }
-        let mut cmd = std::process::Command::new("dbus-update-activation-environment");
-        cmd.args(systemd.then_some("--systemd"));
-        for (name, value) in self.session_env() {
-            let mut assignment = OsString::from(format!("{name}="));
-            assignment.push(value);
-            cmd.arg(assignment);
-        }
-        match cmd.status() {
-            Ok(status) if status.success() => {}
-            result => tracing::warn!(?result, "could not update D-Bus's environment; portals may not work"),
-        }
-    }
-
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
         if let Some(hit) = self.lock_surface_under(pos) {
             return hit;
@@ -657,35 +454,6 @@ impl Ri3 {
             })
             .or_else(|| self.layer_surface_under(pos, false))
     }
-}
-
-/// Variables with the values they had, if any.
-pub type SharedEnv = Vec<(String, Option<String>)>;
-
-/// What the user's systemd has for `names`. Another session of the same user, like i3 on the next VT, put it there
-/// and shares it with ri3.
-fn shared_env(names: impl Iterator<Item = &'static str>) -> SharedEnv {
-    let output = std::process::Command::new("systemctl").args(["--user", "show-environment"]).output();
-    let text = output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    let value = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('=')).map(str::to_string);
-    names.map(|name| (name.to_string(), value(name))).collect()
-}
-
-/// Puts back what [`Ri3::export_session_env`] replaced, so services started after ri3 is gone find the session that
-/// is still there.
-pub fn restore_session_env(before: SharedEnv) {
-    let run = |program: &str, args: &[&str], values: Vec<String>| {
-        if !values.is_empty() {
-            let result = std::process::Command::new(program).args(args).args(values).status();
-            if !result.as_ref().is_ok_and(|s| s.success()) {
-                tracing::warn!(?result, "could not restore the environment of the user's services");
-            }
-        }
-    };
-    let (set, unset): (SharedEnv, SharedEnv) = before.into_iter().partition(|(_, value)| value.is_some());
-    let assignments = set.into_iter().map(|(name, value)| format!("{name}={}", value.unwrap_or_default())).collect();
-    run("dbus-update-activation-environment", &["--systemd"], assignments);
-    run("systemctl", &["--user", "unset-environment"], unset.into_iter().map(|(name, _)| name).collect());
 }
 
 #[derive(Default)]

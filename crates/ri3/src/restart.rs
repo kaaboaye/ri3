@@ -27,7 +27,8 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::shell::xdg::ToplevelSurface;
 
 use crate::agent::SavedSession;
-use crate::state::{ClientState, Ri3, SharedEnv};
+use crate::environment::SharedEnv;
+use crate::state::{ClientState, Ri3};
 use crate::windows::Windows;
 
 /// How long after a change the layout is saved; more changes meanwhile are saved along.

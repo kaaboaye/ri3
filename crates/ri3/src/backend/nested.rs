@@ -28,10 +28,11 @@ use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, EventQueue, QueueHandle};
 
 use super::CLEAR_COLOR;
+use super::nested_frames::{Frames, Picture};
 use crate::render::Scene;
 use crate::state::Ri3;
 
@@ -63,6 +64,8 @@ struct Client {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     configured: bool,
+    /// The parent asked for the next frame.
+    frame_wanted: bool,
     events: Vec<NestedEvent>,
 }
 
@@ -74,8 +77,7 @@ pub struct Nested {
     conn: Connection,
     queue: EventQueue<Client>,
     client: Client,
-    /// Whether the last frame changed anything that the parent has not seen yet.
-    dirty: bool,
+    frames: Frames,
     /// The render buffer holds a complete previous frame.
     rendered_once: bool,
 }
@@ -110,6 +112,7 @@ impl Nested {
             keyboard: None,
             pointer: None,
             configured: false,
+            frame_wanted: false,
             events: Vec::new(),
         };
 
@@ -141,7 +144,7 @@ impl Nested {
 
         // The window and its first commit are still buffered: send them, or the parent never sees us.
         conn.flush()?;
-        Ok(Nested { renderer, output, buffer, damage_tracker, conn, queue, client, dirty: true, rendered_once: false })
+        Ok(Nested { renderer, output, buffer, damage_tracker, conn, queue, client, frames: Frames::default(), rendered_once: false })
     }
 
     pub fn output(&self) -> &Output {
@@ -169,6 +172,11 @@ impl Nested {
             tracing::error!(?err, "lost the parent compositor");
             self.client.events.push(NestedEvent::Close);
         }
+        if std::mem::take(&mut self.client.frame_wanted) {
+            self.frames.wanted();
+        }
+        // The parent may be ready for what was drawn meanwhile.
+        self.present();
         let _ = self.conn.flush();
         std::mem::take(&mut self.client.events)
     }
@@ -182,7 +190,6 @@ impl Nested {
             self.rendered_once = false;
         }
         self.damage_tracker = OutputDamageTracker::from_output(&self.output);
-        self.dirty = true;
     }
 
     pub fn render(&mut self, scene: &mut Scene) {
@@ -193,39 +200,27 @@ impl Nested {
         match self.damage_tracker.render_output(&mut self.renderer, &mut framebuffer, age, &elements, CLEAR_COLOR) {
             Ok(result) => {
                 self.rendered_once = true;
-                if result.damage.is_some_and(|d| !d.is_empty()) {
-                    self.dirty = true;
+                if let Some(damage) = result.damage {
+                    self.frames.damage(damage);
                 }
             }
             Err(err) => tracing::warn!(?err, "render failed"),
         }
         drop(framebuffer);
-        if self.dirty && self.client.configured {
-            self.present();
-        }
+        self.present();
     }
 
-    /// Copies the rendered frame into a shm buffer and shows it in the parent's window.
+    /// Shows what has been drawn in the parent's window, if it is ready for a frame.
     fn present(&mut self) {
-        let (w, h) = (self.buffer.width() as i32, self.buffer.height() as i32);
-        let stride = w * 4;
-        let Ok((buffer, canvas)) = self.client.pool.create_buffer(w, h, stride, wl_shm::Format::Argb8888) else {
+        if !self.client.configured || !self.rendered_once {
             return;
-        };
-        let src_stride = self.buffer.stride();
-        let src = unsafe {
-            std::slice::from_raw_parts(self.buffer.data() as *const u8, src_stride * self.buffer.height())
-        };
-        for row in 0..h as usize {
-            let dst = &mut canvas[row * stride as usize..(row + 1) * stride as usize];
-            dst.copy_from_slice(&src[row * src_stride..row * src_stride + stride as usize]);
         }
-        let surface = self.client.window.wl_surface();
-        if buffer.attach_to(surface).is_ok() {
-            surface.damage_buffer(0, 0, w, h);
-            surface.commit();
-            self.dirty = false;
-        }
+        let (size, stride) = ((self.buffer.width() as i32, self.buffer.height() as i32), self.buffer.stride());
+        // Safety: the image owns that many bytes, and nothing draws into it meanwhile.
+        let pixels =
+            unsafe { std::slice::from_raw_parts(self.buffer.data() as *const u8, stride * self.buffer.height()) };
+        let Client { pool, window, .. } = &mut self.client;
+        self.frames.present(&Picture { pixels, stride, size }, pool, window, &self.queue.handle());
         let _ = self.conn.flush();
     }
 }
@@ -295,7 +290,9 @@ impl Ri3 {
 impl CompositorHandler for Client {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_wanted = true;
+    }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }

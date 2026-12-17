@@ -65,7 +65,8 @@ use super::gpu::{BufferHints, GpuRenderer, Gpus};
 use super::{Backend, CLEAR_COLOR};
 use crate::outputs::{identifier, monitor_identifier};
 use crate::render::{OutputElements, Scene};
-use crate::state::{Ri3, frame_time};
+use crate::frames::frame_time;
+use crate::state::Ri3;
 
 /// Formats for the monitors' framebuffers, in order of preference. 8 bits per channel is what every driver
 /// scans out well.

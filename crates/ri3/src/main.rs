@@ -7,9 +7,11 @@ mod bindings;
 mod closing;
 mod config;
 mod crash;
+mod environment;
 mod fences;
 mod focus;
 mod foreign_toplevel;
+mod frames;
 mod handlers;
 mod input;
 mod input_config;
@@ -224,7 +226,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.stop_bars();
     state.stop_nagbars();
     if !state.restarting {
-        state::restore_session_env(std::mem::take(&mut state.env_before));
+        environment::restore_session_env(std::mem::take(&mut state.env_before));
     }
     Ok(())
 }
