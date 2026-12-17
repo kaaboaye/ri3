@@ -53,6 +53,7 @@ run mouse 1280x720 mouse.config $(agent mouse)
 printf '# a comment\nfrobnicate everything\n' >target/e2e/nagbar-extra.config
 PAGER=/src/tests/e2e/nagbar-editor.sh VISUAL=/src/tests/e2e/nagbar-editor.sh run nagbar 1280x720 nagbar.config $(agent nagbar)
 run menus 1280x720 test.config $(agent menus)
+run browser 1280x720 test.config $(agent browser)
 # The tray's icons come over D-Bus.
 wrapper="dbus-run-session --"
 run tray 1280x720 tray.config $(agent tray)

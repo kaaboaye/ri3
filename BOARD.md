@@ -11,7 +11,8 @@ urgent. Finished things move to the end and are deleted after a while.
 
 | what | where | notes |
 | --- | --- | --- |
-| Managing windows feels slower than i3: opening, moving, closing | branch `perf-latency-benchmark-vs-i3` | in final tests. Layouts wait 30 ms at most instead of 200, and not for slow apps; benchmark next to the real i3; `ri3-msg -t timings`. Before merging: drop the committed `tests/perf/__pycache__` |
+| Agent sessions: `type` loses letters like `ł` in Chromium; a session's private D-Bus starts services that fight with the user's over the shared `XDG_RUNTIME_DIR` (document portal, darkman, keyring); `launch` always says success; no tool for i3 commands in the MCP; Chromium says it crashed after `session stop` | branch of the subagent "sesje agentów" | reported by an agent that used one |
+| Managing windows feels slower than i3: opening, moving, closing | branch `perf-latency-benchmark-vs-i3` | in final tests. Layouts wait 30 ms at most instead of 200, and not for slow apps; also cuts windows off at their tile (Chromium is at least 500 px wide and covered its neighbor); benchmark next to the real i3; `ri3-msg -t timings`. Before merging: drop the committed `tests/perf/__pycache__` |
 | A hot reload leaves the monitor dark for 2 s (1.4 s of it the monitor finding its signal again) | branch `seamless-restart-no-dark-screen` | never lose the signal, no mode set. The part in `ri3-session` works from the next login on |
 | Nothing under the pointer while dragging; text-input and input-method; shortcuts for remote desktops | branch `ri3-dnd-icon-text-input-shortcuts-inhibit` | |
 | Portals: GlobalShortcuts (push-to-talk on a single key), Screenshot, PickColor | branch `portal-global-shortcuts-screenshot` | afterwards install the changed `contrib/ri3.portal` and `ri3-portals.conf` |
@@ -53,10 +54,12 @@ tell the developer what to try, remove the worktree.
   session before.
 - X11 apps are blurry on scaled monitors. Icons of X11 windows from `_NET_WM_ICON`. Tooltips of tray icons.
 - smithay can deadlock when an X11 window is unmapped; ri3 works around it. Reporting it upstream needs the developer's OK.
+- Chromium cuts emoji typed by key to 16 bits; text-input (see above) may be the way around it.
 - Custom modes, adaptive sync, the pointer in screenshots, dmabuf screencopy.
 
 ## Done lately
 
+- 2026-12-17 Clicks and menus were 10 px off in windows with a margin for their shadow, such as Chromium's.
 - 2026-12-17 Fullscreen of windows in tabs, stacks and splits (black before); apps can make themselves fullscreen (YouTube's
   `f`, F11). Confirmed by the developer.
 - 2026-12-17 Automatic login starts ri3. Screen locking, screenshots, suspend lock in the developer's config.

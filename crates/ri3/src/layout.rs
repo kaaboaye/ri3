@@ -229,8 +229,8 @@ impl Ri3 {
                     continue;
                 }
                 if let Some(window) = self.windows.get(*id).cloned() {
-                    let offset = window.geometry().loc;
-                    self.space.map_element(window, (rect.x - offset.x, rect.y - offset.y), false);
+                    // Where the window itself starts. The space knows that a margin for its shadow is around it.
+                    self.space.map_element(window, (rect.x, rect.y), false);
                 }
             }
         }
