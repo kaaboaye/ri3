@@ -176,6 +176,11 @@ impl Binding {
                 }
             },
         };
+        // The grammar takes `$mod` as it is, and i3 ignores it then: the binding would be for the bare key.
+        if modifiers.is_some_and(|names| names.contains("$mod")) {
+            problems.push(Problem::Error(format!("$mod is not set, ignoring the binding for {key}")));
+            return None;
+        }
         let modifiers = Modifiers::from_names(modifiers.unwrap_or_default());
         let groups = [Modifiers::GROUP1, Modifiers::GROUP2, Modifiers::GROUP3, Modifiers::GROUP4];
         if groups.iter().filter(|&&group| modifiers.contains(group)).count() > 1 {

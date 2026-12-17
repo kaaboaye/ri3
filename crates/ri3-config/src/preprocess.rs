@@ -22,6 +22,17 @@ impl Variables {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
 
+    /// Adds the variables of `other` that are not defined here. Returns whether there were any.
+    pub fn add_missing(&mut self, other: &Variables) -> bool {
+        let before = self.entries.len();
+        for (key, value) in &other.entries {
+            if self.get(key).is_none() {
+                self.upsert(key, value);
+            }
+        }
+        self.entries.len() > before
+    }
+
     /// Replaces every variable (matched case-insensitively) with its value.
     pub fn substitute(&self, text: &str) -> String {
         if self.entries.is_empty() {
@@ -59,6 +70,8 @@ impl Variables {
 /// Result of preprocessing one config file.
 #[derive(Debug, Default, Clone)]
 pub struct Preprocessed {
+    /// The text with continuations joined, before substitution.
+    pub joined: String,
     /// The text to parse: continuations joined, variables substituted.
     pub text: String,
     /// True if a `set` line was malformed (i3 then shows its error bar).
@@ -124,7 +137,7 @@ pub fn preprocess(raw: &str, vars: &mut Variables) -> Preprocessed {
     // A continuation on the last line has nothing to join with; keep what we have.
     buf.push_str(&pending);
 
-    Preprocessed { text: vars.substitute(&buf), invalid_sets }
+    Preprocessed { text: vars.substitute(&buf), joined: buf, invalid_sets }
 }
 
 #[cfg(test)]

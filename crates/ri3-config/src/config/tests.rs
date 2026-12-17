@@ -537,10 +537,36 @@ include ~/../ri3\\ no-such-dir/x \"$HOME/../ri3-nope\"/y 'conf.d/late.cfg'
     assert!(warnings.iter().all(|(line, message)| line.is_some() && message.starts_with("include: skipping")));
 
     let commands: Vec<&str> = result.config.modes[0].bindings.iter().map(|b| b.command.as_str()).collect();
-    // a.conf is read before b.conf sets $term; the parent's $browser is only set in a.conf, after the parent
-    // was preprocessed; late.cfg sees everything.
-    assert_eq!(commands, ["nop a", "exec $term", "exec $browser", "exec foot"]);
+    // a.conf is read before b.conf sets $term; late.cfg and, unlike in i3, the parent see everything.
+    assert_eq!(commands, ["nop a", "exec $term", "exec firefox", "exec foot"]);
     assert_eq!(result.config.mode("m").unwrap().bindings.len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Where a file sets a variable itself, included files do not change what it means there, like in i3.
+#[test]
+fn variables_of_included_files() {
+    let dir = std::env::temp_dir().join(format!("ri3-config-variables-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write("i3", "set $mod Mod4\nset $term xterm\nbindsym $mod+a exec $term\n");
+    write(
+        "config",
+        "set $term foot
+bindsym $mod+x nop too early
+include i3
+bindsym $mod+b exec $term
+mode \"m\" {
+    bindsym $mod+c nop
+}
+",
+    );
+    let result = Config::load(dir.join("config"));
+    assert_eq!(error_messages(&result), [(Some(2), "$mod is not set, ignoring the binding for x".into())]);
+    let bindings: Vec<(Modifiers, &str)> =
+        result.config.modes[0].bindings.iter().map(|b| (b.modifiers, b.command.as_str())).collect();
+    assert_eq!(bindings, [(Modifiers::MOD4, "exec xterm"), (Modifiers::MOD4, "exec foot")]);
+    assert_eq!(result.config.mode("m").unwrap().bindings[0].modifiers, Modifiers::MOD4);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -554,7 +580,7 @@ fn bindings_of_the_including_file_win() {
         "config",
         "bindsym Mod4+a nop ri3 a
 include i3
-bindsym Mod4+c nop ri3 c
+bindsym $mod+c nop ri3 c
 mode \"m\" {
     bindsym x nop ri3 x
 }
@@ -562,8 +588,9 @@ mode \"m\" {
     );
     write(
         "i3",
-        "bindsym Mod4+a nop i3 a
-bindsym Mod4+b nop i3 b
+        "set $mod Mod4
+bindsym $mod+a nop i3 a
+bindsym $mod+b nop i3 b
 bindsym Mod4+c nop i3 c
 mode \"m\" {
     bindsym x nop i3 x

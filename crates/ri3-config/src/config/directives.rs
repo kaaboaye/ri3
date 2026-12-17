@@ -69,13 +69,30 @@ impl Loader {
     }
 
     /// Loads config text named `file`, resolving relative includes against `dir`.
+    ///
+    /// i3 substitutes variables before it looks at `include` lines, so a file cannot use the variables of the
+    /// files it includes. Here the lines after the `include` can: a ri3 config around an i3 config uses its `$mod`.
     pub(super) fn load_text(&mut self, raw: &str, file: &str, dir: &Path) {
-        let preprocessed = preprocess(raw, &mut self.variables);
+        let mut preprocessed = preprocess(raw, &mut self.variables);
+        // What the text was substituted with, and how many of its lines are applied.
+        let mut variables = self.variables.clone();
+        let mut applied = 0;
         if preprocessed.invalid_sets {
             let message = "malformed `set` line: variable names must start with $".to_string();
             self.error(LoadError::Semantic(Diagnostic { file: file.to_string(), line: None, message }));
         }
-        for (line, event) in parse_config_located(&preprocessed.text, file) {
+        while let Some(include) = self.apply_lines(&preprocessed.text, applied, file, dir) {
+            applied = include;
+            if variables.add_missing(&self.variables) {
+                preprocessed.text = variables.substitute(&preprocessed.joined);
+            }
+        }
+    }
+
+    /// Applies the lines of `text` after line `applied`, up to and including the next `include`, whose line it
+    /// returns.
+    fn apply_lines(&mut self, text: &str, applied: usize, file: &str, dir: &Path) -> Option<usize> {
+        for (line, event) in parse_config_located(text, file).into_iter().filter(|(line, _)| *line > applied) {
             match event {
                 ConfigEvent::Error(error) => self.error(LoadError::Syntax { file: file.to_string(), error }),
                 ConfigEvent::Call(call) => {
@@ -90,9 +107,13 @@ impl Loader {
                             Problem::Warning(message) => self.warnings.push(at(message)),
                         }
                     }
+                    if call.func == "cfg_include" {
+                        return Some(line);
+                    }
                 }
             }
         }
+        None
     }
 
     pub(super) fn error(&mut self, error: LoadError) {
