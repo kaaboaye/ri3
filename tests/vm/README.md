@@ -25,7 +25,8 @@ To look around by hand, keep a VM running:
   ri3 was built with. It boots systemd: logind, udev and getty are the real ones, and the user `dev` is logged in on
   every console. `/src` is the repository (read-only).
 - The GPU is virtio-gpu with virgl: the guest's Mesa draws through the host's GPU. It has two monitors, the second one
-  unplugged at first. `second_gpu` adds one without a renderer, the kernel's vkms.
+  unplugged at first. `second_gpu` adds one without a renderer, the kernel's vkms; `gamma` reads its gamma ramps
+  (`gamma.py`), which virtio-gpu does not have. `gestures` makes a touchpad from uinput (`touchpad.py`).
 - `vm.py` controls the VM: keyboard and mouse through QMP, commands through a small agent in the guest, monitors through
   one VNC server each. VNC is the only way to see pictures that stay on the GPU, and to plug monitors.
 - `kms_trace.py` records with the kernel's function tracer when monitors are turned off, get a mode or show the console. The

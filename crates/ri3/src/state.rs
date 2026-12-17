@@ -144,6 +144,8 @@ pub struct Ri3 {
     pub pacing: crate::pacing::Pacing,
     /// Night light: programs' gamma ramps for the monitors.
     pub gamma: crate::gamma::GammaControls,
+    /// Workspaces for other bars and pagers.
+    pub ext_workspaces: crate::ext_workspace::ExtWorkspaces,
     /// The window list for launchers and taskbars.
     pub foreign_toplevels: crate::foreign_toplevel::ForeignToplevels,
     /// Screen capture for clients (grim, wf-recorder).
@@ -194,6 +196,7 @@ impl Ri3 {
         let lock = crate::lock::Lock::new(&dh, loop_handle.clone());
         let protocols = crate::protocols::Protocols::new(&dh, &primary_selection_state);
         let pacing = crate::pacing::Pacing::new(&dh);
+        crate::ext_workspace::create_global(&dh);
         let foreign_toplevels = crate::foreign_toplevel::ForeignToplevels::new(&dh);
         let screencopy = crate::screencopy::Screencopy::new(&dh);
         let output_power = crate::output_power::OutputPower::new(&dh);
@@ -329,6 +332,7 @@ impl Ri3 {
             protocols,
             pacing,
             gamma: Default::default(),
+            ext_workspaces: Default::default(),
             foreign_toplevels,
             screencopy,
             output_power,

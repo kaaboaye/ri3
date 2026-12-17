@@ -11,7 +11,7 @@ use wayland_protocols::ext::{
     data_control::v1::client::ext_data_control_manager_v1, foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1,
     idle_notify::v1::client::ext_idle_notifier_v1, image_capture_source::v1::client as capture_source,
     image_copy_capture::v1::client::ext_image_copy_capture_manager_v1,
-    session_lock::v1::client::ext_session_lock_manager_v1,
+    session_lock::v1::client::ext_session_lock_manager_v1, workspace::v1::client::ext_workspace_manager_v1,
 };
 use wayland_protocols::wp::{
     alpha_modifier::v1::client::wp_alpha_modifier_v1, commit_timing::v1::client::wp_commit_timing_manager_v1,
@@ -66,6 +66,7 @@ fn globals() -> &'static [&'static Interface] {
             capture_source::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1::interface(),
             ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1::interface(),
             ext_session_lock_manager_v1::ExtSessionLockManagerV1::interface(),
+            ext_workspace_manager_v1::ExtWorkspaceManagerV1::interface(),
             wp_alpha_modifier_v1::WpAlphaModifierV1::interface(),
             wp_commit_timing_manager_v1::WpCommitTimingManagerV1::interface(),
             wp_content_type_manager_v1::WpContentTypeManagerV1::interface(),
@@ -176,6 +177,8 @@ pub fn keep(interface: &str, request: &'static str) -> Keep {
         ("zwlr_screencopy_frame_v1" | "ext_image_copy_capture_frame_v1", _) => Keep::Nothing,
         ("zwlr_output_configuration_v1", "apply" | "test") => Keep::Nothing,
         ("zwlr_foreign_toplevel_handle_v1", _) => Keep::Nothing,
+        ("ext_workspace_manager_v1", "commit" | "stop") => Keep::Nothing,
+        ("ext_workspace_handle_v1" | "ext_workspace_group_handle_v1", _) => Keep::Nothing,
         _ => Keep::Last(request),
     }
 }
@@ -188,6 +191,7 @@ pub fn farewell(interface: &str) -> Option<&'static str> {
         "zwlr_screencopy_frame_v1" | "ext_image_copy_capture_frame_v1" => "failed",
         "ext_image_copy_capture_session_v1" => "stopped",
         "zwlr_foreign_toplevel_handle_v1" | "ext_foreign_toplevel_handle_v1" => "closed",
+        "ext_workspace_handle_v1" | "ext_workspace_group_handle_v1" => "removed",
         "zwlr_output_head_v1" | "zwlr_output_mode_v1" => "finished",
         "zwlr_output_configuration_v1" => "cancelled",
         "wp_presentation_feedback" => "discarded",
@@ -223,6 +227,7 @@ mod tests {
             "ext_foreign_toplevel_list_v1",
             "zwlr_output_manager_v1",
             "wp_presentation",
+            "ext_workspace_manager_v1",
         ];
         for name in [
             "xdg_popup",
@@ -235,6 +240,8 @@ mod tests {
             "zwlr_output_mode_v1",
             "zwlr_output_configuration_v1",
             "wp_presentation_feedback",
+            "ext_workspace_handle_v1",
+            "ext_workspace_group_handle_v1",
         ] {
             let interface = managers.iter().find_map(|m| find(global(m).unwrap(), name, &mut Vec::new()));
             let interface = interface.unwrap_or_else(|| panic!("no interface {name}"));

@@ -16,6 +16,10 @@
 //!     protocols_client gamma OUTPUT warm|linear|bad   takes the gamma control of an output (`wlr-gamma-control`),
 //!                                                  prints `size N` and sets a warm, linear or wrongly sized table
 //!                                                  (`set`), or prints `failed`; stays until killed
+//!     protocols_client workspaces                  the workspaces (`ext-workspace`), one line at every `done`:
+//!                                                  `OUTPUT: NAME[*!] …` per group (* active, ! urgent); on stdin
+//!                                                  `activate NAME`, `assign NAME OUTPUT`, `create OUTPUT NAME`, each
+//!                                                  with a commit
 //!     protocols_client fixes                       makes a registry and destroys it through `wl_fixes`, prints `fixed`
 //!     protocols_client vpointer ACTION…            a virtual pointer (`wlr-virtual-pointer`) does each of: `abs X Y`
 //!                                                  (on the whole layout), `abs-on OUTPUT X Y`, `rel DX DY`, `click`,
@@ -41,6 +45,11 @@ use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::{GlobalList, registry_queue_init};
 use wayland_client::protocol::{wl_fixes::WlFixes, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_protocols::ext::workspace::v1::client::{
+    ext_workspace_group_handle_v1::{self, ExtWorkspaceGroupHandleV1},
+    ext_workspace_handle_v1::{self, ExtWorkspaceHandleV1},
+    ext_workspace_manager_v1::{self, ExtWorkspaceManagerV1},
+};
 use wayland_protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
 use wayland_protocols::wp::commit_timing::v1::client::{
     wp_commit_timer_v1::WpCommitTimerV1, wp_commit_timing_manager_v1::WpCommitTimingManagerV1,
@@ -95,6 +104,17 @@ struct App {
     timer: Option<(WpCommitTimerV1, Duration)>,
     sent: Option<std::time::Instant>,
     drawn: bool,
+    workspaces: Workspaces,
+}
+
+/// What `workspaces` heard.
+#[derive(Default)]
+struct Workspaces {
+    manager: Option<ExtWorkspaceManagerV1>,
+    /// Group, its outputs' names.
+    groups: Vec<(ExtWorkspaceGroupHandleV1, Vec<String>)>,
+    /// Workspace, name, state, coordinates, its group.
+    workspaces: Vec<(ExtWorkspaceHandleV1, String, u32, u32, Option<ExtWorkspaceGroupHandleV1>)>,
 }
 
 fn main() {
@@ -123,6 +143,7 @@ fn main() {
         timer: None,
         sent: None,
         drawn: false,
+        workspaces: Workspaces::default(),
     };
     event_loop.dispatch(Duration::from_millis(200), &mut app).expect("dispatch");
     conn.roundtrip().expect("roundtrip");
@@ -210,6 +231,18 @@ fn main() {
             let manager: ZwlrGammaControlManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("zwlr_gamma_control_manager_v1");
             manager.get_gamma_control(&output, &qh, GammaTable(arg(2)));
         }
+        Some("workspaces") => {
+            app.workspaces.manager = Some(globals.bind(&qh, 1..=1, WorkspaceEvents).expect("ext_workspace_manager_v1"));
+            let (sender, lines) = smithay_client_toolkit::reexports::calloop::channel::channel();
+            std::thread::spawn(move || std::io::stdin().lines().map_while(Result::ok).try_for_each(|line| sender.send(line)));
+            app.loop_handle
+                .insert_source(lines, |event, _, app| {
+                    use smithay_client_toolkit::reexports::calloop::channel::Event;
+                    let Event::Msg(line) = event else { return app.exit = true };
+                    app.workspace_action(&line);
+                })
+                .expect("stdin");
+        }
         Some("fixes") => {
             let fixes: WlFixes = globals.bind(&qh, 1..=1, Noop).expect("wl_fixes");
             let registry = conn.display().get_registry(&qh, Noop);
@@ -273,6 +306,40 @@ impl App {
         self.color = 0xff_80_20_20;
         self.sent = Some(std::time::Instant::now());
         self.fill(&surface, 300, 200);
+    }
+
+    fn workspace_action(&mut self, line: &str) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let w = &self.workspaces;
+        let workspace = |name: &str| w.workspaces.iter().find(|ws| ws.1 == name).map(|ws| ws.0.clone());
+        let group = |output: &str| w.groups.iter().find(|g| g.1.iter().any(|o| o == output)).map(|g| g.0.clone());
+        match words[..] {
+            ["activate", name] => workspace(name).expect("such a workspace").activate(),
+            ["assign", name, output] => workspace(name).expect("such a workspace").assign(&group(output).expect("such a group")),
+            ["create", output, name] => group(output).expect("such a group").create_workspace(name.to_string()),
+            _ => usage(),
+        }
+        if let Some(manager) = &self.workspaces.manager {
+            manager.commit();
+        }
+    }
+
+    fn say_workspaces(&self) {
+        let w = &self.workspaces;
+        let groups: Vec<String> = w
+            .groups
+            .iter()
+            .map(|(group, outputs)| {
+                let mut members: Vec<_> = w.workspaces.iter().filter(|ws| ws.4.as_ref() == Some(group)).collect();
+                members.sort_by_key(|ws| ws.3);
+                let names: Vec<String> = members
+                    .iter()
+                    .map(|ws| format!("{}{}{}", ws.1, if ws.2 & 1 != 0 { "*" } else { "" }, if ws.2 & 2 != 0 { "!" } else { "" }))
+                    .collect();
+                format!("{}: {}", outputs.join(","), names.join(" "))
+            })
+            .collect();
+        say(&groups.join(" | "));
     }
 
     fn follow_gestures(&mut self, qh: &QueueHandle<App>, pointer: &wl_pointer::WlPointer) {
@@ -386,6 +453,75 @@ impl Dispatch2<ZwlrGammaControlV1, App> for GammaTable {
             zwlr_gamma_control_v1::Event::Failed => {
                 say("failed");
                 app.exit = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+struct WorkspaceEvents;
+
+impl Dispatch2<ExtWorkspaceManagerV1, App> for WorkspaceEvents {
+    fn event(&self, app: &mut App, _: &ExtWorkspaceManagerV1, event: ext_workspace_manager_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+        match event {
+            ext_workspace_manager_v1::Event::WorkspaceGroup { workspace_group } => {
+                app.workspaces.groups.push((workspace_group, Vec::new()));
+            }
+            ext_workspace_manager_v1::Event::Workspace { workspace } => {
+                app.workspaces.workspaces.push((workspace, String::new(), 0, 0, None));
+            }
+            ext_workspace_manager_v1::Event::Done => app.say_workspaces(),
+            ext_workspace_manager_v1::Event::Finished => app.exit = true,
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(App, ExtWorkspaceManagerV1, [
+        ext_workspace_manager_v1::EVT_WORKSPACE_GROUP_OPCODE => (ExtWorkspaceGroupHandleV1, WorkspaceEvents),
+        ext_workspace_manager_v1::EVT_WORKSPACE_OPCODE => (ExtWorkspaceHandleV1, WorkspaceEvents),
+    ]);
+}
+
+impl Dispatch2<ExtWorkspaceGroupHandleV1, App> for WorkspaceEvents {
+    fn event(&self, app: &mut App, group: &ExtWorkspaceGroupHandleV1, event: ext_workspace_group_handle_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+        use ext_workspace_group_handle_v1::Event;
+        let name = |o: &wl_output::WlOutput| app.outputs.info(o).and_then(|i| i.name).unwrap_or_default();
+        match event {
+            Event::OutputEnter { output } => {
+                let name = name(&output);
+                if let Some(g) = app.workspaces.groups.iter_mut().find(|g| g.0 == *group) {
+                    g.1.push(name);
+                }
+            }
+            Event::WorkspaceEnter { workspace } => {
+                if let Some(ws) = app.workspaces.workspaces.iter_mut().find(|w| w.0 == workspace) {
+                    ws.4 = Some(group.clone());
+                }
+            }
+            Event::WorkspaceLeave { workspace } => {
+                if let Some(ws) = app.workspaces.workspaces.iter_mut().find(|w| w.0 == workspace) {
+                    ws.4 = None;
+                }
+            }
+            Event::Removed => app.workspaces.groups.retain(|g| g.0 != *group),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch2<ExtWorkspaceHandleV1, App> for WorkspaceEvents {
+    fn event(&self, app: &mut App, handle: &ExtWorkspaceHandleV1, event: ext_workspace_handle_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+        use ext_workspace_handle_v1::Event;
+        let Some(ws) = app.workspaces.workspaces.iter_mut().find(|w| w.0 == *handle) else { return };
+        match event {
+            Event::Name { name } => ws.1 = name,
+            Event::State { state } => ws.2 = state.into(),
+            Event::Coordinates { coordinates } => {
+                ws.3 = coordinates.get(..4).map_or(0, |b| u32::from_ne_bytes(b.try_into().unwrap()));
+            }
+            Event::Removed => {
+                handle.destroy();
+                app.workspaces.workspaces.retain(|w| w.0 != *handle);
             }
             _ => {}
         }

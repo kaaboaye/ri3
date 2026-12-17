@@ -112,6 +112,7 @@ impl Ri3 {
         }
         self.update_foreign_toplevels();
         self.update_ewmh();
+        self.update_ext_workspaces();
     }
 
     /// Starts the queued layout, unless another one is still waiting for its windows.

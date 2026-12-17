@@ -12,6 +12,7 @@ mod crash;
 mod drag;
 mod environment;
 mod ewmh;
+mod ext_workspace;
 mod fences;
 mod focus;
 mod gamma;
