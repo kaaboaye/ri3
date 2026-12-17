@@ -2,8 +2,11 @@
 //! the user.
 
 use std::ffi::OsString;
+use std::io;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::backend::Backend;
 use crate::state::Ri3;
@@ -11,10 +14,27 @@ use crate::state::Ri3;
 /// Variables with the values they had, if any.
 pub type SharedEnv = Vec<(String, Option<String>)>;
 
+/// How long the user's D-Bus and systemd may take before ri3 goes on without their answer.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// Runs a command to its end, but does not wait longer than `limit` for it: the desktop has to start, and to end, also
+/// when D-Bus or systemd hang. A late command still does its work.
+fn run_in_time(mut command: Command, limit: Duration) -> io::Result<Output> {
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || done.send(command.stdin(Stdio::null()).output()));
+    result.recv_timeout(limit).unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "it takes too long")))
+}
+
 /// What the user's systemd has for `names`. Another session of the same user, like i3 on the next VT, put it there
-/// and shares it with ri3.
+/// and shares it with ri3. Nothing if it does not say in time, so that nothing is put back later either.
 fn shared_env(names: impl Iterator<Item = &'static str>) -> SharedEnv {
-    let output = Command::new("systemctl").args(["--user", "show-environment"]).output();
+    let mut command = Command::new("systemctl");
+    command.args(["--user", "show-environment"]);
+    let output = run_in_time(command, PATIENCE);
+    if output.as_ref().is_err_and(|err| err.kind() == io::ErrorKind::TimedOut) {
+        tracing::warn!("systemctl --user does not answer, going on without it");
+        return SharedEnv::new();
+    }
     let text = output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let value = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('=')).map(str::to_string);
     names.map(|name| (name.to_string(), value(name))).collect()
@@ -25,8 +45,10 @@ fn shared_env(names: impl Iterator<Item = &'static str>) -> SharedEnv {
 pub fn restore_session_env(before: SharedEnv) {
     let run = |program: &str, args: &[&str], values: Vec<String>| {
         if !values.is_empty() {
-            let result = Command::new(program).args(args).args(values).status();
-            if !result.as_ref().is_ok_and(|s| s.success()) {
+            let mut command = Command::new(program);
+            command.args(args).args(values);
+            let result = run_in_time(command, PATIENCE);
+            if !result.as_ref().is_ok_and(|o| o.status.success()) {
                 tracing::warn!(?result, "could not restore the environment of the user's services");
             }
         }
@@ -104,8 +126,8 @@ impl Ri3 {
             assignment.push(value);
             cmd.arg(assignment);
         }
-        let mut update = move || match cmd.status() {
-            Ok(status) if status.success() => {}
+        let update = move || match run_in_time(cmd, PATIENCE) {
+            Ok(output) if output.status.success() => {}
             result => tracing::warn!(?result, "could not update D-Bus's environment; portals may not work"),
         };
         if self.handover.is_some() {
@@ -114,5 +136,22 @@ impl Ri3 {
         } else {
             update();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_that_hang_are_not_waited_for() {
+        let mut quick = Command::new("echo");
+        quick.arg("answer");
+        assert_eq!(run_in_time(quick, Duration::from_secs(20)).unwrap().stdout, b"answer\n");
+        let mut hangs = Command::new("sleep");
+        hangs.arg("5");
+        let before = std::time::Instant::now();
+        assert_eq!(run_in_time(hangs, Duration::from_millis(50)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(before.elapsed() < Duration::from_secs(4));
     }
 }
