@@ -236,6 +236,15 @@ pub struct Gaps {
     pub left: i32,
 }
 
+/// Where a workspace was before its output went away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Displaced {
+    /// The output's name.
+    pub output: String,
+    /// It was the workspace the output showed.
+    pub visible: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Con {
     pub id: ConId,
@@ -272,6 +281,8 @@ pub struct Con {
     pub window: Option<WindowInfo>,
     /// Per-workspace gaps (added to the global ones).
     pub gaps: Gaps,
+    /// A workspace whose output went away, until it returns (see [`crate::Tree::remove_output`]).
+    pub displaced: Option<Displaced>,
     pub owner: Owner,
     /// The `for_window` rules that already ran for this window; i3 runs each rule at most once per window.
     pub ran_for_window: Vec<(Criteria, String)>,
@@ -321,6 +332,7 @@ impl Con {
             window_icon_padding: -1,
             window: None,
             gaps: Gaps::default(),
+            displaced: None,
             owner: Owner::User,
             ran_for_window: Vec::new(),
             rect: Rect::default(),

@@ -409,6 +409,7 @@ impl Tree {
         }
 
         self.detach(ws);
+        self.get_mut(ws).displaced = None;
         if was_visible && let Some(&next) = self.get(old_content).focus.first() {
             self.show_workspace(next, owner);
         }

@@ -1,6 +1,8 @@
 use ri3_ipc::EventType;
 
 use super::Fixture;
+use crate::con::*;
+use crate::rect::Rect;
 use crate::settings::Settings;
 
 fn with_workspaces(names: &[&str]) -> Fixture {
@@ -165,4 +167,94 @@ fn move_workspace_to_output() {
     // Now OUT-2 needs a new workspace, and the empty workspace 3 is closed.
     assert_eq!(f.workspace_names(), ["1", "2"]);
     assert_eq!(f.ws_name(), "1");
+}
+
+/// The second monitor of [`Fixture::with_two_outputs`] goes away and comes back.
+fn unplug(f: &mut Fixture) {
+    let output = f.tree.output_by_name("OUT-2").unwrap();
+    f.tree.remove_output(output);
+}
+
+fn replug(f: &mut Fixture) -> ConId {
+    f.tree.add_output("OUT-2", Rect::new(1000, 0, 1000, 600), Owner::User)
+}
+
+#[test]
+fn workspaces_return_with_their_output() {
+    let mut f = Fixture::with_two_outputs();
+    f.open("a"); // Workspace 1 on OUT-1.
+    f.ok("workspace 2"); // OUT-2 shows it.
+    f.open("b");
+    f.ok("workspace 3");
+    f.open("c");
+    f.ok("workspace 4");
+    f.open("d");
+    f.ok("workspace 3");
+    f.ok("workspace 1");
+
+    unplug(&mut f);
+    assert_eq!(f.workspace_names(), ["1", "2", "3", "4"]);
+    assert_eq!((f.ws_name().as_str(), f.focused_name().as_str()), ("1", "a"), "focus stays");
+    // One the user moved for good while the monitor was away does not return.
+    f.ok("workspace 4");
+    f.tree.add_output("OUT-3", Rect::new(0, 600, 1000, 600), Owner::User);
+    f.ok("move workspace to output OUT-3");
+    f.ok("workspace 1");
+
+    let out2 = replug(&mut f);
+    let on = |f: &Fixture, ws: &str| f.tree.get(f.tree.output_of(f.ws_named(ws)).unwrap()).name().to_string();
+    assert_eq!(["1", "2", "3", "4"].map(|ws| on(&f, ws)), ["OUT-1", "OUT-2", "OUT-2", "OUT-3"]);
+    assert_eq!(f.tree.visible_workspace(out2), Some(f.ws_named("3")), "shows what it showed before");
+    assert_eq!(f.focused_name(), "a");
+}
+
+#[test]
+fn focus_stays_visible_when_its_output_goes_away() {
+    let mut f = Fixture::with_two_outputs();
+    f.open("a");
+    f.ok("workspace 2");
+    f.open("b");
+    unplug(&mut f);
+    assert_eq!((f.ws_name().as_str(), f.focused_name().as_str()), ("2", "b"));
+    assert!(f.tree.is_visible_workspace(f.ws()), "the focused workspace is on screen");
+
+    // It also keeps the focus on its way back, and OUT-1 shows its own workspace again.
+    let out2 = replug(&mut f);
+    assert_eq!(f.focused_name(), "b");
+    assert_eq!(f.tree.visible_workspace(out2), Some(f.ws_named("2")));
+    let out1 = f.tree.output_by_name("OUT-1").unwrap();
+    assert_eq!(f.tree.visible_workspace(out1), Some(f.ws_named("1")));
+}
+
+#[test]
+fn empty_workspaces_do_not_outlive_their_output() {
+    let mut f = Fixture::with_two_outputs();
+    f.open("a");
+    unplug(&mut f);
+    assert_eq!(f.workspace_names(), ["1"], "the empty workspace 2 of OUT-2 is gone");
+    assert!(f.events().iter().all(|(_, change)| change != "init"), "no replacements on the dying output");
+    replug(&mut f);
+    assert_eq!(f.workspace_names(), ["1", "2"]);
+
+    // The one the user is on stays.
+    f.ok("workspace 2");
+    unplug(&mut f);
+    assert_eq!((f.workspace_names(), f.ws_name()), (vec!["1".to_string(), "2".into()], "2".to_string()));
+}
+
+#[test]
+fn floating_windows_follow_their_output() {
+    let mut f = Fixture::with_two_outputs();
+    f.ok("workspace 2");
+    let dialog = f.open_floating("dialog", (200, 100));
+    let frame = f.tree.get(dialog).parent.unwrap();
+    f.ok("move position 1100 50");
+    let at = |f: &Fixture| (f.tree.get(frame).rect.x, f.tree.get(frame).rect.y);
+    assert_eq!(at(&f), (1100, 50));
+    unplug(&mut f);
+    assert_eq!(at(&f), (100, 50), "at the same place of the remaining output");
+    let out2 = replug(&mut f);
+    assert_eq!(at(&f), (1100, 50));
+    f.tree.set_output_rect(out2, Rect::new(2000, 0, 1000, 600));
+    assert_eq!(at(&f), (2100, 50), "also when the output itself moves");
 }
