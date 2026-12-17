@@ -226,9 +226,6 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let xwayland = options.xwayland;
     let mut state = Ri3::new(&mut event_loop, display, options, keeper, prepared)?;
     let restored = state.restore();
-    if restored && let Backend::Udev(udev) = &mut state.backend {
-        udev.keep_pictures = true;
-    }
     state.apply_input_config();
     state.wait_for_session(&mut event_loop)?;
     state.start_backend()?;
@@ -252,15 +249,16 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.start_handover();
 
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;
-    state.stop_bars();
     state.stop_nagbars();
     if state.restarting {
+        state.stop_foreign_bars();
         // Closing everything in order would take the picture off the monitors.
         if let Backend::Udev(udev) = &mut state.backend {
             udev.leave_pictures();
             std::mem::forget(state);
         }
     } else {
+        state.stop_bars();
         // Nothing that ri3 started is left to use it.
         if let Some(dir) = &state.stand_ins {
             let _ = std::fs::remove_dir_all(dir);

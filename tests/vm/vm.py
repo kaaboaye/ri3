@@ -247,6 +247,8 @@ class Vm:
         for down, order in ((True, keys), (False, keys[::-1])):
             for key in order:
                 self.command("input-send-event", events=[{"type": "key", "data": {"down": down, "key": key}}])
+        # The guest's kernel keeps some 16 key presses for a program that is busy, and drops all of them when there are more.
+        time.sleep(0.004)
 
     def type(self, text):
         for char in text:

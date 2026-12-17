@@ -1,6 +1,7 @@
 //! The bar's state and behaviour, ported from i3bar: config, workspaces and binding mode from IPC, the status
 //! command, when the bar is shown, and what clicks do.
 
+use std::path::PathBuf;
 use std::process::ChildStdout;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use wayland_client::Connection;
 
 use crate::config::{ButtonColors, Colors, workspace_label};
 use crate::draw::{self, Label};
-use crate::ipc::Ipc;
+use crate::ipc::{Events, Ipc};
 use crate::layout::{self, BarLayout, Hit};
 use crate::popup::OpenMenu;
 use crate::protocol::{Block, Click, Update};
@@ -22,10 +23,17 @@ use crate::status::{self, Status};
 use crate::tray_icons::TrayIcons;
 use crate::wayland::Wl;
 
+/// How often to look for ri3 while it restarts.
+const RETRY: Duration = Duration::from_millis(10);
+
 pub struct App {
     pub loop_handle: LoopHandle<'static, App>,
     pub conn: Connection,
+    /// Where to find ri3.
+    socket: PathBuf,
     pub ipc: Ipc,
+    /// ri3 is away, and looked for.
+    reconnecting: bool,
     pub config: BarConfig,
     /// `-t`: honour the alpha of colors.
     pub transparency: bool,
@@ -53,6 +61,7 @@ impl App {
     pub fn new(
         loop_handle: LoopHandle<'static, App>,
         conn: Connection,
+        socket: PathBuf,
         ipc: Ipc,
         config: BarConfig,
         transparency: bool,
@@ -63,7 +72,9 @@ impl App {
         App {
             loop_handle,
             conn,
+            socket,
             ipc,
+            reconnecting: false,
             colors: Colors::new(&config.colors, transparency),
             font: Font::new(config.font.as_deref()),
             config,
@@ -142,8 +153,72 @@ impl App {
     }
 
     fn lost_ipc(&mut self, err: &std::io::Error) {
-        eprintln!("ri3-bar: lost the IPC connection: {err}");
-        self.exit = true;
+        if !self.reconnecting {
+            eprintln!("ri3-bar: lost the IPC connection: {err}");
+            self.reconnect();
+        }
+    }
+
+    /// Handles ri3's events from now on.
+    pub fn watch_events(&mut self, mut events: Events) -> std::io::Result<()> {
+        let stream = events.stream.try_clone()?;
+        let source = Generic::new(stream, Interest::READ, Mode::Level);
+        let watch = self.loop_handle.insert_source(source, move |_, _, app| match events.read() {
+            Some(messages) => {
+                for (event_type, payload) in messages {
+                    app.event(event_type, &payload);
+                }
+                Ok(PostAction::Continue)
+            }
+            None => {
+                app.reconnect();
+                Ok(PostAction::Remove)
+            }
+        });
+        watch.map(drop).map_err(|err| std::io::Error::other(err.to_string()))
+    }
+
+    /// ri3 restarts: waits for the next one. The bar stays on the screen meanwhile, with its status line and tray. When
+    /// ri3 exits it stops the bar, and without ri3 there is no Wayland connection either, which ends the bar too.
+    fn reconnect(&mut self) {
+        if std::mem::replace(&mut self.reconnecting, true) {
+            return;
+        }
+        let retry = self.loop_handle.insert_source(Timer::from_duration(RETRY), |_, _, app| {
+            let connected = Ipc::connect(&app.socket).and_then(|ipc| Ok((ipc, Events::connect(&app.socket)?)));
+            let Ok((ipc, events)) = connected else { return TimeoutAction::ToDuration(RETRY) };
+            app.ipc = ipc;
+            app.reconnecting = false;
+            if app.watch_events(events).is_err() {
+                app.exit = true;
+            }
+            app.catch_up();
+            TimeoutAction::Drop
+        });
+        self.exit |= retry.is_err();
+    }
+
+    /// Takes over the state of a ri3 that started after the bar.
+    fn catch_up(&mut self) {
+        self.visible_by_modifier = false;
+        self.refresh_outputs();
+        self.refresh_workspaces();
+        // `bar mode` may have changed it since ri3 read its config.
+        if let Ok(config) = self.ipc.request_json::<BarConfig>(MessageType::GetBarConfig, self.config.id.as_bytes())
+            && config != self.config
+        {
+            self.apply_config(config);
+        }
+        match self.ipc.request_json(MessageType::GetBindingState, b"") {
+            Ok(mode) => self.set_binding_mode(mode),
+            Err(err) => self.lost_ipc(&err),
+        }
+        self.update_surfaces();
+        self.redraw();
+    }
+
+    pub fn set_binding_mode(&mut self, mode: reply::BindingState) {
+        self.binding_mode = (mode.name != "default" && !mode.name.is_empty()).then_some((mode.name, false));
     }
 
     /// Handles an IPC event.

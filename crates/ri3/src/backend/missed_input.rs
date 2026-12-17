@@ -5,6 +5,9 @@
 //! tells of the release of a key that was down already. So ri3 reads the events itself first, and handles them once
 //! the windows are back ([`Ri3::catch_up_on_input`]).
 //!
+//! The kernel also drops key events that wait to be read whenever somebody asks which keys are down, as libinput does
+//! first. So ri3 has another look afterwards: a key that went down in between still is ([`MissedInput::look_again`]).
+//!
 //! A key that is still down by then counts as typed and released, so it does not stick in an app. Modifiers stay down
 //! until they are up for real, which ri3 has to look up itself.
 
@@ -19,6 +22,7 @@ use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll};
 use smithay::reexports::rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use smithay::reexports::rustix::io::{read, retry_on_intr};
 use smithay::reexports::rustix::ioctl::{Opcode, Updater, ioctl, opcode};
+use smithay::utils::{Clock, Monotonic};
 
 use crate::backend::Backend;
 use crate::input_config::is_mouse;
@@ -72,6 +76,8 @@ pub struct MissedInput {
     events: Vec<Event>,
     /// Modifiers that were down when their device was opened.
     held: Vec<HeldKey>,
+    /// Devices with the keys that were down when their events were read.
+    opened: Vec<(String, OwnedFd, KeyBits)>,
 }
 
 struct HeldKey {
@@ -125,8 +131,31 @@ impl MissedInput {
         }
         let Some(down) = keys_down(device) else { return };
         for key in MODIFIERS.into_iter().filter(|key| is_down(&down, *key)) {
-            if let Ok(device) = device.try_clone() {
-                self.held.push(HeldKey { name: name.into(), device, key });
+            self.hold(name, device, key);
+        }
+        if let Ok(device) = device.try_clone() {
+            self.opened.push((name.into(), device, down));
+        }
+    }
+
+    fn hold(&mut self, name: &str, device: &OwnedFd, key: u16) {
+        if let Ok(device) = device.try_clone() {
+            self.held.push(HeldKey { name: name.into(), device, key });
+        }
+    }
+
+    /// Finds keys that went down while libinput opened the devices. From now on libinput tells about new ones.
+    pub fn look_again(&mut self) {
+        let at = Duration::from(Clock::<Monotonic>::new().now()).as_micros() as u64;
+        for (name, device, before) in std::mem::take(&mut self.opened) {
+            // Events that wait now are libinput's, and looking would lose them.
+            let Some(now) = (!has_unread(&device)).then(|| keys_down(&device)).flatten() else { continue };
+            let new = (0..KEYS_END).chain(MOUSE_BUTTONS).filter(|key| is_down(&now, *key) && !is_down(&before, *key));
+            for key in new {
+                self.events.push(Event { at, device: name.clone(), kind: EV_KEY, code: key, value: 1 });
+                if MODIFIERS.contains(&key) {
+                    self.hold(&name, &device, key);
+                }
             }
         }
     }
@@ -253,7 +282,7 @@ mod tests {
     fn finish(events: Vec<Event>, held: &[u16]) -> Vec<(u16, i32)> {
         let device = || std::fs::File::open("/dev/null").unwrap().into();
         let held = held.iter().map(|key| HeldKey { name: "event1".into(), device: device(), key: *key }).collect();
-        let (events, _) = MissedInput { events, held }.finish();
+        let (events, _) = MissedInput { events, held, opened: Vec::new() }.finish();
         events.iter().map(|e| (e.code, e.value)).collect()
     }
 

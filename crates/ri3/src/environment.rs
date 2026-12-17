@@ -104,9 +104,15 @@ impl Ri3 {
             assignment.push(value);
             cmd.arg(assignment);
         }
-        match cmd.status() {
+        let mut update = move || match cmd.status() {
             Ok(status) if status.success() => {}
             result => tracing::warn!(?result, "could not update D-Bus's environment; portals may not work"),
+        };
+        if self.handover.is_some() {
+            // Hardly anything is new after a restart, so nobody has to wait for it.
+            drop(std::thread::spawn(update));
+        } else {
+            update();
         }
     }
 }

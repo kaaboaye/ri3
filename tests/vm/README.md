@@ -1,8 +1,10 @@
 ri3 on the hardware of a virtual machine: the `udev` backend (DRM/KMS, libinput, logind) with virtual monitors that
 can be looked at, plugged and unplugged.
 
-    tests/vm/run.sh                    all scenarios (half a minute; the first time it also builds the ri3-vm image)
+    tests/vm/run.sh                    all scenarios (a minute and a half; the first time it also builds the ri3-vm image)
     tests/vm/run.sh hotplug lock       some of them
+
+    RI3_VM_PROGRAM=ri3-session tests/vm/run.sh                   with ri3 under ri3-session, as a display manager starts it
 
 It prints `ok`/`FAIL` lines; pictures of the monitors at each failure and ri3's logs land in `target/vm/`. The host needs
 Docker, `/dev/kvm` and `/dev/dri/renderD128`; nothing touches its display.
@@ -26,6 +28,8 @@ To look around by hand, keep a VM running:
   unplugged at first. `second_gpu` adds one without a renderer, the kernel's vkms.
 - `vm.py` controls the VM: keyboard and mouse through QMP, commands through a small agent in the guest, monitors through
   one VNC server each. VNC is the only way to see pictures that stay on the GPU, and to plug monitors.
+- `kms_trace.py` records with the kernel's function tracer when monitors are turned off, get a mode or show the console. The
+  `restart` scenarios use it: the monitors must not lose their signal, however short.
 - `scenarios.py` starts ri3 by typing on the console and checks the monitors' pictures, ri3's IPC and the kernel's view
   in `/sys/kernel/debug/dri/*/state`. Every scenario ends by leaving ri3 and fails if it logged warnings.
 

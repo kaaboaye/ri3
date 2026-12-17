@@ -28,6 +28,8 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::shell::xdg::ToplevelSurface;
 
 use crate::agent::SavedSession;
+use crate::backend::Backend;
+use crate::bars::SavedBar;
 use crate::environment::SharedEnv;
 use crate::handover::{Handover, SavedArea};
 use crate::state::{ClientState, Ri3};
@@ -60,6 +62,8 @@ pub struct Keeper {
     replaces: bool,
     /// The next ri3 is getting ready.
     replacing: bool,
+    /// A restart was asked for while another virtual terminal was active.
+    when_back: bool,
     /// Windows of the previous ri3 that are not back yet.
     expected: Vec<SavedWindow>,
     save_scheduled: bool,
@@ -82,6 +86,17 @@ struct Saved {
     areas: HashMap<String, SavedArea>,
     #[serde(default)]
     pointer: Option<(f64, f64)>,
+    #[serde(default)]
+    bars: Vec<SavedBar>,
+    /// Whether the monitors may keep the last picture, see [`crate::lock::Lock::allows_picture`].
+    #[serde(default)]
+    keep_picture: bool,
+    /// Monitors that are turned off.
+    #[serde(default)]
+    off: Vec<String>,
+    /// Whether NumLock and CapsLock are on.
+    #[serde(default)]
+    key_locks: Option<(bool, bool)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +143,7 @@ impl Keeper {
             replaces: seat.is_some(),
             seat,
             replacing: false,
+            when_back: false,
             expected: Vec::new(),
             save_scheduled: false,
         })
@@ -229,7 +245,12 @@ impl Ri3 {
         if let Some(position) = saved.pointer {
             self.seat.get_pointer().unwrap().set_location(position.into());
         }
-        self.handover = Some(Handover::new(saved.areas));
+        if let Backend::Udev(udev) = &mut self.backend {
+            udev.keep_pictures = saved.keep_picture;
+        }
+        self.inherit_bars(saved.bars);
+        self.output_power.stay_off(saved.off);
+        self.handover = Some(Handover::new(saved.areas, saved.key_locks));
         true
     }
 
@@ -322,6 +343,10 @@ impl Ri3 {
             env_before: self.env_before.clone(),
             areas: self.areas_to_save(),
             pointer: self.seat.get_pointer().map(|p| p.current_location().into()),
+            bars: self.bars_to_save(),
+            keep_picture: self.lock.allows_picture(),
+            off: self.output_power.names_off(),
+            key_locks: self.seat.get_keyboard().map(|k| k.modifier_state()).map(|m| (m.num_lock, m.caps_lock)),
         };
         let text = serde_json::to_string(&saved).expect("plain data");
         if let Err(err) = state::write(&keeper.state, &text) {
@@ -335,11 +360,22 @@ impl Ri3 {
             tracing::info!("not started by ri3-session: restart only reloads the config");
             return self.reload_config();
         };
-        if !keeper.replaces {
+        if !self.backend.is_active() {
+            // The next ri3 could not do anything before the user is back, and nobody sees a difference until then.
+            tracing::info!("restarting once this virtual terminal is active again");
+            keeper.when_back = true;
+        } else if !keeper.replaces {
             keeper.tell(ToKeeper::Restart);
             self.leave();
         } else if !std::mem::replace(&mut keeper.replacing, true) {
             keeper.tell(ToKeeper::Replace);
+        }
+    }
+
+    /// The user is back from another virtual terminal.
+    pub fn restart_if_due(&mut self) {
+        if self.keeper.as_mut().is_some_and(|k| std::mem::take(&mut k.when_back)) {
+            self.restart();
         }
     }
 

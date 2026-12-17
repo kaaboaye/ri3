@@ -48,6 +48,8 @@ pub struct Supervisor {
     pub restart_wanted: bool,
     /// When ri3 was asked to make room for the next one.
     leaving: Option<Instant>,
+    /// Another virtual terminal is active. A ri3 that starts now waits for its own, however long that takes.
+    away: bool,
     /// The program that worked, to go back to when a new version does not. The file may be gone by then.
     proven: Option<File>,
     /// The proven version runs because the new one failed.
@@ -136,6 +138,7 @@ impl Supervisor {
             next: None,
             restart_wanted: false,
             leaving: None,
+            away: false,
             proven: None,
             fell_back: false,
             crashes: Vec::new(),
@@ -269,6 +272,14 @@ impl Supervisor {
         Ok(())
     }
 
+    /// The user left for another virtual terminal, or is back.
+    pub fn set_away(&mut self, away: bool) {
+        if let Some(running) = self.running.as_mut().filter(|_| self.away && !away) {
+            running.since = Instant::now();
+        }
+        self.away = away;
+    }
+
     /// ri3 ended. Starts it again unless that was its wish.
     pub fn ended(&mut self) -> Result<Next, String> {
         let Some(mut ended) = self.running.take() else { return Ok(Next::Soon) };
@@ -316,14 +327,15 @@ impl Supervisor {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        let running = self.running.iter().filter(|c| !c.ready).map(|c| c.since + START);
+        let running = self.running.iter().filter(|c| !c.ready && !self.away).map(|c| c.since + START);
         let next = self.next.iter().filter(|c| c.is_starting()).map(|c| c.since + START);
         running.chain(next).chain(self.leaving.map(|since| since + LEAVE)).min()
     }
 
     /// Ends a ri3 that does not get ready, or does not end.
     pub fn check_deadline(&mut self, now: Instant) {
-        if let Some(running) = self.running.as_mut().filter(|c| !c.ready && now >= c.since + START) {
+        let away = self.away;
+        if let Some(running) = self.running.as_mut().filter(|c| !c.ready && !away && now >= c.since + START) {
             log("ri3 takes too long to start");
             running.kill();
             running.since = now;

@@ -24,8 +24,7 @@ use std::path::PathBuf;
 
 use ri3_ipc::MessageType;
 use ri3_ipc::reply::BarConfig;
-use smithay_client_toolkit::reexports::calloop::generic::Generic;
-use smithay_client_toolkit::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
+use smithay_client_toolkit::reexports::calloop::EventLoop;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use wayland_client::Connection;
 use wayland_client::globals::registry_queue_init;
@@ -107,7 +106,7 @@ fn main() {
     let workspaces = ipc.request_json(MessageType::GetWorkspaces, b"").unwrap_or_default();
     let binding_mode: ri3_ipc::reply::BindingState =
         ipc.request_json(MessageType::GetBindingState, b"").unwrap_or_default();
-    let mut events = Events::connect(&socket).unwrap_or_else(|e| fail(format!("cannot subscribe to events: {e}")));
+    let events = Events::connect(&socket).unwrap_or_else(|e| fail(format!("cannot subscribe to events: {e}")));
 
     let conn = Connection::connect_to_env().unwrap_or_else(|e| fail(format!("cannot connect to Wayland: {e}")));
     let (globals, mut queue) = registry_queue_init::<App>(&conn).unwrap_or_else(|e| fail(e));
@@ -115,32 +114,15 @@ fn main() {
     let wl = wayland::Wl::new(&globals, &qh).unwrap_or_else(|e| fail(e));
     let mut event_loop: EventLoop<'static, App> = EventLoop::try_new().unwrap_or_else(|e| fail(e));
     let mut app =
-        App::new(event_loop.handle(), conn.clone(), ipc, config.clone(), args.transparency, wl, outputs, workspaces);
-    if binding_mode.name != "default" && !binding_mode.name.is_empty() {
-        app.binding_mode = Some((binding_mode.name, false));
-    }
+        App::new(event_loop.handle(), conn.clone(), socket, ipc, config.clone(), args.transparency, wl, outputs, workspaces);
+    app.set_binding_mode(binding_mode);
     // Learn the outputs' names before placing bars on them.
     for _ in 0..2 {
         queue.roundtrip(&mut app).unwrap_or_else(|e| fail(e));
     }
     WaylandSource::new(conn, queue).insert(event_loop.handle()).unwrap_or_else(|e| fail(e.error));
 
-    let stream = events.stream.try_clone().unwrap_or_else(|e| fail(e));
-    event_loop
-        .handle()
-        .insert_source(Generic::new(stream, Interest::READ, Mode::Level), move |_, _, app| {
-            match events.read() {
-                Some(messages) => {
-                    for (event_type, payload) in messages {
-                        app.event(event_type, &payload);
-                    }
-                }
-                // i3 exited or restarted.
-                None => app.exit = true,
-            }
-            Ok(PostAction::Continue)
-        })
-        .unwrap_or_else(|e| fail(e));
+    app.watch_events(events).unwrap_or_else(|e| fail(e));
 
     app.apply_config(config);
     let signal = event_loop.get_signal();

@@ -483,9 +483,10 @@ impl Udev {
         false
     }
 
-    /// Whether any monitor is lit.
-    pub fn any_enabled(&self) -> bool {
-        self.devices.values().flat_map(|d| d.connectors.values()).any(|c| c.surface.is_some() || c.kept.is_some())
+    /// Whether any monitor is lit, or turned off on purpose.
+    pub fn any_works(&self) -> bool {
+        let mut connectors = self.devices.values().flat_map(|d| d.connectors.values());
+        connectors.any(|c| c.surface.is_some() || c.kept.is_some() || c.powered_off)
     }
 
     /// After a monitor is gone: the others may have had to do with simpler framebuffers to fit it into the memory
@@ -796,7 +797,7 @@ impl Ri3 {
         let Backend::Udev(udev) = &self.backend else { return Ok(()) };
         if udev.outputs.is_empty() {
             tracing::warn!("no monitor is connected; waiting for one");
-        } else if !udev.any_enabled() {
+        } else if !udev.any_works() {
             return Err("none of the connected monitors could be lit up (see the errors above)".into());
         }
         Ok(())
@@ -805,10 +806,10 @@ impl Ri3 {
     /// Opens the input devices `ri3-session` kept.
     pub fn start_input(&mut self) -> Result<(), BoxError> {
         let Backend::Udev(udev) = &mut self.backend else { return Ok(()) };
-        if udev.session.kept().is_some() {
-            let seat = udev.session.seat();
-            udev.libinput.udev_assign_seat(&seat).map_err(|()| format!("libinput could not use seat {seat}"))?;
-        }
+        let Some(kept) = udev.session.kept() else { return Ok(()) };
+        let seat = udev.session.seat();
+        udev.libinput.udev_assign_seat(&seat).map_err(|()| format!("libinput could not use seat {seat}"))?;
+        kept.missed.borrow_mut().look_again();
         Ok(())
     }
 
@@ -988,12 +989,27 @@ impl Ri3 {
             .filter_map(|(id, conn)| Some((id, conn.output.clone(), conn.kept?)))
             .collect();
         let pointer = self.seat.get_pointer().map(|p| p.current_location()).unwrap_or_default();
+        let mut failed = HashSet::new();
         for (id, output, mode) in kept {
             let Some(geometry) = self.space.output_geometry(&output) else { continue };
             let (mut scene, backend) = self.scene();
             let Backend::Udev(udev) = backend else { return };
-            udev.light_up(id, mode, Some(Picture { scene: &mut scene, geometry, pointer }));
+            if !udev.light_up(id, mode, Some(Picture { scene: &mut scene, geometry, pointer })) {
+                failed.insert(id.node);
+            }
         }
+        if failed.is_empty() {
+            return;
+        }
+        tracing::warn!("setting up the monitors from scratch");
+        let Backend::Udev(udev) = &mut self.backend else { return };
+        for node in failed {
+            let Some(device) = udev.devices.get_mut(&node) else { continue };
+            if let Err(err) = device.drm.device_mut().reset_state() {
+                tracing::error!(?err, "could not turn the monitors off");
+            }
+        }
+        self.configure_outputs();
     }
 
     fn connector_connected(&mut self, node: DrmNode, info: connector::Info, crtc: crtc::Handle) {
@@ -1238,6 +1254,7 @@ impl Ri3 {
                 self.user_activity(true);
                 self.needs_redraw = true;
                 self.check_session_soon();
+                self.restart_if_due();
             }
         }
     }

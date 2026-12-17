@@ -12,6 +12,7 @@ use std::process::Child;
 use ri3_config::command::{BarHiddenStateChange, BarModeChange, Command as I3Command};
 use ri3_config::config::{BarColorClass, BarConfig, BarHiddenState, BarMode, BarPosition, Color};
 use ri3_ipc::{EventType, reply};
+use serde::{Deserialize, Serialize};
 use smithay::input::keyboard::ModifiersState;
 use smithay::reexports::rustix::process::{Pid, Signal, kill_process_group};
 
@@ -21,9 +22,42 @@ use crate::state::Ri3;
 #[derive(Default)]
 pub struct Bars {
     /// Running bar processes, each the leader of its own process group (with its status command).
-    processes: Vec<Child>,
+    processes: Vec<Bar>,
+    /// Bars the previous ri3 started.
+    inherited: Vec<SavedBar>,
     /// Ids of `hide` mode bars whose modifier is held.
     shown_by_modifier: Vec<String>,
+}
+
+struct Bar {
+    pid: Pid,
+    /// Not for bars the previous ri3 started: they are not ri3's to wait for.
+    child: Option<Child>,
+    /// Its config as JSON, as it got it.
+    config: String,
+}
+
+/// A bar that goes on when ri3 restarts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedBar {
+    pid: i32,
+    config: String,
+}
+
+/// Whether a process number still belongs to a ri3-bar, in any version. It calls itself `i3bar`.
+fn is_ri3_bar(pid: Pid) -> bool {
+    std::fs::read_to_string(format!("/proc/{}/comm", pid.as_raw_nonzero())).is_ok_and(|name| name.trim() == "i3bar")
+}
+
+/// Whether a process runs this version of ri3-bar, which waits for the next ri3. Other bars end with ri3.
+fn runs_ri3_bar(pid: Pid) -> bool {
+    let program = std::fs::read_link(format!("/proc/{}/exe", pid.as_raw_nonzero()));
+    // For a program that was replaced, Linux adds ` (deleted)`.
+    program.is_ok_and(|program| find_program("ri3-bar").and_then(|p| p.canonicalize().ok()).is_some_and(|p| p == program))
+}
+
+fn config_text(bar: &BarConfig) -> String {
+    serde_json::to_string(&bar_reply(bar)).expect("bar config serializes")
 }
 
 fn hex(color: Option<Color>) -> Option<String> {
@@ -163,29 +197,88 @@ impl Ri3 {
         self.broadcast_json(EventType::BarconfigUpdate, &json);
     }
 
-    /// Starts one bar process per `bar {}` block.
+    /// Bars that go on without this ri3.
+    pub fn bars_to_save(&self) -> Vec<SavedBar> {
+        let lasting = self.bars.processes.iter().filter(|bar| runs_ri3_bar(bar.pid));
+        lasting.map(|bar| SavedBar { pid: bar.pid.as_raw_nonzero().get(), config: bar.config.clone() }).collect()
+    }
+
+    /// Bars the previous ri3 left.
+    pub fn inherit_bars(&mut self, bars: Vec<SavedBar>) {
+        self.bars.inherited = bars;
+    }
+
+    /// Starts one bar process per `bar {}` block. One that is there already goes on, unless its config or ri3-bar itself
+    /// changed.
     pub fn start_bars(&mut self) {
+        let mut inherited = std::mem::take(&mut self.bars.inherited);
+        inherited.retain(|bar| Pid::from_raw(bar.pid).is_some_and(is_ri3_bar));
         let program = find_program("ri3-bar").map_or("ri3-bar".into(), |p| shell_quote(&p.display().to_string()));
         for bar in &self.config.config.bars {
+            let config = config_text(bar);
+            let same = inherited.iter().position(|b| b.config == config && Pid::from_raw(b.pid).is_some_and(runs_ri3_bar));
+            if let Some(pid) = same.and_then(|i| Pid::from_raw(inherited.swap_remove(i).pid)) {
+                tracing::info!(id = %bar.id, "the bar goes on");
+                self.bars.processes.push(Bar { pid, child: None, config });
+                continue;
+            }
             let line = bar_command_line(bar, &program, &self.ipc_socket);
             tracing::info!(command = %line, "starting bar");
             let mut cmd = self.session_command(&line);
             // Own process group, so stopping the bar also stops its status command.
             cmd.process_group(0);
             match cmd.spawn() {
-                Ok(child) => self.bars.processes.push(child),
+                Ok(child) => self.bars.processes.push(Bar { pid: Pid::from_child(&child), child: Some(child), config }),
                 Err(err) => tracing::warn!(?err, command = %line, "failed to start bar"),
             }
         }
+        let mut strays: Vec<Pid> = inherited.iter().filter_map(|bar| Pid::from_raw(bar.pid)).collect();
+        if self.keeper.is_some() && self.handover.is_none() {
+            // After several crashes ri3 starts without knowing anything.
+            strays.extend(self.unknown_bars());
+        }
+        for pid in strays {
+            let _ = kill_process_group(pid, Signal::TERM);
+        }
+        // So the next ri3 knows about them in any case.
+        self.save();
+    }
+
+    /// Running ri3-bars for this ri3 that it did not start.
+    fn unknown_bars(&self) -> Vec<Pid> {
+        let socket = format!("--socket={}", self.ipc_socket.display());
+        let processes = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+        let pids = processes.filter_map(|entry| Pid::from_raw(entry.file_name().to_str()?.parse().ok()?));
+        let is_ours = |pid: &Pid| {
+            let arguments = std::fs::read(format!("/proc/{}/cmdline", pid.as_raw_nonzero())).unwrap_or_default();
+            arguments.split(|byte| *byte == 0).any(|argument| argument == socket.as_bytes())
+        };
+        let known = |pid: &Pid| self.bars.processes.iter().any(|bar| bar.pid == *pid);
+        pids.filter(|pid| is_ri3_bar(*pid) && is_ours(pid) && !known(pid)).collect()
+    }
+
+    /// Before a restart: stops the bars that would end with ri3 anyway.
+    pub fn stop_foreign_bars(&mut self) {
+        let mut lasting = std::mem::take(&mut self.bars.processes);
+        self.bars.processes = lasting.extract_if(.., |bar| !runs_ri3_bar(bar.pid)).collect();
+        self.stop_bars();
     }
 
     /// Stops the bar processes and their status commands.
     pub fn stop_bars(&mut self) {
-        for mut child in self.bars.processes.drain(..) {
-            if let Ok(None) = child.try_wait() {
-                let _ = kill_process_group(Pid::from_child(&child), Signal::TERM);
+        for bar in self.bars.processes.drain(..) {
+            match bar.child {
+                Some(mut child) => {
+                    if let Ok(None) = child.try_wait() {
+                        let _ = kill_process_group(bar.pid, Signal::TERM);
+                    }
+                    drop(std::thread::spawn(move || child.wait()));
+                }
+                None if is_ri3_bar(bar.pid) => {
+                    let _ = kill_process_group(bar.pid, Signal::TERM);
+                }
+                None => {}
             }
-            drop(std::thread::spawn(move || child.wait()));
         }
         self.bars.shown_by_modifier.clear();
     }

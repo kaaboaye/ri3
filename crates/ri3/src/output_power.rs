@@ -38,6 +38,16 @@ impl OutputPower {
         self.asleep.iter().any(|n| n == name)
     }
 
+    /// For the next ri3: the monitors that are off.
+    pub fn names_off(&self) -> Vec<String> {
+        self.off.iter().map(Output::name).chain(self.asleep.iter().cloned()).collect()
+    }
+
+    /// Monitors that were off before a restart do not light up because of it.
+    pub fn stay_off(&mut self, names: Vec<String>) {
+        self.asleep = names;
+    }
+
     /// `output` is back (see [`OutputPower::was_asleep`]) and still off.
     pub fn plugged_in_asleep(&mut self, output: Output) {
         self.asleep.retain(|n| *n != output.name());

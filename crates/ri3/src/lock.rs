@@ -58,6 +58,12 @@ impl Lock {
         }
     }
 
+    /// Whether what the monitors show now may stay when this ri3 ends: not the desktop while the session is about to
+    /// be locked.
+    pub fn allows_picture(&self) -> bool {
+        !self.locked || self.pending.is_none()
+    }
+
     /// The lock surface covering `output`.
     pub fn surface(&self, output: &Output) -> Option<&LockSurface> {
         self.surfaces.iter().find(|(o, s)| o == output && s.alive()).map(|(_, s)| s)
@@ -167,6 +173,7 @@ impl Ri3 {
         {
             tracing::info!("session locked");
             locker.lock();
+            self.save_soon();
         }
     }
 

@@ -95,8 +95,15 @@ How apps survive a restart: on Wayland the compositor is the display server, so 
 therefore starts ri3 and stands between it and the apps. It reads every message on the way, so it knows each app's
 windows, buffers, clipboard and so on. When ri3 ends, it starts ri3 again, creates all of that anew there (the app
 only sees what can happen at any time, such as losing the focus for a moment) and ri3 puts the windows into the
-layout it saved. It also runs Xwayland, from the first X11 app on. The keeper itself costs about 1.5 MB. It is small
+layout it saved. It also runs Xwayland, from the first X11 app on. The keeper itself costs less than 2 MB. It is small
 and changes rarely: a new version of it is used from the next login on.
+
+How a restart stays invisible: a monitor needs one to two seconds to show a picture again after its signal was gone, so
+it must never go. The keeper therefore also holds the seat (logind's permission to use the GPUs and input devices) and
+hands the devices to the ri3 it started, and to nobody else. The next ri3 gets ready while the old one still runs; one
+that fails to changes nothing. Then the old one ends and leaves its last picture on the monitors. The new one goes on in
+the same mode, and replaces the picture once every window, panel and lock screen has its contents back. What was typed
+meanwhile waits in the devices.
 
 ## Local development setup
 

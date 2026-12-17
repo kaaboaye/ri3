@@ -283,7 +283,11 @@ impl Session {
         }
         let Some(seat) = &mut self.seat else { return };
         match request {
-            ToSeat::Take => running.answer(&seat.state(), None),
+            ToSeat::Take => {
+                let state = seat.state();
+                running.answer(&state, None);
+                self.supervisor.set_away(matches!(state, FromSeat::Taken { active: false, .. }));
+            }
             ToSeat::Open { path } => match seat.open(&path) {
                 Ok((id, device)) => running.answer(&FromSeat::Opened { id }, Some(device)),
                 Err(error) => running.answer(&FromSeat::Failed { error }, None),
@@ -300,6 +304,7 @@ impl Session {
             if let Some(running) = &self.supervisor.running {
                 running.answer(&news, None);
             }
+            self.supervisor.set_away(news == FromSeat::Paused);
         }
     }
 

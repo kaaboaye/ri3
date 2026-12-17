@@ -75,15 +75,27 @@ Once, after trying it: put the programs into `dist/` and add ri3 to the sessions
 `ri3-session` starts ri3 and keeps the apps when ri3 restarts. Start it instead of `ri3`, with the same options.
 
 - `./update` builds the current source, replaces the programs in `dist/` and restarts the running ri3 into the new
-  version. The monitors are black for a moment, then everything is where it was: windows, tabs, focus, marks,
-  scratchpad, floating windows, binding mode, clipboard, agent sessions.
+  version. The picture stands still for a moment (a tenth of a second in the test VM), then everything goes on where
+  it was: windows, tabs, focus, marks, scratchpad, floating windows, pointer, binding mode, clipboard, bars, agent
+  sessions. What you type meanwhile is not lost. While a key or mouse button is down ri3 waits with it, for at most
+  two seconds.
 - The `restart` command (`$mod+Shift+r` in i3's default config, or `ri3-msg restart`) does the same without building.
-- If the new version does not start, the one before it continues. If ri3 crashes, it is started again in the same way.
-  After several crashes in a minute it starts without the old layout, then in the last version that worked.
-- A locked screen stays locked.
+- If the new version does not start, the running one goes on and says so. If ri3 crashes, it is started again, which takes
+  a moment longer; the last picture stays meanwhile. After several crashes in a minute it starts without the old layout,
+  then in the last version that worked. If nothing helps, the session ends and the console or login screen is back.
+- A locked screen stays locked. Monitors that are off stay off. On another virtual terminal, the restart waits until you
+  are back.
 
 What you may notice: open menus and drags end, and so do screen shares (the app has to ask again). `exec_always`
-commands run again, `exec` ones do not, like in i3.
+commands run again, `exec` ones do not, like in i3. Bars go on as they are, unless their config or `ri3-bar` itself
+changed; another program as `i3bar_command` starts again.
+
+The monitors keep their signal if the new ri3 would set them up the same way. If not, because their `output` lines in the
+config changed, they are black for one to two seconds. The log tells which it was: `the monitors go on as they are`, or
+`setting up the monitors from scratch` with the reason. `the desktop is back on the monitors` is the end of the restart.
+
+`ri3-session` itself is only replaced at the next login. If it is from before it could do this, the console shows for a
+moment instead of the last picture, and what is typed meanwhile is lost.
 
 Without `ri3-session` (`ri3` started directly) `restart` only reloads the config.
 
@@ -288,6 +300,7 @@ If no picker appears, check that ri3 logged `screen cast portal on the session b
 `tests/vm/run.sh` runs this backend in a virtual machine (see [its README](../tests/vm/README.md)): login on a console,
 keyboard and mouse, modes, scale and rotation, hotplug of monitors and GPUs, DPMS, VT switching, locking, direct
 scanout, the hardware cursor, exit, crashes and startup errors. The GPU there is virtual but draws with the real one.
+For restarts it follows what the kernel does to the monitors: a virtual one does not need time to find its signal again.
 
 Only real hardware can show: the AMD driver's framebuffer layouts and memory bandwidth limits with several monitors,
 the hardware cursor's picture, browsers whose fullscreen buffers go to the monitor directly, high refresh rates,

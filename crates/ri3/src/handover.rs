@@ -39,6 +39,8 @@ pub struct SavedArea {
 pub struct Handover {
     started: Instant,
     areas: HashMap<String, SavedArea>,
+    /// NumLock and CapsLock.
+    key_locks: Option<(bool, bool)>,
     /// All Wayland apps are connected again.
     clients_are_back: bool,
     /// Everything that is drawn besides windows was asked for once, so it is ready for the first picture.
@@ -51,8 +53,8 @@ fn numbers(r: Rect) -> [i32; 4] {
 }
 
 impl Handover {
-    pub fn new(areas: HashMap<String, SavedArea>) -> Handover {
-        Handover { started: Instant::now(), areas, clients_are_back: false, rehearsed: false, overdue: false }
+    pub fn new(areas: HashMap<String, SavedArea>, key_locks: Option<(bool, bool)>) -> Handover {
+        Handover { started: Instant::now(), areas, key_locks, clients_are_back: false, rehearsed: false, overdue: false }
     }
 
     /// The part of a monitor for windows, if the monitor is as it was.
@@ -111,6 +113,9 @@ impl Ri3 {
         });
         if limit.is_err() || frames.is_err() {
             handover.overdue = true;
+        }
+        if let Some((num_lock, caps_lock)) = handover.key_locks {
+            self.set_key_locks(Some(num_lock), Some(caps_lock));
         }
     }
 
