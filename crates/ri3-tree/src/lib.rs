@@ -15,6 +15,7 @@ mod outputs;
 pub mod rect;
 pub mod render;
 pub mod settings;
+pub mod transaction;
 pub mod tree;
 
 pub use commands::{CommandOutcome, Effect};
