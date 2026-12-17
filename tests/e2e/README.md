@@ -34,6 +34,11 @@ session, whose socket accepts `ri3-agent`'s input actions; real devices and agen
     ./dev sh -c 'target/debug/ri3 --backend headless --headless-outputs 1280x720 -c /src/tests/e2e/mouse.config \
         --agent mouse --ipc-socket $XDG_RUNTIME_DIR/ri3/agent-mouse.sock --exec /src/tests/e2e/mouse.sh'
 
+`move.sh` (an i3 config with the usual X11 programs, and a ri3 config around it) needs a pretended logind, which
+`with-logind.sh` provides with python-dbusmock; `rofi.sh` needs rofi, `typing.sh` wtype. run-all.sh leaves out what is
+not installed. `nagbar.sh` gets `nagbar-editor.sh` as `$VISUAL` and `$PAGER` and a config with an error from run-all.sh.
+
 They use the test clients in `crates/ri3-bar/examples/test_client.rs` (a screen locker that unlocks through the
-protocol, output power, an idle inhibitor, xdg-activation, wlr-screencopy), `png.py` to read screenshots and
+protocol, output power, an idle inhibitor, xdg-activation, wlr-screencopy) and `foreign_toplevels.rs` (the window
+list), `png.py` to read screenshots and
 `layout.py` to print the tree.

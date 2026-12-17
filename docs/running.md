@@ -5,6 +5,8 @@ ri3 can run as your session from a text console (VT) or a display manager. It th
 (systemd-logind or seatd), like sway does. This backend is `--backend udev`; it is picked automatically when ri3
 starts on a VT and neither `WAYLAND_DISPLAY` nor `DISPLAY` is set.
 
+Coming from i3? [Moving from i3](moving-from-i3.md) has what to change and an example config.
+
 ## Before the first try
 
 1. **Build** in the dev container: `./dev cargo build` gives `target/debug/ri3` (our crates unoptimized, the heavy
@@ -13,13 +15,12 @@ starts on a VT and neither `WAYLAND_DISPLAY` nor `DISPLAY` is set.
    same shared libraries. Check with `ldd target/debug/ri3 | grep 'not found'`. On this machine everything is there
    except `libseat.so.1`, which comes with the `seatd` package (`sudo pacman -S seatd`). Installing it is enough:
    libseat talks to systemd-logind, the seatd service does not need to run.
-3. **A way out.** Ctrl+Alt+BackSpace always quits ri3 on real hardware. i3's default exit binding runs
-   `i3-nagbar`, which is X11-only and does nothing here, so either use Ctrl+Alt+BackSpace, `ri3-msg exit`, or bind
-   `bindsym $mod+Shift+e exit` (in `~/.config/ri3/config`, which ri3 reads before `~/.config/i3/config`).
-4. **A terminal** on `$mod+Return`. Wayland terminals (foot, alacritty, kitty, wezterm) work natively; X11-only
-   programs (xterm, urxvt, feh, …) run through Xwayland, which ri3 starts itself (`--no-xwayland` turns it off).
-   X11 tools that manage the display itself (xrandr, xset, i3lock, xss-lock) do nothing useful on Wayland: use
-   `output` lines in the config instead of xrandr, and swaylock/swayidle style tools for locking.
+3. **A way out.** Ctrl+Alt+BackSpace always quits ri3 on real hardware. i3's default exit binding
+   (`$mod+Shift+e`, which asks first) works too, and `ri3-msg exit`.
+4. **A terminal** on `$mod+Return`. Wayland terminals (foot, alacritty, kitty, wezterm) and GTK ones work natively;
+   X11-only programs (xterm, urxvt, feh, …) run through Xwayland (`pacman -S xorg-xwayland`), which ri3 starts
+   itself (`--no-xwayland` turns it off).
+5. **The config.** `target/debug/ri3 -C` checks the one ri3 would use and lists what in it only works on X11.
 
 ## Trying it from a text console
 
@@ -60,14 +61,15 @@ If ri3 hangs, VT switching stops working too (ri3 itself asks for the switch). T
 ## From a display manager
 
 Copy `contrib/ri3.desktop` to `/usr/share/wayland-sessions/` and make `ri3` available on `PATH`, e.g.
-`sudo install -m755 target/release/ri3 target/release/ri3-msg /usr/local/bin/`. LightDM, SDDM and GDM then offer
-"ri3" next to "i3" at login.
+`sudo install -m755 target/release/ri3{,-msg,-bar,-nagbar,-compat,-agent} /usr/local/bin/`. LightDM, SDDM and GDM
+then offer "ri3" next to "i3" at login.
 
 ## Session environment
 
 Programs started by ri3 (`exec`, bindings, `ri3-msg exec`) get `WAYLAND_DISPLAY`, `I3SOCK`,
 `XDG_SESSION_TYPE=wayland`, `XDG_CURRENT_DESKTOP=ri3` and Xwayland's `DISPLAY`. On real hardware ri3 also hands them
-to D-Bus and systemd, for programs those start later (portals, notification daemons).
+to D-Bus and systemd, for programs those start later (portals, notification daemons). `i3-msg`, `i3-nagbar`,
+`i3-sensible-terminal` and the like lead to ri3's versions: a directory with these names comes first in their `PATH`.
 
 Other knobs, read when ri3 starts:
 
@@ -78,9 +80,8 @@ Other knobs, read when ri3 starts:
 | `RI3_DRM_DEVICE` | render with this GPU, e.g. `/dev/dri/card1`, instead of the boot GPU |
 | `RUST_LOG` | log level |
 
-Chromium and Electron apps need `--ozone-platform-hint=auto` (or `--ozone-platform=wayland`) to run as Wayland
-clients; Firefox and GTK apps do so by default, Qt apps with `QT_QPA_PLATFORM=wayland`. GPU clients hand their
-buffers over through linux-dmabuf.
+Current versions of Chromium, Electron, Firefox, GTK and Qt run as Wayland clients by themselves (see
+[apps](moving-from-i3.md#apps)). GPU clients hand their buffers over through linux-dmabuf.
 
 ## Monitors
 
@@ -91,13 +92,14 @@ and are applied at startup, on `reload` and whenever a monitor is plugged in:
     output <name> [mode <width>x<height>[@<rate>Hz]] [position <x> <y>] [scale <factor>]
                   [transform normal|90|180|270|flipped|flipped-90|flipped-180|flipped-270] [enable|disable]
 
-`<name>` is the connector (`DP-1`, `HDMI-A-1`, `eDP-1`), the monitor's `"make model serial"` as logged at
+`<name>` is the connector (`DP-1`, `HDMI-A-1`, `eDP-1`; the names X11 drivers use
+[work too](moving-from-i3.md#how-ri3-reads-an-i3-config)), the monitor's `"make model serial"` as logged at
 `monitor connected` (it follows the monitor to another port), or `*` for all. Positions and sizes are in logical
-pixels, so a 2560x1440 monitor at scale 1.5 is 1707x960 wide. The setup this was written for:
+pixels, so a 3840x2160 monitor at scale 1.5 is 2560x1440 large. The setup this was written for:
 
-    # 1440p at 1.5 on the left, 4K at 1 on its right
-    output DP-1 mode 2560x1440 scale 1.5 position 0 0
-    output DP-2 mode 3840x2160@60Hz position 1707 0
+    # 1440p on the left, 4K at 1.5 on its right
+    output DP-1 mode 2560x1440@144Hz position 0 0
+    output DP-3 mode 3840x2160@60Hz scale 1.5 position 2560 0
 
 Leaving out the positions places them the same way automatically. Clients that support
 `wp-fractional-scale-v1` (GTK 4, Qt 6, Chromium, Firefox, foot, …) draw sharply at 1.5; others draw at 2 and are
@@ -128,12 +130,12 @@ itself with sway's `input` directive. i3 would reject it, so to share one config
 The identifier is `*`, a type (`type:keyboard`, `type:pointer`, `type:touchpad`, `type:touch`, `type:tablet_tool`,
 `type:switch`) or one device as `vendor:product:name`, which ri3 logs at `input device` when the device appears (like
 `swaymsg -t get_inputs` shows it). The most specific line wins. Options: `xkb_layout`, `xkb_variant`, `xkb_options`,
-`xkb_model`, `xkb_rules`, `repeat_delay` (ms), `repeat_rate` (per second), `natural_scroll`, `tap`,
-`tap_button_map lrm|lmr`, `accel_profile flat|adaptive`, `pointer_accel -1..1`, `left_handed`, `middle_emulation`,
-`dwt`, `scroll_method two_finger|edge|on_button_down|none`, `scroll_factor`, `click_method button_areas|clickfinger`;
-on/off options take `enabled`/`disabled`. They apply at startup, on `reload` and when a device is plugged in. A
-keyboard with its own `xkb_*` lines switches the layout while it is typed on. Agent sessions always use the layout of
-the keyboard you type with.
+`xkb_model`, `xkb_rules`, `xkb_numlock` and `xkb_capslock` (whether they are on at the start), `repeat_delay` (ms),
+`repeat_rate` (per second), `natural_scroll`, `tap`, `tap_button_map lrm|lmr`, `accel_profile flat|adaptive`,
+`pointer_accel -1..1`, `left_handed`, `middle_emulation`, `dwt`, `scroll_method two_finger|edge|on_button_down|none`,
+`scroll_factor`, `click_method button_areas|clickfinger`; on/off options take `enabled`/`disabled`. They apply at
+startup, on `reload` and when a device is plugged in. A keyboard with its own `xkb_*` lines switches the layout while
+it is typed on. Agent sessions always use the layout of the keyboard you type with.
 
 The mouse works like in i3: clicking a titlebar or tab focuses it, scrolling on tabs switches tabs, `floating_modifier`
 plus left drag moves floating windows and plus right drag resizes them (tiling ones too, at the nearest border),
@@ -147,25 +149,9 @@ as in i3. A key press during a drag cancels it. Games and 3D apps can lock or co
 i3 setups lock with `xss-lock`/`i3lock` and blank the screen with `xset dpms`; on Wayland the compositor provides
 the hooks and swayidle/swaylock use them (`pacman -S swaylock swayidle`). Monitors are turned off with sway's
 command `output <name|*> power off|on|toggle` (a ri3 extension) or any wlr-output-power-management tool (`wlopm`);
-when all are off, a key press or the mouse turns them on again, as X does. The i3 config this was written for:
-
-    # in i3:
-    exec --no-startup-id xss-lock --transfer-sleep-lock -- ~/.config/i3/lock.sh   # i3lock -c 1a1a1a, dpms 30 while locked
-    exec --no-startup-id xset s 600 600 dpms 600 660 720
-    bindsym $mod+Shift+o exec --no-startup-id loginctl lock-session && sleep 0.5 && xset dpms force off
-
-    # in ri3:
-    exec swayidle -w \
-        timeout 600 'swaylock -f -c 1a1a1a' \
-        timeout 605 'ri3-msg "output * power off"' resume 'ri3-msg "output * power on"' \
-        timeout 30 'pgrep -x swaylock && ri3-msg "output * power off"' resume 'ri3-msg "output * power on"' \
-        before-sleep 'swaylock -f -c 1a1a1a' \
-        lock 'swaylock -f -c 1a1a1a'
-    bindsym $mod+Shift+o exec swaylock -f -c 1a1a1a && ri3-msg 'output * power off'
-
-`-w` makes suspend wait until the screen is locked, like `--transfer-sleep-lock`; `lock` handles `loginctl
-lock-session` like xss-lock does; the 30 s line turns the monitors off sooner while locked. Windows that play video
-(mpv, Firefox, Chromium) inhibit idle while they are visible and the session is not locked.
+when all are off, a key press or the mouse turns them on again, as X does. [Moving from i3](moving-from-i3.md) has the
+config lines: locking after a while, before suspending and on `loginctl lock-session`. Windows that play video (mpv,
+Firefox, Chromium) inhibit idle while they are visible and the session is not locked.
 
 While the session is locked nothing but the lock screen is drawn (screenshots and screen recorders see it too), keys
 and clicks only reach the locker, and no binding runs (Ctrl+Alt+BackSpace does not quit; VT switching works). If the
@@ -177,12 +163,30 @@ locker crashes the session stays locked and black; start a new one, e.g. from an
 `grim` (whole screen, `grim -o DP-1`, or a region with `grim -g "$(slurp)"`) and screen recorders like `wf-recorder`
 work through wlr-screencopy and ext-image-copy-capture. The pointer is not included. Clipboard tools work without a
 focused window: `wl-copy`/`wl-paste` (also `--primary`), clipboard managers (`cliphist`, `clipman`, `wl-paste
---watch`). X11 apps share the clipboard and the primary selection with Wayland apps. Agent sessions are separate
-displays: nothing in them can capture your screen or read your clipboard.
+--watch`). X11 apps share the clipboard and the primary selection with Wayland apps. `primary_selection disabled` in
+the config (sway's syntax, applied on `reload` too) turns the latter off, so a middle click pastes nothing. Agent
+sessions are separate displays: nothing in them can capture your screen or read your clipboard.
 
     # maim | xclip -selection clipboard -t image/png, and maim -s for a region
     bindsym Print exec grim - | wl-copy
     bindsym $mod+Shift+s exec grim -g "$(slurp)" - | wl-copy
+
+`wtype` and other programs that type (dictation, on-screen keyboards) work through `zwp_virtual_keyboard_v1`, though
+not in agent sessions.
+
+## Launchers, window switchers and taskbars
+
+rofi (2.0 and later), fuzzel and wofi open as layer-shell surfaces with the keyboard. `rofi -show window` and taskbars
+like waybar's get the list of windows through wlr-foreign-toplevel-management (and ext-foreign-toplevel-list): they can
+focus, close and fullscreen windows; a window in the scratchpad counts as minimized, and minimizing one puts it there.
+An agent session is one window in that list; what is open inside it does not show up.
+
+## Errors
+
+Problems in the config show in a red bar at the top, at startup and after a `reload`, with buttons to edit the file
+and to read what is wrong (also in the log). The bar is `ri3-nagbar`, which takes i3-nagbar's options and swaynag's
+`-e bottom`.
+
 ## Screen sharing
 
 ri3 is its own xdg-desktop-portal backend for screen casts, so Chromium, Firefox, OBS and others can share a

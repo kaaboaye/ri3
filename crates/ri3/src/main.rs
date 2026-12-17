@@ -29,6 +29,7 @@ mod screencopy;
 mod stand_ins;
 mod state;
 mod text;
+mod virtual_keyboard;
 mod windows;
 mod xwayland;
 

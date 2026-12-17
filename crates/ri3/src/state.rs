@@ -164,6 +164,9 @@ impl Ri3 {
         let foreign_toplevels = crate::foreign_toplevel::ForeignToplevels::new(&dh);
         let screencopy = crate::screencopy::Screencopy::new(&dh);
         let output_power = crate::output_power::OutputPower::new(&dh);
+        if options.agent.is_none() {
+            crate::virtual_keyboard::create_global(&dh);
+        }
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(Default::default(), 600, 25)?;
@@ -560,6 +563,10 @@ impl Ri3 {
             (ri3_ipc::SOCKET_ENV, self.ipc_socket.clone().into()),
             (ri3_ipc::RI3_SOCKET_ENV, self.ipc_socket.clone().into()),
         ];
+        // Electron 28 to 37 only run on Wayland when told to; newer ones go by XDG_SESSION_TYPE.
+        if std::env::var_os("ELECTRON_OZONE_PLATFORM_HINT").is_none() {
+            env.push(("ELECTRON_OZONE_PLATFORM_HINT", "auto".into()));
+        }
         if let Some(display) = self.xwayland.display {
             env.push(("DISPLAY", format!(":{display}").into()));
         }

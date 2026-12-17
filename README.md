@@ -8,6 +8,7 @@
       equivalents) and the i3bar protocol (`status_command`, e.g. i3status). How ri3 works inside does not
       follow i3.
     - An existing `~/.config/i3/config` must load unchanged. ri3-only features are new directives.
+      [docs/moving-from-i3.md](docs/moving-from-i3.md) is for people who come from i3.
     - X11-only helpers started from the config (`xrandr`, `i3lock`, `xset`, `xss-lock`, …) need their Wayland
       counterparts. ri3 implements the protocols those need (layer-shell, session-lock, idle-notify,
       output-management, screencopy, …) and has an `output` directive for monitor layout and scaling.
@@ -70,8 +71,9 @@ Cargo workspace. Heavy dependencies stay in one crate so the rest compiles in se
 | `ri3-icons` | application icons from desktop files and icon themes, for titlebars | resvg |
 | `ri3` | the compositor: backends, rendering, input, Xwayland, IPC server, agent sessions, screen casting | smithay, pipewire, zbus |
 | `ri3-msg` | `i3-msg` compatible client | none |
+| `ri3-compat` | stand-ins for programs i3 configs start: `i3-sensible-terminal` and its siblings, `i3lock` | none |
 | `ri3-agent` | Computer Use CLI and MCP server | none |
-| `ri3-bar` | i3bar as a layer-shell panel: workspace buttons, binding mode, i3bar protocol status line | sctk, pango |
+| `ri3-bar` | i3bar as a layer-shell panel: workspace buttons, binding mode, i3bar protocol status line; `ri3-nagbar` | sctk, pango |
 
 The compositor has four backends: `udev` (real hardware: DRM/KMS, libinput, a logind/seatd session; see
 [docs/running.md](docs/running.md)), `headless` (tests), `winit` (a window in another session, for development)

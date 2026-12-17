@@ -31,7 +31,10 @@ enum KeyAction {
 impl Ri3 {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
-            InputEvent::Keyboard { event, .. } => self.handle_key(event.key_code(), event.state(), Event::time(&event)),
+            InputEvent::Keyboard { event, .. } => {
+                self.use_real_keyboard();
+                self.handle_key(event.key_code(), event.state(), Event::time(&event));
+            }
             InputEvent::PointerMotion { event, .. } => {
                 let delta = event.delta();
                 self.pointer_motion_relative(delta, event.delta_unaccel(), event.time());

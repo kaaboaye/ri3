@@ -17,6 +17,7 @@ use smithay::reexports::input::{self as libinput, DeviceCapability};
 
 use crate::backend::Backend;
 use crate::state::Ri3;
+use crate::virtual_keyboard::SeatKeymap;
 
 /// xkb's rules, model, layout, variant and options; empty fields use the environment's defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,6 +54,8 @@ pub struct InputState {
     scroll_factors: HashMap<String, f64>,
     /// `xkb_numlock` and `xkb_capslock` as last applied.
     locks: (Option<bool>, Option<bool>),
+    /// Set while the seat uses the keymap of a virtual keyboard.
+    pub real_keymap: Option<SeatKeymap>,
 }
 
 /// sway's device types of a libinput device: a pointer that can tap is a touchpad.
@@ -211,6 +214,7 @@ impl Ri3 {
 
     /// Before a key from `device` is handled: the keymap of that keyboard.
     pub fn keyboard_device_used(&mut self, device: &str) {
+        self.use_real_keyboard();
         if self.input.device_xkb.is_empty() || matches!(self.backend, Backend::Nested(_)) {
             return;
         }
@@ -224,6 +228,7 @@ impl Ri3 {
     }
 
     fn use_xkb(&mut self, xkb: &Xkb) {
+        self.use_real_keyboard();
         if self.input.active_xkb.as_ref() == Some(xkb) {
             return;
         }

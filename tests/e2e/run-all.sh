@@ -41,6 +41,7 @@ run clipboard 1280x720 test.config
 run input 1280x720 input.config $(agent input)
 run window-list 1280x720 test.config
 command -v rofi >/dev/null && run rofi 1280x720 test.config $(agent rofi)
+command -v wtype >/dev/null && run typing 1280x720 test.config
 python3 -c 'import dbusmock' && WRAPPER=tests/e2e/with-logind.sh run move 1280x720 move.config $(agent move)
 run keymap 1280x720 input.config
 run mouse 1280x720 mouse.config $(agent mouse)
