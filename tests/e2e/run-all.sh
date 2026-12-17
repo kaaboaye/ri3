@@ -5,6 +5,9 @@ set -u
 cd /src
 cargo build -q --workspace --bins --examples || exit 1
 mkdir -p target/e2e
+# Runs share target/e2e (outputs, logs, generated configs): one that starts while another runs waits for it.
+exec 9>target/e2e/.running
+flock 9
 : >target/e2e/input-extra.config # included by input.config
 out=target/e2e/out
 rm -rf "$out" && mkdir -p "$out"
@@ -13,7 +16,7 @@ names=""
 # windows: the others do without Xwayland, as there are just 33 displays for all ri3s in here, agent sessions included.
 # `$wrapper` is put in front of ri3.
 wrapper=""
-x11="xwayland xwayland-stuck hung drag fullscreen move restart restart-input shortcuts window-list"
+x11="xwayland xwayland-stuck x11-paste hung drag fullscreen move restart restart-input shortcuts window-list"
 run() { # name outputs config [ri3 options…]
     name=$1 outputs=$2 config=$3
     shift 3
@@ -47,6 +50,7 @@ run clipboard 1280x720 test.config
 run stubborn 1280x720 test.config
 : >target/e2e/selection-extra.config # included by selection.config
 run selection 1280x720 selection.config
+run x11-paste 1280x720 test.config
 run ipc-clients 1280x720 ipc-clients.config
 run input 1280x720 input.config $(agent input)
 run window-list 1280x720 test.config

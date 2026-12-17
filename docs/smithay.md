@@ -1,0 +1,25 @@
+# smithay
+
+ri3 builds on [smithay](https://github.com/Smithay/smithay). It uses smithay's `master` from
+[a fork](https://github.com/kaaboaye/smithay/tree/ri3), branch `ri3`, which adds fixes ri3 needs before they are
+upstream. Cargo.toml names the commit.
+
+## The fixes
+
+| commit on `ri3` | what | upstream |
+| --- | --- | --- |
+| `xwayland/xwm: Don't hold a surface's state while withdrawing it` | the compositor hung as soon as an X11 window was unmapped (from smithay af83268 on) | not reported yet |
+| `xwayland/xwm: Select PropertyChange on requestors of incremental transfers` | pasting 64 KiB or more from a Wayland app into an X11 GTK 3 app got nothing | not reported yet |
+
+Other things ri3 does differently from smithay live in ri3 itself, for example text input and input methods
+(`crates/ri3/src/text_input.rs`, `input_method.rs`) and layout transactions.
+
+## Moving to a newer smithay
+
+    git clone https://github.com/kaaboaye/smithay && cd smithay
+    git remote add upstream https://github.com/Smithay/smithay && git fetch upstream
+    git checkout ri3 && git rebase upstream/master     # drop the fixes upstream has taken
+    git push --force-with-lease origin ri3
+
+Then put the new commit into `crates/ri3/Cargo.toml` (both `smithay` and `smithay-drm-extras`), and run all checks,
+the GPU scenarios and `tests/vm/run.sh`: smithay changes reach every part of ri3.

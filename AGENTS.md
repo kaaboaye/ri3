@@ -42,4 +42,5 @@ work (subagents leave it to whoever merges their branch).
 - `./i3` is i3 4.25.1. `crates/ri3-config/specs/*.spec` are copied from `i3/parser-specs` and drive the parser
   at runtime, so syntax matches i3 exactly. Expected parser output in tests is ported from
   `i3/testcases/t/201-config-parser.t` and `t/187-commands-parser.t`.
-- `./refs/smithay` is smithay v0.7.1; `refs/smithay/anvil` is its reference compositor.
+- `./refs/smithay` is the smithay ri3 builds on: the commit in `crates/ri3/Cargo.toml`, from the branch `ri3` of the fork
+  (remote `fork`; [docs/smithay.md](docs/smithay.md)). `refs/smithay/anvil` is its reference compositor.

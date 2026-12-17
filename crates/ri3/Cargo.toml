@@ -33,13 +33,14 @@ zbus = { version = "6", default-features = false, features = ["default-rt", "ser
 
 # DRM connector scanning and EDID (make, model, serial) for the udev backend; same revision as smithay.
 [dependencies.smithay-drm-extras]
-git = "https://github.com/Smithay/smithay"
-rev = "af83268ff7ff058625599378edcea95e9de3fe1f"
+git = "https://github.com/kaaboaye/smithay"
+rev = "ac00af5479876e23967194f580691d9fdf62bd0f"
 
 [dependencies.smithay]
-git = "https://github.com/Smithay/smithay"
-# af83268 (the next commit) deadlocks when an X11 window unmaps (UnmapNotify locks the surface state twice).
-rev = "82b88fd40dfe0c15bf2823d20964082911909d1c"
+# smithay's master with fixes ri3 needs that are not upstream yet, on the branch `ri3` of this fork. What they are and how
+# to move to a newer smithay: docs/smithay.md.
+git = "https://github.com/kaaboaye/smithay"
+rev = "ac00af5479876e23967194f580691d9fdf62bd0f"
 default-features = false
 features = [
     "backend_drm",

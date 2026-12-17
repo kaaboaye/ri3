@@ -12,6 +12,7 @@ urgent. Finished things move to the end and are deleted after a while.
 | what | where | notes |
 | --- | --- | --- |
 | Small protocols of group 2 and the X11 requests i3 answers (sticky, `_NET_WM_DESKTOP`, EWMH lists for wmctrl/xdotool, fullscreen X11 windows on their monitor) | subagent "małe protokoły" | |
+| README and docs good to show to strangers (first look of the repository, screenshots, development notes apart) | subagent "README i dokumentacja" (Gemini) | before anything goes to smithay |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 Each branch has its own worktree and subagent thread. When one is done: review, rebase onto `main`, all checks, `./update`,
@@ -28,7 +29,6 @@ tell the developer what to try, remove the worktree.
 - Do windows feel as quick as on i3, once the latency work is live?
 - Try on the real hardware: suspend and wake up (blocked while agents work, the app running them asks for that), the second
   monitor, sharing a window group in a call.
-- May smithay bugs be reported upstream, and a fork with fixes be kept under the developer's GitHub account? See "Later".
 - One line about ri3 in the global instructions of the developer's agents? (asked, no answer yet)
 - pasystray shows no icon: the distribution builds it without libappindicator. Build it with, or live without?
 
@@ -38,7 +38,9 @@ tell the developer what to try, remove the worktree.
   reason now and then on a busy machine ("the same tree after a crash").
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
   `display_manager` watches for it.
-- `surface missing from known popups` in the log, a few seconds after a restart.
+- `surface missing from known popups` in the log, now and then in everyday work (Thunderbird, Chromium): most likely
+  an app asks for a grab for a menu and destroys it before its next commit; smithay keeps the asked grab and only logs.
+  Harmless; smithay could forget the grab when the popup goes (`wayland/shell/xdg/mod.rs`). Found by `./health`.
 - `Failed to render texture …, import for wrong devices` in the log now and then: a window's contents were not drawn for a
   frame. Found by `./health` on 2026-12-17.
 - `vt_switch` failed once at its first step (Mod+Return opened no terminal), not seen again in 40 runs.
@@ -52,16 +54,16 @@ tell the developer what to try, remove the worktree.
 - A restart sometimes holds the old picture for a whole second instead of 50 ms (`the desktop is back on the monitors
   after=1.02s`): something did not have its contents in time.
 - `second_gpu` failed once in the VM: the new GPU could not be read yet when it was announced.
+- `restart` in the VM failed once at "and can be unlocked" (after a crash while locked), and `restart_input` let go of
+  Shift one letter early, both with four test runs side by side on 2026-12-18; both pass alone.
 - Chromium puts its "press Esc" hint off center when a window in tabs goes fullscreen.
 - Every ri3 that starts under `ri3-session` leaves one defunct `Xwayland` child.
 - Programs started after the first login complain that they cannot reach the accessibility bus: it still belongs to the X
   session before.
 - X11 apps are blurry on scaled monitors. Icons of X11 windows from `_NET_WM_ICON`. Tooltips of tray icons.
-- smithay bugs, both waiting for the developer's OK to report them upstream (and maybe to keep a fork of smithay with the
-  fixes until they are merged): it can deadlock when an X11 window is unmapped (ri3 works around it); and pasting 64 kB or
-  more from a Wayland app into an X11 GTK 3 app gets nothing, because its XWM waits for PropertyNotify from a requestor
-  window it never selected PROPERTY_CHANGE on (GTK 3 asks from an InputOnly window). One line in
-  `src/xwayland/xwm/selection.rs`; not fixed on smithay's master of 2026-12-17. Reported by ttser's agent.
+- Nothing is sent to smithay (no issue, PR or comment) until the developer says so, and only after the README and docs
+  were cleaned up. Then: the two fixes of the fork (docs/smithay.md), and asking for ri3 in smithay's list of
+  compositors as "i3-compatible tiling Wayland compositor with built-in computer use for AI agents".
 - Chromium cuts emoji typed by key to 16 bits; text-input (see above) may be the way around it.
 - Custom modes, adaptive sync, the pointer in screenshots, dmabuf screencopy.
 
@@ -73,6 +75,9 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-17 ri3 builds on a fork of smithay (kaaboaye/smithay, branch `ri3`: today's master and two fixes,
+  docs/smithay.md). Pasting 64 kB or more from a Wayland app into an X11 GTK 3 app works (it got nothing); smithay's
+  hang when an X11 window is unmapped is fixed there instead of staying on an older smithay. Reported by ttser's agent.
 - 2026-12-17 A stuck Xwayland no longer stops ri3 (it is ended, X11 apps lose their windows, a message says so);
   ri3-session replaces a ri3 that stops answering for 15 s (from the next login on); logging never blocks; no double bar
   after a crash right at the start.
