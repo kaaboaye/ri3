@@ -30,6 +30,19 @@ pub fn transform(t: OutputTransform) -> Transform {
     }
 }
 
+pub fn config_transform(t: Transform) -> OutputTransform {
+    match t {
+        Transform::Normal => OutputTransform::Normal,
+        Transform::_90 => OutputTransform::Rotate90,
+        Transform::_180 => OutputTransform::Rotate180,
+        Transform::_270 => OutputTransform::Rotate270,
+        Transform::Flipped => OutputTransform::Flipped,
+        Transform::Flipped90 => OutputTransform::Flipped90,
+        Transform::Flipped180 => OutputTransform::Flipped180,
+        Transform::Flipped270 => OutputTransform::Flipped270,
+    }
+}
+
 pub fn scale(s: OutputScale) -> Scale {
     if s.0.is_multiple_of(120) { Scale::Integer((s.0 / 120) as i32) } else { Scale::Fractional(s.as_f64()) }
 }

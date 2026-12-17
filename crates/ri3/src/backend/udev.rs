@@ -21,16 +21,18 @@ use smithay::backend::allocator::Modifier;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
-use smithay::backend::drm::compositor::FrameFlags;
+use smithay::backend::SwapBuffersError;
+use smithay::backend::drm::compositor::{FrameFlags, RenderFrameError};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
-use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType};
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmNode, NodeType};
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
 use smithay::backend::input::InputEvent;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree};
+use smithay::backend::renderer::damage::Error as DamageError;
 use smithay::backend::renderer::element::{Kind, render_elements};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
@@ -46,7 +48,7 @@ use smithay::output::{Mode as WlMode, Output, PhysicalProperties};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{LoopHandle, RegistrationToken};
 use smithay::reexports::drm::Device as _;
-use smithay::reexports::drm::control::{Device as _, ModeTypeFlags, connector, crtc};
+use smithay::reexports::drm::control::{Device as _, ModeFlags, ModeTypeFlags, connector, crtc};
 use smithay::reexports::input::{self as libinput, DeviceCapability, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::DisplayHandle;
@@ -250,9 +252,9 @@ impl Udev {
             return false;
         }
 
-        let modes = available_modes(&conn.info);
+        let (indices, modes) = available_modes(&conn.info);
         let Some(index) = select_mode(&modes, config.mode.as_ref()) else {
-            tracing::warn!(output = %name, "the monitor reports no modes, leaving it off");
+            tracing::warn!(output = %name, "the monitor reports no usable modes, leaving it off");
             return false;
         };
         if let Some(wanted) = &config.mode
@@ -261,7 +263,7 @@ impl Udev {
             let custom = if wanted.custom { " (custom modes are not supported yet)" } else { "" };
             tracing::warn!(output = %name, %wanted, "mode not available{custom}, using the preferred one");
         }
-        let drm_mode = conn.info.modes()[index];
+        let drm_mode = conn.info.modes()[indices[index]];
         let wl_mode = WlMode::from(drm_mode);
         let render_node = device.render_node.unwrap_or(primary_gpu);
         let mut renderer = match self.gpus.single_renderer(&render_node) {
@@ -379,16 +381,25 @@ impl Udev {
         let mut elements = pointer_elements(&mut renderer, &output, geometry, pointer, cursor_status, cursor_theme);
         elements.extend(scene.output_elements(&mut renderer, &output).into_iter().map(UdevElements::Scene));
 
+        let mut reset = false;
         let outcome = match surface.render_frame(&mut renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT) {
             Ok(result) if !result.is_empty => match surface.queue_frame(()) {
                 Ok(()) => RenderOutcome::Queued,
                 Err(err) => {
+                    let err = SwapBuffersError::from(err);
+                    reset = test_failed(&err);
                     tracing::warn!(output = %output.name(), ?err, "could not queue the frame");
                     RenderOutcome::NoDamage
                 }
             },
             Ok(_) => RenderOutcome::NoDamage,
             Err(err) => {
+                let err = match err {
+                    RenderFrameError::PrepareFrame(err) => Some(SwapBuffersError::from(err)),
+                    RenderFrameError::RenderFrame(DamageError::Rendering(err)) => Some(SwapBuffersError::from(err)),
+                    _ => None,
+                };
+                reset = err.as_ref().is_some_and(test_failed);
                 tracing::warn!(output = %output.name(), ?err, "rendering failed");
                 RenderOutcome::NoDamage
             }
@@ -396,35 +407,57 @@ impl Udev {
         if matches!(outcome, RenderOutcome::Queued) {
             conn.frame = FrameState::Queued;
         }
+        if reset {
+            // Typically after a VT switch, when another DRM master left the CRTCs in a state the compositor did
+            // not expect: start over from a known state.
+            tracing::warn!(%id.node, "resetting the display state");
+            if let Err(err) = device.drm.device_mut().reset_state() {
+                tracing::error!(?err, "could not reset the display state");
+            }
+        }
         outcome
     }
+}
+
+/// Whether a frame failed because the kernel rejected the display state.
+fn test_failed(err: &SwapBuffersError) -> bool {
+    matches!(err, SwapBuffersError::ContextLost(err) if matches!(err.downcast_ref::<DrmError>(), Some(DrmError::TestFailed(_))))
 }
 
 /// The primary GPU's render node: `RI3_DRM_DEVICE` (e.g. `/dev/dri/card1`) if set, else the seat's boot GPU,
 /// else any GPU.
 fn find_primary_gpu(seat: &str) -> Result<DrmNode, String> {
+    let render_node = |node: DrmNode| node.node_with_type(NodeType::Render).and_then(Result::ok).unwrap_or(node);
     if let Ok(path) = std::env::var("RI3_DRM_DEVICE") {
         let node = DrmNode::from_path(&path).map_err(|err| format!("RI3_DRM_DEVICE={path}: {err}"))?;
-        return Ok(node.node_with_type(NodeType::Render).and_then(Result::ok).unwrap_or(node));
+        return Ok(render_node(node));
     }
     primary_gpu(seat)
         .ok()
         .flatten()
-        .and_then(|path| DrmNode::from_path(path).ok()?.node_with_type(NodeType::Render)?.ok())
-        .or_else(|| all_gpus(seat).ok()?.into_iter().find_map(|path| DrmNode::from_path(path).ok()))
+        .or_else(|| all_gpus(seat).ok()?.into_iter().next())
+        .and_then(|path| DrmNode::from_path(path).ok())
+        .map(render_node)
         .ok_or_else(|| format!("no GPU found on {seat}"))
 }
 
-fn available_modes(info: &connector::Info) -> Vec<AvailableMode> {
+/// The connector's progressive modes, with their indices into `info.modes()`. Interlaced modes are left out:
+/// they can share size and rate with the progressive mode a config asks for.
+fn available_modes(info: &connector::Info) -> (Vec<usize>, Vec<AvailableMode>) {
     info.modes()
         .iter()
-        .map(|m| AvailableMode {
-            width: i32::from(m.size().0),
-            height: i32::from(m.size().1),
-            refresh: WlMode::from(*m).refresh,
-            preferred: m.mode_type().contains(ModeTypeFlags::PREFERRED),
+        .enumerate()
+        .filter(|(_, m)| !m.flags().contains(ModeFlags::INTERLACE))
+        .map(|(i, m)| {
+            let mode = AvailableMode {
+                width: i32::from(m.size().0),
+                height: i32::from(m.size().1),
+                refresh: WlMode::from(*m).refresh,
+                preferred: m.mode_type().contains(ModeTypeFlags::PREFERRED),
+            };
+            (i, mode)
         })
-        .collect()
+        .unzip()
 }
 
 /// The pointer, if it is on this output: a client's cursor surface or a cursor from the theme.
@@ -598,6 +631,10 @@ impl Ri3 {
                 DrmScanEvent::Disconnected { connector, crtc: Some(crtc) } => {
                     self.connector_disconnected(node, &connector, crtc);
                     changed = true;
+                }
+                DrmScanEvent::Connected { connector, crtc: None } => {
+                    let name = format!("{}-{}", connector.interface().as_str(), connector.interface_id());
+                    tracing::warn!(output = %name, "monitor connected, but the GPU has no display controller left for it");
                 }
                 _ => {}
             }

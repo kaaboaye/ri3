@@ -423,7 +423,19 @@ impl Dispatch2<ZwlrOutputConfigurationHeadV1, Ri3> for ConfigurationHeadData {
 
 impl Ri3 {
     /// Applies a client's configuration; returns whether every monitor ended up as asked.
-    fn apply_output_changes(&mut self, heads: Vec<OutputConfig>) -> bool {
+    fn apply_output_changes(&mut self, mut heads: Vec<OutputConfig>) -> bool {
+        // What a client leaves unset keeps its current value, as the protocol says, instead of falling back to
+        // the config (which would e.g. move outputs placed automatically).
+        for head in heads.iter_mut().filter(|h| h.enabled == Some(true)) {
+            let Some(output) = self.space.outputs().find(|o| o.name() == head.name) else { continue };
+            if let Some(mode) = output.current_mode() {
+                head.mode.get_or_insert(OutputMode { width: mode.size.w, height: mode.size.h, refresh: Some(mode.refresh), custom: false });
+            }
+            let location = output.current_location();
+            head.position.get_or_insert((location.x, location.y));
+            head.scale = head.scale.or_else(|| OutputScale::from_f64(output.current_scale().fractional_scale()));
+            head.transform.get_or_insert(crate::outputs::config_transform(output.current_transform()));
+        }
         let previous = self.output_management.changes.clone();
         for head in &heads {
             let changes = &mut self.output_management.changes;

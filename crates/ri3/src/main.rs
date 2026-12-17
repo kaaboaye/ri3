@@ -59,13 +59,20 @@ fn parse_size(s: &str) -> Option<(i32, i32)> {
 /// Whether ri3 was started on a virtual terminal (from a text console or a display manager), where it should
 /// take over the seat.
 fn on_vt() -> bool {
-    if std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "tty" || t == "wayland") {
-        return true;
-    }
-    // Started from a console login: stdin is /dev/ttyN.
-    std::fs::read_link("/proc/self/fd/0").is_ok_and(|path| {
-        path.to_str().and_then(|p| p.strip_prefix("/dev/tty")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    })
+    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    let stdin = std::fs::read_link("/proc/self/fd/0").ok();
+    is_vt_session(session_type.as_deref(), std::env::var_os("XDG_VTNR").is_some(), stdin.as_deref())
+}
+
+/// A logind session on a VT (SSH logins are tty sessions too, but only VT sessions get `XDG_VTNR`), or a
+/// console login whose stdin is `/dev/ttyN`.
+fn is_vt_session(session_type: Option<&str>, has_vtnr: bool, stdin: Option<&std::path::Path>) -> bool {
+    let vt_session = matches!(session_type, Some("tty" | "wayland")) && has_vtnr;
+    let vt_stdin = stdin
+        .and_then(|p| p.to_str())
+        .and_then(|p| p.strip_prefix("/dev/tty"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    vt_session || vt_stdin
 }
 
 /// The backend when none is given: a window inside a running session, the hardware on a VT, else headless.
@@ -153,4 +160,22 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
 
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_vt_session;
+    use std::path::Path;
+
+    #[test]
+    fn vt_detection() {
+        assert!(is_vt_session(Some("tty"), true, None), "console login");
+        assert!(is_vt_session(Some("wayland"), true, None), "display manager");
+        assert!(!is_vt_session(Some("tty"), false, Some(Path::new("/dev/pts/3"))), "ssh");
+        assert!(is_vt_session(None, false, Some(Path::new("/dev/tty2"))), "plain console");
+        assert!(!is_vt_session(None, false, Some(Path::new("/dev/tty"))));
+        assert!(!is_vt_session(None, false, Some(Path::new("/dev/ttyS0"))), "serial console");
+        assert!(!is_vt_session(Some("x11"), true, None));
+        assert!(!is_vt_session(None, false, None), "container / CI");
+    }
 }
