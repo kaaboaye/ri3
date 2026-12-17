@@ -354,7 +354,7 @@ impl Scene<'_> {
                 }
                 continue;
             }
-            if matches!(c.layout, Layout::Tabbed | Layout::Stacked) && c.kind == ConKind::Con {
+            if matches!(c.layout, Layout::Tabbed | Layout::Stacked) && matches!(c.kind, ConKind::Con | ConKind::Workspace) {
                 let visible = tree.descend_focused(con);
                 if tree.is_window_visible(visible) || !tree.get(visible).is_leaf() {
                     let mut tabs = Vec::new();

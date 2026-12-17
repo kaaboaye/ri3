@@ -172,7 +172,9 @@ impl Ri3 {
             return;
         }
         self.mouse.hover = Some(hover);
-        if !self.config.config.focus_follows_mouse || self.lock.locked || self.over_unmanaged(location) {
+        // While a client holds the pointer (a button is down in it), X11 reports no crossings to i3.
+        let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
+        if grabbed || !self.config.config.focus_follows_mouse || self.lock.locked || self.over_unmanaged(location) {
             return;
         }
         if self.tree.focus_follows_mouse(x, y) {
@@ -232,6 +234,11 @@ impl Ri3 {
             if consumed.is_some() {
                 return;
             }
+        }
+        // A client holds the pointer (another button is down in it, or a drag and drop): it gets the event, as
+        // X11 gives it to the client with the implicit grab rather than to i3.
+        if self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
+            return self.forward_button(button, state, time);
         }
         if (pressed && self.layer_click(location)) || self.over_unmanaged(location) {
             return self.forward_button(button, state, time);

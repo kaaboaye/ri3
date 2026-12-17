@@ -202,8 +202,8 @@ impl Ri3 {
         if !self.lock.locked {
             return None;
         }
-        let output = self.space.output_under(pos).next()?;
-        let origin = self.space.output_geometry(output)?.loc.to_f64();
+        let Some(output) = self.space.output_under(pos).next() else { return Some(None) };
+        let Some(origin) = self.space.output_geometry(output).map(|g| g.loc.to_f64()) else { return Some(None) };
         let Some(surface) = self.lock.surface(output) else { return Some(None) };
         let hit = smithay::desktop::utils::under_from_surface_tree(
             surface.wl_surface(),
