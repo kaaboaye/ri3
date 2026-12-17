@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, poll};
 use ri3_keeper::control::{self, ToCompositor, ToKeeper};
 use ri3_keeper::relay::{Client, Closed};
+use ri3_keeper::x11::{self, X11, Xwayland};
 
 use crate::listener::Listener;
 use crate::supervisor::{Next, Supervisor};
@@ -24,6 +25,7 @@ const ABANDONED: Duration = Duration::from_secs(1);
 
 struct Session {
     listener: Listener,
+    x11: Option<X11>,
     supervisor: Supervisor,
     clients: HashMap<u64, Client>,
     last_id: u64,
@@ -38,6 +40,9 @@ pub fn log(text: &str) {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().next().is_some_and(|name| name == "Xwayland") {
+        return if x11::stand_in().is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     match run(arguments) {
         Ok(code) => code,
@@ -50,10 +55,15 @@ fn main() -> ExitCode {
 
 fn run(arguments: Vec<OsString>) -> Result<ExitCode, String> {
     let listener = Listener::new().map_err(|err| format!("cannot listen for Wayland clients: {err}"))?;
-    let mut supervisor = Supervisor::new(arguments, &listener.name)?;
+    let x11 = if arguments.iter().any(|a| a == "--no-xwayland") {
+        None
+    } else {
+        X11::new().inspect_err(|err| log(&format!("no X11 apps: {err}"))).ok()
+    };
+    let mut supervisor = Supervisor::new(arguments, &listener.name, x11.as_ref().map(|x| x.display))?;
     supervisor.start()?;
     let mut session =
-        Session { listener, supervisor, clients: HashMap::new(), last_id: 0, ready: false, restoring: false };
+        Session { listener, x11, supervisor, clients: HashMap::new(), last_id: 0, ready: false, restoring: false };
     loop {
         if let Some(code) = session.turn()? {
             return Ok(code);
@@ -67,6 +77,13 @@ enum Source {
     Listener,
     Control,
     Child,
+    /// An X11 app wants to connect, which starts Xwayland.
+    X11App,
+    /// Xwayland is ready, or ended.
+    XwaylandStarted,
+    XwaylandEnded,
+    /// ri3 made a place for Xwayland.
+    StandIn,
     Client(u64),
 }
 
@@ -76,6 +93,21 @@ impl Session {
         let mut sources = vec![(Source::Listener, PollFlags::IN), (Source::Control, PollFlags::IN), (Source::Child, PollFlags::IN)];
         let mut fds: Vec<BorrowedFd<'_>> =
             vec![self.listener.socket.as_fd(), self.supervisor.control.as_fd(), self.supervisor.child.as_fd()];
+        if let Some(x11) = &self.x11 {
+            let mut watch = |source, fd| {
+                sources.push((source, PollFlags::IN));
+                fds.push(fd);
+            };
+            watch(Source::StandIn, x11.stand_ins.as_fd());
+            match &x11.server {
+                Some(server) => {
+                    watch(Source::XwaylandEnded, server.ended.as_fd());
+                    server.starting.iter().for_each(|pipe| watch(Source::XwaylandStarted, pipe.as_fd()));
+                }
+                None if self.ready => x11.listeners.iter().for_each(|l| watch(Source::X11App, l.as_fd())),
+                None => {}
+            }
+        }
         for client in self.clients.values() {
             let sockets = [Some(&client.socket), client.server.as_ref()];
             for (socket, (read, write)) in sockets.into_iter().zip(client.interest()) {
@@ -107,6 +139,7 @@ impl Session {
         if happened.contains(&Source::Control) {
             self.control();
         }
+        self.x11_events(&happened);
         if happened.contains(&Source::Listener)
             && let Some((socket, pid)) = self.listener.accept()
         {
@@ -122,6 +155,7 @@ impl Session {
             return Ok(Some(code));
         }
         self.check_deadlines()?;
+        self.connect_window_manager();
         if self.restoring && self.ready && self.clients.values().all(|c| c.restoring.is_none()) {
             self.restoring = false;
             self.supervisor.tell(&ToCompositor::Restored, None);
@@ -144,10 +178,18 @@ impl Session {
 
     /// Connects a client to ri3.
     fn introduce(&mut self, id: u64) {
+        if let Some(x11) = self.x11.as_ref().filter(|x| x.server.as_ref().is_some_and(|s| s.client == id)) {
+            // ri3 starts a stand-in, which brings its end of the connection.
+            let directory = x11.directory.display().to_string();
+            return self.supervisor.tell(&ToCompositor::Xwayland { directory }, None);
+        }
         let Some(client) = self.clients.get_mut(&id) else { return };
         match client.connect(Instant::now()) {
             Ok(end) => self.supervisor.tell(&ToCompositor::Client { id, pid: client.pid }, Some(&end)),
-            Err(err) => return log(&format!("cannot connect client {id} to ri3: {err}")),
+            Err(Closed(reason)) => {
+                self.clients.remove(&id);
+                return reason.iter().for_each(|reason| log(&format!("cannot connect client {id} to ri3: {reason}")));
+            }
         }
         self.with_client(id, Client::flush);
     }
@@ -170,11 +212,78 @@ impl Session {
                 }
             }
             Some(ToKeeper::Restart) => self.supervisor.restart_wanted = true,
+            Some(ToKeeper::ManagesX11) => self.with_xwayland(|display, server| server.present_windows(display)),
             None => {}
         }
     }
 
+    fn x11_events(&mut self, happened: &[Source]) {
+        let Some(x11) = &mut self.x11 else { return };
+        if happened.contains(&Source::XwaylandEnded) {
+            let client = x11.server.as_ref().map(|s| s.client);
+            x11.clean_up();
+            self.clients.remove(&client.unwrap_or_default());
+            return;
+        }
+        if happened.contains(&Source::X11App) && x11.server.is_none() {
+            self.last_id += 1;
+            match x11.start(self.last_id) {
+                Ok(socket) => {
+                    self.clients.insert(self.last_id, Client::new(self.last_id, 0, socket));
+                    self.introduce(self.last_id);
+                }
+                Err(err) => {
+                    log(&format!("cannot start Xwayland: {err}"));
+                    self.x11 = None;
+                }
+            }
+            return;
+        }
+        if happened.contains(&Source::StandIn)
+            && let (Some(end), Some(server)) = (x11.accept_stand_in(), &x11.server)
+        {
+            let id = server.client;
+            self.with_client(id, |client| {
+                rustix::io::ioctl_fionbio(&end, true)?;
+                client.attach(end, Instant::now())?;
+                client.flush()
+            });
+        }
+        let Some(server) = self.x11.as_mut().and_then(|x| x.server.as_mut()) else { return };
+        if happened.contains(&Source::XwaylandStarted) && !server.check_started() {
+            log("Xwayland did not start");
+        }
+    }
+
+    /// Gives ri3 the window manager's connection as soon as both it and Xwayland are there.
+    fn connect_window_manager(&mut self) {
+        let Some(x11) = &mut self.x11 else { return };
+        let Some(server) = x11.server.as_ref().filter(|s| s.is_ready() && !s.has_manager()) else { return };
+        // While ri3 talks to the X server it answers nobody else, so Xwayland must not be waiting for it.
+        let is_free = |c: &Client| c.server.is_some() && c.connection.is_live() && !c.connection.awaits_answer();
+        let connected = self.clients.get(&server.client).is_some_and(is_free);
+        if !connected || !self.ready {
+            return;
+        }
+        match x11.connect_manager() {
+            Ok(end) => self.supervisor.tell(&ToCompositor::WindowManager, Some(&end)),
+            Err(err) => {
+                log(&format!("cannot connect ri3 to Xwayland: {err}"));
+                x11.stop();
+            }
+        }
+    }
+
+    fn with_xwayland(&mut self, action: impl FnOnce(u32, &mut Xwayland) -> Result<(), x11::Failure>) {
+        let Some(x11) = &mut self.x11 else { return };
+        let Some(server) = &mut x11.server else { return };
+        if let Err(err) = action(x11.display, server) {
+            log(&format!("Xwayland: {err}"));
+        }
+    }
+
     fn compositor_ended(&mut self) -> Result<Option<ExitCode>, String> {
+        self.with_xwayland(|display, server| server.release_windows(display));
         let next = self.supervisor.ended()?;
         self.ready = false;
         for id in self.clients.keys().copied().collect::<Vec<_>>() {

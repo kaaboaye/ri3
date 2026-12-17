@@ -638,7 +638,8 @@ impl Connection {
             }
             ("ext_idle_notification_v1", _) => self.event(object, "resumed", &[]),
             ("wl_touch", Some(_)) => self.event(object, "cancel", &[]),
-            (_, Some((surface, serial))) => {
+            // A client that destroyed the surface itself does not expect to hear of it again.
+            (_, Some((surface, serial))) if surface.client_id.get() != 0 => {
                 self.event(object, "leave", &[Arg::Number(serial), Arg::Object(surface.client_id.get())]);
                 if object.is("wl_pointer") && object.version >= 5 {
                     self.event(object, "frame", &[]);
@@ -873,6 +874,12 @@ impl Connection {
         let opcode = parent.request(request);
         let interface = parent.interface.requests[opcode as usize].child_interface.expect("makes an object");
         self.own(interface, Request { target: parent.clone(), opcode, args })
+    }
+
+    /// Whether the client asked for a sign of life and may be doing nothing else until it comes.
+    pub fn awaits_answer(&self) -> bool {
+        let is_sync = |r: &Request| r.target.is("wl_display");
+        self.client.iter().any(|o| o.is("wl_callback") && o.creation.borrow().as_ref().is_some_and(is_sync))
     }
 
     /// How many windows the client has.

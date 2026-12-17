@@ -125,17 +125,18 @@ impl Ri3 {
             let mut info = toplevel_info(&toplevel);
             let parent = toplevel_parent(&toplevel).and_then(|p| self.windows.find_by_surface(&p));
             info.transient_for = parent.and_then(|w| Windows::id_of(&w));
-            match self.returning_window(&toplevel, info.class.as_deref()) {
-                Some(id) => self.take_back_window(window, info, id),
-                None => {
-                    self.manage_window(window, info);
-                }
-            }
+            self.manage_window(window, info);
         }
     }
 
     /// Puts a new window (Wayland or X11) into the tree and lays it out.
     pub fn manage_window(&mut self, window: Window, mut info: WindowInfo) -> ConId {
+        if let Some(id) = self.returning_window(&window, info.class.as_deref())
+            && let Some(con) = self.tree.find_window(id)
+        {
+            self.take_back_window(window, info, id, con);
+            return con;
+        }
         self.windows.next_id += 1;
         let id = WindowId(self.windows.next_id);
         window.user_data().insert_if_missing(|| WindowIdData(id));
@@ -150,15 +151,13 @@ impl Ri3 {
     }
 
     /// A window from before a restart: its container is still there.
-    fn take_back_window(&mut self, window: Window, info: WindowInfo, id: WindowId) {
+    fn take_back_window(&mut self, window: Window, info: WindowInfo, id: WindowId, con: ConId) {
         window.user_data().insert_if_missing(|| WindowIdData(id));
         self.windows.by_id.insert(id, window);
-        if let Some(con) = self.tree.find_window(id) {
-            self.tree.update_window(con, |w| {
-                w.title = info.title;
-                (w.min_size, w.max_size) = (info.min_size, info.max_size);
-            });
-        }
+        self.tree.update_window(con, |w| {
+            w.title = info.title;
+            (w.min_size, w.max_size) = (info.min_size, info.max_size);
+        });
         self.apply_layout();
         // The layout already has the window, it just was not there yet.
         self.show_layout();

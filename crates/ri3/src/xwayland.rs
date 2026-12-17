@@ -17,6 +17,7 @@ use std::os::unix::net::UnixStream;
 use std::process::Stdio;
 
 use ri3_config::command::KillMode;
+use ri3_keeper::x11::{Impatient, connect};
 use ri3_tree::con::FullscreenMode;
 use ri3_tree::{ConId, Rect, WindowInfo};
 use smithay::backend::renderer::element::AsRenderElements;
@@ -52,26 +53,28 @@ pub struct XwaylandState {
     pub wm: Option<X11Wm>,
     /// The X11 display number, set from the moment Xwayland is spawned (see the module docs).
     pub display: Option<u32>,
+    /// Xwayland's Wayland connection, until the window manager takes it.
+    client: Option<Client>,
     /// Our own connection, for what smithay's window manager does not track.
     conn: Option<XConnection>,
 }
 
 impl XwaylandState {
     pub fn new(dh: &DisplayHandle) -> XwaylandState {
-        XwaylandState { shell_state: XWaylandShellState::new::<Ri3>(dh), wm: None, display: None, conn: None }
+        XwaylandState { shell_state: XWaylandShellState::new::<Ri3>(dh), wm: None, display: None, client: None, conn: None }
     }
 }
 
 /// A second X11 connection for `WM_WINDOW_ROLE` and `WM_CLIENT_MACHINE` (which smithay does not read) and for
 /// `kill client` (`XKillClient`).
 struct XConnection {
-    conn: RustConnection,
+    conn: RustConnection<Impatient>,
     wm_window_role: Atom,
 }
 
 impl XConnection {
     fn connect(display: u32) -> Result<XConnection, Box<dyn std::error::Error>> {
-        let (conn, _screen) = RustConnection::connect(Some(&format!(":{display}")))?;
+        let conn = connect(display)?;
         let wm_window_role = conn.intern_atom(false, b"WM_WINDOW_ROLE")?.reply()?.atom;
         Ok(XConnection { conn, wm_window_role })
     }
@@ -193,6 +196,11 @@ fn ensure_socket_dir() {
 impl Ri3 {
     /// Spawns Xwayland; children get its `DISPLAY` from now on (see the module docs).
     pub fn start_xwayland(&mut self) {
+        if let Some(keeper) = &self.keeper {
+            // ri3-session starts it for the first X11 app.
+            self.xwayland.display = keeper.x11_display;
+            return;
+        }
         ensure_socket_dir();
         let spawned = XWayland::spawn(
             &self.display_handle,
@@ -228,6 +236,34 @@ impl Ri3 {
             }
             Err(err) => tracing::warn!(?err, "could not watch Xwayland"),
         }
+    }
+
+    /// `ri3-session` runs the real Xwayland. smithay makes the client for it all the same, with a program that
+    /// hands its connection over.
+    pub fn make_place_for_xwayland(&mut self, directory: &str) {
+        let environment = [("PATH", directory)];
+        let none = std::iter::empty::<String>();
+        let spawned =
+            XWayland::spawn(&self.display_handle, None, environment, none, false, Stdio::null(), Stdio::null(), |_| ());
+        match spawned {
+            Ok((xwayland, client)) => {
+                // The display it took is not used. Its handle would close the connection when dropped, and free
+                // the display only then, so both is done here.
+                let display = xwayland.display_number();
+                std::mem::forget(xwayland);
+                let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{display}"));
+                let _ = std::fs::remove_file(format!("/tmp/.X{display}-lock"));
+                self.xwayland.client = Some(client);
+            }
+            Err(err) => tracing::warn!(?err, "could not make a client for Xwayland"),
+        }
+    }
+
+    /// Becomes the window manager on a connection to the Xwayland of `ri3-session`.
+    pub fn manage_xwayland(&mut self, socket: UnixStream) -> bool {
+        let (Some(client), Some(display)) = (self.xwayland.client.take(), self.xwayland.display) else { return false };
+        self.xwayland_ready(socket, display, client);
+        self.xwayland.wm.is_some()
     }
 
     fn xwayland_ready(&mut self, socket: UnixStream, display_number: u32, client: Client) {
@@ -479,7 +515,8 @@ impl Ri3 {
     fn xwayland_gone(&mut self) {
         tracing::warn!("lost the connection to Xwayland; X11 apps will not run");
         self.xwayland.wm = None;
-        self.xwayland.display = None;
+        // With ri3-session the next X11 app starts another.
+        self.xwayland.display = self.keeper.as_ref().and_then(|k| k.x11_display);
         self.xwayland.conn = None;
         for window in std::mem::take(&mut self.windows.unmanaged) {
             self.space.unmap_elem(&window);

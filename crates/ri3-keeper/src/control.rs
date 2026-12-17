@@ -13,6 +13,8 @@ use rustix::net::{
 pub const SOCKET_ENV: &str = "RI3_KEEPER_FD";
 /// Number of the inherited file that outlives ri3, for [`crate::state`].
 pub const STATE_ENV: &str = "RI3_KEEPER_STATE_FD";
+/// The number of the X11 display, if the keeper runs Xwayland.
+pub const X11_ENV: &str = "RI3_KEEPER_X11";
 /// The Wayland socket's name; the keeper listens on it.
 pub const DISPLAY_ENV: &str = "RI3_KEEPER_DISPLAY";
 
@@ -26,6 +28,10 @@ pub enum ToCompositor {
     },
     /// All clients from before the restart have their windows back.
     Restored,
+    /// Xwayland wants to connect. ri3 has to start the program called `Xwayland` in this directory for it.
+    Xwayland { directory: String },
+    /// Xwayland is ready for a window manager, on the connection that comes along.
+    WindowManager,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +40,8 @@ pub enum ToKeeper {
     Ready,
     /// ri3 ends and should be started again, in its current version.
     Restart,
+    /// X11 windows are managed now.
+    ManagesX11,
 }
 
 impl ToCompositor {
@@ -41,6 +49,8 @@ impl ToCompositor {
         match self {
             ToCompositor::Client { id, pid } => format!("client {id} {pid}"),
             ToCompositor::Restored => "restored".into(),
+            ToCompositor::Xwayland { directory } => format!("xwayland {directory}"),
+            ToCompositor::WindowManager => "window-manager".into(),
         }
     }
 
@@ -49,6 +59,8 @@ impl ToCompositor {
         match words.next()? {
             "client" => Some(ToCompositor::Client { id: words.next()?.parse().ok()?, pid: words.next()?.parse().ok()? }),
             "restored" => Some(ToCompositor::Restored),
+            "xwayland" => Some(ToCompositor::Xwayland { directory: text.split_once(' ')?.1.to_string() }),
+            "window-manager" => Some(ToCompositor::WindowManager),
             _ => None,
         }
     }
@@ -59,6 +71,7 @@ impl ToKeeper {
         match self {
             ToKeeper::Ready => "ready",
             ToKeeper::Restart => "restart",
+            ToKeeper::ManagesX11 => "manages-x11",
         }
     }
 
@@ -66,6 +79,7 @@ impl ToKeeper {
         match text {
             "ready" => Some(ToKeeper::Ready),
             "restart" => Some(ToKeeper::Restart),
+            "manages-x11" => Some(ToKeeper::ManagesX11),
             _ => None,
         }
     }

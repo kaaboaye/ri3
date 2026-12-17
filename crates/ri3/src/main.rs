@@ -6,6 +6,7 @@ mod bars;
 mod bindings;
 mod closing;
 mod config;
+mod crash;
 mod fences;
 mod focus;
 mod handlers;

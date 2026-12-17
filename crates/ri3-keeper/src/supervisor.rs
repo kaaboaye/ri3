@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use drm::control::Device as _;
-use ri3_keeper::control::{DISPLAY_ENV, SOCKET_ENV, STATE_ENV, ToCompositor, send};
+use ri3_keeper::control::{DISPLAY_ENV, SOCKET_ENV, STATE_ENV, ToCompositor, X11_ENV, send};
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
@@ -31,6 +31,7 @@ const CRASH_WINDOW: Duration = Duration::from_secs(60);
 pub struct Supervisor {
     arguments: Vec<OsString>,
     display: String,
+    x11_display: Option<u32>,
     /// ri3's layout, kept while it is away.
     state: File,
     /// Our end of the socket to ri3.
@@ -67,7 +68,7 @@ fn program() -> PathBuf {
 }
 
 impl Supervisor {
-    pub fn new(arguments: Vec<OsString>, display: &str) -> Result<Supervisor, String> {
+    pub fn new(arguments: Vec<OsString>, display: &str, x11_display: Option<u32>) -> Result<Supervisor, String> {
         // Two sockets for every client, and the buffers they share.
         let limit = getrlimit(Resource::Nofile);
         let _ = setrlimit(Resource::Nofile, Rlimit { current: limit.maximum, maximum: limit.maximum });
@@ -75,6 +76,7 @@ impl Supervisor {
         Ok(Supervisor {
             arguments,
             display: display.to_string(),
+            x11_display,
             state: state.into(),
             control: silence(),
             process: None,
@@ -103,7 +105,8 @@ impl Supervisor {
             .args(&self.arguments)
             .env(SOCKET_ENV, theirs.as_raw_fd().to_string())
             .env(STATE_ENV, self.state.as_raw_fd().to_string())
-            .env(DISPLAY_ENV, &self.display);
+            .env(DISPLAY_ENV, &self.display)
+            .envs(self.x11_display.map(|display| (X11_ENV, display.to_string())));
         let inherited = [theirs.as_raw_fd(), self.state.as_raw_fd()];
         let limit = self.limit;
         // Safety: only system calls that are allowed between fork and exec.
@@ -146,14 +149,16 @@ impl Supervisor {
     /// ri3 ended. Starts it again unless that was its wish.
     pub fn ended(&mut self) -> Result<Next, String> {
         let status = self.process.take().map(|mut p| p.wait()).transpose().map_err(|err| format!("wait: {err}"))?;
-        let (code, signal) = (status.and_then(|s| s.code()), status.and_then(|s| s.signal()));
+        let code = status.and_then(|s| s.code());
+        // ri3 turns signals into exit codes, like shells do, to end without waiting for its core dump.
+        let signal = status.and_then(|s| s.signal()).or(code.filter(|c| *c > 128).map(|c| c - 128));
         self.child = silence();
         if self.ready && self.restart_wanted {
             log("restarting ri3");
         } else if self.ready && code == Some(0) {
             return Ok(Next::Exit(ExitCode::SUCCESS));
         } else if self.ready {
-            log(&format!("ri3 crashed ({}), starting it again", signal.map_or("failed".into(), |s| format!("signal {s}"))));
+            log(&format!("ri3 crashed ({}), starting it again", signal.map_or(format!("exit code {}", code.unwrap_or_default()), |s| format!("signal {s}"))));
             self.crashes.retain(|at| at.elapsed() < CRASH_WINDOW);
             self.crashes.push(Instant::now());
             match self.crashes.len() {

@@ -170,6 +170,9 @@ impl Ri3 {
         seat.add_pointer();
 
         let keeper = crate::restart::Keeper::from_environment();
+        if keeper.is_some() {
+            crate::crash::end_quickly();
+        }
         let socket_name = Self::listen_wayland(display, &loop_handle, keeper.as_ref())?;
         // The keeper's process id stays, so scripts find the next ri3 at the same place.
         let process = if keeper.is_some() { std::os::unix::process::parent_id() } else { std::process::id() };

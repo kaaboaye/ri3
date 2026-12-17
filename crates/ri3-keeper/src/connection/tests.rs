@@ -377,6 +377,21 @@ fn focus_and_buffers_are_given_back() {
 }
 
 #[test]
+fn a_destroyed_surface_is_not_mentioned_again() {
+    let mut w = World::new();
+    w.request(3, "create_surface", &[new(9)]);
+    w.request(6, "get_pointer", &[new(10)]);
+    w.server();
+    w.event(10, "enter", &[n(3), o(9), n(0), n(0)]);
+    w.client();
+    w.request(9, "destroy", &[]);
+    w.server();
+    w.client();
+    w.restart();
+    assert_eq!(w.client(), [""; 0]);
+}
+
+#[test]
 fn the_clipboard_survives() {
     let mut w = World::new();
     w.request(7, "create_data_source", &[new(9)]);

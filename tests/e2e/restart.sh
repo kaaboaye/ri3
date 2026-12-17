@@ -1,22 +1,22 @@
 #!/bin/sh
-# ri3 is restarted, replaced, and killed while apps are open: they keep running and find their places again.
-# Runs under ri3-session.
+# ri3 is restarted and killed while apps are open, Wayland and X11 ones: they keep running and find their places
+# again. Runs under ri3-session.
 M=/src/target/debug/ri3-msg
 E=/src/target/e2e
 fails=0
+work=$(mktemp -d /dev/shm/ri3-restart.XXXXXX)
 check() { # description got want
     if [ "$2" = "$3" ]; then echo "ok   $1: $2"; else echo "FAIL $1: got '$2', want '$3'"; fails=$((fails + 1)); fi
 }
-ri3_pid() { pgrep -x ri3 -P "$PPID_SESSION"; }
-# ri3-session is the parent of the ri3 this script was started by.
-PPID_SESSION=$(awk '{ print $4 }' "/proc/$PPID/stat")
-[ "$(cat "/proc/$PPID_SESSION/comm")" = ri3-session ] || PPID_SESSION=$(pgrep -o -x ri3-session)
+# ri3-session is the parent of the ri3 this script was started by; other scenarios run theirs next to it.
+SESSION=$(awk '{ print $4 }' "/proc/$PPID/stat")
+[ "$(cat "/proc/$SESSION/comm")" = ri3-session ] || SESSION=$(pgrep -o -x ri3-session)
+ri3_pid() { pgrep -x ri3 -P "$SESSION"; }
 shot() { /src/target/debug/ri3-agent user-screenshot -o "$E/restart-$1.png" >/dev/null; }
 # The whole tree without what may change: the layout as i3 clients see it.
 tree() { $M -t get_tree | python3 -c "
 import json, sys
 def show(n, d=0):
-    w = n.get('window_properties') or {}
     r = n['rect']
     print('  ' * d + ' '.join(str(x) for x in (n['id'], n['type'], n['name'], n['layout'], n['floating'], n['marks'],
           'focused' if n['focused'] else '', r['x'], r['y'], r['width'], r['height'])))
@@ -28,61 +28,78 @@ wait_restart() { # old pid
         [ -n "$new" ] && [ "$new" != "$1" ] && $M -t get_version >/dev/null 2>&1 && break
         sleep 0.1
     done
-    sleep 0.5
+    check "another ri3 runs" "$([ -n "$new" ] && [ "$new" != "$1" ] && echo yes)" yes
+    sleep 1
 }
+open() { # title command: a terminal window
+    foot -T "$1" -o colors-dark.background="$3" sh -c "$2" &
+    sleep 0.6
+}
+goes_on() { # description file: whether a counter counts
+    cp "$2" "$2.before"; sleep 0.5 # it may be just being written
+    check "$1" "$(cmp -s "$2" "$2.before" || echo yes)" yes
+}
+same_picture() { # description workspace file file
+    $M "workspace $2" >/dev/null; sleep 0.4; shot "$4"
+    check "$1" "$(cmp "$E/restart-$3.png" "$E/restart-$4.png" && echo same)" same
+}
+changes() { # description workspace
+    $M "workspace $2" >/dev/null; sleep 0.3; shot a; sleep 0.4; shot b
+    check "$1" "$(cmp -s "$E/restart-a.png" "$E/restart-b.png" || echo yes)" yes
+}
+count="i=0; while :; do i=\$((i + 1)); echo \$i; echo \$i >"
 
-foot -T counter sh -c "i=0; while :; do i=\$((i + 1)); echo \$i >$E/restart-counter; sleep 0.1; done" &
-COUNTER=$!
-sleep 1
-foot -T two sh -c "cat >$E/restart-typed" &
-sleep 0.7
+open counter "$count$work/counter; sleep 0.1; done" 242424
+open two "sleep 100" 802020
 $M 'split v; layout tabbed; mark here' >/dev/null
-foot -T three -o colors-dark.background=22aa22 sh -c 'sleep 100' &
-sleep 0.7
+open three "sleep 100" 208020
 $M 'workspace 4' >/dev/null
-foot -T hidden sh -c 'sleep 100' &
-sleep 0.7
-foot -T floating sh -c 'sleep 100' &
-sleep 0.7
-$M 'floating enable; move position 100 100; workspace 1; mode resize' >/dev/null
-weston-simple-shm >/dev/null 2>&1 & # draws whenever it may
+open hidden "sleep 100" 202080
+open floating "sleep 100" 808020
+$M 'floating enable; move position 100 100' >/dev/null
+check "no X11 app, no Xwayland" "$(pgrep -c -x Xwayland -P "$SESSION")" 0
+$M 'workspace 6' >/dev/null
+xterm -T x11 -e sh -c "$count$work/xcounter; sleep 0.1; done" &
+XTERM=$!
+sleep 1.5
+$M 'workspace 4' >/dev/null; sleep 0.3; shot 1
+$M 'workspace 1; mode resize' >/dev/null
+weston-simple-shm >/dev/null 2>&1 &
 echo copied | wl-copy
 sleep 0.5
 tree >"$E/restart-tree-1"
-$M 'workspace 4' >/dev/null; sleep 0.5; shot 1 # without the animation
-$M 'workspace 1' >/dev/null
 old=$(ri3_pid)
 
 $M restart >/dev/null
 wait_restart "$old"
-check "another ri3 runs" "$([ -n "$(ri3_pid)" ] && [ "$(ri3_pid)" != "$old" ] && echo yes)" yes
 tree >"$E/restart-tree-2"
 check "the same tree" "$(diff "$E/restart-tree-1" "$E/restart-tree-2" && echo same)" same
-$M 'workspace 4' >/dev/null; sleep 0.5; shot 2; $M 'workspace 1' >/dev/null; sleep 0.3
-check "the same picture" "$(cmp "$E/restart-1.png" "$E/restart-2.png" && echo same)" same
-shot 3; sleep 0.1; shot 4
-check "animations go on" "$(cmp -s "$E/restart-3.png" "$E/restart-4.png" || echo yes)" yes
 check "the same binding mode" "$($M -t get_binding_state | python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])')" resize
-a=$(cat "$E/restart-counter"); sleep 0.5; b=$(cat "$E/restart-counter")
-check "apps went on" "$([ "$b" -gt "$a" ] && echo yes)" yes
 check "the clipboard is still there" "$(timeout 2 wl-paste 2>/dev/null)" copied
+changes "animations go on" 1
+same_picture "still windows look the same" 4 1 2
+goes_on "apps went on" "$work/counter"
+goes_on "X11 apps went on" "$work/xcounter"
+changes "X11 apps still draw" 6
 
 # Windows react: a new size, a closed window, a new one.
-$M 'mode default; layout splitv; workspace 4; [title="^floating$"] kill; workspace 1' >/dev/null
-foot -T new sh -c 'sleep 100' &
-sleep 1
-check "windows open and close" "$(tree | grep -oE ' (counter|two|three|hidden|floating|new) ' | tr -d ' \n')" countertwothreenewhidden
+$M 'mode default; [title="^floating$"] kill; workspace 1' >/dev/null
+open new "sleep 100" 208080
+check "windows open and close" "$(tree | grep -oE ' (counter|two|three|hidden|floating|x11|new) ' | tr -d '\n')" \
+    " counter  two  three  new  hidden  x11 "
 
 # A crash.
-sleep 1
 tree >"$E/restart-tree-3"
+sleep 0.7
 old=$(ri3_pid)
 kill -ABRT "$old"
 wait_restart "$old"
-check "ri3 runs again after a crash" "$([ -n "$(ri3_pid)" ] && [ "$(ri3_pid)" != "$old" ] && echo yes)" yes
 tree >"$E/restart-tree-4"
 check "the same tree after a crash" "$(diff "$E/restart-tree-3" "$E/restart-tree-4" && echo same)" same
-check "the app did not notice" "$(kill -0 $COUNTER && echo running)" running
+changes "X11 apps still draw after a crash" 6
+$M 'kill' >/dev/null; sleep 0.5
+check "and can be closed" "$(kill -0 $XTERM 2>/dev/null || echo closed)" closed
 
 echo "== $fails failures"
+rm -rf "$work"
 $M exit >/dev/null

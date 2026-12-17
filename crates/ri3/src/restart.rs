@@ -33,11 +33,16 @@ use crate::windows::Windows;
 /// How long after a change the layout is saved; more changes meanwhile are saved along.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
 
+/// How long after a restart X11 windows may take to come back.
+const X11_WINDOWS: Duration = Duration::from_secs(3);
+
 pub struct Keeper {
     control: OwnedFd,
     state: File,
     /// The Wayland socket the keeper listens on.
     pub display: String,
+    /// The X11 display, if the keeper runs Xwayland.
+    pub x11_display: Option<u32>,
     /// Windows of the previous ri3 that are not back yet.
     expected: Vec<SavedWindow>,
     save_scheduled: bool,
@@ -58,11 +63,17 @@ struct Saved {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedWindow {
     id: u64,
-    /// The keeper's number for the app's connection.
-    client: u64,
-    /// The window's position among the app's windows.
-    index: usize,
+    place: Place,
     app_id: Option<String>,
+}
+
+/// What a window is recognized by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum Place {
+    /// The keeper's number for the app's connection, and the window's position among the app's windows.
+    Wayland { client: u64, index: usize },
+    /// Xwayland keeps running, and so do its window ids.
+    X11(u32),
 }
 
 impl Keeper {
@@ -86,6 +97,7 @@ impl Keeper {
             control: descriptor(socket)?,
             state: descriptor(state)?.into(),
             display: display?,
+            x11_display: take(control::X11_ENV).and_then(|n| n.parse().ok()),
             expected: Vec::new(),
             save_scheduled: false,
         })
@@ -129,6 +141,14 @@ impl Ri3 {
                 }
             }
             (Some(ToCompositor::Restored), _) => self.windows_are_back(),
+            (Some(ToCompositor::Xwayland { directory }), _) => self.make_place_for_xwayland(&directory),
+            (Some(ToCompositor::WindowManager), Some(socket)) => {
+                if self.manage_xwayland(UnixStream::from(socket))
+                    && let Some(keeper) = &self.keeper
+                {
+                    keeper.tell(ToKeeper::ManagesX11);
+                }
+            }
             _ => {}
         }
     }
@@ -162,35 +182,49 @@ impl Ri3 {
     /// All apps from before the restart are connected again.
     fn windows_are_back(&mut self) {
         self.manage_new_toplevels();
+        self.stop_expecting(|place| matches!(place, Place::Wayland { .. }));
+        // X11 windows appear one by one once the window manager runs.
+        let _ = self.loop_handle.insert_source(Timer::from_duration(X11_WINDOWS), |_, _, state| {
+            state.stop_expecting(|_| true);
+            TimeoutAction::Drop
+        });
+    }
+
+    /// Closes the containers of windows that did not come back.
+    fn stop_expecting(&mut self, which: impl Fn(&Place) -> bool) {
         let Some(keeper) = &mut self.keeper else { return };
-        for window in keeper.expected.drain(..) {
+        for window in keeper.expected.extract_if(.., |w| which(&w.place)) {
             tracing::info!(app_id = ?window.app_id, "a window did not come back after the restart");
         }
+        let expected: Vec<u64> = keeper.expected.iter().map(|w| w.id).collect();
         let windows = &self.windows;
-        self.tree.close_missing(|id| windows.get(id).is_some());
+        self.tree.close_missing(|id| windows.get(id).is_some() || expected.contains(&id.0));
         self.apply_layout();
     }
 
     /// The window's id from before the restart, if it is one that comes back.
-    pub fn returning_window(&mut self, toplevel: &ToplevelSurface, app_id: Option<&str>) -> Option<WindowId> {
+    pub fn returning_window(&mut self, window: &Window, app_id: Option<&str>) -> Option<WindowId> {
         if self.keeper.as_ref()?.expected.is_empty() {
             return None;
         }
-        let (client, index) = self.place_among_windows(toplevel)?;
+        let place = self.place_of(window)?;
         let expected = &mut self.keeper.as_mut()?.expected;
-        let same = |w: &SavedWindow| w.client == client && w.index == index && w.app_id.as_deref() == app_id;
+        let same = |w: &SavedWindow| w.place == place && w.app_id.as_deref() == app_id;
         let saved = expected.iter().position(same)?;
         let id = WindowId(expected.swap_remove(saved).id);
         self.tree.find_window(id).map(|_| id)
     }
 
-    /// The app's number at the keeper and the window's position among its windows.
-    fn place_among_windows(&self, toplevel: &ToplevelSurface) -> Option<(u64, usize)> {
+    fn place_of(&self, window: &Window) -> Option<Place> {
+        if let Some(x11) = window.x11_surface() {
+            return Some(Place::X11(x11.window_id()));
+        }
+        let toplevel = window.toplevel()?;
         let client = toplevel.wl_surface().client()?;
         let id = client.get_data::<ClientState>()?.keeper_id?;
         let of_client = |t: &&ToplevelSurface| t.wl_surface().client().is_some_and(|c| c.id() == client.id());
         let mut windows = self.xdg_shell_state.toplevel_surfaces().iter().filter(of_client);
-        Some((id, windows.position(|t| t == toplevel)?))
+        Some(Place::Wayland { client: id, index: windows.position(|t| t == toplevel)? })
     }
 
     /// Something changed that the next ri3 should know.
@@ -216,12 +250,11 @@ impl Ri3 {
         // Windows that are still on their way keep their places.
         let mut windows = keeper.expected.clone();
         windows.extend(self.windows.all().filter_map(|window: &Window| {
-            let toplevel = window.toplevel()?;
-            let (client, index) = self.place_among_windows(toplevel)?;
+            let place = self.place_of(window)?;
             let id = Windows::id_of(window)?;
             let con = self.tree.find_window(id)?;
             let app_id = self.tree.get(con).window.as_ref().and_then(|w| w.class.clone());
-            Some(SavedWindow { id: id.0, client, index, app_id })
+            Some(SavedWindow { id: id.0, place, app_id })
         }));
         let saved = Saved {
             tree: self.tree.save(),

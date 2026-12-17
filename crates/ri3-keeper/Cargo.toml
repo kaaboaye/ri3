@@ -11,6 +11,8 @@ name = "ri3-session"
 path = "src/main.rs"
 
 [dependencies]
+# Looks after X11 windows while there is no window manager.
+x11rb = "0.14"
 rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process"] }
 # Signals the buffers a vanished ri3 will never give back (linux-drm-syncobj).
 drm = "0.14"

@@ -22,6 +22,8 @@ pangocairo = "0.22"
 smithay-client-toolkit = "0.21"
 wayland-client = "0.31"
 xcursor = "0.3"
+# Signal handling after a crash.
+libc = "0.2"
 # Screen casting: PipeWire video streams and the xdg-desktop-portal ScreenCast backend on the session bus.
 pipewire = { version = "0.10", features = ["v0_3_49"] }
 rustix = { version = "1", features = ["fs", "mm"] }

@@ -1814,6 +1814,7 @@ dependencies = [
  "base64",
  "futures-channel",
  "futures-core",
+ "libc",
  "pangocairo",
  "pipewire",
  "png",
@@ -1892,6 +1893,7 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
+ "x11rb",
 ]
 
 [[package]]

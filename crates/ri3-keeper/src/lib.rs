@@ -12,3 +12,4 @@ pub mod protocols;
 pub mod relay;
 pub mod state;
 pub mod wire;
+pub mod x11;

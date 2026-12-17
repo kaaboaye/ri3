@@ -33,6 +33,7 @@ use wayland_protocols::xdg::{
     system_bell::v1::client::xdg_system_bell_v1, toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1,
     xdg_output::zv1::client::zxdg_output_manager_v1,
 };
+use wayland_protocols::xwayland::shell::v1::client::xwayland_shell_v1;
 use wayland_protocols_misc::{
     server_decoration::client::org_kde_kwin_server_decoration_manager, zwp_input_method_v2::client::zwp_input_method_manager_v2,
     zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1,
@@ -88,6 +89,7 @@ pub fn global(name: &str) -> Option<&'static Interface> {
             foreign::zxdg_exporter_v2::ZxdgExporterV2::interface(),
             foreign::zxdg_importer_v2::ZxdgImporterV2::interface(),
             xdg_wm_base::XdgWmBase::interface(),
+            xwayland_shell_v1::XwaylandShellV1::interface(),
             xdg_system_bell_v1::XdgSystemBellV1::interface(),
             xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1::interface(),
             zxdg_output_manager_v1::ZxdgOutputManagerV1::interface(),

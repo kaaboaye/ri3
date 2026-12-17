@@ -70,9 +70,17 @@ impl Client {
     }
 
     /// Connects to a ri3 that just started. Returns its end of the connection.
-    pub fn connect(&mut self, now: Instant) -> rustix::io::Result<OwnedFd> {
+    pub fn connect(&mut self, now: Instant) -> Result<OwnedFd, Closed> {
         let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
         let (ours, theirs) = socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
+        self.attach(ours, now)?;
+        Ok(theirs)
+    }
+
+    /// Connects to a ri3 that just started, through our end of a connection.
+    pub fn attach(&mut self, ours: OwnedFd, now: Instant) -> Result<(), Closed> {
+        // What the client said while there was no ri3 changes what has to be put back.
+        self.read_client()?;
         let had_server = self.server.replace(ours).is_some();
         // A connection that never had a compositor has nothing to put back.
         if self.abandoned.take().is_some() || had_server {
@@ -80,7 +88,7 @@ impl Client {
             self.connection.restart();
             self.restoring = Some(now);
         }
-        Ok(theirs)
+        Ok(())
     }
 
     /// What the sockets have to be watched for: reading and writing, for the client and for ri3.
