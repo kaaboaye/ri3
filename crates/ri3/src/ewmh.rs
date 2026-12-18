@@ -196,19 +196,26 @@ impl Ri3 {
             .flat_map(|o| [tree.get(o).rect.x.max(0) as u32, tree.get(o).rect.y.max(0) as u32])
             .collect();
         let current = tree.focused(&Owner::User).and_then(|f| tree.ewmh_desktop_of(f));
-        let windows: Vec<(X11Surface, bool, Option<u32>, bool, Option<String>)> = self
+        struct WindowEwmh {
+            surface: X11Surface,
+            is_dock: bool,
+            desktop: Option<u32>,
+            sticky: bool,
+            visible_name: Option<String>,
+        }
+        let windows: Vec<WindowEwmh> = self
             .windows
             .all()
             .filter_map(|w| {
                 let surface = w.x11_surface()?.clone();
                 let con = crate::windows::Windows::id_of(w).and_then(|id| tree.find_window(id))?;
-                Some((
+                Some(WindowEwmh {
                     surface,
-                    tree.is_dock(con),
-                    tree.ewmh_wm_desktop(con),
-                    tree.get(con).sticky,
-                    tree.formatted_title(con),
-                ))
+                    is_dock: tree.is_dock(con),
+                    desktop: tree.ewmh_wm_desktop(con),
+                    sticky: tree.get(con).sticky,
+                    visible_name: tree.formatted_title(con),
+                })
             })
             .collect();
         let Some(x) = self.xwayland.conn.as_mut() else { return };
@@ -230,7 +237,7 @@ impl Ri3 {
             ewmh.current = Some(current);
         }
         let mut seen = Vec::with_capacity(windows.len());
-        for (surface, is_dock, desktop, sticky, visible_name) in windows {
+        for WindowEwmh { surface, is_dock, desktop, sticky, visible_name } in windows {
             let window = surface.window_id();
             seen.push(window);
             if !is_dock && ewmh.desktops.get(&window) != Some(&desktop) {
