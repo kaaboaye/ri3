@@ -98,6 +98,8 @@ pub struct Layouts {
     /// Do not wait for clients to redraw a focus change (used for `focus_follows_mouse`, which would
     /// immediately cancel the wait on the next pointer event anyway).
     skip_answer_wait: bool,
+    /// Counts changes of the tree's layout and focus and of the layout on screen, see [`Layouts::changes`].
+    changes: u64,
     /// Visible windows and their rects in stacking order as last mapped into `space`.
     last_shown_windows: Vec<(WindowId, ri3_tree::Rect)>,
     /// X11 windows without `_NET_WM_SYNC_REQUEST` whose commits are held back (`_XWAYLAND_ALLOW_COMMITS = 0`) while
@@ -159,6 +161,7 @@ impl Layouts {
             held_outputs: Vec::new(),
             chained: false,
             skip_answer_wait: false,
+            changes: 0,
             last_shown_windows: Vec::new(),
             x11_held_commits: Vec::new(),
             x11_commit_timer: Alarm::new(loop_handle, Ri3::release_x11_commits),
@@ -174,6 +177,12 @@ impl Layouts {
     /// The layout on screen.
     pub fn current(&self) -> Rc<Snapshot> {
         self.transactions.current().clone()
+    }
+
+    /// What is worked out from the layout (the container under the pointer) holds while this stays the same. A count,
+    /// not the address of the snapshot: a new one can be allocated where a dropped one was.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// The layout in flight waits only for windows to draw a new focus, for a short while: nothing is drawn meanwhile,
@@ -192,6 +201,7 @@ impl Ri3 {
     /// Lightweight layout update for `focus_follows_mouse`: no window moved or resized, so skip full tree
     /// re-layout, surface scale walks, and focus-answer waits (which the next motion event would cancel anyway).
     pub fn apply_pointer_focus(&mut self) {
+        self.layouts.changes += 1;
         self.update_keyboard_focus();
         self.save_soon();
         let layout = self.tree.snapshot(&self.screencast.groups());
@@ -209,6 +219,7 @@ impl Ri3 {
 
     /// Computes the layout after a change of the tree and shows it as soon as its windows are ready.
     pub fn apply_layout(&mut self) {
+        self.layouts.changes += 1;
         let usable = self.usable_areas();
         self.tree.render(&usable);
         self.update_keyboard_focus();
@@ -563,6 +574,7 @@ impl Ri3 {
         // Also when nothing moved: a window that has just drawn its first picture (one coming back after a restart) is
         // under the pointer now.
         self.refresh_pointer_focus();
+        self.layouts.changes += 1;
         self.needs_redraw = true;
         self.layout_changed = true;
     }

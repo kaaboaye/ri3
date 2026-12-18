@@ -1,6 +1,7 @@
 three windows: H[A B C*]
 pointer onto A: H[A* B C]
 pointer onto B: H[A B* C]
+B moved left, the pointer moves on in A: H[B A* C]
 tabbed, pointer over tab A (no switch): H[T[A B C*]]
 click on tab A: H[T[A* B C]]
 scroll down on the tabs: H[T[A B* C]]

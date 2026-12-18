@@ -42,10 +42,10 @@ pub struct Mouse {
     armed: Vec<(u32, Binding, Option<ConId>)>,
     /// What focus-follows-mouse last saw under the pointer (`None` until the pointer first moved).
     hover: Option<Option<ConId>>,
-    /// Rectangle within which `hover` is guaranteed unchanged for `hover_layout`.
+    /// Where `hover` stays what it is while the layout does: the pointer moving in there needs no look at the tree.
+    /// Valid for `hover_changes` (see [`crate::layout::Layouts::changes`]).
     hover_rect: Option<Rect>,
-    /// Pointer identity (`Rc::as_ptr`) of the layout snapshot `hover_rect` belongs to.
-    hover_layout: usize,
+    hover_changes: u64,
     /// Continuous scrolling not yet turned into wheel clicks, per axis.
     scroll: [f64; 2],
     /// Global pointer cursor image (kept separate from stylus tool cursors).
@@ -62,7 +62,7 @@ impl Default for Mouse {
             armed: Vec::new(),
             hover: None,
             hover_rect: None,
-            hover_layout: 0,
+            hover_changes: 0,
             scroll: [0.0; 2],
             pointer_cursor: CursorImageStatus::default_named(),
             local_buttons: Vec::new(),
@@ -305,13 +305,12 @@ impl Ri3 {
     /// focus_follows_mouse: like X11's EnterNotify, only when the pointer gets onto another container.
     fn focus_follows_mouse_at(&mut self, location: Point<f64, Logical>) {
         let (x, y) = point(location);
-        let layout_ptr = std::rc::Rc::as_ptr(&self.layouts.current()) as usize;
-        if self.mouse.hover_layout == layout_ptr && self.mouse.hover_rect.is_some_and(|r| r.contains(x, y)) {
+        let changes = self.layouts.changes();
+        if self.mouse.hover_changes == changes && self.mouse.hover_rect.is_some_and(|r| r.contains(x, y)) {
             return;
         }
         let (hover, bounds) = self.tree.hover_target_with_bounds(x, y);
-        self.mouse.hover_layout = layout_ptr;
-        self.mouse.hover_rect = bounds;
+        (self.mouse.hover_rect, self.mouse.hover_changes) = (bounds, changes);
         if self.mouse.hover == Some(hover) {
             return;
         }
@@ -322,7 +321,6 @@ impl Ri3 {
             return;
         }
         if !self.prompts.is_open() && self.tree.focus_follows_mouse(x, y) {
-            self.mouse.hover_rect = None;
             self.apply_pointer_focus();
         }
     }
@@ -793,7 +791,6 @@ impl Ri3 {
         // What is under the pointer now counts as entered, without focusing it (no EnterNotify in i3 either).
         let (x, y) = point(self.seat.get_pointer().unwrap().current_location());
         self.mouse.hover = Some(self.tree.hover_target(x, y));
-        self.mouse.hover_rect = None;
         self.refresh_pointer_focus();
         self.needs_redraw = true;
     }

@@ -11,6 +11,10 @@ for t in A B C; do foot -T $t sh -c 'sleep 60' & sleep 0.7; done
 step "three windows"
 $A mouse_move 213 360 >/dev/null; step "pointer onto A"
 $A mouse_move 640 360 >/dev/null; step "pointer onto B"
+# The layout changes under the resting pointer: moving on where B was (and where ri3 remembers B), it is in A now.
+$A mouse_move 645 360 >/dev/null
+$M 'move left' >/dev/null; $A mouse_move 650 360 >/dev/null; step "B moved left, the pointer moves on in A"
+$M '[title="B"] move right' >/dev/null
 
 $M '[title="C"] focus; layout tabbed' >/dev/null
 $A mouse_move 100 8 >/dev/null; step "tabbed, pointer over tab A (no switch)"
