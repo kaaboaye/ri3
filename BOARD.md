@@ -13,7 +13,6 @@ Goal for speed: no action slower than on i3 without a compositor, every operatio
 
 | what | where | notes |
 | --- | --- | --- |
-| As quick as i3: the speed fixes of six agents put together into one (pacing to vblank also when idle, windows woken before ri3 draws, each monitor on its own, waiting for focus redraws until the last safe moment, titles cached, new windows know their monitor, the fair measurement tests/perf/monitor.sh), measured against i3 without a compositor | subagent "złożenie poprawek" (Opus) | branches perf-udev-vblank-input-latency, perf/layout-latency-i3-parity, perf/ri3-first-change-ready-frame-latency, perf/window-open-latency-parity, perf-udev-input-to-vblank-latency, perf/faster-window-open-latency. Focus, tab and workspace finished in one frame: 17 → 2–4 ms (i3 2–4). Recorded before it goes live |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -26,13 +25,19 @@ tell the developer what to try, remove the worktree.
 
 ## Next
 
-1. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
-2. xdg-toplevel-drag (browser tabs dragged out as windows), portals RemoteDesktop and InputCapture, tablets,
+1. Still slower than i3 (tests/perf/latency.py headless, first change | finished): a layout that resizes windows
+   5–9 ms | 6–8 ms (i3 1 | 4–5: ri3 shows it once the windows drew their new size); xfce4-terminal finishes a tab switch
+   in 18.5 ms (i3 10); opening a terminal 33 ms (foot; xterm on i3 18), xfce4-terminal 70 (61). On the monitor the first
+   change waits for the refresh: measured on the real GPU once the developer has tried tearing.
+2. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
+3. xdg-toplevel-drag (browser tabs dragged out as windows), portals RemoteDesktop and InputCapture, tablets,
    xdg-session-management.
 
 ## Waiting for the developer
 
-- Do windows feel as quick as on i3, once the latency work is live?
+- The speed work is live: do focus, tabs and workspaces feel as quick as on i3, and is the first frame after a key
+  torn where you can see it? (`tearing_on_input disabled` turns that off; `RUST_LOG=ri3::frames=debug` shows frames that
+  miss the refresh.)
 - Try on the real hardware: suspend and wake up (blocked while agents work, the app running them asks for that), the second
   monitor, sharing a window group in a call.
 - One line about ri3 in the global instructions of the developer's agents? (asked, no answer yet)
@@ -67,6 +72,13 @@ tell the developer what to try, remove the worktree.
 - X11 apps that promise to say when they have drawn a new size (`_NET_WM_SYNC_REQUEST`) and never do stay at their old
   size for half a second at each resize. Resizing next to an xterm took 38 ms instead of 21 once in ten (p95), not
   explained.
+- Windows a layout waits for get their frame callbacks at once, without a limit: a client that draws without pause and
+  answers late (video, a game) draws as fast as it can for up to 30 ms, longer while an edge is dragged.
+- A frame drawn when a layout stopped waiting for a slow window is not counted in the reserve before vblank: if that
+  takes longer than the reserve, such changes of focus come a refresh late every time. Look at `extra` in
+  `RUST_LOG=ri3::frames=debug` on the real monitor.
+- e2e `session` ("the process that looks after it: starts again") failed 6 times in 14 full runs on the branch of the
+  speed work, 0 in 3 on `main` before it: a new agent session ended 80 ms after it started. No link found.
 - Chromium puts its "press Esc" hint off center when a window in tabs goes fullscreen.
 - Every ri3 that starts under `ri3-session` leaves one defunct `Xwayland` child.
 - X11 dock windows (`_NET_WM_STRUT_PARTIAL`) and `_NET_WM_VISIBLE_NAME` are not handled.
@@ -104,6 +116,13 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 A change of focus, tab or workspace shows complete in its first frame: ri3 waits for the windows' new
+  state until the last moment before the monitor's refresh (half a refresh at most where the frame tears). Finished
+  picture headless 17 → 2–4 ms (i3 1.4–3.5), on a monitor in the VM 37 → 22–27 ms. Frames are drawn just before the
+  refresh also after a pause, each monitor at its own pace, titlebars are drawn quicker, GTK 3 knows its monitor's
+  scale at once. The first change on a monitor is still 21 ms against i3's 8 in the VM (vblank, software rendering):
+  only tearing on the real GPU can close that, the VM cannot show it. `tests/perf/monitor.sh` measures from a key
+  press to the monitor, for ri3 and for i3 on Xorg.
 - 2026-12-18 X11 windows no longer flash black or show stretched stripes where they grow or open (xterm, GTK and
   Chromium on X11; on i3 the X server painted their background there): three fixes in the smithay fork, apps that say
   when they have drawn (GTK, Qt, Chromium, Firefox) are shown at a new size only then, and layouts wait for X11 windows
