@@ -131,7 +131,8 @@ Run them like every benchmark here while the machine is quiet, and where other a
   `tlb_misses`, `wakeups`, `faults`, `anon_mb`, `allocs`, `alloc_bytes`; also `cache_references`, `l1_loads`,
   `llc_loads`, `l1i_misses`, `branch_misses`, `migrations`, `major_faults`, `rss_mb`, `frees`, and `waited_ms`, how
   long the threads could have run but waited for a processor (foot's twenty render threads wait for each other on
-  four processors). Next to `work`, `foreign_ms`: how long other programs ran on the desktop's processors meanwhile.
+  four processors). Next to `work`, `foreign_ms`: how long other programs ran on the desktop's processors meanwhile, and `foreign`,
+  their share of those processors.
 
 Permissions. Docker lets `perf_event_open` through only with `CAP_PERFMON`. `RI3_PERF=1 ./dev …` adds it for that one
 command, and `CAP_SYSLOG` so that perf can read the kernel's symbols; `capsh` hands both on to the image's user as
@@ -150,6 +151,36 @@ with the GPU on a monitor, so there its drawing costs the processor less than he
 or the processor (glamor or not). `--backend headless-gpu` counts ri3 drawing through the render node; its times are by
 ri3's own account.
 
+Where ri3 stands (2026-12-18, seven runs of `--rounds 10`, medians; millions of instructions, user and kernel mode):
+
+| operation | `fast` i3 + Xvfb | ri3 + ri3-session | `xfce4` i3 + Xvfb | ri3 + ri3-session | `xfce4`, whole desktop: i3 | ri3 |
+| --- | --- | --- | --- | --- | --- | --- |
+| open | 49.5 | 29.0 | 71.0 | 36.2 | 379 | 594 |
+| resize | 30.3 | 15.8 | 49.6 | 22.5 | 99 | 107 |
+| swap | 13.1 | 9.9 | 6.6 | 10.8 | 6 | 11 |
+| focus | 2.8 | 1.7 | 29.1 | 16.7 | 50 | 65 |
+| switch tab | 18.8 | 11.1 | 54.7 | 31.7 | 95 | 119 |
+| switch workspace | 18.3 | 11.6 | 68.8 | 25.5 | 104 | 92 |
+
+- ri3 with ri3-session does about half the work of i3 with Xvfb for the same operation and takes 0.1 to 0.3 cores
+  (i3 and Xvfb 0.4 to 0.9): it is not quicker by using more cores. Only swapping two xfce4-terminals costs it more.
+- The whole desktop with the same program (`xfce4`) does 10 to 30 % more under ri3: GTK draws on X11 through the
+  X server (XRender in Xvfb counts as i3's), and on Wayland it takes a new shared memory buffer for nearly every frame,
+  because ri3 holds the last one until the next commit: 2000 to 4000 page faults an operation (on i3 under 100), the
+  same with the GPU. foot does the same (990 a focus change).
+- Where ri3's work goes (`--profile`): a quarter in pixman compositing with OVER (opaque windows could be copied, 5
+  times fewer instructions), a fifth in the kernel mapping clients' new buffers and, in smithay's "Shm dropping"
+  thread, unmapping and freeing them; ri3-session passes everything on (7 %). Where i3 and Xvfb's goes: the X server
+  paints window backgrounds the clients paint over, clears new pixmaps (i3's frames, 8.5 MB a resize) and copies.
+- Drawing with the GPU (`--backend headless-gpu`) ri3 executes 30 to 85 % fewer instructions but needs about as much
+  CPU time or more (the GL driver).
+- Doing nothing, i3 and Xvfb never wake up. ri3 wakes 1.5 times a second (a 1 Hz timer for windows on hidden
+  workspaces' frame callbacks, `frames.rs`, armed while any window is hidden, and ri3-session's ping every 5 s);
+  ri3-session as often.
+- Allocations: ri3 allocates as often as i3 and Xvfb together but far fewer bytes (100 to 300 kB an operation against
+  8 to 57 MB of pixmaps); more often for switching workspaces (2300 against 640), sending a window away (2400 against
+  840) and switching tabs (1400 against 710).
+
 ## A standing check
 
     RI3_PERF=1 ./dev tests/perf/latency.py --clients fast,xfce4 --rounds 10 --check tests/perf/baseline.json
@@ -158,9 +189,8 @@ exits with 1 if ri3 regressed (`baseline.py`). For each operation it compares th
 finished picture, ri3's CPU time, instructions and wakeups, the clients' instructions (what they do because of ri3)
 and, doing nothing, ri3's CPU time, instructions and wakeups. Something regressed if it is over the baseline by more
 than its limit (`LIMITS`), and also over the baseline scaled by how i3 did in the same run, so that a busy machine,
-which slows both, does not count. Times count only from rounds in which no other program ran on the desktop's processors
-(`foreign_ms` under 0.5 ms); an operation with fewer than four such rounds has its times left out, and the check says
-so. Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from
+which slows both, does not count. Times count only from rounds in which other programs took at most a tenth of the desktop's
+processors (`foreign`); an operation with fewer than four such rounds has its times left out, and the check says so. Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from
 what it needs: a budget the baseline kept has to be kept; `baseline.py budgets RUN.json` lists the rest.
 
 The budgets go by what pixman needs on this machine's performance cores for a 1920x1080 picture: 1.6 M instructions

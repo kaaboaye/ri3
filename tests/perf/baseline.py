@@ -67,22 +67,23 @@ def round4(value):
     return None if value is None else float(f"{value:.4g}")
 
 
-# Times only count from rounds in which other programs did not run on the desktop's processors for longer than this
-# (ms, `foreign_ms`): on a machine busy with other work they say nothing about ri3. Without enough such rounds the
-# times of an operation are not compared.
-FOREIGN = 0.5
+# Times only count from rounds in which other programs took no more than this share of the desktop's processors
+# (`foreign`): on a machine busy with other work they say nothing about ri3. Agents' builds and tests take about 4 %
+# in the background, a load of 59 on 20 processors half. Without enough such rounds the times of an operation are not
+# compared.
+FOREIGN = 0.1
 QUIET_ROUNDS = 4
 
 
-def waited(r):
-    return r.get("foreign_ms", 0)
+def foreign(r):
+    return r.get("foreign", 0)
 
 
 def summarize(results):
     """{"clients/operation": {desktop: {metric: typical value}}}, and {"clients/idle": ...} per second."""
     found, quiet = {}, {}
     for r in results:
-        if r.get("operation") not in (None, "memory", "idle") and waited(r) <= FOREIGN:
+        if r.get("operation") not in (None, "memory", "idle") and foreign(r) <= FOREIGN:
             key = (r["clients"], r["operation"], r["desktop"])
             quiet[key] = quiet.get(key, 0) + 1
     for r in results:
@@ -91,7 +92,7 @@ def summarize(results):
         key = f"{r['clients']}/{r['operation']}"
         metrics = found.setdefault(key, {}).setdefault(r["desktop"], {})
         if r.get("times"):
-            if waited(r) <= FOREIGN and quiet.get((r["clients"], r["operation"], r["desktop"]), 0) >= QUIET_ROUNDS:
+            if foreign(r) <= FOREIGN and quiet.get((r["clients"], r["operation"], r["desktop"]), 0) >= QUIET_ROUNDS:
                 metrics.setdefault("first", []).append(r["times"][0])
                 metrics.setdefault("final", []).append(r["times"][1])
         elif "times" in r:
@@ -155,17 +156,17 @@ def check(results, path, who=WHO):
     baseline = json.load(open(path))
     now = summarize(results)
     problems = compare(now, baseline["values"], who)
-    # A budget the baseline kept has to be kept; the others are listed.
-    kept = {(k, m) for k, d, m, v, l in budgets(baseline["values"]) if d == who}
+    # A budget the baseline kept has to be kept; `baseline.py budgets` lists the others.
+    over_before = {(k, m) for k, d, m, v, l in budgets(baseline["values"]) if d == who}
     for key, desktop, metric, value, limit in budgets(now):
-        if desktop == who and (key, metric) not in kept:
+        if desktop == who and (key, metric) not in over_before:
             problems.append(f"{key}: {metric} {show(metric, value)}, budget {show(metric, limit)}")
     compared = sum(1 for key in baseline["values"] if now.get(key, {}).get(who))
     busy = sum(1 for key, desktops in baseline["values"].items()
                if "final" in desktops.get(who, {}) and now.get(key, {}).get(who) and "final" not in now[key][who])
     print(f"\n{who} against {path} ({baseline.get('made', '')}): {compared} operations compared")
     if busy:
-        print(f"the times of {busy} not: in too many rounds other programs ran on ri3's processors (a busy machine)")
+        print(f"the times of {busy} not: in too many rounds other programs took ri3's processors (a busy machine)")
     for problem in problems:
         print(f"! {problem}")
     if not compared:

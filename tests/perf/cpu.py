@@ -564,7 +564,10 @@ class Work:
         # From the first command to the last change of the picture: "cores" is the CPU time over that.
         result = {"work": work, "span": getattr(watcher, "span", None), "events": list(self.counting.events)}
         # Other programs on this desktop's processors meanwhile (ms): the machine was busy, the times are worth less.
+        # `foreign` is their share of those processors over the time counted.
         result["foreign_ms"] = max(0.0, busy_ms - sum(g.get("cpu_ms", 0) for g in work.values()))
+        counted_ms = (counted["time"] - begun[0]["time"]) * 1000
+        result["foreign"] = result["foreign_ms"] / (counted_ms * len(self.cpus)) if counted_ms > 0 else 0
         if begun[2] is not None:
             result["pixels"] = changed(begun[2], watcher.look())
         return result
