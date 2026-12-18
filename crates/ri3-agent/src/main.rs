@@ -7,7 +7,10 @@
 //!     ri3-agent [--session NAME] ACTION [ARGS…]       (or set RI3_AGENT_SESSION)
 //!     ri3-agent [--session NAME] mcp                  (MCP server on stdio)
 
+mod a11y;
 mod actions;
+mod bus;
+mod domain;
 mod mcp;
 mod secret;
 mod session;
@@ -37,16 +40,27 @@ actions (coordinates are pixels of the session's screenshots):
   cursor_position
   scroll X Y up|down|left|right [AMOUNT]
   type TEXT...                         type text (any Unicode)
-  type --stdin                         type text read from stdin (keeps secrets out of command lines)
-  type --command [--timeout S] PROGRAM [ARGS...]
-                                       type what a program prints, e.g. `op read op://…`, into the window that has the
-                                       focus now; nothing of it is printed, also not when it fails
+  type --stdin                         type text read from stdin, unchecked: secrets go through --command
+  type --command [--timeout S] TARGET [--expect-password] PROGRAM [ARGS...]
+                                       type a secret a program prints, e.g. `op read op://…`, into the focused field, only
+                                       where TARGET says: --expect-domain DOMAIN or --expect-url URL [--include-subdomains]
+                                       [--allow-http-localhost] for a web page, --expect-app-id ID and/or --expect-title T
+                                       for an app that is no browser
+  unlock_screenshots                   allow screenshots again although a page a secret was typed into is still shown
   key COMBO [--repeat N]               e.g. Return, ctrl+l, ctrl+shift+t
   hold_key COMBO SECONDS
   wait SECONDS
   launch COMMAND...                    start a program in the session; prints the windows it opened, or why it failed
   i3_command COMMAND...                run i3 commands in the session (not in the user's ri3)
   windows                              list the session's windows, and whether the user is in control
+  elements [--window ID] [--role R] [--name N] [--interactive] [--tree] [--include-hidden] [--max-elements N] [--max-depth N] [--max-text N]
+                                       list AT-SPI accessibility elements of the focused (or specified) window
+  click_element [ID] [--id ID] [--role R] [--name N] [--index N] [--window ID]
+                                       activate or click an element from the accessibility tree
+  focus_element [ID] [--id ID] [--role R] [--name N] [--index N] [--window ID]
+                                       focus an element from the accessibility tree
+  set_text [ID TEXT] [--id ID] [--role R] [--name N] [--index N] [--window ID] --text TEXT
+                                       set text in a non-password editable field
   session_status                       who is in control, the screen size, the focused window, how still the picture is
   wait_for_control [SECONDS]           wait until the user is no longer in control (default 60 s)
   wait_for_window [--title T] [--app-id A] [--regex] [--focused] [--timeout S]
@@ -79,6 +93,114 @@ fn usage() -> ExitCode {
 
 fn num(s: Option<&String>) -> Option<i64> {
     s?.parse().ok()
+}
+
+fn parse_elements_args(args: &[String]) -> Option<Value> {
+    let mut p = json!({});
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--window" => {
+                p["window"] = json!(args.get(i + 1)?.parse::<u64>().ok()?);
+                i += 2;
+            }
+            "--role" => {
+                p["role"] = json!(args.get(i + 1)?);
+                i += 2;
+            }
+            "--name" => {
+                p["name"] = json!(args.get(i + 1)?);
+                i += 2;
+            }
+            "--max-elements" => {
+                p["max_elements"] = json!(args.get(i + 1)?.parse::<u64>().ok()?);
+                i += 2;
+            }
+            "--max-depth" => {
+                p["max_depth"] = json!(args.get(i + 1)?.parse::<u64>().ok()?);
+                i += 2;
+            }
+            "--max-text" => {
+                p["max_text"] = json!(args.get(i + 1)?.parse::<u64>().ok()?);
+                i += 2;
+            }
+            "--interactive" => {
+                p["interactive"] = json!(true);
+                i += 1;
+            }
+            "--tree" => {
+                p["tree"] = json!(true);
+                i += 1;
+            }
+            "--include-hidden" => {
+                p["include_hidden"] = json!(true);
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(p)
+}
+
+fn parse_selector_args(args: &[String], needs_text: bool) -> Option<Value> {
+    let mut p = json!({});
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--id" => {
+                p["id"] = json!(args.get(i + 1)?);
+                i += 2;
+            }
+            "--role" => {
+                p["role"] = json!(args.get(i + 1)?);
+                i += 2;
+            }
+            "--name" => {
+                p["name"] = json!(args.get(i + 1)?);
+                i += 2;
+            }
+            "--index" => {
+                p["index"] = json!(args.get(i + 1)?.parse::<u64>().ok()?);
+                i += 2;
+            }
+            "--window" => {
+                p["window"] = json!(args.get(i + 1)?.parse::<u64>().ok()?);
+                i += 2;
+            }
+            "--text" if needs_text => {
+                p["text"] = json!(args.get(i + 1)?);
+                i += 2;
+            }
+            flag if flag.starts_with("--") => return None,
+            val => {
+                positional.push(val);
+                i += 1;
+            }
+        }
+    }
+    if needs_text {
+        if p.get("id").is_none() && p.get("role").is_none() && p.get("name").is_none() && !positional.is_empty() {
+            p["id"] = json!(positional.remove(0));
+        }
+        if p.get("text").is_none() && !positional.is_empty() {
+            p["text"] = json!(positional.join(" "));
+            positional.clear();
+        }
+        if !positional.is_empty() || p.get("text").is_none() {
+            return None;
+        }
+    } else if !positional.is_empty() {
+        if positional.len() == 1 && p.get("id").is_none() {
+            p["id"] = json!(positional[0]);
+        } else {
+            return None;
+        }
+    }
+    if p.get("id").is_none() && p.get("role").is_none() && p.get("name").is_none() {
+        return None;
+    }
+    Some(p)
 }
 
 fn print_reply(reply: &Value) -> ExitCode {
@@ -158,6 +280,13 @@ fn main() -> ExitCode {
         rest.remove(i);
     }
 
+    // A look in the background a picture started (see `actions::picture`), not for agents.
+    if action == "verify-secret-pages" {
+        return match a11y::verify_pages(&session) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let mut settle = None;
     if matches!(action.as_str(), "screenshot" | "zoom")
         && let Some(i) = rest.iter().position(|a| a == "--settle")
@@ -188,7 +317,7 @@ fn main() -> ExitCode {
             (None, _) => json!({}),
             _ => return usage(),
         },
-        "cursor_position" | "windows" | "session_status" => json!({}),
+        "cursor_position" | "windows" | "session_status" | "unlock_screenshots" => json!({}),
         "wait_for_control" => match rest.first().map(|s| s.parse::<f64>()) {
             Some(Ok(secs)) => json!({ "timeout": secs }),
             Some(Err(_)) => return usage(),
@@ -293,10 +422,47 @@ fn main() -> ExitCode {
         "type" if rest.first().map(String::as_str) == Some("--command") => {
             let mut command = &rest[1..];
             let mut p = json!({});
-            if command.first().map(String::as_str) == Some("--timeout") {
-                let Some(secs) = command.get(1).and_then(|s| s.parse::<f64>().ok()) else { return usage() };
-                p["timeout"] = json!(secs);
-                command = &command[2..];
+            loop {
+                match command.first().map(String::as_str) {
+                    Some("--timeout") => {
+                        let Some(secs) = command.get(1).and_then(|s| s.parse::<f64>().ok()) else { return usage() };
+                        p["timeout"] = json!(secs);
+                        command = &command[2..];
+                    }
+                    Some("--expect-domain" | "--domain") => {
+                        let Some(domain) = command.get(1) else { return usage() };
+                        p["expect_domain"] = json!(domain);
+                        command = &command[2..];
+                    }
+                    Some("--expect-url") => {
+                        let Some(url) = command.get(1) else { return usage() };
+                        p["expect_url"] = json!(url);
+                        command = &command[2..];
+                    }
+                    Some("--include-subdomains") => {
+                        p["include_subdomains"] = json!(true);
+                        command = &command[1..];
+                    }
+                    Some("--allow-http-localhost") => {
+                        p["allow_http_localhost"] = json!(true);
+                        command = &command[1..];
+                    }
+                    Some("--expect-password") => {
+                        p["expect_password"] = json!(true);
+                        command = &command[1..];
+                    }
+                    Some(flag @ ("--expect-app-id" | "--expect-title")) => {
+                        let Some(value) = command.get(1) else { return usage() };
+                        let key = if flag == "--expect-app-id" { "app_id" } else { "title" };
+                        p["expect_window"][key] = json!(value);
+                        command = &command[2..];
+                    }
+                    Some("--") => {
+                        command = &command[1..];
+                        break;
+                    }
+                    _ => break,
+                }
             }
             if command.is_empty() {
                 return usage();
@@ -339,6 +505,18 @@ fn main() -> ExitCode {
             }
             json!({ "command": rest.join(" ") })
         }
+        "elements" => match parse_elements_args(&rest) {
+            Some(p) => p,
+            None => return usage(),
+        },
+        "click_element" | "focus_element" => match parse_selector_args(&rest, false) {
+            Some(p) => p,
+            None => return usage(),
+        },
+        "set_text" => match parse_selector_args(&rest, true) {
+            Some(p) => p,
+            None => return usage(),
+        },
         _ => return usage(),
     };
     let mut params = params;

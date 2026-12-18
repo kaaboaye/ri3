@@ -86,10 +86,20 @@ fn settle_param() -> Value {
     })
 }
 
+fn element_selector() -> Value {
+    json!({
+        "id": { "type": "string", "description": "short element id from elements, e.g. \"1.2/157\"" },
+        "role": { "type": "string", "description": "role filter (case-insensitive substring), e.g. \"button\", \"entry\", \"password text\"" },
+        "name": { "type": "string", "description": "name/label filter (case-insensitive; exact match preferred)" },
+        "index": { "type": "integer", "description": "0-based index when several elements match role/name (default 0)" },
+        "window": { "type": "integer", "description": "window id from windows; defaults to the focused window" },
+    })
+}
+
 pub const ACTIONS: &[Action] = &[
     Action {
         name: "screenshot",
-        description: "Take a settled screenshot of the session (default full 1280x800). Coordinates of all other actions are always in full 1280x800 pixels. Prefer ending a batch with screenshot: true instead of calling this separately after actions.",
+        description: "Take a settled screenshot of the session (default full 1280x800). Coordinates of all other actions are always in full 1280x800 pixels. Prefer ending a batch with screenshot: true instead of calling this separately after actions. While a window a secret was typed into may still show it, that window is covered (listed in redacted).",
         params: || json!({
             "scale": { "type": "number", "description": "optional scale factor 0.25-1.0 for a smaller preview image (default 1.0); action coordinates stay in 1280x800 pixels" },
             "settle": settle_param(),
@@ -134,18 +144,49 @@ pub const ACTIONS: &[Action] = &[
         name: "type",
         description: "Type text into the focused window. Any Unicode works, emoji included, regardless of the keyboard layout. \
                       Line ends and tabs press Return and Tab. Give text, or from_command for a secret: the program's output \
-                      is typed but never shown to you.",
+                      is typed but never shown to you, and only where expect_domain, expect_url or expect_window says.",
         params: || json!({
             "text": { "type": "string" },
             "from_command": {
                 "type": "array",
                 "items": { "type": "string" },
                 "description": "a program and its arguments, run without a shell, e.g. [\"op\", \"read\", \"op://Private/GitHub/password\"]. \
-                                Its output without the last line end is typed into the window that has the focus now; if \
-                                another one gets it before, nothing is typed. It may ask the user first, e.g. for approval in \
-                                1Password. Errors only say that it failed.",
+                                Its output without the last line end is typed, one character at a time, into the focused \
+                                field. Needs exactly one of expect_domain, expect_url (a web page) or expect_window (an app \
+                                that is no browser). It may ask the user first, e.g. for approval in 1Password. Errors only \
+                                say that it failed. Afterwards screenshots and that page's text are withheld until the page \
+                                is replaced by another one (see unlock_screenshots).",
             },
             "timeout": { "type": "number", "description": "seconds from_command may take, default 120" },
+            "expect_domain": {
+                "type": "string",
+                "description": "with from_command: the focused field has to be in an https:// page of exactly this host \
+                                (e.g. \"github.com\"; Unicode or punycode), and so has every frame it is in",
+            },
+            "expect_url": {
+                "type": "string",
+                "description": "with from_command: as expect_domain, from a URL: its host, and its port and path (as a \
+                                prefix) if given; http:// only for localhost, 127.0.0.1 and [::1]",
+            },
+            "include_subdomains": {
+                "type": "boolean",
+                "description": "with expect_domain or expect_url: also allow subdomains (*.host); refused for public suffixes \
+                                (com, co.uk, github.io …), IP addresses and localhost",
+            },
+            "allow_http_localhost": {
+                "type": "boolean",
+                "description": "with expect_domain localhost, 127.0.0.1 or ::1: also allow http://",
+            },
+            "expect_window": {
+                "type": "object",
+                "description": "with from_command, for an app that is no browser (a terminal, pinentry): the focused \
+                                window has to have exactly this app_id and/or title",
+                "properties": { "app_id": { "type": "string" }, "title": { "type": "string" } },
+            },
+            "expect_password": {
+                "type": "boolean",
+                "description": "with from_command: the focused element has to be a password field",
+            },
         }),
         required: &[],
     },
@@ -181,6 +222,59 @@ pub const ACTIONS: &[Action] = &[
         name: "windows",
         description: "List the session's windows: app id, title, focus, visibility, geometry in screenshot pixels; and \
                       whether the user is in control.",
+        params: none,
+        required: &[],
+    },
+    Action {
+        name: "elements",
+        description: "List UI elements of the focused (or specified) window from its AT-SPI accessibility tree: short id, \
+                      role, name, description, text/value, states, and bounding rect in screenshot pixels. Supports role \
+                      and name filters, interactive-only mode, flat list (default) or nested tree.",
+        params: || json!({
+            "window": { "type": "integer", "description": "window id from windows; defaults to the focused window" },
+            "role": { "type": "string", "description": "filter by role (case-insensitive substring), e.g. \"button\", \"entry\", \"link\"" },
+            "name": { "type": "string", "description": "filter by name, description, or text (case-insensitive substring)" },
+            "interactive": { "type": "boolean", "description": "only return interactive/focusable/editable elements" },
+            "tree": { "type": "boolean", "description": "return nested tree with children instead of a flat list" },
+            "include_hidden": { "type": "boolean", "description": "include elements that are not currently visible/showing" },
+            "max_elements": { "type": "integer", "description": "maximum elements to return (default 100, max 500)" },
+            "max_depth": { "type": "integer", "description": "maximum tree depth (default 20, max 64)" },
+            "max_text": { "type": "integer", "description": "maximum characters of text/description per element (default 120)" },
+        }),
+        required: &[],
+    },
+    Action {
+        name: "click_element",
+        description: "Activate or click a UI element by id (from elements) or by role and/or name. Uses the AT-SPI action \
+                      when available, otherwise clicks the center of its bounding rectangle.",
+        params: element_selector,
+        required: &[],
+    },
+    Action {
+        name: "focus_element",
+        description: "Move keyboard focus to a UI element by id or by role and/or name (via AT-SPI GrabFocus, or by \
+                      clicking its center).",
+        params: element_selector,
+        required: &[],
+    },
+    Action {
+        name: "set_text",
+        description: "Replace the text of an editable field identified by id or role/name (via AT-SPI EditableText, or \
+                      focus + select-all + type where EditableText is unavailable). Refuses password fields: use \
+                      focus_element and type with from_command and expect_domain for secrets.",
+        params: || {
+            let mut p = element_selector();
+            p["text"] = json!({ "type": "string", "description": "new text for the field (never pass secrets here)" });
+            p
+        },
+        required: &["text"],
+    },
+    Action {
+        name: "unlock_screenshots",
+        description: "Show the window a secret was typed into again in screenshots, and give out its page's text, although \
+                      the page is still there (a single-page app, a terminal). Only when you are sure the secret is not \
+                      shown: e.g. a terminal that does not echo it. Replacing the page or closing its window does it by \
+                      itself.",
         params: none,
         required: &[],
     },
@@ -309,7 +403,12 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
             to_session(session, json!({ "action": "key_up", "text": text }))
         }
         "type" if params.get("from_command").is_some() => crate::secret::type_output(session, params),
-        "type" => type_submitting(session, params["text"].as_str().ok_or("type needs text or from_command")?),
+        "type" => {
+            if crate::domain::TargetPolicy::has_policy_params(params) {
+                return Err("expect_domain, expect_url, expect_window and expect_password go with from_command".into());
+            }
+            type_submitting(session, params["text"].as_str().ok_or("type needs text or from_command")?)
+        }
         "key" if is_submit(params["text"].as_str().unwrap_or("")) && TYPED.get() => {
             let guard = submit_guard(session)?;
             if guard["success"] != true {
@@ -333,7 +432,7 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
             if !params["settle"].is_string() {
                 request["settle"] = json!(true);
             }
-            let reply = to_session(session, request)?;
+            let reply = picture(session, request)?;
             // Older ri3 versions ignore `settle` and omit `"settled"` in the reply.
             if reply["success"] == true && reply.get("settled").is_none() && !unsettled {
                 let _guard = crate::timings::enter_settle();
@@ -343,14 +442,25 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
                     retry = json!({});
                 }
                 retry["action"] = json!(name);
-                return to_session(session, retry);
+                return picture(session, retry);
             }
             Ok(reply)
         }
         "session_status" => {
-            let mut status = to_session(session, json!({ "action": "status" }))?;
+            let mut status = with_titles(session, json!({ "action": "status" }))?;
             status["session"] = json!(session);
             Ok(status)
+        }
+        "windows" => with_titles(session, json!({ "action": "windows" })),
+        "unlock_screenshots" => {
+            let status = to_session(session, json!({ "action": "status" }))?;
+            let guards = crate::a11y::guards(&status).into_iter().chain(crate::a11y::retired_guards(&status));
+            let serials: Vec<u64> = guards.map(|g| g.serial).collect();
+            let reply = to_session(session, json!({ "action": "secret_guard_clear", "serials": serials }))?;
+            if reply["success"] != true {
+                return Ok(reply);
+            }
+            Ok(json!({ "success": true, "unlocked": reply["cleared"] }))
         }
         "wait_for_control" => wait_for_control(session, params["timeout"].as_f64().unwrap_or(CONTROL_WAIT)),
         "wait_for_idle" => {
@@ -363,6 +473,10 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
             }
             Ok(reply)
         }
+        "elements" => crate::a11y::elements(session, params),
+        "click_element" => crate::a11y::click_element(session, params),
+        "focus_element" => crate::a11y::focus_element(session, params),
+        "set_text" => crate::a11y::set_text(session, params),
         "batch" => batch(session, params),
         _ => {
             request["action"] = json!(name);
@@ -427,24 +541,154 @@ pub fn type_text(session: &str, text: &str, window: Option<u64>) -> Reply {
         }
         typed += piece.len();
         paced = reply["paced"] == true;
-        if !paced && reply["typing"].as_u64() != Some(0) {
-            typed_out(session)?;
+        if !paced
+            && reply["typing"].as_u64() != Some(0)
+            && let Err(err) = typed_out(session)
+        {
+            let mut reply = err.reply();
+            reply["typed"] = json!(typed);
+            return Ok(reply);
         }
     }
     Ok(json!({ "success": true }))
 }
 
 /// Waits until ri3 has typed everything: text for a field waits for the app.
-fn typed_out(session: &str) -> Result<(), Failure> {
+pub(crate) fn typed_out(session: &str) -> Result<(), Failure> {
     let started = Instant::now();
     // A session from before it said doesn't make anything wait.
-    while to_session(session, json!({ "action": "status" }))?["typing"].as_u64().unwrap_or(0) > 0 {
+    loop {
+        let status = to_session(session, json!({ "action": "status" }))?;
+        if status["typing_aborted"] == true {
+            return Err(Failure::new("focus_changed", "keyboard focus or text field changed while typing"));
+        }
+        if status["typing"].as_u64().unwrap_or(0) == 0 {
+            return Ok(());
+        }
         if started.elapsed() > TYPING {
             return Err(Failure::new("failed", "the text is still being typed"));
         }
         std::thread::sleep(TYPING_POLL);
     }
-    Ok(())
+}
+
+/// How long a picture may look at AT-SPI, each time: a frame or two. Whatever an app does not answer by then counts as
+/// shown, so a slow or stuck app never holds up a picture; a look in the background takes over (see `verify_later`).
+const LOOK_BUDGET: Duration = Duration::from_millis(40);
+
+/// A screenshot or zoom (`request`), at once. ri3 covers windows a secret was typed into (and the other windows of their
+/// processes) while their pages may show it, and windows whose guard was lifted, as a page may come back. Where an AT-SPI
+/// look sees a page gone, or a lifted one still away, the picture is asked for with that window shown; it is given out
+/// only if a second look, after it was taken, still sees that, and then the guard is lifted. Else the picture is taken
+/// again with everything covered.
+///
+/// A picture that waits until the screen settles (`settle`) has ri3 wait first, and is taken after the looks: a page a
+/// click replaces is gone by then.
+fn picture(session: &str, mut request: Value) -> Reply {
+    let status = to_session(session, json!({ "action": "status" }))?;
+    let (guards, retired) = (crate::a11y::guards(&status), crate::a11y::retired_guards(&status));
+    // Nothing to look at: no pages that may come back, and guards outside browsers end only with their window or an
+    // unlock.
+    if retired.is_empty() && guards.iter().all(|g| g.doc.is_none()) {
+        return to_session(session, request);
+    }
+    let settled = match std::mem::take(&mut request["settle"]) {
+        Value::Null | Value::Bool(false) => None,
+        mode if mode == "none" => None,
+        mode => {
+            let _guard = crate::timings::enter_settle();
+            let reply = to_session(session, json!({ "action": "settle", "settle": mode }))?;
+            if reply["success"] != true {
+                return Ok(reply);
+            }
+            Some(reply)
+        }
+    };
+    let mut reply = released_picture(session, request)?;
+    if let Some(settled) = settled.filter(|_| reply["success"] == true) {
+        reply["settled"] = settled["settled"].clone();
+        if let Some(note) = settled.get("window_gone") {
+            reply["window_gone"] = note.clone();
+        }
+    }
+    Ok(reply)
+}
+
+/// A picture (`request`, at once) with the windows of pages seen gone shown, see [`picture`].
+fn released_picture(session: &str, mut request: Value) -> Reply {
+    let before = crate::a11y::look(session, LOOK_BUDGET)?;
+    if before.cut_short {
+        verify_later(session);
+    }
+    request["release"] = json!({ "serials": before.gone, "retired": before.away, "focus_serial": before.focus_serial });
+    let reply = to_session(session, request.clone())?;
+    if (before.gone.is_empty() && before.away.is_empty()) || reply["success"] != true {
+        return Ok(reply);
+    }
+    let after = crate::a11y::look(session, LOOK_BUDGET)?;
+    let still = |seen: &[u64], now: &[u64]| seen.iter().all(|serial| now.contains(serial));
+    if still(&before.gone, &after.gone) && still(&before.away, &after.away) {
+        if !before.gone.is_empty() {
+            to_session(session, json!({ "action": "secret_guard_lift", "serials": before.gone }))?;
+        }
+        return Ok(reply);
+    }
+    if after.cut_short {
+        verify_later(session);
+    }
+    request["release"] = Value::Null;
+    to_session(session, request)
+}
+
+/// `windows` or `status` (`request`). ri3 hides the titles of apps a secret was typed into, also of those whose page
+/// was replaced but may come back; where looks before and after the request see the pages gone or still away, as for
+/// pictures, it is asked for with them shown, and the guards of pages gone are lifted.
+fn with_titles(session: &str, mut request: Value) -> Reply {
+    let status = to_session(session, json!({ "action": "status" }))?;
+    let (guards, retired) = (crate::a11y::guards(&status), crate::a11y::retired_guards(&status));
+    if retired.is_empty() && guards.iter().all(|g| g.doc.is_none()) {
+        return to_session(session, request);
+    }
+    let before = crate::a11y::look(session, LOOK_BUDGET)?;
+    if before.cut_short {
+        verify_later(session);
+    }
+    if before.gone.is_empty() && before.away.is_empty() {
+        return to_session(session, request);
+    }
+    request["release"] = json!({ "serials": before.gone, "retired": before.away, "focus_serial": before.focus_serial });
+    let reply = to_session(session, request.clone())?;
+    let after = crate::a11y::look(session, LOOK_BUDGET)?;
+    let still = |seen: &[u64], now: &[u64]| seen.iter().all(|serial| now.contains(serial));
+    if still(&before.gone, &after.gone) && still(&before.away, &after.away) {
+        if !before.gone.is_empty() {
+            to_session(session, json!({ "action": "secret_guard_lift", "serials": before.gone }))?;
+        }
+        return Ok(reply);
+    }
+    request["release"] = Value::Null;
+    to_session(session, request)
+}
+
+/// Starts a look in the background (`verify-secret-pages`), unless one runs: it lifts the guards whose pages it sees
+/// gone, so that the next picture shows their windows without a look of its own running out of time.
+fn verify_later(session: &str) {
+    let claimed = to_session(session, json!({ "action": "secret_verify_claim" }));
+    if !claimed.is_ok_and(|reply| reply["claimed"] == true) {
+        return;
+    }
+    let Ok(program) = std::env::current_exe() else { return };
+    let child = std::process::Command::new(program)
+        .args(["--session", session, "verify-secret-pages"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match child {
+        // Waited for, so that a long-running MCP server leaves no zombie.
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(_) => drop(to_session(session, json!({ "action": "secret_verify_done" }))),
+    }
 }
 
 /// Waits until the user is no longer in control.
@@ -524,8 +768,8 @@ fn batch(session: &str, params: &Value) -> Reply {
     reply["done"] = json!(results.iter().filter(|r| r["success"] == true).count());
     reply["results"] = json!(results);
     let gave_input = actions.iter().any(|a| INPUT.contains(&a["action"].as_str().unwrap_or("")));
-    // The picture shows how far it got, also after a failure.
-    let picture = match (&params["zoom"], params["screenshot"] == true) {
+    // The picture shows how far it got, also after a failure; not while a page a secret was typed into is shown.
+    let picture_request = match (&params["zoom"], params["screenshot"] == true) {
         (region @ Value::Array(_), _) => Some(json!({ "action": "zoom", "region": region })),
         (_, true) => {
             let mut shot = json!({ "action": "screenshot" });
@@ -540,31 +784,37 @@ fn batch(session: &str, params: &Value) -> Reply {
         mode @ Value::String(_) => mode.clone(),
         _ => json!(true),
     };
-    if let Some(mut picture) = picture.filter(|_| reply["code"] != "no_session") {
-        picture["settle"] = mode.clone();
-        let shot = to_session(session, picture.clone())?;
+    if let Some(mut request) = picture_request.filter(|_| reply["code"] != "no_session") {
+        request["settle"] = mode.clone();
+        let shot = picture(session, request.clone())?;
         // The app went away with input it never took: the batch did not do what it was for.
         if let Some(note) = shot.get("window_gone").filter(|note| note.is_string()) {
             gone_at_the_end(&mut reply, actions.len(), note);
         }
         if shot["success"] == true && (shot.get("settled").is_some() || mode == "none") {
             reply["settled"] = shot.get("settled").cloned().unwrap_or(json!(false));
-            for key in ["width", "height", "png"] {
-                reply[key] = shot[key].clone();
+            for key in ["width", "height", "png", "redacted"] {
+                if let Some(value) = shot.get(key) {
+                    reply[key] = value.clone();
+                }
             }
         } else if shot["success"] == true {
             // Older ri3 that does not settle on its own.
             reply["settled"] = json!(settle(session)?);
-            let shot = to_session(session, picture)?;
+            let shot = picture(session, request)?;
             if shot["success"] == true {
-                for key in ["width", "height", "png"] {
-                    reply[key] = shot[key].clone();
+                for key in ["width", "height", "png", "redacted"] {
+                    if let Some(value) = shot.get(key) {
+                        reply[key] = value.clone();
+                    }
                 }
             } else {
                 reply["picture_error"] = shot["error"].clone();
+                reply["picture_code"] = shot["code"].clone();
             }
         } else {
             reply["picture_error"] = shot["error"].clone();
+            reply["picture_code"] = shot["code"].clone();
         }
     } else if gave_input && reply["success"] == true {
         // Without a picture: the apps took everything, or the batch says why not.

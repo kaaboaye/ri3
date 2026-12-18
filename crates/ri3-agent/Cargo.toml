@@ -8,5 +8,12 @@ repository.workspace = true
 
 [dependencies]
 ri3-ipc = { path = "../ri3-ipc" }
+serde = "1"
 serde_json = "1"
 base64 = "0.22"
+libc = "0.2"
+idna = "1"
+# IDNA with the unicode-rs crates instead of ICU4X's two dozen.
+idna_adapter = "~1.1"
+psl = "2"
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }

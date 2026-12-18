@@ -1,0 +1,2823 @@
+//! AT-SPI accessibility tree inspection and actions for agent sessions.
+//!
+//! Connects exclusively to the agent session's own isolated D-Bus / AT-SPI bus (never the user's desktop bus) and
+//! verifies via `org.freedesktop.DBus.GetConnectionUnixProcessID` that every AT-SPI application belongs to the
+//! session's window set or supervisor process tree.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use zbus::proxy::CacheProperties;
+use zbus::{Connection, OwnedObjectPath, Proxy};
+
+use crate::actions::type_text;
+use crate::session::{Failure, Reply, to_session};
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+/// Overall deadline and per-call D-Bus timeouts so a huge tree or stalled app cannot block `ri3-agent`.
+const ACTION_DEADLINE: Duration = Duration::from_secs(8);
+const VERIFY_DEADLINE: Duration = Duration::from_secs(3);
+const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
+const VERIFY_CALL_TIMEOUT: Duration = Duration::from_millis(1000);
+const DEFAULT_MAX_ELEMENTS: usize = 100;
+const MAX_ELEMENTS_LIMIT: usize = 500;
+const DEFAULT_MAX_DEPTH: usize = 20;
+const MAX_DEPTH_LIMIT: usize = 64;
+const DEFAULT_MAX_TEXT: usize = 120;
+const MAX_TEXT_LIMIT: usize = 1000;
+/// Hard caps on visited D-Bus nodes, children per node, and serialized element payload size.
+const MAX_VISITED: usize = 2000;
+const MAX_CHILDREN_PER_NODE: usize = 256;
+const MAX_RESPONSE_BYTES: usize = 128 * 1024;
+/// Replies of AT-SPI apps larger than this are not taken apart (see [`small`]).
+const MAX_REPLY: usize = 64 * 1024;
+
+const ATSPI_PREFIX: &str = "/org/a11y/atspi/accessible/";
+const ATSPI_NULL_PATH: &str = "/org/a11y/atspi/null";
+const REGISTRY_DEST: &str = "org.a11y.atspi.Registry";
+const REGISTRY_ROOT: &str = "/org/a11y/atspi/accessible/root";
+
+const IFACE_ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const IFACE_COMPONENT: &str = "org.a11y.atspi.Component";
+const IFACE_ACTION: &str = "org.a11y.atspi.Action";
+const IFACE_TEXT: &str = "org.a11y.atspi.Text";
+const IFACE_EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
+const IFACE_VALUE: &str = "org.a11y.atspi.Value";
+const IFACE_DOCUMENT: &str = "org.a11y.atspi.Document";
+const IFACE_PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+
+// AtspiStateType bit positions (from <at-spi-2.0/atspi/atspi-constants.h>).
+const STATE_ACTIVE: u32 = 1;
+const STATE_BUSY: u32 = 3;
+const STATE_CHECKED: u32 = 4;
+const STATE_COLLAPSED: u32 = 5;
+const STATE_DEFUNCT: u32 = 6;
+const STATE_EDITABLE: u32 = 7;
+const STATE_ENABLED: u32 = 8;
+const STATE_EXPANDABLE: u32 = 9;
+const STATE_EXPANDED: u32 = 10;
+const STATE_FOCUSABLE: u32 = 11;
+const STATE_FOCUSED: u32 = 12;
+const STATE_MODAL: u32 = 16;
+const STATE_MULTI_LINE: u32 = 17;
+const STATE_PRESSED: u32 = 20;
+const STATE_SELECTABLE: u32 = 22;
+const STATE_SELECTED: u32 = 23;
+const STATE_SHOWING: u32 = 25;
+const STATE_VISIBLE: u32 = 30;
+const STATE_INDETERMINATE: u32 = 32;
+const STATE_REQUIRED: u32 = 33;
+const STATE_INVALID_ENTRY: u32 = 36;
+const STATE_VISITED: u32 = 40;
+const STATE_CHECKABLE: u32 = 41;
+const STATE_HAS_POPUP: u32 = 42;
+const STATE_READ_ONLY: u32 = 43;
+
+/// Compact representation of the 64-bit AT-SPI state bitset returned by `Accessible.GetState()`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StateSet([u32; 2]);
+
+impl StateSet {
+    pub fn from_vec(raw: &[u32]) -> StateSet {
+        StateSet([raw.first().copied().unwrap_or(0), raw.get(1).copied().unwrap_or(0)])
+    }
+
+    pub fn has(self, bit: u32) -> bool {
+        let word = (bit / 32) as usize;
+        let shift = bit % 32;
+        word < 2 && (self.0[word] & (1u32 << shift)) != 0
+    }
+
+    pub fn is_visible(self) -> bool {
+        self.has(STATE_SHOWING) || self.has(STATE_VISIBLE)
+    }
+
+    pub fn is_defunct(self) -> bool {
+        self.has(STATE_DEFUNCT)
+    }
+
+    pub fn is_focused(self) -> bool {
+        self.has(STATE_FOCUSED)
+    }
+
+    pub fn is_editable(self) -> bool {
+        self.has(STATE_EDITABLE) && !self.has(STATE_READ_ONLY)
+    }
+
+    /// Concise, human- and model-readable state names (omitting noisy layout defaults).
+    pub fn names(self) -> Vec<&'static str> {
+        const REPORTED: &[(u32, &str)] = &[
+            (STATE_FOCUSED, "focused"),
+            (STATE_FOCUSABLE, "focusable"),
+            (STATE_ENABLED, "enabled"),
+            (STATE_EDITABLE, "editable"),
+            (STATE_READ_ONLY, "read_only"),
+            (STATE_CHECKED, "checked"),
+            (STATE_CHECKABLE, "checkable"),
+            (STATE_INDETERMINATE, "indeterminate"),
+            (STATE_PRESSED, "pressed"),
+            (STATE_SELECTED, "selected"),
+            (STATE_SELECTABLE, "selectable"),
+            (STATE_EXPANDED, "expanded"),
+            (STATE_COLLAPSED, "collapsed"),
+            (STATE_EXPANDABLE, "expandable"),
+            (STATE_REQUIRED, "required"),
+            (STATE_INVALID_ENTRY, "invalid"),
+            (STATE_BUSY, "busy"),
+            (STATE_MODAL, "modal"),
+            (STATE_HAS_POPUP, "has_popup"),
+            (STATE_MULTI_LINE, "multi_line"),
+            (STATE_VISITED, "visited"),
+            (STATE_ACTIVE, "active"),
+        ];
+        let mut out: Vec<&'static str> = REPORTED.iter().filter(|(bit, _)| self.has(*bit)).map(|(_, name)| *name).collect();
+        if !self.has(STATE_ENABLED) {
+            out.push("disabled");
+        }
+        out
+    }
+}
+
+/// Short, stable, stateless element identifier encoding `(bus_name, object_path)`.
+///
+/// Examples:
+/// - `(":1.5", "/org/a11y/atspi/accessible/42")` -> `"1.5/42"`
+/// - `(":1.5", "/custom/path")` -> `"1.5:/custom/path"`
+pub fn encode_id(bus_name: &str, path: &str) -> String {
+    let bus = match bus_name.strip_prefix(':') {
+        Some(rest) => rest.to_string(),
+        None => format!("={bus_name}"),
+    };
+    if let Some(suffix) = path.strip_prefix(ATSPI_PREFIX) {
+        format!("{bus}/{suffix}")
+    } else {
+        format!("{bus}:{path}")
+    }
+}
+
+/// Decodes an element ID produced by [`encode_id`] back to `(bus_name, object_path)`.
+pub fn decode_id(id: &str) -> Option<(String, String)> {
+    let id = id.trim();
+    if id.is_empty() || id.len() > 512 {
+        return None;
+    }
+    let (bus_part, path) = if let Some((b, p)) = id.split_once(":/") {
+        (b, format!("/{p}"))
+    } else if let Some((b, suffix)) = id.split_once('/') {
+        if suffix.is_empty() {
+            return None;
+        }
+        (b, format!("{ATSPI_PREFIX}{suffix}"))
+    } else {
+        return None;
+    };
+    if bus_part.is_empty() || !path.starts_with('/') || path == ATSPI_NULL_PATH {
+        return None;
+    }
+    let bus_name = match bus_part.strip_prefix('=') {
+        Some(well_known) if !well_known.is_empty() => well_known.to_string(),
+        None => format!(":{bus_part}"),
+        _ => return None,
+    };
+    // Basic validation for D-Bus bus names and paths.
+    if bus_name.contains(char::is_whitespace) || path.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((bus_name, path))
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowInfo {
+    pub id: u64,
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub pid: Option<u32>,
+    pub focused: bool,
+    pub surface_origin: (f64, f64),
+}
+
+impl WindowInfo {
+    fn from_value(v: &Value) -> Option<WindowInfo> {
+        let id = v["id"].as_u64()?;
+        let surface_origin = v["surface_origin"]
+            .as_array()
+            .and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?)))
+            .or_else(|| v["rect"].as_array().and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))))
+            .unwrap_or((0.0, 0.0));
+        Some(WindowInfo {
+            id,
+            app_id: v["app_id"].as_str().map(String::from),
+            title: v["title"].as_str().map(String::from),
+            pid: v["pid"].as_u64().map(|p| p as u32),
+            focused: v["focused"] == true,
+            surface_origin,
+        })
+    }
+
+    fn summary(&self) -> Value {
+        json!({ "id": self.id, "app_id": self.app_id, "title": self.title })
+    }
+}
+
+/// Focused element and its containing browser document(s), used to verify domain/field before typing secrets.
+#[derive(Debug, Clone)]
+pub struct FocusedDocument {
+    pub element_id: String,
+    /// AT-SPI ID of the outermost (top-level) containing document node, when inside a browser document.
+    pub top_document_id: Option<String>,
+    /// What holds that document in the tree (a browser's web view): a new page takes its place there.
+    pub top_document_holder: Option<String>,
+    pub editable: bool,
+    pub password: bool,
+    /// Document URLs from innermost containing document up to the top-level tab document.
+    pub document_urls: Vec<String>,
+    /// Compositor keyboard/text-input focus serial observed before walking AT-SPI.
+    pub focus_serial: Option<u64>,
+}
+
+/// A window a secret was typed into, as ri3 keeps it (see `secret.rs`): pictures and the window's text stay hidden
+/// until its page is gone ([`page_gone`]), the window closed, or the agent unlocked them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guard {
+    pub serial: u64,
+    pub window: u64,
+    /// AT-SPI ids of the document and the field the secret went into; none outside a browser.
+    pub doc: Option<String>,
+    pub element: Option<String>,
+    /// What held the document (see [`FocusedDocument::top_document_holder`]).
+    pub holder: Option<String>,
+    /// The process of the window, when the guard was made: the guard is for all its windows.
+    pub pid: Option<u32>,
+}
+
+/// The guards in a reply to `status`.
+pub fn guards(status: &Value) -> Vec<Guard> {
+    guards_in(status, "secret_guards")
+}
+
+/// The guards ri3 lifted as their pages were gone, in a reply to `status`.
+pub fn retired_guards(status: &Value) -> Vec<Guard> {
+    guards_in(status, "retired_guards")
+}
+
+fn guards_in(status: &Value, key: &str) -> Vec<Guard> {
+    let guard = |g: &Value| {
+        Some(Guard {
+            serial: g["serial"].as_u64()?,
+            window: g["window"].as_u64()?,
+            doc: g["page"]["doc"].as_str().map(String::from),
+            element: g["page"]["element"].as_str().map(String::from),
+            holder: g["page"]["holder"].as_str().map(String::from),
+            pid: g["pid"].as_u64().map(|pid| pid as u32),
+        })
+    };
+    status[key].as_array().into_iter().flatten().filter_map(guard).collect()
+}
+
+/// The guards that concern the window `id`: of it, or of another window of the same process (a page can open a window
+/// of its own and show the secret there).
+pub fn guards_of(guards: &[Guard], windows: &[WindowInfo], id: u64) -> Vec<Guard> {
+    let pid = |id: u64| windows.iter().find(|w| w.id == id).and_then(|w| w.pid);
+    let concerns = |g: &&Guard| g.window == id || pid(id).is_some_and(|p| g.pid.or_else(|| pid(g.window)) == Some(p));
+    guards.iter().filter(concerns).cloned().collect()
+}
+
+/// Connects to the agent session's isolated AT-SPI bus and enforces session PID isolation and action budgets.
+pub struct SessionA11y {
+    pub screen: (i32, i32),
+    pub scale: f64,
+    pub supervisor_pid: Option<i32>,
+    pub focus_serial: Option<u64>,
+    pub guards: Vec<Guard>,
+    pub retired: Vec<Guard>,
+    pub windows: Vec<WindowInfo>,
+    atspi: Connection,
+    verified_buses: HashMap<String, Option<u32>>,
+    deadline: Instant,
+}
+
+impl SessionA11y {
+    async fn connect(session: &str, require_control: bool) -> Result<SessionA11y, Failure> {
+        Self::connect_with_budget(session, require_control, ACTION_DEADLINE, CALL_TIMEOUT).await
+    }
+
+    async fn connect_with_budget(
+        session: &str,
+        require_control: bool,
+        budget: Duration,
+        call_timeout: Duration,
+    ) -> Result<SessionA11y, Failure> {
+        Self::connect_to(session, require_control, budget, call_timeout, true).await
+    }
+
+    /// `enable`: also switch accessibility on, which a session with a secret's guard has on already.
+    async fn connect_to(
+        session: &str,
+        require_control: bool,
+        budget: Duration,
+        call_timeout: Duration,
+        enable: bool,
+    ) -> Result<SessionA11y, Failure> {
+        let deadline = Instant::now() + budget;
+        let status = to_session(session, json!({ "action": "status", "own_titles": true }))?;
+        if status["success"] != true {
+            let code = status["code"].as_str().unwrap_or("failed");
+            let msg = status["error"].as_str().unwrap_or("session status failed");
+            return Err(Failure::new(static_code(code), msg));
+        }
+        if require_control && status["user_in_control"] == true {
+            return Err(Failure::new(
+                "user_in_control",
+                "the user is in control of the session; wait until they are done",
+            ));
+        }
+        let Some(dbus_address) = status["dbus_address"].as_str().filter(|s| !s.is_empty()) else {
+            return Err(Failure::new(
+                "a11y_unavailable",
+                "this session has no isolated accessibility bus (start a session with `session_start`)",
+            ));
+        };
+        let supervisor_pid = status["supervisor_pid"].as_i64().map(|p| p as i32);
+        let focus_serial = status["focus_serial"].as_u64();
+        let guards = guards(&status);
+        let retired = retired_guards(&status);
+        let screen = status["screen"]
+            .as_array()
+            .and_then(|a| Some((a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32)))
+            .unwrap_or((1280, 800));
+        let scale = status["scale"].as_f64().unwrap_or(1.0);
+
+        let win_reply = to_session(session, json!({ "action": "windows", "own_titles": true }))?;
+        if win_reply["success"] != true {
+            return Err(Failure::new("failed", "could not list session windows"));
+        }
+        let windows: Vec<WindowInfo> = win_reply["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(WindowInfo::from_value)
+            .collect();
+
+        let session_bus = crate::bus::connect(dbus_address, call_timeout)
+            .await
+            .map_err(|e| Failure::new("a11y_unavailable", format!("cannot connect to the session D-Bus: {e}")))?;
+
+        // Ensure AT-SPI is enabled on this isolated session bus (never touches the user's bus).
+        if enable
+            && let Ok(props) = Proxy::new(&session_bus, "org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties").await {
+            let _: zbus::Result<()> = props.call("Set", &("org.a11y.Status", "IsEnabled", zbus::Variant::from(true))).await;
+            let _: zbus::Result<()> =
+                props.call("Set", &("org.a11y.Status", "ScreenReaderEnabled", zbus::Variant::from(true))).await;
+        }
+
+        let bus_proxy = Proxy::new(&session_bus, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
+            .await
+            .map_err(|e| Failure::new("a11y_unavailable", format!("cannot reach org.a11y.Bus: {e}")))?;
+        let atspi_address: String = bus_proxy
+            .call("GetAddress", &())
+            .await
+            .map_err(|e| Failure::new("a11y_unavailable", format!("org.a11y.Bus.GetAddress failed: {e}")))?;
+        if atspi_address.is_empty() {
+            return Err(Failure::new("a11y_unavailable", "the session accessibility bus returned an empty address"));
+        }
+
+        let atspi = crate::bus::connect(&atspi_address, call_timeout)
+            .await
+            .map_err(|e| Failure::new("a11y_unavailable", format!("cannot connect to the session AT-SPI bus: {e}")))?;
+
+        Ok(SessionA11y {
+            screen,
+            scale,
+            supervisor_pid,
+            focus_serial,
+            guards,
+            retired,
+            windows,
+            atspi,
+            verified_buses: HashMap::new(),
+            deadline,
+        })
+    }
+
+    fn is_expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    /// The guards that concern `window`: of it, or of another window of its process, which a page can open and fill.
+    fn guards_of(&self, window: &WindowInfo) -> Vec<Guard> {
+        guards_of(&self.guards, &self.windows, window.id)
+    }
+
+    /// Returns the PID of `bus_name` on the AT-SPI bus only if that process belongs to this agent session (either it
+    /// owns a window in the session or is a descendant of the session supervisor). Foreign processes are rejected.
+    async fn session_pid_for_bus(&mut self, bus_name: &str) -> Option<u32> {
+        if let Some(cached) = self.verified_buses.get(bus_name) {
+            return *cached;
+        }
+        let pid = self.bus_pid(bus_name).await;
+        let allowed = pid.filter(|&pid| {
+            self.windows.iter().any(|w| w.pid == Some(pid))
+                || self.supervisor_pid.is_some_and(|sup| is_descendant_of(pid as i32, sup))
+        });
+        self.verified_buses.insert(bus_name.to_string(), allowed);
+        allowed
+    }
+
+    async fn bus_pid(&self, bus_name: &str) -> Option<u32> {
+        let dbus = Proxy::new(&self.atspi, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
+            .await
+            .ok()?;
+        dbus.call::<_, _, u32>("GetConnectionUnixProcessID", &(bus_name,)).await.ok()
+    }
+
+    fn target_window(&self, window_id: Option<u64>) -> Result<WindowInfo, Failure> {
+        match window_id {
+            Some(id) => self
+                .windows
+                .iter()
+                .find(|w| w.id == id)
+                .cloned()
+                .ok_or_else(|| Failure::new("not_found", format!("no window with id {id} in this session"))),
+            None => self
+                .windows
+                .iter()
+                .find(|w| w.focused)
+                .cloned()
+                .ok_or_else(|| Failure::new("not_found", "no window has the focus in this session")),
+        }
+    }
+
+    /// Lists all AT-SPI applications that belong to this session, with `(bus_name, root_path, pid)`.
+    async fn session_apps(&mut self) -> Result<Vec<(String, String, u32)>, Failure> {
+        let children: Vec<(String, OwnedObjectPath)> = self
+            .call(REGISTRY_DEST, REGISTRY_ROOT, IFACE_ACCESSIBLE, "GetChildren", &())
+            .await
+            .ok_or_else(|| Failure::new("a11y_unavailable", "cannot list the applications on the AT-SPI bus"))?;
+        let mut apps = Vec::new();
+        for (bus, path) in children {
+            if path.as_str() == ATSPI_NULL_PATH {
+                continue;
+            }
+            if let Some(pid) = self.session_pid_for_bus(&bus).await {
+                apps.push((bus, path.to_string(), pid));
+            }
+        }
+        Ok(apps)
+    }
+
+    /// Matches a session window to its AT-SPI frame `(bus_name, frame_path, frame_origin)`, for looking at it and acting
+    /// on its elements. Refuses with `ambiguous_window` whenever multiple windows of the same process share the same title
+    /// or multiple AT-SPI frames match equally.
+    async fn frame_for_window(&mut self, window: &WindowInfo) -> Result<Option<(String, String, (i32, i32))>, Failure> {
+        if let Some(pid) = window.pid {
+            let same_pid: Vec<&WindowInfo> = self.windows.iter().filter(|w| w.pid == Some(pid)).collect();
+            if same_pid.len() > 1 {
+                let target_title = window.title.as_deref().unwrap_or("");
+                let same_title = same_pid.iter().filter(|w| w.title.as_deref().unwrap_or("") == target_title).count();
+                if same_title > 1 || target_title.is_empty() {
+                    return Err(Failure::new(
+                        "ambiguous_window",
+                        "multiple windows of the same application share the same title",
+                    ));
+                }
+            }
+        }
+
+        let apps = self.session_apps().await?;
+        let mut candidates = Vec::new();
+        for (bus, app_path, app_pid) in apps {
+            let pid_matches = window.pid == Some(app_pid);
+            let app_name = self.get_name(&bus, &app_path).await.unwrap_or_default();
+            let app_id_matches = window
+                .app_id
+                .as_deref()
+                .is_some_and(|id| app_name.eq_ignore_ascii_case(id) || id.to_ascii_lowercase().contains(&app_name.to_ascii_lowercase()));
+
+            let frames = self.get_children(&bus, &app_path).await;
+            for (fbus, fpath) in frames {
+                let states = self.get_states(&fbus, &fpath).await;
+                if states.is_defunct() {
+                    continue;
+                }
+                let fname = self.get_name(&fbus, &fpath).await.unwrap_or_default();
+                let title = window.title.as_deref().unwrap_or("");
+                let exact_title = !title.is_empty() && fname == title;
+                let partial_title = !exact_title && !title.is_empty() && !fname.is_empty() && (fname.contains(title) || title.contains(&fname));
+                if !pid_matches && !exact_title && !partial_title && !app_id_matches {
+                    continue;
+                }
+                candidates.push(FrameCandidate {
+                    bus: fbus,
+                    path: fpath,
+                    pid_matches,
+                    exact_title,
+                    partial_title,
+                    app_id_matches,
+                    visible: states.is_visible(),
+                });
+            }
+        }
+        let Some((fbus, fpath)) = pick_unique_frame(&candidates)? else { return Ok(None) };
+        let origin = self.get_extents(&fbus, &fpath).await.map(|(x, y, _, _)| (x, y)).unwrap_or((0, 0));
+        Ok(Some((fbus, fpath, origin)))
+    }
+
+    /// The AT-SPI frame of a window a secret is typed into, only if it is bound to that window beyond doubt (see
+    /// [`bind_secret_frame`]). `None`: the window's process has no accessibility tree.
+    async fn secret_frame(&mut self, window: &WindowInfo) -> Result<Option<(String, String)>, Failure> {
+        let mut frames = Vec::new();
+        for (bus, app_path, app_pid) in self.session_apps().await? {
+            if Some(app_pid) != window.pid {
+                continue;
+            }
+            for (fbus, fpath) in self.get_children(&bus, &app_path).await {
+                if self.get_states(&fbus, &fpath).await.is_defunct() {
+                    continue;
+                }
+                let name = self.get_name(&fbus, &fpath).await;
+                frames.push((fbus, fpath, name));
+            }
+        }
+        if self.is_expired() {
+            return Err(Failure::new("timeout", "timed out looking for the window in the accessibility tree"));
+        }
+        bind_secret_frame(&self.windows, window, frames)
+    }
+
+    /// Maps an AT-SPI element rect (in AT-SPI desktop coordinates) into screenshot pixels of the session.
+    fn map_rect(&self, window: &WindowInfo, frame_origin: (i32, i32), ext: (i32, i32, i32, i32)) -> Option<[i32; 4]> {
+        let (ex, ey, ew, eh) = ext;
+        if ew <= 0 || eh <= 0 {
+            return None;
+        }
+        let sx = (window.surface_origin.0 + f64::from(ex - frame_origin.0) * self.scale).round() as i32;
+        let sy = (window.surface_origin.1 + f64::from(ey - frame_origin.1) * self.scale).round() as i32;
+        let sw = (f64::from(ew) * self.scale).round() as i32;
+        let sh = (f64::from(eh) * self.scale).round() as i32;
+        Some([sx, sy, sw, sh])
+    }
+
+    /// Finds the confirmed window and frame origin for an arbitrary `(bus_name, path)` by walking up its `Parent`
+    /// chain. Requires a confirmed window frame and matching PID/title window with NO fallback to an unrelated focused
+    /// window, and checks `required_window` when specified.
+    async fn window_for_node(
+        &mut self,
+        bus: &str,
+        path: &str,
+        required_window: Option<u64>,
+    ) -> Result<(WindowInfo, (i32, i32)), Failure> {
+        let Some(pid) = self.session_pid_for_bus(bus).await else {
+            return Err(Failure::new("not_found", "element does not belong to this session"));
+        };
+        let mut cur_bus = bus.to_string();
+        let mut cur_path = path.to_string();
+        let mut seen = HashSet::new();
+        let mut frame: Option<(String, String, String)> = None;
+        for _ in 0..MAX_DEPTH_LIMIT {
+            if self.is_expired() {
+                return Err(Failure::new("timeout", "timed out resolving element window"));
+            }
+            if !seen.insert((cur_bus.clone(), cur_path.clone())) {
+                return Err(Failure::new("not_found", "accessibility parent cycle while resolving element window"));
+            }
+            let Some(role) = self.get_role_name(&cur_bus, &cur_path).await else {
+                return Err(Failure::new("not_found", "element or ancestor no longer exists"));
+            };
+            if matches!(role.as_str(), "frame" | "dialog" | "window" | "alert") {
+                let name = self.get_name(&cur_bus, &cur_path).await.unwrap_or_default();
+                frame = Some((cur_bus.clone(), cur_path.clone(), name));
+            }
+            if role == "application" {
+                break;
+            }
+            let Some((pbus, ppath)) = self.get_parent(&cur_bus, &cur_path).await else {
+                break;
+            };
+            if ppath == ATSPI_NULL_PATH || ppath == cur_path || ppath == REGISTRY_ROOT {
+                break;
+            }
+            cur_bus = pbus;
+            cur_path = ppath;
+        }
+        let Some((fb, fp, frame_title)) = frame else {
+            return Err(Failure::new("not_found", "element is not anchored to a confirmed window frame"));
+        };
+        let Some(win) = match_window_for_frame(&self.windows, pid, &frame_title, false)? else {
+            return Err(Failure::new("not_found", "no matching window in this session owns this element"));
+        };
+        if let Some(expected_id) = required_window
+            && win.id != expected_id
+        {
+            return Err(Failure::new("not_found", format!("element belongs to window {}, not window {expected_id}", win.id)));
+        }
+        let frame_origin = self.get_extents(&fb, &fp).await.map(|(x, y, _, _)| (x, y)).unwrap_or((0, 0));
+        Ok((win, frame_origin))
+    }
+
+    // ----- low-level AT-SPI helpers -----
+    //
+    // Every reply is taken apart only if it is small (`small`): an app, or a page through the size of its document, can
+    // send one of up to 128 MiB, and one of many short entries costs far more memory once taken apart.
+
+    async fn proxy<'a>(&self, bus: &'a str, path: &'a str, iface: &'a str) -> Option<Proxy<'a>> {
+        if self.is_expired() {
+            return None;
+        }
+        zbus::proxy::Builder::new(&self.atspi)
+            .destination(bus)
+            .path(path)
+            .interface(iface)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .ok()
+    }
+
+    /// Calls a method and takes the reply apart if it is small.
+    async fn call<B, R>(&self, bus: &str, path: &str, iface: &str, method: &str, args: &B) -> Option<R>
+    where
+        B: serde::Serialize + zbus::DynamicType,
+        R: for<'d> zbus::wire::DynamicDeserialize<'d>,
+    {
+        let proxy = self.proxy(bus, path, iface).await?;
+        small(&proxy.call_method(method, args).await.ok()?)
+    }
+
+    /// Reads a property, if its value is small.
+    async fn property<T>(&self, bus: &str, path: &str, iface: &str, name: &str) -> Option<T>
+    where
+        T: serde::de::DeserializeOwned + zbus::Type,
+    {
+        let variant: zbus::OwnedVariant = self.call(bus, path, IFACE_PROPERTIES, "Get", &(iface, name)).await?;
+        zbus::wire::as_variant::deserialize_for_property(&variant).ok()
+    }
+
+    async fn get_name(&self, bus: &str, path: &str) -> Option<String> {
+        self.property(bus, path, IFACE_ACCESSIBLE, "Name").await
+    }
+
+    async fn get_description(&self, bus: &str, path: &str) -> Option<String> {
+        self.property(bus, path, IFACE_ACCESSIBLE, "Description").await
+    }
+
+    async fn get_role_name(&self, bus: &str, path: &str) -> Option<String> {
+        self.call(bus, path, IFACE_ACCESSIBLE, "GetRoleName", &()).await
+    }
+
+    async fn get_states(&self, bus: &str, path: &str) -> StateSet {
+        self.get_states_strict(bus, path).await.unwrap_or_default()
+    }
+
+    async fn get_states_strict(&self, bus: &str, path: &str) -> Option<StateSet> {
+        let raw: Vec<u32> = self.call(bus, path, IFACE_ACCESSIBLE, "GetState", &()).await?;
+        Some(StateSet::from_vec(&raw))
+    }
+
+    /// Whether an object is part of its app's accessibility tree: its parents lead up to the app. `Some(false)` if the
+    /// object or one of its parents is gone (the app answered that there is no such object, or that it is defunct, or the
+    /// app left the bus), or a parent has no parent of its own; `None` if that is unclear (no answer in time, a reply too
+    /// large, a chain too long).
+    async fn attached(&self, bus: &str, path: &str) -> Option<bool> {
+        let (mut bus, mut path) = (bus.to_string(), path.to_string());
+        for _ in 0..MAX_DEPTH_LIMIT {
+            if path == REGISTRY_ROOT {
+                return Some(true);
+            }
+            let states: Vec<u32> = match self.answer(&bus, &path, IFACE_ACCESSIBLE, "GetState", &()).await? {
+                Some(states) => states,
+                None => return Some(false),
+            };
+            if StateSet::from_vec(&states).is_defunct() {
+                return Some(false);
+            }
+            let parent: zbus::OwnedVariant =
+                match self.answer(&bus, &path, IFACE_PROPERTIES, "Get", &(IFACE_ACCESSIBLE, "Parent")).await? {
+                    Some(parent) => parent,
+                    None => return Some(false),
+                };
+            let (pbus, ppath): (String, OwnedObjectPath) = zbus::wire::as_variant::deserialize_for_property(&parent).ok()?;
+            if ppath.as_str() == ATSPI_NULL_PATH {
+                return Some(false);
+            }
+            if !pbus.is_empty() {
+                bus = pbus;
+            }
+            path = ppath.to_string();
+        }
+        None
+    }
+
+    /// A method's answer: `Some(Some(reply))`, `Some(None)` if the app answered that there is no such object (or it left
+    /// the bus), `None` if that is unclear.
+    async fn answer<B, R>(&self, bus: &str, path: &str, iface: &str, method: &str, args: &B) -> Option<Option<R>>
+    where
+        B: serde::Serialize + zbus::DynamicType,
+        R: for<'d> zbus::wire::DynamicDeserialize<'d>,
+    {
+        const GONE: [&str; 5] = [
+            "org.freedesktop.DBus.Error.UnknownObject",
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+        ];
+        let proxy = self.proxy(bus, path, iface).await?;
+        match proxy.call_method(method, args).await {
+            Ok(reply) => small(&reply).map(Some),
+            Err(err) if error_name(&err).is_some_and(|name| GONE.contains(&name.as_str())) => Some(None),
+            Err(_) => None,
+        }
+    }
+
+    async fn get_interfaces(&self, bus: &str, path: &str) -> Vec<String> {
+        self.get_interfaces_strict(bus, path).await.unwrap_or_default()
+    }
+
+    async fn get_interfaces_strict(&self, bus: &str, path: &str) -> Option<Vec<String>> {
+        self.call(bus, path, IFACE_ACCESSIBLE, "GetInterfaces", &()).await
+    }
+
+    /// At most `limit` children of `(bus, path)`, whether there are more, and whether that is unclear (see
+    /// [`bounded_children`]).
+    async fn get_children_capped(&self, bus: &str, path: &str, limit: usize) -> Children {
+        let node = AtspiNode { a11y: self, bus, path };
+        let mut children = bounded_children(&node, limit).await;
+        for (b, _) in &mut children.list {
+            if b.is_empty() {
+                *b = bus.to_string();
+            }
+        }
+        children.unclear |= self.is_expired();
+        children
+    }
+
+    async fn get_children(&self, bus: &str, path: &str) -> Vec<(String, String)> {
+        self.get_children_capped(bus, path, MAX_CHILDREN_PER_NODE).await.list
+    }
+
+    /// A method's reply as an answer: `Ok(Some(reply))`; `Ok(None)` if the app answered with an error (it has no such
+    /// thing); `Err(Unclear)` if there was no answer in time, or one too large to take apart.
+    async fn ask<B, R>(&self, bus: &str, path: &str, iface: &str, method: &str, args: &B) -> Result<Option<R>, Unclear>
+    where
+        B: serde::Serialize + zbus::DynamicType,
+        R: for<'d> zbus::wire::DynamicDeserialize<'d>,
+    {
+        let proxy = self.proxy(bus, path, iface).await.ok_or(Unclear)?;
+        match proxy.call_method(method, args).await {
+            Ok(reply) => small(&reply).map(Some).ok_or(Unclear),
+            Err(err) if error_name(&err).is_some() => Ok(None),
+            Err(_) => Err(Unclear),
+        }
+    }
+
+    async fn get_parent(&self, bus: &str, path: &str) -> Option<(String, String)> {
+        let (pbus, ppath): (String, OwnedObjectPath) = self.property(bus, path, IFACE_ACCESSIBLE, "Parent").await?;
+        if ppath.as_str() == ATSPI_NULL_PATH {
+            return None;
+        }
+        Some((if pbus.is_empty() { bus.to_string() } else { pbus }, ppath.to_string()))
+    }
+
+    async fn get_extents(&self, bus: &str, path: &str) -> Option<(i32, i32, i32, i32)> {
+        // 0 = ATSPI_COORD_TYPE_SCREEN
+        self.call(bus, path, IFACE_COMPONENT, "GetExtents", &(0u32,)).await
+    }
+
+    /// How many characters a text field has (also a password field: no text is read).
+    async fn get_character_count(&self, bus: &str, path: &str) -> Option<i32> {
+        self.property(bus, path, IFACE_TEXT, "CharacterCount").await
+    }
+
+    async fn get_text(&self, bus: &str, path: &str, max_chars: usize) -> Option<String> {
+        let count = self.get_character_count(bus, path).await?;
+        if count <= 0 {
+            return None;
+        }
+        let end = count.min((max_chars + 16) as i32);
+        let raw: String = self.call(bus, path, IFACE_TEXT, "GetText", &(0i32, end)).await?;
+        // Strip U+FFFC (Object Replacement Character used by ATK/Chromium for embedded children).
+        let cleaned = raw.replace('\u{fffc}', "").trim().to_string();
+        if cleaned.is_empty() { None } else { Some(truncate_text(&cleaned, max_chars)) }
+    }
+
+    async fn get_value(&self, bus: &str, path: &str) -> Option<Value> {
+        let current: f64 = self.property(bus, path, IFACE_VALUE, "CurrentValue").await?;
+        let min: Option<f64> = self.property(bus, path, IFACE_VALUE, "MinimumValue").await;
+        let max: Option<f64> = self.property(bus, path, IFACE_VALUE, "MaximumValue").await;
+        let mut obj = json!({ "current": current });
+        if let Some(min) = min {
+            obj["min"] = json!(min);
+        }
+        if let Some(max) = max {
+            obj["max"] = json!(max);
+        }
+        Some(obj)
+    }
+
+    async fn get_actions(&self, bus: &str, path: &str) -> Vec<String> {
+        let actions: Option<Vec<(String, String, String)>> = self.call(bus, path, IFACE_ACTION, "GetActions", &()).await;
+        if let Some(actions) = actions {
+            return actions.into_iter().map(|(name, _, _)| name).collect();
+        }
+        let n: i32 = self.property(bus, path, IFACE_ACTION, "NActions").await.unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..n.clamp(0, 16) {
+            if let Some(name) = self.call::<_, String>(bus, path, IFACE_ACTION, "GetName", &(i,)).await {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    async fn get_document_url(&self, bus: &str, path: &str) -> Option<String> {
+        let attrs: Option<HashMap<String, String>> = self.call(bus, path, IFACE_DOCUMENT, "GetAttributes", &()).await;
+        if let Some(attrs) = attrs {
+            for key in ["DocURL", "URI", "url", "uri"] {
+                if let Some(val) = attrs.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    return Some(val.to_string());
+                }
+            }
+        }
+        for key in ["DocURL", "URI"] {
+            if let Some(val) = self.call::<_, String>(bus, path, IFACE_DOCUMENT, "GetAttributeValue", &(key,)).await {
+                let val = val.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    async fn do_action(&self, bus: &str, path: &str, index: i32) -> Result<bool, String> {
+        self.call(bus, path, IFACE_ACTION, "DoAction", &(index,)).await.ok_or_else(|| "DoAction failed".to_string())
+    }
+
+    async fn grab_focus(&self, bus: &str, path: &str) -> Result<bool, String> {
+        self.call(bus, path, IFACE_COMPONENT, "GrabFocus", &()).await.ok_or_else(|| "GrabFocus failed".to_string())
+    }
+
+    async fn set_text_contents(&self, bus: &str, path: &str, text: &str) -> Result<bool, String> {
+        self.call(bus, path, IFACE_EDITABLE_TEXT, "SetTextContents", &(text,))
+            .await
+            .ok_or_else(|| "SetTextContents failed".to_string())
+    }
+}
+
+/// The name of the D-Bus error an app answered with; none for a failure without an answer (no reply in time, a broken
+/// connection). zbus gives the errors of `org.freedesktop.DBus` as its own kind.
+fn error_name(err: &zbus::Error) -> Option<String> {
+    match err {
+        zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
+        zbus::Error::FDO(err) => Some(zbus::DBusError::name(err.as_ref()).to_string()),
+        _ => None,
+    }
+}
+
+/// A reply's body, taken apart only if it is at most [`MAX_REPLY`] bytes.
+fn small<R>(reply: &zbus::Message) -> Option<R>
+where
+    R: for<'d> zbus::wire::DynamicDeserialize<'d>,
+{
+    let body = reply.body();
+    if body.len() > MAX_REPLY {
+        return None;
+    }
+    body.deserialize().ok()
+}
+
+/// No clear answer: none in time, or one too large to take apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Unclear;
+
+/// Where children come from: an AT-SPI node, or a stand-in in tests.
+trait ChildSource {
+    /// `ChildCount`; `Ok(None)` if the node does not say.
+    async fn child_count(&self) -> Result<Option<i32>, Unclear>;
+    /// `GetChildren`, unless its reply is too large to take apart.
+    async fn all_children(&self) -> Option<Vec<(String, String)>>;
+    /// `GetChildAtIndex`; `Ok(None)` if there is no such child.
+    async fn child_at(&self, index: i32) -> Result<Option<(String, String)>, Unclear>;
+}
+
+struct AtspiNode<'a> {
+    a11y: &'a SessionA11y,
+    bus: &'a str,
+    path: &'a str,
+}
+
+impl ChildSource for AtspiNode<'_> {
+    async fn child_count(&self) -> Result<Option<i32>, Unclear> {
+        let count: Option<zbus::OwnedVariant> =
+            self.a11y.ask(self.bus, self.path, IFACE_PROPERTIES, "Get", &(IFACE_ACCESSIBLE, "ChildCount")).await?;
+        count.map(|v| zbus::wire::as_variant::deserialize_for_property(&v).map_err(|_| Unclear)).transpose()
+    }
+
+    async fn all_children(&self) -> Option<Vec<(String, String)>> {
+        let children: Vec<(String, OwnedObjectPath)> =
+            self.a11y.call(self.bus, self.path, IFACE_ACCESSIBLE, "GetChildren", &()).await?;
+        Some(children.into_iter().filter(|(_, p)| p.as_str() != ATSPI_NULL_PATH).map(|(b, p)| (b, p.to_string())).collect())
+    }
+
+    async fn child_at(&self, index: i32) -> Result<Option<(String, String)>, Unclear> {
+        if self.a11y.is_expired() {
+            return Err(Unclear);
+        }
+        let child: Option<(String, OwnedObjectPath)> =
+            self.a11y.ask(self.bus, self.path, IFACE_ACCESSIBLE, "GetChildAtIndex", &(index,)).await?;
+        Ok(child.filter(|(_, p)| p.as_str() != ATSPI_NULL_PATH).map(|(b, p)| (b, p.to_string())))
+    }
+}
+
+/// Children of a node, as far as they were read.
+#[derive(Debug, Default)]
+struct Children {
+    list: Vec<(String, String)>,
+    /// It has more than were read.
+    more: bool,
+    /// Whether it has others is not clear: an answer did not come, or fewer came than it said it has.
+    unclear: bool,
+}
+
+/// At most `limit` children of a node, and whether it has more. A node that says it has no more than `limit` children
+/// gives them all at once, if the reply is small; one with more, one that does not say, and one whose answer does not fit
+/// what it said, one by one up to `limit`. So neither a page with a huge document nor an app that lies costs more than
+/// `limit` small replies. Where answers did not come, or fewer children than it said, the list is marked unclear.
+async fn bounded_children<S: ChildSource>(node: &S, limit: usize) -> Children {
+    let mut children = Children::default();
+    let count = node.child_count().await.unwrap_or_else(|Unclear| {
+        children.unclear = true;
+        None
+    });
+    if let Some(n) = count {
+        if n <= 0 {
+            return children;
+        }
+        if n as usize <= limit
+            && let Some(all) = node.all_children().await
+            && all.len() == n as usize
+        {
+            children.list = all;
+            return children;
+        }
+    }
+    for index in 0..limit.min(i32::MAX as usize) {
+        match node.child_at(index as i32).await {
+            Ok(Some(child)) => children.list.push(child),
+            Ok(None) => {
+                children.unclear |= count.is_some_and(|n| children.list.len() < (n as usize).min(limit));
+                return children;
+            }
+            Err(Unclear) => {
+                children.unclear = true;
+                return children;
+            }
+        }
+    }
+    // One more says whether there are more than `limit`.
+    children.more = count.is_some_and(|n| n as usize > limit)
+        || match node.child_at(limit as i32).await {
+            Ok(child) => child.is_some(),
+            Err(Unclear) => {
+                children.unclear = true;
+                false
+            }
+        };
+    children
+}
+
+/// Options controlling `elements` traversal and filtering.
+struct ElementsOpts {
+    window_id: Option<u64>,
+    role: Option<String>,
+    name: Option<String>,
+    interactive: bool,
+    include_hidden: bool,
+    tree: bool,
+    max_elements: usize,
+    max_depth: usize,
+    max_text: usize,
+}
+
+impl ElementsOpts {
+    fn from_params(params: &Value) -> ElementsOpts {
+        let max_elements = params["max_elements"]
+            .as_u64()
+            .map(|n| (n as usize).clamp(1, MAX_ELEMENTS_LIMIT))
+            .unwrap_or(DEFAULT_MAX_ELEMENTS);
+        let max_depth = params["max_depth"]
+            .as_u64()
+            .map(|n| (n as usize).clamp(1, MAX_DEPTH_LIMIT))
+            .unwrap_or(DEFAULT_MAX_DEPTH);
+        let max_text = params["max_text"]
+            .as_u64()
+            .map(|n| (n as usize).clamp(16, MAX_TEXT_LIMIT))
+            .unwrap_or(DEFAULT_MAX_TEXT);
+        ElementsOpts {
+            window_id: params["window"].as_u64(),
+            role: params["role"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
+            name: params["name"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
+            interactive: params["interactive"] == true,
+            include_hidden: params["include_hidden"] == true,
+            tree: params["tree"] == true,
+            max_elements,
+            max_depth,
+            max_text,
+        }
+    }
+
+    fn has_filter(&self) -> bool {
+        self.role.is_some() || self.name.is_some() || self.interactive
+    }
+}
+
+struct NodeData {
+    bus: String,
+    path: String,
+    id: String,
+    role: String,
+    name: String,
+    description: Option<String>,
+    text: Option<String>,
+    value: Option<Value>,
+    states: StateSet,
+    rect: Option<[i32; 4]>,
+    actions: Vec<String>,
+    interfaces: Vec<String>,
+    url: Option<String>,
+}
+
+impl NodeData {
+    fn is_interactive(&self) -> bool {
+        self.states.has(STATE_FOCUSABLE)
+            || self.states.is_editable()
+            || !self.actions.iter().all(String::is_empty)
+            || is_interactive_role(&self.role)
+    }
+
+    fn matches(&self, role_filter: Option<&str>, name_filter: Option<&str>, interactive_only: bool) -> bool {
+        if let Some(rf) = role_filter
+            && !self.role.to_ascii_lowercase().contains(rf)
+        {
+            return false;
+        }
+        if let Some(nf) = name_filter {
+            let in_name = self.name.to_ascii_lowercase().contains(nf);
+            let in_desc = self.description.as_deref().is_some_and(|d| d.to_ascii_lowercase().contains(nf));
+            let in_text = self.text.as_deref().is_some_and(|t| t.to_ascii_lowercase().contains(nf));
+            if !in_name && !in_desc && !in_text {
+                return false;
+            }
+        }
+        !interactive_only || self.is_interactive()
+    }
+
+    fn is_empty_structural(&self) -> bool {
+        is_structural_role(&self.role)
+            && self.name.is_empty()
+            && self.description.is_none()
+            && self.text.is_none()
+            && self.value.is_none()
+            && self.url.is_none()
+            && !self.states.is_focused()
+            && !self.states.is_editable()
+    }
+
+    fn to_json(&self, depth: Option<usize>) -> Value {
+        let mut obj = json!({
+            "id": self.id,
+            "role": self.role,
+            "name": self.name,
+            "states": self.states.names(),
+        });
+        if let Some(desc) = &self.description {
+            obj["description"] = json!(desc);
+        }
+        if let Some(text) = &self.text {
+            obj["text"] = json!(text);
+        }
+        if let Some(val) = &self.value {
+            obj["value"] = val.clone();
+        }
+        if let Some(rect) = self.rect {
+            obj["rect"] = json!(rect);
+        }
+        let non_empty_actions: Vec<&str> = self.actions.iter().map(String::as_str).filter(|a| !a.is_empty()).collect();
+        if !non_empty_actions.is_empty() {
+            obj["actions"] = json!(non_empty_actions);
+        }
+        if let Some(url) = &self.url {
+            obj["url"] = json!(url);
+        }
+        if let Some(depth) = depth {
+            obj["depth"] = json!(depth);
+        }
+        obj
+    }
+}
+
+fn is_document_role(role: &str) -> bool {
+    matches!(role, "document web" | "document frame" | "document email" | "document presentation" | "document spreadsheet" | "document text")
+}
+
+fn is_structural_role(role: &str) -> bool {
+    matches!(
+        role,
+        "panel"
+            | "filler"
+            | "section"
+            | "grouping"
+            | "generic"
+            | "scroll pane"
+            | "viewport"
+            | "layered pane"
+            | "root pane"
+            | "form"
+            | "html container"
+            | "paragraph"
+            | "div"
+            | "redundant object"
+            | "notification"
+    )
+}
+
+fn is_interactive_role(role: &str) -> bool {
+    matches!(
+        role,
+        "button"
+            | "push button"
+            | "toggle button"
+            | "check box"
+            | "radio button"
+            | "link"
+            | "entry"
+            | "text"
+            | "password text"
+            | "combo box"
+            | "spin button"
+            | "slider"
+            | "menu item"
+            | "check menu item"
+            | "radio menu item"
+            | "page tab"
+            | "switch"
+            | "list item"
+            | "tree item"
+            | "table cell"
+    )
+}
+
+fn is_editable_role(role: &str) -> bool {
+    matches!(role, "entry" | "text" | "password text" | "spin button" | "combo box")
+}
+
+async fn read_node(
+    a11y: &SessionA11y,
+    window: &WindowInfo,
+    frame_origin: (i32, i32),
+    bus: &str,
+    path: &str,
+    max_text: usize,
+) -> Option<NodeData> {
+    let states = a11y.get_states(bus, path).await;
+    if states.is_defunct() {
+        return None;
+    }
+    let role = a11y.get_role_name(bus, path).await?;
+    let name = a11y.get_name(bus, path).await.unwrap_or_default();
+    let description = a11y
+        .get_description(bus, path)
+        .await
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_text(&s, max_text));
+    let interfaces = a11y.get_interfaces(bus, path).await;
+    let has = |iface: &str| interfaces.iter().any(|i| i == iface);
+
+    let rect = if has(IFACE_COMPONENT) {
+        a11y.get_extents(bus, path).await.and_then(|ext| a11y.map_rect(window, frame_origin, ext))
+    } else {
+        None
+    };
+
+    // Never read Text.GetText from password fields to avoid leaking password text.
+    let text = if role != "password text" && has(IFACE_TEXT) {
+        a11y.get_text(bus, path, max_text).await.filter(|t| states.is_editable() || t != &name)
+    } else {
+        None
+    };
+
+    let value = if has(IFACE_VALUE) { a11y.get_value(bus, path).await } else { None };
+    let actions = if has(IFACE_ACTION) { a11y.get_actions(bus, path).await } else { Vec::new() };
+    let url = if is_document_role(&role) && has(IFACE_DOCUMENT) {
+        a11y.get_document_url(bus, path).await
+    } else {
+        None
+    };
+
+    Some(NodeData {
+        bus: bus.to_string(),
+        path: path.to_string(),
+        id: encode_id(bus, path),
+        role,
+        name,
+        description,
+        text,
+        value,
+        states,
+        rect,
+        actions,
+        interfaces,
+        url,
+    })
+}
+
+struct WalkState {
+    visited: usize,
+    emitted: usize,
+    response_bytes: usize,
+    truncated: bool,
+    doc_url: Option<String>,
+    seen: HashSet<(String, String)>,
+}
+
+impl WalkState {
+    fn over_budget(&self, a11y: &SessionA11y, max_elements: usize) -> bool {
+        self.emitted >= max_elements
+            || self.visited >= MAX_VISITED
+            || self.response_bytes >= MAX_RESPONSE_BYTES
+            || a11y.is_expired()
+    }
+}
+
+/// Lists accessibility elements of the focused (or specified) window in the session.
+pub fn elements(session: &str, params: &Value) -> Reply {
+    let opts = ElementsOpts::from_params(params);
+    zbus::block_on(async {
+        let mut a11y = SessionA11y::connect(session, false).await?;
+        let window = a11y.target_window(opts.window_id)?;
+        // The page's text may show a secret typed into it (see `Guard`), before and after the walk.
+        check_pages_gone(&mut a11y, session, &window).await?;
+        let Some((fbus, fpath, frame_origin)) = a11y.frame_for_window(&window).await? else {
+            return Ok(json!({
+                "success": true,
+                "window": window.summary(),
+                "a11y": false,
+                "count": 0,
+                "truncated": false,
+                "elements": [],
+                "note": "this window exposes no AT-SPI accessibility tree",
+            }));
+        };
+        let mut walk = WalkState {
+            visited: 0,
+            emitted: 0,
+            response_bytes: 0,
+            truncated: false,
+            doc_url: None,
+            seen: HashSet::new(),
+        };
+        let items = if opts.tree {
+            walk_tree(&a11y, &window, frame_origin, &fbus, &fpath, 0, &opts, &mut walk).await
+        } else {
+            let mut flat = Vec::new();
+            walk_flat(&a11y, &window, frame_origin, &fbus, &fpath, 0, None, &opts, &mut walk, &mut flat).await;
+            flat
+        };
+        let mut reply = json!({
+            "success": true,
+            "window": window.summary(),
+            "a11y": true,
+            "count": walk.emitted,
+            "truncated": walk.truncated,
+            "elements": items,
+        });
+        if let Some(url) = walk.doc_url {
+            reply["url"] = json!(url);
+        }
+        a11y.deadline = Instant::now() + VERIFY_DEADLINE;
+        check_pages_gone(&mut a11y, session, &window).await?;
+        // Their pages were gone before and after the walk.
+        let serials: Vec<u64> = a11y.guards_of(&window).iter().map(|g| g.serial).collect();
+        if !serials.is_empty() {
+            to_session(session, json!({ "action": "secret_guard_lift", "serials": serials }))?;
+        }
+        Ok(reply)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_flat<'a>(
+    a11y: &'a SessionA11y,
+    window: &'a WindowInfo,
+    frame_origin: (i32, i32),
+    bus: &'a str,
+    path: &'a str,
+    depth: usize,
+    parent_name: Option<&'a str>,
+    opts: &'a ElementsOpts,
+    walk: &'a mut WalkState,
+    out: &'a mut Vec<Value>,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        if walk.over_budget(a11y, opts.max_elements) {
+            walk.truncated = true;
+            return;
+        }
+        if depth > opts.max_depth {
+            return;
+        }
+        if !walk.seen.insert((bus.to_string(), path.to_string())) {
+            return;
+        }
+        walk.visited += 1;
+
+        let states = a11y.get_states(bus, path).await;
+        if states.is_defunct() {
+            return;
+        }
+        // Prune invisible subtrees (such as Chromium's hidden toolbar/notification chrome) unless requested.
+        if !opts.include_hidden && depth > 0 && !states.is_visible() {
+            return;
+        }
+
+        let Some(node) = read_node(a11y, window, frame_origin, bus, path, opts.max_text).await else { return };
+        if walk.doc_url.is_none()
+            && is_document_role(&node.role)
+            && let Some(url) = &node.url
+        {
+            walk.doc_url = Some(url.clone());
+        }
+
+        let redundant_static = !opts.has_filter()
+            && node.role == "static"
+            && parent_name.is_some_and(|p| !p.is_empty() && p == node.name)
+            && !node.states.is_focused();
+
+        let should_emit = if opts.has_filter() {
+            node.matches(opts.role.as_deref(), opts.name.as_deref(), opts.interactive)
+        } else {
+            !node.is_empty_structural() && !redundant_static
+        };
+
+        if should_emit {
+            let item = node.to_json(Some(depth));
+            let item_bytes = serde_json::to_string(&item).map_or(0, |s| s.len() + 1);
+            if walk.emitted > 0 && walk.response_bytes + item_bytes > MAX_RESPONSE_BYTES {
+                walk.truncated = true;
+                return;
+            }
+            walk.response_bytes += item_bytes;
+            out.push(item);
+            walk.emitted += 1;
+            if walk.over_budget(a11y, opts.max_elements) {
+                walk.truncated = true;
+                return;
+            }
+        }
+
+        if depth < opts.max_depth {
+            let Children { list: children, more, unclear } = a11y.get_children_capped(bus, path, MAX_CHILDREN_PER_NODE).await;
+            if more || unclear {
+                walk.truncated = true;
+            }
+            let next_parent = if node.name.is_empty() { parent_name } else { Some(node.name.as_str()) };
+            for (cbus, cpath) in children {
+                if walk.over_budget(a11y, opts.max_elements) {
+                    walk.truncated = true;
+                    break;
+                }
+                walk_flat(a11y, window, frame_origin, &cbus, &cpath, depth + 1, next_parent, opts, walk, out).await;
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_tree<'a>(
+    a11y: &'a SessionA11y,
+    window: &'a WindowInfo,
+    frame_origin: (i32, i32),
+    bus: &'a str,
+    path: &'a str,
+    depth: usize,
+    opts: &'a ElementsOpts,
+    walk: &'a mut WalkState,
+) -> BoxFuture<'a, Vec<Value>> {
+    Box::pin(async move {
+        if walk.over_budget(a11y, opts.max_elements) {
+            walk.truncated = true;
+            return Vec::new();
+        }
+        if depth > opts.max_depth {
+            return Vec::new();
+        }
+        if !walk.seen.insert((bus.to_string(), path.to_string())) {
+            return Vec::new();
+        }
+        walk.visited += 1;
+
+        let states = a11y.get_states(bus, path).await;
+        if states.is_defunct() || (!opts.include_hidden && depth > 0 && !states.is_visible()) {
+            return Vec::new();
+        }
+        let Some(node) = read_node(a11y, window, frame_origin, bus, path, opts.max_text).await else {
+            return Vec::new();
+        };
+        if walk.doc_url.is_none()
+            && is_document_role(&node.role)
+            && let Some(url) = &node.url
+        {
+            walk.doc_url = Some(url.clone());
+        }
+
+        let self_matches = if opts.has_filter() {
+            node.matches(opts.role.as_deref(), opts.name.as_deref(), opts.interactive)
+        } else {
+            !node.is_empty_structural()
+        };
+
+        let mut child_nodes = Vec::new();
+        if depth < opts.max_depth {
+            let Children { list: children, more, unclear } = a11y.get_children_capped(bus, path, MAX_CHILDREN_PER_NODE).await;
+            if more || unclear {
+                walk.truncated = true;
+            }
+            for (cbus, cpath) in children {
+                if walk.over_budget(a11y, opts.max_elements) {
+                    walk.truncated = true;
+                    break;
+                }
+                child_nodes.extend(walk_tree(a11y, window, frame_origin, &cbus, &cpath, depth + 1, opts, walk).await);
+            }
+        }
+
+        if self_matches {
+            if walk.over_budget(a11y, opts.max_elements) {
+                walk.truncated = true;
+                return Vec::new();
+            }
+            let mut obj = node.to_json(None);
+            let self_bytes = serde_json::to_string(&obj).map_or(0, |s| s.len() + 1);
+            if walk.emitted > 0 && walk.response_bytes + self_bytes > MAX_RESPONSE_BYTES {
+                walk.truncated = true;
+                return Vec::new();
+            }
+            walk.response_bytes += self_bytes;
+            walk.emitted += 1;
+            if !child_nodes.is_empty() {
+                obj["children"] = json!(child_nodes);
+            }
+            vec![obj]
+        } else {
+            // Collapse anonymous/unmatched wrapper nodes so their matching descendants bubble up cleanly.
+            child_nodes
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Prefer {
+    Interactive,
+    Editable,
+}
+
+/// Resolves a target element by `id` OR by `role`/`name` (with optional `index` and `window`).
+async fn resolve_element(a11y: &mut SessionA11y, params: &Value, prefer: Prefer) -> Result<(WindowInfo, NodeData), Failure> {
+    if let Some(id) = params["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((bus, path)) = decode_id(id) else {
+            return Err(Failure::new("invalid_params", format!("invalid element id {id:?}")));
+        };
+        let (window, frame_origin) = a11y.window_for_node(&bus, &path, params["window"].as_u64()).await?;
+        let Some(node) = read_node(a11y, &window, frame_origin, &bus, &path, DEFAULT_MAX_TEXT).await else {
+            return Err(Failure::new("not_found", format!("element {id:?} no longer exists")));
+        };
+        return Ok((window, node));
+    }
+
+    let role = params["role"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let name = params["name"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    if role.is_none() && name.is_none() {
+        return Err(Failure::from("give id, or role and/or name to identify an element"));
+    }
+    let index = params["index"].as_u64().unwrap_or(0) as usize;
+    let window = a11y.target_window(params["window"].as_u64())?;
+    let Some((fbus, fpath, frame_origin)) = a11y.frame_for_window(&window).await? else {
+        return Err(Failure::new("not_found", "target window exposes no accessibility tree"));
+    };
+
+    let mut matches: Vec<((u8, u8), NodeData)> = Vec::new();
+    let mut visited = 0usize;
+    let mut seen = HashSet::new();
+    find_matching(
+        a11y,
+        &window,
+        frame_origin,
+        &fbus,
+        &fpath,
+        0,
+        role.as_deref(),
+        name.as_deref(),
+        prefer,
+        &mut visited,
+        &mut seen,
+        &mut matches,
+    )
+    .await;
+
+    // Prefer elements suited to the action (editable for set_text, interactive for click/focus) and exact name matches,
+    // keeping tree order within each tier.
+    matches.sort_by_key(|(tier, _)| *tier);
+    if let Some((_, node)) = matches.into_iter().nth(index) {
+        Ok((window, node))
+    } else {
+        Err(Failure::new(
+            "not_found",
+            format!(
+                "no matching element found (role={:?}, name={:?}, index={index})",
+                role.as_deref().unwrap_or("*"),
+                name.as_deref().unwrap_or("*")
+            ),
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_matching<'a>(
+    a11y: &'a SessionA11y,
+    window: &'a WindowInfo,
+    frame_origin: (i32, i32),
+    bus: &'a str,
+    path: &'a str,
+    depth: usize,
+    role: Option<&'a str>,
+    name: Option<&'a str>,
+    prefer: Prefer,
+    visited: &'a mut usize,
+    seen: &'a mut HashSet<(String, String)>,
+    matches: &'a mut Vec<((u8, u8), NodeData)>,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        if depth > MAX_DEPTH_LIMIT || *visited >= MAX_VISITED || matches.len() >= 100 || a11y.is_expired() {
+            return;
+        }
+        if !seen.insert((bus.to_string(), path.to_string())) {
+            return;
+        }
+        *visited += 1;
+
+        let states = a11y.get_states(bus, path).await;
+        if states.is_defunct() || (depth > 0 && !states.is_visible()) {
+            return;
+        }
+        let Some(node) = read_node(a11y, window, frame_origin, bus, path, DEFAULT_MAX_TEXT).await else { return };
+        if node.matches(role, name, false) {
+            let kind_rank = match prefer {
+                Prefer::Editable => u8::from(!(node.states.is_editable() || node.interfaces.iter().any(|i| i == IFACE_EDITABLE_TEXT))),
+                Prefer::Interactive => u8::from(!node.is_interactive()),
+            };
+            let name_rank = match name {
+                Some(nf) if node.name.to_ascii_lowercase() == nf => 0,
+                Some(nf) if node.name.to_ascii_lowercase().contains(nf) => 1,
+                _ => 2,
+            };
+            matches.push(((kind_rank, name_rank), node));
+        }
+        for (cbus, cpath) in a11y.get_children(bus, path).await {
+            if *visited >= MAX_VISITED || matches.len() >= 100 || a11y.is_expired() {
+                break;
+            }
+            find_matching(a11y, window, frame_origin, &cbus, &cpath, depth + 1, role, name, prefer, visited, seen, matches).await;
+        }
+    })
+}
+
+fn pick_click_action(role: &str, actions: &[String]) -> Option<i32> {
+    if actions.is_empty() {
+        return None;
+    }
+    const PREFERRED: &[&str] = &["click", "press", "activate", "toggle", "jump", "open", "select"];
+    for wanted in PREFERRED {
+        if let Some(i) = actions.iter().position(|a| a.eq_ignore_ascii_case(wanted)) {
+            return Some(i as i32);
+        }
+    }
+    // Chromium exposes unnamed default action ("") at index 0 for interactive elements.
+    if is_interactive_role(role) { Some(0) } else { None }
+}
+
+fn center_on_screen(rect: Option<[i32; 4]>, screen: (i32, i32)) -> Option<[i32; 2]> {
+    let [x, y, w, h] = rect?;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let cx = x + w / 2;
+    let cy = y + h / 2;
+    ((0..screen.0).contains(&cx) && (0..screen.1).contains(&cy)).then_some([cx, cy])
+}
+
+/// Clicks an element by AT-SPI `DoAction`, falling back to clicking the center of its bounding rectangle.
+pub fn click_element(session: &str, params: &Value) -> Reply {
+    zbus::block_on(async {
+        let mut a11y = SessionA11y::connect(session, true).await?;
+        let (window, node) = resolve_element(&mut a11y, params, Prefer::Interactive).await?;
+        let tainted = !a11y.guards_of(&window).is_empty();
+        let summary = if tainted {
+            json!({ "id": node.id, "role": node.role, "rect": node.rect })
+        } else {
+            json!({ "id": node.id, "role": node.role, "name": node.name, "rect": node.rect })
+        };
+
+        if node.interfaces.iter().any(|i| i == IFACE_ACTION)
+            && let Some(action_idx) = pick_click_action(&node.role, &node.actions)
+            && let Ok(true) = a11y.do_action(&node.bus, &node.path, action_idx).await
+        {
+            return Ok(json!({ "success": true, "method": "action", "element": summary }));
+        }
+
+        let Some(coord) = center_on_screen(node.rect, a11y.screen) else {
+            return Err(Failure::new(
+                "failed",
+                "element has no AT-SPI click action and no on-screen bounding box to click",
+            ));
+        };
+        let click = to_session(session, json!({ "action": "left_click", "coordinate": coord }))?;
+        if click["success"] != true {
+            return Ok(click);
+        }
+        Ok(json!({ "success": true, "method": "click", "coordinate": coord, "element": summary }))
+    })
+}
+
+/// Focuses an element via AT-SPI `Component.GrabFocus`, falling back to clicking its center.
+pub fn focus_element(session: &str, params: &Value) -> Reply {
+    zbus::block_on(async {
+        let mut a11y = SessionA11y::connect(session, true).await?;
+        let (window, node) = resolve_element(&mut a11y, params, Prefer::Interactive).await?;
+        let tainted = !a11y.guards_of(&window).is_empty();
+        let summary = if tainted {
+            json!({ "id": node.id, "role": node.role, "rect": node.rect })
+        } else {
+            json!({ "id": node.id, "role": node.role, "name": node.name, "rect": node.rect })
+        };
+
+        if node.interfaces.iter().any(|i| i == IFACE_COMPONENT)
+            && let Ok(true) = a11y.grab_focus(&node.bus, &node.path).await
+        {
+            for _ in 0..10 {
+                if a11y.get_states(&node.bus, &node.path).await.is_focused() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            return Ok(json!({ "success": true, "method": "grab_focus", "element": summary }));
+        }
+
+        let Some(coord) = center_on_screen(node.rect, a11y.screen) else {
+            return Err(Failure::new(
+                "failed",
+                "element cannot grab focus and has no on-screen bounding box to click",
+            ));
+        };
+        let click = to_session(session, json!({ "action": "left_click", "coordinate": coord }))?;
+        if click["success"] != true {
+            return Ok(click);
+        }
+        Ok(json!({ "success": true, "method": "click", "coordinate": coord, "element": summary }))
+    })
+}
+
+/// Sets text in an editable field via AT-SPI `EditableText.SetTextContents` (falling back to focus + select-all + type
+/// for toolkits like Chromium that do not implement `EditableText`). Refuses password fields so secrets always go
+/// through `type` with `from_command`.
+pub fn set_text(session: &str, params: &Value) -> Reply {
+    let Some(text) = params["text"].as_str() else {
+        return Err(Failure::from("set_text needs text"));
+    };
+    if params.get("from_command").is_some() {
+        return Err(Failure::from("set_text does not accept from_command; use focus_element and type with from_command for secrets"));
+    }
+    zbus::block_on(async {
+        let mut a11y = SessionA11y::connect(session, true).await?;
+        let (window, node) = resolve_element(&mut a11y, params, Prefer::Editable).await?;
+        if node.role == "password text" {
+            return Err(Failure::new(
+                "invalid_params",
+                "refusing set_text on a password field; use focus_element and type with from_command and expect_domain",
+            ));
+        }
+        let has_editable_iface = node.interfaces.iter().any(|i| i == IFACE_EDITABLE_TEXT);
+        let is_editable = has_editable_iface
+            || node.states.is_editable()
+            || (is_editable_role(&node.role) && !node.states.has(STATE_READ_ONLY));
+        if !is_editable {
+            return Err(Failure::new("not_editable", format!("element ({}) is not an editable text field", node.role)));
+        }
+        // The name is the page's text, which may show a secret typed into it.
+        let tainted = !a11y.guards_of(&window).is_empty();
+        let summary = if tainted {
+            json!({ "id": node.id, "role": node.role, "rect": node.rect })
+        } else {
+            json!({ "id": node.id, "role": node.role, "name": node.name, "rect": node.rect })
+        };
+
+        if has_editable_iface && let Ok(true) = a11y.set_text_contents(&node.bus, &node.path, text).await {
+            return Ok(json!({ "success": true, "method": "editable_text", "element": summary }));
+        }
+
+        // Fallback for toolkits without EditableText (such as Chromium web inputs): focus, wait until focused,
+        // select all, clear, and type.
+        let focused = node.interfaces.iter().any(|i| i == IFACE_COMPONENT)
+            && a11y.grab_focus(&node.bus, &node.path).await.unwrap_or(false);
+        if !focused {
+            let Some(coord) = center_on_screen(node.rect, a11y.screen) else {
+                return Err(Failure::new("failed", "cannot focus editable element"));
+            };
+            let click = to_session(session, json!({ "action": "left_click", "coordinate": coord }))?;
+            if click["success"] != true {
+                return Ok(click);
+            }
+        }
+        for _ in 0..10 {
+            if a11y.get_states(&node.bus, &node.path).await.is_focused() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let select_all = to_session(session, json!({ "action": "key", "text": "ctrl+a" }))?;
+        if select_all["success"] != true {
+            return Ok(select_all);
+        }
+        let clear = to_session(session, json!({ "action": "key", "text": "BackSpace" }))?;
+        if clear["success"] != true {
+            return Ok(clear);
+        }
+        if !text.is_empty() {
+            let typed = type_text(session, text, Some(window.id))?;
+            if typed["success"] != true {
+                return Ok(typed);
+            }
+        }
+        Ok(json!({ "success": true, "method": "type", "element": summary }))
+    })
+}
+
+#[derive(Debug, Clone)]
+struct FrameCandidate {
+    bus: String,
+    path: String,
+    pid_matches: bool,
+    exact_title: bool,
+    partial_title: bool,
+    app_id_matches: bool,
+    visible: bool,
+}
+
+/// Picks a single unambiguous AT-SPI frame candidate for a compositor window, refusing with `ambiguous_window` whenever
+/// several match equally. Never uses delayed `STATE_ACTIVE` to guess between ties.
+fn pick_unique_frame(candidates: &[FrameCandidate]) -> Result<Option<(String, String)>, Failure> {
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let score = |c: &FrameCandidate| -> i32 {
+        let mut s = 0;
+        if c.pid_matches {
+            s += 100;
+        }
+        if c.exact_title {
+            s += 80;
+        } else if c.partial_title {
+            s += 30;
+        }
+        if c.app_id_matches {
+            s += 15;
+        }
+        if c.visible {
+            s += 10;
+        }
+        s
+    };
+    let best_score = candidates.iter().map(score).max().unwrap_or(0);
+    let top: Vec<&FrameCandidate> = candidates.iter().filter(|c| score(c) == best_score).collect();
+    if top.len() == 1 {
+        Ok(Some((top[0].bus.clone(), top[0].path.clone())))
+    } else {
+        Err(Failure::new(
+            "ambiguous_window",
+            "multiple AT-SPI frames match this window equally; cannot disambiguate safely",
+        ))
+    }
+}
+
+/// Binds a window a secret goes into to one of the live AT-SPI frames `(bus, path, name)` of its process: only if no
+/// other window of that process in the session has the same title, and exactly one frame has that title as its name.
+/// Two browser windows of one process with the same title, or a frame whose name could not be read, are refused rather
+/// than guessed. `None`: the process has no frames, so no accessibility tree to check.
+fn bind_secret_frame(
+    windows: &[WindowInfo],
+    window: &WindowInfo,
+    frames: Vec<(String, String, Option<String>)>,
+) -> Result<Option<(String, String)>, Failure> {
+    if frames.is_empty() {
+        return Ok(None);
+    }
+    let ambiguous = || Failure::new("ambiguous_window", "the window cannot be told apart from another one");
+    let title = window.title.as_deref().filter(|t| !t.is_empty()).ok_or_else(ambiguous)?;
+    let twins = windows.iter().filter(|w| w.pid == window.pid && w.title.as_deref() == Some(title)).count();
+    if twins != 1 || frames.iter().any(|(_, _, name)| name.is_none()) {
+        return Err(ambiguous());
+    }
+    let mut named: Vec<(String, String)> =
+        frames.into_iter().filter(|(_, _, name)| name.as_deref() == Some(title)).map(|(b, p, _)| (b, p)).collect();
+    match named.len() {
+        1 => Ok(named.pop()),
+        _ => Err(ambiguous()),
+    }
+}
+
+/// Strictly matches a confirmed AT-SPI window frame `(pid, title)` to a unique session window.
+/// Never falls back to an unrelated focused window, and refuses with `ambiguous_window` whenever multiple windows
+/// of the same PID share the same title or cannot be uniquely disambiguated.
+fn match_window_for_frame(
+    windows: &[WindowInfo],
+    pid: u32,
+    frame_title: &str,
+    strict: bool,
+) -> Result<Option<WindowInfo>, Failure> {
+    let by_pid: Vec<&WindowInfo> = windows.iter().filter(|w| w.pid == Some(pid)).collect();
+    if by_pid.is_empty() {
+        return Ok(None);
+    }
+    if !frame_title.is_empty() {
+        let exact: Vec<&WindowInfo> = by_pid.iter().copied().filter(|w| w.title.as_deref() == Some(frame_title)).collect();
+        if exact.len() == 1 {
+            return Ok(Some(exact[0].clone()));
+        }
+        if exact.len() > 1 {
+            return Err(Failure::new(
+                "ambiguous_window",
+                "multiple windows of the same application share the same title",
+            ));
+        }
+    }
+    if by_pid.len() == 1 {
+        return Ok(Some(by_pid[0].clone()));
+    }
+    if !strict && !frame_title.is_empty() {
+        let partial: Vec<&WindowInfo> = by_pid
+            .iter()
+            .copied()
+            .filter(|w| w.title.as_deref().is_some_and(|t| !t.is_empty() && (t.contains(frame_title) || frame_title.contains(t))))
+            .collect();
+        if partial.len() == 1 {
+            return Ok(Some(partial[0].clone()));
+        }
+    }
+    Err(Failure::new(
+        "ambiguous_window",
+        "multiple windows belong to this application without a unique title match",
+    ))
+}
+
+/// One step observed while walking from the focused element up to the active window frame.
+#[derive(Debug, Clone)]
+struct AncestorStep {
+    bus: String,
+    path: String,
+    role: String,
+    document_url: Option<String>,
+}
+
+/// Fail-closed validation of an ancestor walk from the focused element to `(expected_frame_bus, expected_frame_path)`.
+/// Rejects broken parent chains, cycles, wrong frames, and any document ancestor lacking a verifiable URL.
+/// Returns `(document_urls, outermost_document_id)`.
+fn validate_ancestor_chain(
+    steps: &[AncestorStep],
+    expected_frame: (&str, &str),
+    reached_frame: bool,
+) -> Result<(Vec<String>, Option<String>), Failure> {
+    if !reached_frame || steps.is_empty() {
+        return Err(Failure::new(
+            "domain_mismatch",
+            "incomplete accessibility ancestor chain: could not verify containment up to the active window frame",
+        ));
+    }
+    let last = steps.last().expect("non-empty");
+    if (last.bus.as_str(), last.path.as_str()) != expected_frame {
+        return Err(Failure::new(
+            "domain_mismatch",
+            "focused element is not anchored to the active window frame",
+        ));
+    }
+    let mut urls = Vec::new();
+    let mut top_doc_id: Option<String> = None;
+    let mut saw_document = false;
+    for (idx, step) in steps.iter().enumerate() {
+        if is_document_role(&step.role) {
+            saw_document = true;
+            top_doc_id = Some(encode_id(&step.bus, &step.path));
+            let Some(url) = step.document_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(Failure::new(
+                    "domain_mismatch",
+                    "a containing browser document has no verifiable URL",
+                ));
+            };
+            if !urls.iter().any(|u| u == url) {
+                urls.push(url.to_string());
+            }
+        } else if idx == 0
+            && let Some(url) = step.document_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !urls.iter().any(|u| u == url)
+        {
+            urls.push(url.to_string());
+        }
+    }
+    // An element outside any document ancestor (e.g. browser address bar or non-browser widget) has no document URLs.
+    if !saw_document {
+        urls.clear();
+        top_doc_id = None;
+    }
+    Ok((urls, top_doc_id))
+}
+
+/// Walks upward from `(ebus, epath)` to `(fbus, fpath)`, verifying every ancestor node belongs to this session and
+/// collecting every containing document URL and the outermost document ID.
+async fn walk_ancestors_to_frame(
+    a11y: &mut SessionA11y,
+    ebus: &str,
+    epath: &str,
+    fbus: &str,
+    fpath: &str,
+    role0: &str,
+    ifaces0: &[String],
+) -> Result<(Vec<String>, Option<String>, Option<String>), Failure> {
+    let mut chain: Vec<AncestorStep> = Vec::new();
+    let mut parent_seen: HashSet<(String, String)> = HashSet::new();
+    let mut cur_bus = ebus.to_string();
+    let mut cur_path = epath.to_string();
+    let mut reached_frame = false;
+
+    for step in 0..MAX_DEPTH_LIMIT {
+        if a11y.is_expired() {
+            return Err(Failure::new("timeout", "timed out walking accessibility ancestors to verify domain"));
+        }
+        if !parent_seen.insert((cur_bus.clone(), cur_path.clone())) {
+            return Err(Failure::new("domain_mismatch", "cycle detected in accessibility ancestor chain"));
+        }
+        if a11y.session_pid_for_bus(&cur_bus).await.is_none() {
+            return Err(Failure::new("domain_mismatch", "ancestor node does not belong to this session"));
+        }
+        let cur_role = if step == 0 {
+            role0.to_string()
+        } else {
+            let Some(r) = a11y.get_role_name(&cur_bus, &cur_path).await else {
+                return Err(Failure::new("domain_mismatch", "could not read ancestor role in accessibility tree"));
+            };
+            r
+        };
+        let is_doc = is_document_role(&cur_role);
+        let doc_url = if is_doc || step == 0 {
+            let cur_ifaces = if step == 0 {
+                ifaces0.to_vec()
+            } else {
+                let Some(ifs) = a11y.get_interfaces_strict(&cur_bus, &cur_path).await else {
+                    return Err(Failure::new("domain_mismatch", "could not read interfaces of containing document"));
+                };
+                ifs
+            };
+            if cur_ifaces.iter().any(|i| i == IFACE_DOCUMENT) {
+                a11y.get_document_url(&cur_bus, &cur_path).await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let at_frame = cur_bus == fbus && cur_path == fpath;
+        chain.push(AncestorStep {
+            bus: cur_bus.clone(),
+            path: cur_path.clone(),
+            role: cur_role,
+            document_url: doc_url,
+        });
+        if at_frame {
+            reached_frame = true;
+            break;
+        }
+        let Some((pbus, ppath)) = a11y.get_parent(&cur_bus, &cur_path).await else {
+            return Err(Failure::new(
+                "domain_mismatch",
+                "incomplete accessibility ancestor chain: could not read Parent up to the window frame",
+            ));
+        };
+        if ppath == ATSPI_NULL_PATH || ppath == REGISTRY_ROOT {
+            return Err(Failure::new(
+                "domain_mismatch",
+                "incomplete accessibility ancestor chain: reached null/root before the active window frame",
+            ));
+        }
+        cur_bus = pbus;
+        cur_path = ppath;
+    }
+
+    let (urls, top_doc_id) = validate_ancestor_chain(&chain, (fbus, fpath), reached_frame)?;
+    // The step after the outermost document.
+    let at = chain.iter().rposition(|step| is_document_role(&step.role));
+    let holder = at.and_then(|i| chain.get(i + 1)).map(|step| encode_id(&step.bus, &step.path));
+    Ok((urls, top_doc_id, holder))
+}
+
+/// AT-SPI verifier kept open while a secret is typed one character at a time: before the first character and after
+/// each one it checks the compositor's focus, that the same element still has the focus, every document it is in up to
+/// the window's frame, and how many characters the element has (so that each character is seen to arrive in it).
+pub struct SecretVerifier {
+    a11y: SessionA11y,
+    window_id: u64,
+    frame_bus: String,
+    frame_path: String,
+    elem_bus: String,
+    elem_path: String,
+}
+
+impl SecretVerifier {
+    /// Looks at the focused window from scratch: its frame (bound to it beyond doubt), the focused element in it, and
+    /// every document that element is in.
+    pub fn open(session: &str, expected_window_id: u64) -> Result<(SecretVerifier, FocusedDocument), Failure> {
+        zbus::block_on(async {
+            let mut a11y = SessionA11y::connect_with_budget(session, true, VERIFY_DEADLINE, VERIFY_CALL_TIMEOUT).await?;
+            let window = a11y.target_window(None)?;
+            if window.id != expected_window_id {
+                return Err(Failure::new("focus_changed", "another window has the focus now"));
+            }
+            let Some((fbus, fpath)) = a11y.secret_frame(&window).await? else {
+                return Err(Failure::new("a11y_unavailable", "the focused window has no accessibility tree"));
+            };
+            let mut visited = 0usize;
+            let mut seen = HashSet::new();
+            let focused = find_focused_node(&a11y, &fbus, &fpath, 0, &mut visited, &mut seen).await;
+            if a11y.is_expired() {
+                return Err(Failure::new("timeout", "timed out looking for the focused element"));
+            }
+            let Some((ebus, epath)) = focused else {
+                return Err(Failure::new("not_focused", "no element of the focused window has the focus"));
+            };
+            let focus_serial = a11y.focus_serial;
+            let doc = describe_focused(&mut a11y, (&ebus, &epath), (&fbus, &fpath), focus_serial).await?;
+            let verifier = SecretVerifier {
+                a11y,
+                window_id: expected_window_id,
+                frame_bus: fbus,
+                frame_path: fpath,
+                elem_bus: ebus,
+                elem_path: epath,
+            };
+            Ok((verifier, doc))
+        })
+    }
+
+    /// Looks again at the same element: the compositor's status (`user_in_control`, focused window, `focus_serial`, read
+    /// first, so that a change while AT-SPI is asked makes ri3 refuse the next character), that the element still has
+    /// the focus, and every document it is in.
+    pub fn reverify(&mut self, session: &str) -> Result<FocusedDocument, Failure> {
+        let status = to_session(session, json!({ "action": "status" }))?;
+        if status["success"] != true {
+            let code = status["code"].as_str().unwrap_or("failed");
+            return Err(Failure::new(static_code(code), "session status check failed"));
+        }
+        if status["user_in_control"] == true {
+            return Err(Failure::new("user_in_control", "the user is in control of the session"));
+        }
+        if status["focused"]["id"].as_u64() != Some(self.window_id) {
+            return Err(Failure::new("focus_changed", "another window has the focus now"));
+        }
+        let focus_serial = status["focus_serial"].as_u64();
+        self.a11y.deadline = Instant::now() + VERIFY_DEADLINE;
+        let element = (self.elem_bus.as_str(), self.elem_path.as_str());
+        let frame = (self.frame_bus.as_str(), self.frame_path.as_str());
+        zbus::block_on(describe_focused(&mut self.a11y, element, frame, focus_serial))
+    }
+
+    /// How many characters the element has. Nothing of the text is read, also not in a password field.
+    pub fn char_count(&mut self) -> Option<i32> {
+        self.a11y.deadline = Instant::now() + VERIFY_DEADLINE;
+        zbus::block_on(self.a11y.get_character_count(&self.elem_bus, &self.elem_path))
+    }
+}
+
+/// What a focused element is: editable, a password field, and the URLs of all documents it is in, up to the window's
+/// frame. Fails if it no longer has the focus or the chain of its parents does not end at the frame.
+async fn describe_focused(
+    a11y: &mut SessionA11y,
+    (ebus, epath): (&str, &str),
+    (fbus, fpath): (&str, &str),
+    focus_serial: Option<u64>,
+) -> Result<FocusedDocument, Failure> {
+    let Some(states) = a11y.get_states_strict(ebus, epath).await else {
+        return Err(Failure::new("not_focused", "the focused element is gone"));
+    };
+    if states.is_defunct() || !states.is_focused() {
+        return Err(Failure::new("not_focused", "the element no longer has the focus"));
+    }
+    let Some(role) = a11y.get_role_name(ebus, epath).await else {
+        return Err(Failure::new("a11y_unavailable", "could not read the role of the focused element"));
+    };
+    let Some(ifaces) = a11y.get_interfaces_strict(ebus, epath).await else {
+        return Err(Failure::new("a11y_unavailable", "could not read the interfaces of the focused element"));
+    };
+    let editable = (states.is_editable() || ifaces.iter().any(|i| i == IFACE_EDITABLE_TEXT) || is_editable_role(&role))
+        && !states.has(STATE_READ_ONLY);
+    let password = role == "password text";
+    let (urls, top_doc_id, holder) = walk_ancestors_to_frame(a11y, ebus, epath, fbus, fpath, &role, &ifaces).await?;
+    Ok(FocusedDocument {
+        element_id: encode_id(ebus, epath),
+        top_document_id: top_doc_id,
+        top_document_holder: holder,
+        editable,
+        password,
+        document_urls: urls,
+        focus_serial,
+    })
+}
+
+/// Checks a window `expect_window` names, as far as AT-SPI tells: it shows no web page (a browser needs `expect_domain`),
+/// and with `expect_password` its focused element is a password field. An app without an accessibility tree (a terminal)
+/// passes unless a password field is expected; one whose tree cannot be bound to the window beyond doubt does not.
+pub fn verify_non_browser_window_a11y(session: &str, window_id: u64, expect_password: bool) -> Result<(), Failure> {
+    zbus::block_on(async {
+        let mut a11y = match SessionA11y::connect_with_budget(session, true, VERIFY_DEADLINE, VERIFY_CALL_TIMEOUT).await {
+            Ok(a) => a,
+            Err(err) if expect_password || err.code == "user_in_control" => return Err(err),
+            // A session without an accessibility bus: the app id was checked against browsers.
+            Err(_) => return Ok(()),
+        };
+        let window = a11y.target_window(Some(window_id))?;
+        let Some((fbus, fpath)) = a11y.secret_frame(&window).await? else {
+            if expect_password {
+                return Err(Failure::new("a11y_unavailable", "the window has no accessibility tree to find a password field"));
+            }
+            return Ok(());
+        };
+        let mut visited = 0usize;
+        let mut seen = HashSet::new();
+        // Only a search that saw all of the window says there is no web page in it.
+        match find_top_document(&a11y, &fbus, &fpath, 0, &mut visited, &mut seen).await {
+            Scan::Absent => {}
+            Scan::Found(_) => {
+                return Err(Failure::new("invalid_params", "expect_window cannot be used for a web page; use expect_domain or expect_url"));
+            }
+            Scan::Unknown => {
+                return Err(Failure::new("a11y_unavailable", "the window's accessibility tree could not be searched in full"));
+            }
+        }
+        if expect_password {
+            let mut fvisited = 0usize;
+            let mut fseen = HashSet::new();
+            let Some((ebus, epath)) = find_focused_node(&a11y, &fbus, &fpath, 0, &mut fvisited, &mut fseen).await else {
+                return Err(Failure::new("not_focused", "no element of the window has the focus"));
+            };
+            let role = a11y.get_role_name(&ebus, &epath).await;
+            let states = a11y.get_states_strict(&ebus, &epath).await;
+            let is_password = role.as_deref() == Some("password text")
+                && states.is_some_and(|st| st.is_focused() && !st.is_defunct() && !st.has(STATE_READ_ONLY));
+            if !is_password {
+                return Err(Failure::new("not_password_field", "the focused element is not a password field"));
+            }
+        }
+        Ok(())
+    })
+}
+
+const SECRET_PROTECTED: &str = "the window a secret was typed into may still show it, so its text is not given out, and \
+    pictures cover it. That ends once its page was replaced by another one (not only changed), or the window closed; \
+    else use unlock_screenshots when you are sure the secret is not shown";
+
+/// Refuses while a page a secret was typed into may still be shown in `window`.
+async fn check_pages_gone(a11y: &mut SessionA11y, session: &str, window: &WindowInfo) -> Result<(), Failure> {
+    for guard in &a11y.guards_of(window) {
+        if !page_gone(a11y, guard).await {
+            return Err(Failure::new("secret_protected", SECRET_PROTECTED));
+        }
+    }
+    let retired = guards_of(&a11y.retired, &a11y.windows, window.id);
+    let seen = check_retired(a11y, session, &retired).await?;
+    if seen.len() < retired.len() || seen.iter().any(|(_, state)| *state != Retired::Hidden) {
+        return Err(Failure::new("secret_protected", SECRET_PROTECTED));
+    }
+    Ok(())
+}
+
+/// Whether a page whose guard ri3 lifted is shown again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retired {
+    /// Its field or its document is part of the app's tree again: a browser brought it back from its cache.
+    Shown,
+    Hidden,
+    /// Both are gone for good: the app says there are no such objects.
+    Gone,
+    Unclear,
+}
+
+async fn page_back(a11y: &SessionA11y, guard: &Guard) -> Retired {
+    let mut gone = 0;
+    for id in [guard.element.as_deref(), guard.doc.as_deref()] {
+        let Some((bus, path)) = id.and_then(decode_id) else { return Retired::Unclear };
+        match a11y.ask::<_, Vec<u32>>(&bus, &path, IFACE_ACCESSIBLE, "GetState", &()).await {
+            Ok(None) => gone += 1,
+            Err(Unclear) => return Retired::Unclear,
+            Ok(Some(_)) => match a11y.attached(&bus, &path).await {
+                Some(true) => return Retired::Shown,
+                Some(false) => {}
+                None => return Retired::Unclear,
+            },
+        }
+    }
+    if gone == 2 { Retired::Gone } else { Retired::Hidden }
+}
+
+/// Looks at pages whose guards were lifted: forgets those gone for good, and puts the guard back up for those back in
+/// the tree. Returns the others, as seen.
+async fn check_retired(a11y: &SessionA11y, session: &str, retired: &[Guard]) -> Result<Vec<(u64, Retired)>, Failure> {
+    let mut seen = Vec::new();
+    for guard in retired {
+        seen.push((guard.serial, page_back(a11y, guard).await));
+    }
+    let with = |state: Retired| seen.iter().filter(|(_, s)| *s == state).map(|(serial, _)| *serial).collect::<Vec<u64>>();
+    let (gone, back) = (with(Retired::Gone), with(Retired::Shown));
+    if !gone.is_empty() {
+        to_session(session, json!({ "action": "secret_guard_forget", "serials": gone }))?;
+    }
+    if !back.is_empty() {
+        to_session(session, json!({ "action": "secret_guard_rearm", "serials": back }))?;
+    }
+    seen.retain(|(_, state)| matches!(state, Retired::Hidden | Retired::Unclear));
+    Ok(seen)
+}
+
+/// What a picture may show, as an AT-SPI look sees it now.
+#[derive(Debug, Default)]
+pub struct Look {
+    /// Guards whose pages are gone: their windows may be shown.
+    pub gone: Vec<u64>,
+    /// Lifted guards whose pages are still away: their windows may be shown too.
+    pub away: Vec<u64>,
+    /// The keyboard focus as ri3 told before the look; a picture shows the windows only if it is still so.
+    pub focus_serial: Option<u64>,
+    /// It ran out of time (an app did not answer in time): a look in the background may see more.
+    pub cut_short: bool,
+}
+
+/// Looks, within `budget`, at the pages of the windows secrets were typed into: which are gone (see [`page_gone`]),
+/// and which lifted ones are still away; one that came back gets its guard back. Whatever it cannot tell in time, or at
+/// all, counts as shown.
+pub fn look(session: &str, budget: Duration) -> Result<Look, Failure> {
+    zbus::block_on(async {
+        let mut a11y = match SessionA11y::connect_to(session, false, budget, budget, false).await {
+            Ok(a11y) => a11y,
+            Err(err) if matches!(err.code, "no_session" | "no_ri3") => return Err(err),
+            Err(_) => return Ok(Look { cut_short: true, ..Look::default() }),
+        };
+        let mut gone = Vec::new();
+        for guard in a11y.guards.clone() {
+            if guard.doc.is_some() && page_gone(&mut a11y, &guard).await {
+                gone.push(guard.serial);
+            }
+        }
+        let retired = a11y.retired.clone();
+        let seen = check_retired(&a11y, session, &retired).await?;
+        let away = seen.iter().filter(|(_, state)| *state == Retired::Hidden).map(|(serial, _)| *serial).collect();
+        Ok(Look { gone, away, focus_serial: a11y.focus_serial, cut_short: a11y.is_expired() })
+    })
+}
+
+/// Looks without hurry, twice, and lifts the guards whose pages were gone both times; runs in the background when a
+/// picture's look ran out of time (`ri3-agent verify-secret-pages`), so that the next picture shows those windows.
+pub fn verify_pages(session: &str) -> Result<(), Failure> {
+    let first = look(session, VERIFY_DEADLINE);
+    let second = look(session, VERIFY_DEADLINE);
+    let result = match (first, second) {
+        (Ok(first), Ok(second)) => {
+            let lifted: Vec<u64> = first.gone.into_iter().filter(|serial| second.gone.contains(serial)).collect();
+            if lifted.is_empty() {
+                Ok(())
+            } else {
+                to_session(session, json!({ "action": "secret_guard_lift", "serials": lifted })).map(drop)
+            }
+        }
+        (Err(err), _) | (_, Err(err)) => Err(err),
+    };
+    let _ = to_session(session, json!({ "action": "secret_verify_done" }));
+    result
+}
+
+/// Whether the page a secret was typed into is gone: its window closed, or, in a browser, neither the field it went into
+/// nor the document it was in is part of the app's accessibility tree any more (a browser keeps a page it left for a
+/// while, cut off from the tree), and the window shows another document (another AT-SPI object), which finished loading.
+/// A page that only changed its address or its content, as single-page apps do, is still the same page; a window outside
+/// a browser stays one a secret was typed into. Anything unclear counts as not gone.
+async fn page_gone(a11y: &mut SessionA11y, guard: &Guard) -> bool {
+    let window = a11y.windows.iter().find(|w| w.id == guard.window).cloned();
+    let (Some(doc), Some(element)) = (guard.doc.as_deref(), guard.element.as_deref()) else {
+        // Outside a browser: with its window.
+        return window.is_none();
+    };
+    // The document first: a page still shown keeps its document in the tree.
+    for id in [doc, element] {
+        let Some((bus, path)) = decode_id(id) else { return false };
+        if a11y.attached(&bus, &path).await != Some(false) {
+            return false;
+        }
+    }
+    // Its window closed, and no other window of the app has the page: nothing shows it.
+    let Some(window) = window else { return true };
+    let Some((dbus, dpath)) = new_document(a11y, &window, guard).await else {
+        return false;
+    };
+    if encode_id(&dbus, &dpath) == doc {
+        return false;
+    }
+    // Loaded: Chromium shows the old page's picture only until the new one first draws, which a finished page has done.
+    a11y.get_states_strict(&dbus, &dpath).await.is_some_and(|st| !st.is_defunct() && !st.has(STATE_BUSY))
+}
+
+/// The document the window shows now: where the old one was held (a browser puts a new page in its place, which takes a
+/// few calls), else the first one in the window's tree.
+async fn new_document(a11y: &mut SessionA11y, window: &WindowInfo, guard: &Guard) -> Option<(String, String)> {
+    if let Some((hbus, hpath)) = guard.holder.as_deref().and_then(decode_id) {
+        let children = a11y.get_children_capped(&hbus, &hpath, MAX_CHILDREN_PER_NODE).await;
+        for (cbus, cpath) in children.list {
+            if a11y.get_role_name(&cbus, &cpath).await.is_some_and(|role| is_document_role(&role)) {
+                return Some((cbus, cpath));
+            }
+        }
+    }
+    let (fbus, fpath) = a11y.secret_frame(window).await.ok()??;
+    let mut visited = 0usize;
+    let mut seen = HashSet::new();
+    match find_top_document(a11y, &fbus, &fpath, 0, &mut visited, &mut seen).await {
+        Scan::Found(found) => Some(found),
+        _ => None,
+    }
+}
+
+/// What a search of a window's accessibility tree found: the thing, or for sure nothing, or nothing as far as it could
+/// tell (a limit was reached, time ran out, or a node did not answer clearly), which is not the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Scan<T> {
+    Found(T),
+    Absent,
+    Unknown,
+}
+
+/// The first document shown in a window, depth first: one with an address, or any web document. Documents that are not
+/// shown do not count.
+fn find_top_document<'a>(
+    a11y: &'a SessionA11y,
+    bus: &'a str,
+    path: &'a str,
+    depth: usize,
+    visited: &'a mut usize,
+    seen: &'a mut HashSet<(String, String)>,
+) -> BoxFuture<'a, Scan<(String, String)>> {
+    Box::pin(async move {
+        if depth > MAX_DEPTH_LIMIT || *visited >= MAX_VISITED || a11y.is_expired() {
+            return Scan::Unknown;
+        }
+        if !seen.insert((bus.to_string(), path.to_string())) {
+            return Scan::Absent;
+        }
+        *visited += 1;
+        let Some(states) = a11y.get_states_strict(bus, path).await else { return Scan::Unknown };
+        if states.is_defunct() || (depth > 0 && !states.is_visible()) {
+            return Scan::Absent;
+        }
+        let Some(role) = a11y.get_role_name(bus, path).await else { return Scan::Unknown };
+        if is_document_role(&role) && (role == "document web" || a11y.get_document_url(bus, path).await.is_some()) {
+            return Scan::Found((bus.to_string(), path.to_string()));
+        }
+        let children = a11y.get_children_capped(bus, path, MAX_CHILDREN_PER_NODE).await;
+        let mut unknown = children.more || children.unclear;
+        for (cbus, cpath) in children.list {
+            match find_top_document(a11y, &cbus, &cpath, depth + 1, visited, seen).await {
+                Scan::Found(found) => return Scan::Found(found),
+                Scan::Unknown => unknown = true,
+                Scan::Absent => {}
+            }
+        }
+        if unknown { Scan::Unknown } else { Scan::Absent }
+    })
+}
+
+/// Finds the deepest visible node with `STATE_FOCUSED` inside a window's AT-SPI frame.
+fn find_focused_node<'a>(
+    a11y: &'a SessionA11y,
+    bus: &'a str,
+    path: &'a str,
+    depth: usize,
+    visited: &'a mut usize,
+    seen: &'a mut HashSet<(String, String)>,
+) -> BoxFuture<'a, Option<(String, String)>> {
+    Box::pin(async move {
+        if depth > MAX_DEPTH_LIMIT || *visited >= MAX_VISITED || a11y.is_expired() {
+            return None;
+        }
+        if !seen.insert((bus.to_string(), path.to_string())) {
+            return None;
+        }
+        *visited += 1;
+
+        let states = a11y.get_states(bus, path).await;
+        if states.is_defunct() || (depth > 0 && !states.is_visible()) {
+            return None;
+        }
+        let self_focused = depth > 0 && states.is_focused();
+        let children = a11y.get_children(bus, path).await;
+        for (cbus, cpath) in children {
+            if a11y.is_expired() || *visited >= MAX_VISITED {
+                return None;
+            }
+            if let Some(found) = find_focused_node(a11y, &cbus, &cpath, depth + 1, visited, seen).await {
+                return Some(found);
+            }
+        }
+        self_focused.then(|| (bus.to_string(), path.to_string()))
+    })
+}
+
+fn truncate_text(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() { format!("{prefix}…") } else { prefix }
+}
+
+/// Checks whether `pid` is `ancestor` or descends from `ancestor` according to `/proc/<pid>/stat`.
+pub fn is_descendant_of(mut pid: i32, ancestor: i32) -> bool {
+    if pid <= 0 || ancestor <= 0 {
+        return false;
+    }
+    for _ in 0..64 {
+        if pid == ancestor {
+            return true;
+        }
+        let Some(parent) = parent_pid(pid) else { return false };
+        if parent <= 1 || parent == pid {
+            return false;
+        }
+        pid = parent;
+    }
+    false
+}
+
+fn parent_pid(pid: i32) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_parent_pid(&stat)
+}
+
+fn parse_parent_pid(stat: &str) -> Option<i32> {
+    let (_, rest) = stat.rsplit_once(") ")?;
+    let mut fields = rest.split(' ');
+    let _state = fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+fn static_code(code: &str) -> &'static str {
+    match code {
+        "user_in_control" => "user_in_control",
+        "no_session" => "no_session",
+        "focus_changed" => "focus_changed",
+        "not_found" => "not_found",
+        "invalid_params" => "invalid_params",
+        "out_of_screen" => "out_of_screen",
+        "timeout" => "timeout",
+        "no_ri3" => "no_ri3",
+        "a11y_unavailable" => "a11y_unavailable",
+        "domain_mismatch" => "domain_mismatch",
+        "domain_changed" => "domain_changed",
+        "not_editable" => "not_editable",
+        "not_password_field" => "not_password_field",
+        "not_focused" => "not_focused",
+        "secret_protected" => "secret_protected",
+        "ambiguous_window" => "ambiguous_window",
+        _ => "failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn element_ids_round_trip() {
+        let id = encode_id(":1.5", "/org/a11y/atspi/accessible/157");
+        assert_eq!(id, "1.5/157");
+        assert_eq!(decode_id(&id), Some((":1.5".into(), "/org/a11y/atspi/accessible/157".into())));
+
+        let custom = encode_id(":1.9", "/custom/node/3");
+        assert_eq!(custom, "1.9:/custom/node/3");
+        assert_eq!(decode_id(&custom), Some((":1.9".into(), "/custom/node/3".into())));
+
+        let well_known = encode_id("org.example.App", "/org/a11y/atspi/accessible/root");
+        assert_eq!(well_known, "=org.example.App/root");
+        assert_eq!(decode_id(&well_known), Some(("org.example.App".into(), "/org/a11y/atspi/accessible/root".into())));
+
+        assert_eq!(decode_id(""), None);
+        assert_eq!(decode_id("bad"), None);
+        assert_eq!(decode_id("1.5/"), None);
+        assert_eq!(decode_id("1.5:/org/a11y/atspi/null"), None);
+    }
+
+    #[test]
+    fn state_bits_decode_accurately() {
+        // Real Chromium button state observed in dev container: ENABLED | FOCUSABLE | SENSITIVE | SHOWING | VISIBLE.
+        let button = StateSet::from_vec(&[1124075776, 0]);
+        assert!(button.is_visible());
+        assert!(!button.is_focused());
+        assert!(!button.is_editable());
+        assert_eq!(button.names(), ["focusable", "enabled"]);
+
+        // Real Chromium focused entry state: + EDITABLE + FOCUSED + SINGLE_LINE + SELECTABLE_TEXT.
+        let focused_entry = StateSet::from_vec(&[1191188864, 64]);
+        assert!(focused_entry.is_visible());
+        assert!(focused_entry.is_focused());
+        assert!(focused_entry.is_editable());
+        assert_eq!(focused_entry.names(), ["focused", "focusable", "enabled", "editable"]);
+
+        // Hidden Chromium chrome panel: ENABLED | SENSITIVE (neither SHOWING nor VISIBLE).
+        let hidden = StateSet::from_vec(&[16777472, 0]);
+        assert!(!hidden.is_visible());
+
+        // Read-only editable field is not editable.
+        let readonly = StateSet::from_vec(&[1 << STATE_EDITABLE, 1 << (STATE_READ_ONLY - 32)]);
+        assert!(!readonly.is_editable());
+    }
+
+    #[test]
+    fn proc_stat_parent_parsing_handles_parens_in_comm() {
+        assert_eq!(parse_parent_pid("42 (Web Content (1)) S 17 42 42 0 -1"), Some(17));
+        assert_eq!(parse_parent_pid("invalid"), None);
+    }
+
+    #[test]
+    fn pick_click_action_handles_gtk_and_chromium() {
+        assert_eq!(pick_click_action("button", &["Click".into()]), Some(0));
+        assert_eq!(pick_click_action("entry", &["showMenu".into(), "Activate".into()]), Some(1));
+        assert_eq!(pick_click_action("button", &["".into(), "".into()]), Some(0));
+        assert_eq!(pick_click_action("panel", &["".into()]), None);
+        assert_eq!(pick_click_action("button", &[]), None);
+    }
+
+    #[test]
+    fn ancestor_chain_validation_fails_closed_on_incomplete_or_missing_urls() {
+        let step = |bus: &str, path: &str, role: &str, url: Option<&str>| AncestorStep {
+            bus: bus.into(),
+            path: path.into(),
+            role: role.into(),
+            document_url: url.map(String::from),
+        };
+        let frame = (":1.1", "/org/a11y/atspi/accessible/1");
+
+        // Valid chain: password input -> iframe doc -> top doc -> frame.
+        let valid = vec![
+            step(":1.1", "/org/a11y/atspi/accessible/20", "password text", Some("https://example.test/inner")),
+            step(":1.1", "/org/a11y/atspi/accessible/10", "document web", Some("https://example.test/inner")),
+            step(":1.1", "/org/a11y/atspi/accessible/2", "document web", Some("https://example.test/login")),
+            step(":1.1", "/org/a11y/atspi/accessible/1", "frame", None),
+        ];
+        assert_eq!(
+            validate_ancestor_chain(&valid, frame, true).unwrap(),
+            (vec!["https://example.test/inner".into(), "https://example.test/login".into()], Some("1.1/2".into()))
+        );
+
+        // Broken chain (Parent failed before reaching frame) -> rejected even when inner doc had a valid URL!
+        let broken = vec![
+            step(":1.1", "/org/a11y/atspi/accessible/20", "password text", Some("https://example.test/inner")),
+            step(":1.1", "/org/a11y/atspi/accessible/10", "document web", Some("https://example.test/inner")),
+        ];
+        assert_eq!(validate_ancestor_chain(&broken, frame, false).unwrap_err().code, "domain_mismatch");
+
+        // Outer document missing URL -> rejected (prevents iframe bypass when outer document fails to report URL)!
+        let missing_outer_url = vec![
+            step(":1.1", "/org/a11y/atspi/accessible/20", "password text", Some("https://example.test/inner")),
+            step(":1.1", "/org/a11y/atspi/accessible/10", "document web", Some("https://example.test/inner")),
+            step(":1.1", "/org/a11y/atspi/accessible/2", "document web", None),
+            step(":1.1", "/org/a11y/atspi/accessible/1", "frame", None),
+        ];
+        assert_eq!(validate_ancestor_chain(&missing_outer_url, frame, true).unwrap_err().code, "domain_mismatch");
+
+        // Wrong frame reached -> rejected!
+        let wrong_frame = vec![
+            step(":1.1", "/org/a11y/atspi/accessible/20", "password text", Some("https://example.test/login")),
+            step(":1.1", "/org/a11y/atspi/accessible/2", "document web", Some("https://example.test/login")),
+            step(":1.1", "/org/a11y/atspi/accessible/99", "frame", None),
+        ];
+        assert_eq!(validate_ancestor_chain(&wrong_frame, frame, true).unwrap_err().code, "domain_mismatch");
+    }
+
+    #[test]
+    fn match_window_for_frame_rejects_unrelated_and_ambiguous_windows() {
+        let windows = vec![
+            WindowInfo {
+                id: 10,
+                app_id: Some("chromium".into()),
+                title: Some("Login - Chromium".into()),
+                pid: Some(100),
+                focused: true,
+                surface_origin: (0.0, 0.0),
+            },
+            WindowInfo {
+                id: 20,
+                app_id: Some("gtk".into()),
+                title: Some("Notes".into()),
+                pid: Some(200),
+                focused: false,
+                surface_origin: (0.0, 0.0),
+            },
+        ];
+        // Matches its own PID cleanly.
+        assert_eq!(match_window_for_frame(&windows, 200, "Notes", true).unwrap().unwrap().id, 20);
+        // Unknown PID (e.g. background helper process) MUST NOT fall back to the focused Chromium window!
+        assert!(match_window_for_frame(&windows, 999, "Other", true).unwrap().is_none());
+
+        // Two windows of the same process with identical titles -> MUST refuse as ambiguous!
+        let dup_windows = vec![
+            WindowInfo {
+                id: 30,
+                app_id: Some("chromium".into()),
+                title: Some("Sign in - Chromium".into()),
+                pid: Some(300),
+                focused: true,
+                surface_origin: (0.0, 0.0),
+            },
+            WindowInfo {
+                id: 31,
+                app_id: Some("chromium".into()),
+                title: Some("Sign in - Chromium".into()),
+                pid: Some(300),
+                focused: false,
+                surface_origin: (0.0, 0.0),
+            },
+        ];
+        assert_eq!(
+            match_window_for_frame(&dup_windows, 300, "Sign in - Chromium", false).unwrap_err().code,
+            "ambiguous_window"
+        );
+        assert_eq!(
+            match_window_for_frame(&dup_windows, 300, "Sign in - Chromium", true).unwrap_err().code,
+            "ambiguous_window"
+        );
+
+        // Two windows of the same process with distinct titles -> matched cleanly!
+        let distinct_windows = vec![
+            WindowInfo {
+                id: 40,
+                app_id: Some("chromium".into()),
+                title: Some("Bank - Chromium".into()),
+                pid: Some(400),
+                focused: true,
+                surface_origin: (0.0, 0.0),
+            },
+            WindowInfo {
+                id: 41,
+                app_id: Some("chromium".into()),
+                title: Some("Docs - Chromium".into()),
+                pid: Some(400),
+                focused: false,
+                surface_origin: (0.0, 0.0),
+            },
+        ];
+        assert_eq!(match_window_for_frame(&distinct_windows, 400, "Bank - Chromium", true).unwrap().unwrap().id, 40);
+        assert_eq!(match_window_for_frame(&distinct_windows, 400, "Docs - Chromium", true).unwrap().unwrap().id, 41);
+    }
+
+    #[test]
+    fn pick_unique_frame_refuses_ties() {
+        let mk = |path: &str, pid_matches: bool, exact_title: bool| FrameCandidate {
+            bus: ":1.1".into(),
+            path: path.into(),
+            pid_matches,
+            exact_title,
+            partial_title: false,
+            app_id_matches: true,
+            visible: true,
+        };
+        let tied = vec![mk("/a", true, true), mk("/b", true, true)];
+        assert_eq!(pick_unique_frame(&tied).unwrap_err().code, "ambiguous_window");
+        let unique = vec![mk("/a", true, true), mk("/b", true, false)];
+        assert_eq!(pick_unique_frame(&unique).unwrap(), Some((":1.1".into(), "/a".into())));
+        assert_eq!(pick_unique_frame(&[]).unwrap(), None);
+    }
+
+    #[test]
+    fn secret_frames_are_bound_to_their_window_beyond_doubt() {
+        let window = |id: u64, pid: u32, title: &str| WindowInfo {
+            id,
+            app_id: Some("chromium".into()),
+            title: Some(title.into()),
+            pid: Some(pid),
+            focused: id == 1,
+            surface_origin: (0.0, 0.0),
+        };
+        let frame = |path: &str, name: Option<&str>| (":1.5".to_string(), path.to_string(), name.map(String::from));
+        let bound = |windows: &[WindowInfo], frames| bind_secret_frame(windows, &windows[0], frames);
+
+        let one = [window(1, 100, "Login - Chromium")];
+        assert_eq!(bound(&one, vec![frame("/f1", Some("Login - Chromium"))]).unwrap(), Some((":1.5".into(), "/f1".into())));
+        // No accessibility tree at all: nothing to bind (a terminal).
+        assert_eq!(bound(&one, vec![]).unwrap(), None);
+        // A frame of another name only (the title changed meanwhile), or one whose name is unknown: refused.
+        assert_eq!(bound(&one, vec![frame("/f1", Some("Other"))]).unwrap_err().code, "ambiguous_window");
+        let unknown = vec![frame("/f1", Some("Login - Chromium")), frame("/f2", None)];
+        assert_eq!(bound(&one, unknown).unwrap_err().code, "ambiguous_window");
+        // Two frames of that name, e.g. a window the compositor does not show: refused, not the first one taken.
+        let two = vec![frame("/f1", Some("Login - Chromium")), frame("/f2", Some("Login - Chromium"))];
+        assert_eq!(bound(&one, two).unwrap_err().code, "ambiguous_window");
+        // Two windows of one process with the same title: refused even with a single frame of that name.
+        let twins = [window(1, 100, "Login - Chromium"), window(2, 100, "Login - Chromium")];
+        assert_eq!(bound(&twins, vec![frame("/f1", Some("Login - Chromium"))]).unwrap_err().code, "ambiguous_window");
+        // Two windows of one process with other titles: each binds to its own frame.
+        let pair = [window(1, 100, "Bank - Chromium"), window(2, 100, "Docs - Chromium")];
+        let frames = vec![frame("/f1", Some("Docs - Chromium")), frame("/f2", Some("Bank - Chromium"))];
+        assert_eq!(bound(&pair, frames).unwrap(), Some((":1.5".into(), "/f2".into())));
+        // The same title in another process does not count.
+        let others = [window(1, 100, "Login - Chromium"), window(2, 200, "Login - Chromium")];
+        assert_eq!(bound(&others, vec![frame("/f1", Some("Login - Chromium"))]).unwrap(), Some((":1.5".into(), "/f1".into())));
+    }
+
+    #[test]
+    fn guards_concern_their_window_and_its_process() {
+        let window = |id: u64, pid: Option<u32>| WindowInfo {
+            id,
+            app_id: None,
+            title: None,
+            pid,
+            focused: false,
+            surface_origin: (0.0, 0.0),
+        };
+        let windows = [window(1, Some(100)), window(2, Some(100)), window(3, Some(200)), window(4, None)];
+        let guard = Guard { serial: 7, window: 1, doc: None, element: None, holder: None, pid: None };
+        let of = |id| guards_of(std::slice::from_ref(&guard), &windows, id).len();
+        // The window itself and another of its browser (a window the page opened); not other apps.
+        assert_eq!((of(1), of(2), of(3), of(4), of(99)), (1, 1, 0, 0, 0));
+        // Once its own window closed, by the process it was made for.
+        let gone = Guard { window: 50, pid: Some(100), ..guard.clone() };
+        let of = |id| guards_of(std::slice::from_ref(&gone), &windows, id).len();
+        assert_eq!((of(1), of(2), of(3)), (1, 1, 0));
+    }
+
+    /// A node that answers as told, counting the calls.
+    struct FakeNode {
+        count: Option<i32>,
+        /// What `GetChildren` gives; `None` as for a reply too large to take apart.
+        all: Option<usize>,
+        /// How many children `GetChildAtIndex` finds; past them it answers that there are none, or nothing clear.
+        real: usize,
+        unclear_past: bool,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl ChildSource for FakeNode {
+        async fn child_count(&self) -> Result<Option<i32>, Unclear> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(self.count)
+        }
+        async fn all_children(&self) -> Option<Vec<(String, String)>> {
+            self.calls.set(self.calls.get() + 1);
+            self.all.map(|n| (0..n).map(|i| (":1.1".to_string(), format!("/c{i}"))).collect())
+        }
+        async fn child_at(&self, index: i32) -> Result<Option<(String, String)>, Unclear> {
+            self.calls.set(self.calls.get() + 1);
+            match (index as usize) < self.real {
+                true => Ok(Some((":1.1".to_string(), format!("/c{index}")))),
+                false if self.unclear_past => Err(Unclear),
+                false => Ok(None),
+            }
+        }
+    }
+
+    #[test]
+    fn children_are_read_within_bounds_whatever_a_node_says() {
+        let read = |count: Option<i32>, all: Option<usize>, real: usize, unclear_past: bool| {
+            let node = FakeNode { count, all, real, unclear_past, calls: std::cell::Cell::new(0) };
+            let children = zbus::block_on(bounded_children(&node, 8));
+            (children.list.len(), children.more, children.unclear, node.calls.get())
+        };
+        // Honest and small: one call for the count, one for all of them.
+        assert_eq!(read(Some(5), Some(5), 5, false), (5, false, false, 2));
+        assert_eq!(read(Some(0), Some(0), 0, false), (0, false, false, 1));
+        // More than the limit: never asked for all at once, one by one up to the limit.
+        assert_eq!(read(Some(i32::MAX), Some(1_000_000), 1_000_000, false), (8, true, false, 9));
+        // A count that lies low, with an answer that is too large or too long: one by one, and said to be cut.
+        assert_eq!(read(Some(3), None, 1_000_000, false), (8, true, false, 11));
+        assert_eq!(read(Some(3), Some(1_000_000), 1_000_000, false), (8, true, false, 11));
+        // No count: one by one up to the limit, and one more to tell whether there are more.
+        assert_eq!(read(None, Some(1_000_000), 1_000_000, false), (8, true, false, 10));
+        assert_eq!(read(None, None, 4, false), (4, false, false, 6));
+        // Fewer than it said, or no clear answer: not a complete list.
+        assert_eq!(read(Some(6), None, 4, false), (4, false, true, 7));
+        assert_eq!(read(None, None, 4, true), (4, false, true, 6));
+    }
+}
