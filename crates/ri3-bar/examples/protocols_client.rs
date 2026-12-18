@@ -18,6 +18,11 @@
 //!     protocols_client fifo TITLE                  two commits after a pause, the second waits for the first
 //!     protocols_client timed TITLE MS              a window whose second picture is for MS milliseconds later
 //!                                                  (`commit-timing`); prints `shown after N ms` when it is drawn
+//!     protocols_client damage TITLE scale|viewport a window drawn at twice its size (`buffer_scale` 2, or a viewport
+//!                                                  to half the size) in three pictures, each a new buffer that is black
+//!                                                  where it is not damaged: all red, then the left half green
+//!                                                  (`damage_buffer`), then the bottom right quarter blue (`damage` in
+//!                                                  the surface's coordinates); prints `drawn` and stays
 //!     protocols_client reuse TITLE N               a window that draws N more pictures, each when the compositor
 //!                                                  says it showed the last (`wl_surface.frame`, as GTK does), into
 //!                                                  its last buffer if it got it back by then (`wl_buffer.release`):
@@ -145,8 +150,11 @@ struct App {
     fifo: Option<WpFifoV1>,
     sent: Option<std::time::Instant>,
     drawn: bool,
+    /// `damage`: whether through a viewport, the window's size, and the pictures drawn so far.
+    damage: Option<(bool, (i32, i32), u32)>,
     /// `reuse`: pictures still to draw, their size, and the buffer of the last one.
     reuse_left: Option<u32>,
+    viewport: Option<wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport>,
     reuse_size: (i32, i32),
     reuse_buffer: Option<smithay_client_toolkit::shm::slot::Buffer>,
     workspaces: Workspaces,
@@ -204,7 +212,9 @@ fn main() {
         timer: None,
         sent: None,
         drawn: false,
+        damage: None,
         reuse_left: None,
+        viewport: None,
         reuse_size: (0, 0),
         reuse_buffer: None,
         workspaces: Workspaces::default(),
@@ -305,6 +315,24 @@ fn main() {
             let manager: WpCommitTimingManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("wp_commit_timing_manager_v1");
             let timer = manager.get_timer(window.wl_surface(), &qh, Noop);
             app.timer = Some((timer, Duration::from_millis(arg(2).parse().unwrap_or_else(|_| usage()))));
+            app.show(window);
+        }
+        Some("damage") => {
+            let window = app.new_window(&globals, &qh, &arg(1));
+            let viewport = match arg(2).as_str() {
+                "scale" => {
+                    window.wl_surface().set_buffer_scale(2);
+                    false
+                }
+                "viewport" => true,
+                _ => usage(),
+            };
+            if viewport {
+                let viewporter: wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter =
+                    globals.bind(&qh, 1..=1, Noop).expect("wp_viewporter");
+                app.viewport = Some(viewporter.get_viewport(window.wl_surface(), &qh, Noop));
+            }
+            app.damage = Some((viewport, (0, 0), 0));
             app.show(window);
         }
         Some("reuse") => {
@@ -420,6 +448,43 @@ impl App {
         buffer.attach_to(surface).expect("attach");
         surface.damage_buffer(0, 0, w, h);
         surface.commit();
+    }
+
+    /// `damage`: the next of the three pictures, in a new buffer of twice the window's size.
+    fn draw_damage(&mut self, qh: &QueueHandle<App>) {
+        let (Some(window), Some((viewport, (w, h), step))) = (&self.window, self.damage) else { return };
+        let surface = window.wl_surface().clone();
+        let (bw, bh) = (w * 2, h * 2);
+        let pool = self.pool.get_or_insert_with(|| SlotPool::new((bw * bh * 4) as usize, &self.shm).expect("pool"));
+        let (buffer, canvas) = pool.create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888).expect("buffer");
+        // Red everywhere, then black but for the left half in green, then black but for the bottom right quarter.
+        let (color, area) = match step {
+            0 => (0xff_ff_00_00u32, (0, 0, bw, bh)),
+            1 => (0xff_00_ff_00, (0, 0, bw / 2, bh)),
+            _ => (0xff_00_00_ff, (bw / 2, bh / 2, bw / 2, bh / 2)),
+        };
+        for (i, pixel) in canvas.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = ((i as i32) % bw, (i as i32) / bw);
+            let inside = x >= area.0 && x < area.0 + area.2 && y >= area.1 && y < area.1 + area.3;
+            pixel.copy_from_slice(&if inside { color } else { 0xff_00_00_00 }.to_le_bytes());
+        }
+        if let Some(viewport) = self.viewport.as_ref().filter(|_| viewport) {
+            viewport.set_destination(w, h);
+        }
+        buffer.attach_to(&surface).expect("attach");
+        match step {
+            // In the buffer's coordinates, then in the surface's: half of them.
+            0 | 1 => surface.damage_buffer(area.0, area.1, area.2, area.3),
+            _ => surface.damage(area.0 / 2, area.1 / 2, area.2 / 2, area.3 / 2),
+        }
+        if step < 2 {
+            surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
+        }
+        surface.commit();
+        self.damage = Some((viewport, (w, h), step + 1));
+        if step == 2 {
+            say("drawn");
+        }
     }
 
     /// `reuse`: the next picture, into the buffer of the last one if the compositor gave that back, else into a new
@@ -893,6 +958,16 @@ impl WindowHandler for App {
 
     fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, window: &Window, configure: WindowConfigure, _: u32) {
         let (w, h) = (configure.new_size.0.map_or(300, |w| w.get()), configure.new_size.1.map_or(200, |h| h.get()));
+        if let Some((viewport, size, 0)) = self.damage {
+            // Its first picture, then one at each frame callback.
+            let size = if size == (0, 0) { (w as i32, h as i32) } else { size };
+            self.damage = Some((viewport, size, 0));
+            self.draw_damage(qh);
+            return;
+        }
+        if self.damage.is_some() {
+            return;
+        }
         if self.reuse_left.is_some() {
             // Its first picture, then one at each frame callback.
             if self.reuse_buffer.is_none() {
@@ -961,6 +1036,10 @@ impl CompositorHandler for App {
         if let Some(sent) = self.sent.take() {
             say(&format!("shown after {} ms", sent.elapsed().as_millis()));
             self.exit = true;
+        }
+        if self.damage.is_some_and(|(_, _, step)| (1..3).contains(&step)) {
+            self.draw_damage(qh);
+            return;
         }
         if let Some(left) = self.reuse_left.as_mut() {
             if *left == 0 {

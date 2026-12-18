@@ -65,6 +65,26 @@ $M '[app_id="protocols_client"] kill' >/dev/null
 # the same buffer instead of taking new memory each time (GTK 3 does that, foot for every second picture).
 check "a window draws each picture into the same buffer" "$(timeout 10 $P reuse reuse 4 | xargs)" "reused reused reused reused"
 
+# Damage at twice the scale and through a viewport: each picture a new buffer, black where it is not damaged, so a copy
+# of more than the damage shows black and one of less the last color.
+F=/src/target/debug/examples/foreign_toplevels
+for mode in scale viewport; do
+    $M "workspace damage-$mode" >/dev/null
+    $P damage "damage-$mode" "$mode" >"$DIR/damage-$mode" &
+    wait_for "damage-$mode"
+    eventually "a window with $mode draws three pictures" drawn cat "$DIR/damage-$mode"
+    # grim gets no picture now and then while the other scenarios run (on main as well): it tries again.
+    for _ in $(seq 20); do
+        grim -T "$($F identifier "damage-$mode")" "$DIR/damage-$mode.png" 2>/dev/null && [ -s "$DIR/damage-$mode.png" ] && break
+        sleep 0.2
+    done
+    size=$(python3 /src/tests/e2e/png.py "$DIR/damage-$mode.png" | cut -d' ' -f1)
+    w=${size%x*} h=${size#*x}
+    at() { python3 /src/tests/e2e/png.py "$DIR/damage-$mode.png" $((w * $1 / 8)) $((h * $2 / 8)); }
+    check "only the damage is new ($mode): left, top right, bottom right" "$(at 2 4) $(at 6 2) $(at 6 6)" "00ff00 ff0000 0000ff"
+    $M '[app_id="protocols_client"] kill' >/dev/null
+done
+
 # content-type is taken (what it changes is the pace of real monitors).
 $P content film video >/dev/null 2>"$DIR/content" &
 wait_for film
