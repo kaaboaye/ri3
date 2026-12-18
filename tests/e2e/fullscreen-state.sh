@@ -26,7 +26,9 @@ restart() { # afterwards told() is what the new ri3 told the window
     : >"$DIR/sizes"
     $M restart >/dev/null
     sleep 2
-    for _ in $(seq 50); do tree | grep -q client && break; sleep 0.1; done
+    # The tree has the window's place before the window is back: it is back once it has its first configure.
+    for _ in $(seq 100); do [ -s "$DIR/sizes" ] && break; sleep 0.1; done
+    sleep 0.3
 }
 covers() { tree | grep -c 'client\*(1280x720+1280+0)'; }
 # What IPC clients see: i3's `fullscreen_mode` of the client's container.
