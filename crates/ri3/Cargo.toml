@@ -30,6 +30,9 @@ libc = "0.2"
 pipewire = { version = "0.10", features = ["v0_3_49"] }
 # Emulated Input (EIS/EI) for the RemoteDesktop and InputCapture portals.
 reis = { version = "0.7", features = ["calloop"] }
+# HMAC-SHA256 signatures for persistent RemoteDesktop and InputCapture portal restore tokens.
+hmac = "0.12"
+sha2 = "0.10"
 rustix = { version = "1", features = ["fs", "mm", "net", "rand", "time"] }
 futures-channel = "0.3"
 futures-core = "0.3"
