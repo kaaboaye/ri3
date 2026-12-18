@@ -75,6 +75,12 @@ check "to the binding's" "$(tree)" "3: left T[tab page playing*(1280x720+1280+0)
 $A key super+f >/dev/null
 sleep 0.5
 check "which the binding ends" "$(tree)" "3: left T[tab page playing*]"
+$A key F11 >/dev/null
+page_is "F11 is Chromium's own fullscreen" "page without tabs playing"
+check "on the whole monitor too" "$(tree)" "3: left T[tab page without tabs playing*(1280x720+1280+0)]"
+$A key F11 >/dev/null
+page_is "until F11 again" "page playing"
+check "back in its tab" "$(tree)" "3: left T[tab page playing*]"
 
 $M '[class="chromium"] kill' >/dev/null
 sleep 0.5
