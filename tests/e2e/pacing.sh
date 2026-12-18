@@ -17,6 +17,18 @@ ms() { echo $(($(date +%s%N) / 1000000)); }
 on_screen() { $M -t get_tree | grep -q "\"name\":\"$1\""; }
 
 if command -v vkcube >/dev/null && [ -f "$VK_ICD_FILENAMES" ]; then
+    # Opened on a workspace nobody sees (`assign`), while the one on screen stays empty: nothing visible changes, and
+    # still its pictures go on slowly, instead of Mesa waiting in present for ever. First, before any other window was
+    # hidden.
+    $M 'workspace empty' >/dev/null
+    echo 'assign [title="vkcube"] 9' >/src/target/e2e/pacing-extra.config
+    $M reload >/dev/null
+    WAYLAND_DEBUG=1 timeout 20 vkcube --wsi wayland --c 4 >/dev/null 2>"$DIR/assigned"
+    check "one opened on a hidden workspace draws its pictures" "$?" 0
+    within "and waited for them there (barriers)" "$(grep -c 'wp_fifo_v1#[0-9]*\.wait_barrier' "$DIR/assigned")" 4 50
+    : >/src/target/e2e/pacing-extra.config
+    $M reload >/dev/null
+
     $M 'workspace cube' >/dev/null
     start=$(ms)
     WAYLAND_DEBUG=1 timeout 30 vkcube --wsi wayland --c 120 >/dev/null 2>"$DIR/wayland"

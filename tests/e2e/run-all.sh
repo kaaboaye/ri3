@@ -55,7 +55,8 @@ RI3_X11_HOLD_MS=300 RI3_FOCUS_WAIT_MS=3000 RI3_LAYOUT_TIMEOUT_MS=4000 RI3_HEADLE
 run ewmh 1280x720,1024x768 ewmh.config
 run moveresize 1280x720 test.config $(agent moveresize)
 run protocols 1280x720 test.config
-run pacing 1280x720 test.config
+: >target/e2e/pacing-extra.config # included by pacing.config
+run pacing 1280x720 pacing.config
 RI3_E2E_PROGRAM=ri3-session run workspaces 1280x720,1024x768 test.config
 # Apps in a sandbox: their socket is ri3-session's, or ri3's without it.
 RI3_E2E_PROGRAM=ri3-session RI3_KEEPER_TEST=1 run sandbox 1280x720 sandbox.config

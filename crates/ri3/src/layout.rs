@@ -562,18 +562,18 @@ impl Ri3 {
                 }
             }
             self.closing.retain(|id| shown.contains(&id));
-            let wants_icons = |item: &Item| {
-                matches!(item, Item::Title(title) if title.icon.as_ref().is_some_and(|i| i.app.is_some() || i.x11_id.is_some()))
-            };
-            if layout.outputs.iter().any(|o| o.items.iter().any(wants_icons)) {
-                self.icons.start(&self.loop_handle);
-            }
             self.layouts.last_shown_windows = next_shown;
-            self.arm_hidden_frames();
         }
         // Also when nothing moved: a window that has just drawn its first picture (one coming back after a restart) is
         // under the pointer now.
         self.refresh_pointer_focus();
+        let wants_icons = |item: &Item| {
+            matches!(item, Item::Title(title) if title.icon.as_ref().is_some_and(|i| i.app.is_some() || i.x11_id.is_some()))
+        };
+        if layout.outputs.iter().any(|o| o.items.iter().any(wants_icons)) {
+            self.icons.start(&self.loop_handle);
+        }
+        self.arm_hidden_frames();
         self.layouts.changes += 1;
         self.needs_redraw = true;
         self.layout_changed = true;
