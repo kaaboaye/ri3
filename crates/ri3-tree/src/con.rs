@@ -258,6 +258,8 @@ pub struct WindowInfo {
     pub requested_size: Option<(i32, i32)>,
     /// The initial position the window asked for (X11 geometry), used to place docks on an output.
     pub requested_pos: Option<(i32, i32)>,
+    /// Whether this window asks to be managed as a dock (`_NET_WM_WINDOW_TYPE_DOCK`). Only matters for [`Tree::manage`].
+    pub is_dock: bool,
     /// Whether this window is an X11 dock and which edge it docks to.
     pub dock: Dock,
     /// Reserved edges from `_NET_WM_STRUT_PARTIAL` (for X11 dock placement).

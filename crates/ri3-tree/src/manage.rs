@@ -41,7 +41,7 @@ impl Tree {
     /// focused output and neither a fullscreen window nor `no_focus` prevent it. One that wants to be fullscreen
     /// replaces another one that is.
     pub fn manage(&mut self, mut info: WindowInfo) -> ConId {
-        if info.window_type.as_deref() == Some("dock") || info.dock != Dock::None {
+        if info.is_dock || info.window_type.as_deref() == Some("dock") || info.dock != Dock::None {
             return self.manage_dock(info);
         }
         let wants_fullscreen = std::mem::take(&mut info.fullscreen);

@@ -102,6 +102,28 @@ wait_for '[ -z "$(xterm_node)" ]'
 check "kill closed the X11 window" "$(xterm_node)" ""
 rm -f "$OUT/.x11-resize"
 
+# X11 window icons from _NET_WM_ICON render in titlebars and update on property change.
+$M 'workspace 2' >/dev/null
+python3 /src/tests/e2e/x11_window.py icon-test --icon ff00ff >"$OUT/.x11-icon.id" &
+icon_pid=$!
+wait_for '[ -s "$OUT/.x11-icon.id" ]'
+icon_xid=$(cat "$OUT/.x11-icon.id")
+wait_for '$M -t get_tree | grep -q icon-test'
+$M '[title="^icon-test$"] title_window_icon yes' >/dev/null
+sleep 0.5
+$A user-screenshot -o "$OUT/xwayland-icon-1.png" >/dev/null
+box1=$(python3 /src/tests/e2e/png.py "$OUT/xwayland-icon-1.png" box ff00ff)
+check "_NET_WM_ICON draws in titlebar (magenta box)" "$(echo "$box1" | grep -c '^[0-9]*,[0-9]* [1-9][0-9]*x[1-9][0-9]*$')" 1
+python3 /src/tests/e2e/x11_window.py --set-icon "$icon_xid" 00ff00
+sleep 0.5
+$A user-screenshot -o "$OUT/xwayland-icon-2.png" >/dev/null
+box2=$(python3 /src/tests/e2e/png.py "$OUT/xwayland-icon-2.png" box 00ff00)
+check "_NET_WM_ICON updates dynamically (green box)" "$(echo "$box2" | grep -c '^[0-9]*,[0-9]* [1-9][0-9]*x[1-9][0-9]*$')" 1
+kill "$icon_pid" 2>/dev/null
+wait "$icon_pid" 2>/dev/null
+rm -f "$OUT/.x11-icon.id"
+$M 'workspace 1' >/dev/null
+
 # Keyboard focus: type into an xterm in an agent session (its own Xwayland).
 rm -f "$OUT/xwayland-typed.txt"
 $A session start x11 >/dev/null

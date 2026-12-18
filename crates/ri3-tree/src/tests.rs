@@ -196,7 +196,8 @@ fn dock_window(id: u64, pos: (i32, i32), size: (i32, i32), reserved: ReservedEdg
         id: Some(WindowId(id)),
         class: Some(format!("dock{id}")),
         title: Some(format!("d{id}")),
-        window_type: Some("dock".into()),
+        window_type: Some("unknown".into()),
+        is_dock: true,
         requested_pos: Some(pos),
         requested_size: Some(size),
         reserved,
@@ -285,7 +286,7 @@ fn dock_windows_reserve_space_and_never_take_focus() {
     assert_eq!(topdock["layout"], "dockarea");
     assert_eq!(topdock["name"], "topdock");
     assert_eq!(topdock["nodes"].as_array().unwrap().len(), 1);
-    assert_eq!(topdock["nodes"][0]["window_type"], "dock");
+    assert_eq!(topdock["nodes"][0]["window_type"], "unknown");
     assert_eq!(topdock["nodes"][0]["focused"], false);
 }
 

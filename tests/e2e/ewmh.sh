@@ -35,6 +35,28 @@ walk(json.load(sys.stdin)) or print("gone")' "$1"
 }
 focused_ws() { msg -t get_workspaces | python3 -c 'import json,sys; print([w["name"] for w in json.load(sys.stdin) if w["focused"]])'; }
 active() { xprop -root _NET_ACTIVE_WINDOW | awk '{print $NF}' | xargs printf '%d\n' 2>/dev/null; }
+# All dock clients in get_tree (output, dockarea, name, window_type, focused, rect) plus workspace 1's rect.
+docks() {
+    msg -t get_tree | python3 -c '
+import json, sys
+out_map = {"HEADLESS-1": "first", "fake-0": "first", "HEADLESS-2": "second", "fake-1": "second"}
+docks, ws1 = [], None
+def walk(n, out=None, dock=None):
+    global ws1
+    if n["type"] == "output": out = out_map.get(n["name"], n["name"])
+    if n["type"] == "dockarea": dock = n["name"]
+    if n["type"] == "workspace" and n["name"] == "1":
+        r = n["rect"]
+        ws1 = "ws1=%d,%d,%dx%d" % (r["x"], r["y"], r["width"], r["height"])
+    if dock and n.get("window"):
+        r = n["rect"]
+        docks.append("%s/%s:%s:%s:focused=%s:%d,%d,%dx%d" % (
+            out, dock, n.get("name"), n.get("window_type"), n["focused"], r["x"], r["y"], r["width"], r["height"]))
+    for c in n["nodes"] + n["floating_nodes"]: walk(c, out, dock)
+walk(json.load(sys.stdin))
+print(" ".join(docks) if docks else "none", ws1)'
+}
+wait_dock() { for _ in $(seq 100); do docks | grep -q "$1" && return; sleep 0.1; done; }
 
 # The same for both window managers; prints one line per answer.
 steps() {
@@ -113,6 +135,49 @@ steps() {
     helpers="$helpers $!"
     wait_win ewmh-all && settle
     echo "opens on all desktops: $(where ewmh-all)"
+
+    # _NET_WM_VISIBLE_NAME follows title_format and is removed on %title.
+    d=$(win ewmh-d)
+    echo "visible name initially: $(xprop -id "$d" _NET_WM_VISIBLE_NAME)"
+    msg '[title="^ewmh-d$"] title_format custom' >/dev/null && settle
+    echo "visible name custom: $(xprop -id "$d" _NET_WM_VISIBLE_NAME)"
+    msg '[title="^ewmh-d$"] title_format "<s>%title</s>"' >/dev/null && settle
+    echo "visible name markup: $(xprop -id "$d" _NET_WM_VISIBLE_NAME)"
+    msg '[title="^ewmh-d$"] title_format %title' >/dev/null && settle
+    echo "visible name cleared: $(xprop -id "$d" _NET_WM_VISIBLE_NAME)"
+
+    # X11 dock windows: dockarea placement, space reservation, no focus, criteria exclusion,
+    # reconfigure height/output, and dynamic _NET_WM_STRUT_PARTIAL movement.
+    msg 'workspace 1' >/dev/null && settle
+    before_active=$(active)
+    $W ewmh-dock-1 --geometry 30x30+0+0 --type DOCK --class ewmh-dock,ewmh-dock >"$DIR/dock1.id" &
+    dock1_pid=$!
+    helpers="$helpers $dock1_pid"
+    wait_dock ewmh-dock-1 && settle
+    dock1=$(cat "$DIR/dock1.id")
+    echo "top dock: $(docks), focus unchanged: $([ "$(active)" = "$before_active" ] && echo yes || echo no)"
+    msg '[class="^ewmh-dock$"] focus' >/dev/null
+    msg '[class="^ewmh-dock$"] move workspace current' >/dev/null
+    msg '[class="^ewmh-dock$"] fullscreen' >/dev/null
+    msg '[class="^ewmh-dock$"] kill' >/dev/null
+    settle
+    echo "dock ignores criteria: $(docks)"
+    $W --configure "$dock1" 50x40+0+0 && settle
+    echo "dock resized height: $(docks)"
+    $W --configure "$dock1" 1024x40+1280+0 && settle
+    echo "dock moved to second output: $(docks)"
+    $W ewmh-dock-2 --geometry 30x30+0+1000 --type DOCK --strut 0,0,16,0 >"$DIR/dock2.id" &
+    dock2_pid=$!
+    helpers="$helpers $dock2_pid"
+    wait_dock ewmh-dock-2 && settle
+    dock2=$(cat "$DIR/dock2.id")
+    echo "dock placed by top strut: $(docks)"
+    $W --set-strut "$dock2" 0,0,0,16 && settle
+    echo "dock moved to bottom by strut: $(docks)"
+    kill "$dock1_pid" "$dock2_pid" 2>/dev/null
+    wait "$dock1_pid" "$dock2_pid" 2>/dev/null
+    settle
+    echo "docks closed: $(docks)"
 }
 
 # The real i3, on a virtual X server of its own. Far from the displays the Xwaylands of other scenarios take.
@@ -145,7 +210,9 @@ export DISPLAY=$ri3_display SOCK=$ri3_socket
 xprop -root _NET_SUPPORTED | tr -d ',' | tr ' ' '\n' | grep '^_' | sort >"$DIR/supported.ri3"
 steps >"$DIR/ri3" 2>&1
 
-echo "only i3 supports: $(comm -23 "$DIR/supported.i3" "$DIR/supported.ri3" | xargs)"
+only_i3=$(comm -23 "$DIR/supported.i3" "$DIR/supported.ri3" | xargs)
+echo "only i3 supports: $only_i3"
+[ -z "$only_i3" ] || echo "FAIL missing from _NET_SUPPORTED: $only_i3"
 echo "only ri3 supports: $(comm -13 "$DIR/supported.i3" "$DIR/supported.ri3" | xargs)"
 # Line by line: ri3's answer, and i3's where it differs.
 python3 - "$DIR/i3" "$DIR/ri3" <<'PY'

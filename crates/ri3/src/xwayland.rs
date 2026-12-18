@@ -239,7 +239,6 @@ fn non_empty(s: String) -> Option<String> {
 fn window_type_name(window_type: Option<WmWindowType>) -> &'static str {
     match window_type {
         Some(WmWindowType::Normal) => "normal",
-        Some(WmWindowType::Dock) => "dock",
         Some(WmWindowType::Dialog) => "dialog",
         Some(WmWindowType::Utility) => "utility",
         Some(WmWindowType::Toolbar) => "toolbar",
@@ -594,13 +593,13 @@ impl Ri3 {
             let outputs = self.space.outputs();
             outputs.filter(|o| self.space.output_geometry(o) == Some(geometry)).map(|o| o.name()).next()
         });
-        let window_type = if has_dock { "dock" } else { window_type_name(surface.window_type()) };
+        let is_dock = has_dock || surface.window_type() == Some(WmWindowType::Dock);
         let info = WindowInfo {
             class: non_empty(surface.class()),
             instance: non_empty(surface.instance()),
             title: non_empty(surface.title()),
             window_role,
-            window_type: Some(window_type.into()),
+            window_type: Some(window_type_name(surface.window_type()).into()),
             machine,
             transient_for: self.x11_transient_for(surface),
             urgent: is_urgent(surface),
@@ -613,6 +612,7 @@ impl Ri3 {
             modal: surface.is_modal(),
             requested_size: size(Some(geometry.size)),
             requested_pos: Some((geometry.loc.x, geometry.loc.y)),
+            is_dock,
             reserved,
             pid: surface.pid(),
             x11_id: Some(surface.window_id()),
