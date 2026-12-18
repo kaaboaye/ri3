@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """How the ri3 that runs on this desktop is doing. Looks for about 12 seconds, changes nothing, prints what it found and
-exits with 1 if something needs attention. `./health --all` also prints log lines seen before. `./health --counters`
-also counts with the processor's counters (instructions, cycles, caches; tests/perf/cpu.py), only reading them.
+exits with 1 if something needs attention; if the mouse happens to move meanwhile, also what that costs. `./health
+--all` also prints log lines seen before. `./health --counters` also counts with the processor's counters
+(instructions, cycles, caches; tests/perf/cpu.py), only reading them, and then leaves out what the mouse costs.
 
 Only ri3's own log lines are read: the session's log has private things of other programs in it.
 """
@@ -23,6 +24,12 @@ WAKEUPS_LIMIT = {"ri3": 1500, "ri3-session": 2500, "ri3-bar": 100}
 MEMORY_LIMIT = {"ri3": 150, "ri3-session": 12, "ri3-bar": 40}
 # A change of the layout should be on the monitor within this time in 95 of 100 cases (milliseconds).
 SLOW_CHANGE = 60
+# While the developer happens to move the mouse: what ri3 and ri3-session use in the seconds of the look in which ri3 got
+# at least MOVING pointer motion events (`ri3-msg -t frames`; nothing is moved for this). A cursor that moves on its own
+# plane needs little: i3 with Xorg uses 7 % of a core for a mouse of 1000 Hz in tests/perf/suite.sh's virtual machine,
+# whose processors are slower than this one's (pointer-terminal-1000, README there).
+POINTER_LIMIT = 10.0
+MOVING = 50
 HARMLESS = [
     "Unable to become drm master", "Failed to destroy old mode property blob", "only works on X11, not starting it",
     "failed to test cursor",
@@ -80,6 +87,15 @@ def log_lines():
     return found
 
 
+def pointer_motions():
+    """Pointer motion events ri3 got since it started; None from a ri3 that does not count them."""
+    try:
+        reply = subprocess.run([f"{HERE}/dist/ri3-msg", "-t", "frames"], capture_output=True, text=True, timeout=2)
+        return int(json.loads(reply.stdout)["pointer_motions"])
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return None
+
+
 def timings():
     """Milliseconds from a command or a new window to the monitor, for the last changes."""
     try:
@@ -103,12 +119,24 @@ def main():
         return 0
     first = {name: sample(pid) for name, pid in pids.items()}
     counted = None
+    # Each second: pointer motion events, and the CPU time of ri3 and ri3-session.
+    seconds = []
     if "--counters" in sys.argv:
         sys.path.insert(0, f"{HERE}/tests/perf")
         import cpu as counters
         counted = counters.look({pid: name for name, pid in pids.items()}, SECONDS)
     else:
-        time.sleep(SECONDS)
+        pointer = [p for name, p in pids.items() if name in ("ri3", "ri3-session")]
+        last = (pointer_motions(), sum(sample(p)[0] for p in pointer))
+        for _ in range(SECONDS):
+            time.sleep(1)
+            try:
+                now = (pointer_motions(), sum(sample(p)[0] for p in pointer))
+            except OSError:
+                break
+            if None not in (now[0], last[0]):
+                seconds.append((now[0] - last[0], now[1] - last[1]))
+            last = now
     print(f"{'':12} {'CPU':>6} {'wakeups/s':>10} {'own MB':>11}")
     memory = {}
     for name, pid in pids.items():
@@ -128,6 +156,14 @@ def main():
 
     if counted:
         counters.print_look(*counted)
+
+    moving = [(events, cpu) for events, cpu in seconds if events >= MOVING]
+    if len(moving) >= 2:
+        rate = sum(events for events, _ in moving) / len(moving)
+        cpu = 100 * sum(cpu for _, cpu in moving) / len(moving)
+        print(f"while the mouse moved ({len(moving)} s, {rate:.0f} events a second): ri3 and ri3-session {cpu:.1f}%")
+        if cpu > POINTER_LIMIT:
+            problems.append(f"moving the mouse costs ri3 and ri3-session {cpu:.0f}% CPU (limit {POINTER_LIMIT:g})")
 
     changes = timings()
     if changes:
