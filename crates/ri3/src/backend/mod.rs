@@ -7,6 +7,7 @@ pub mod nested;
 mod missed_input;
 mod nested_frames;
 mod pace;
+mod record;
 mod tearing;
 pub mod seat;
 mod takeover;

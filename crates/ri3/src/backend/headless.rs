@@ -18,7 +18,9 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::utils::{DeviceFd, Transform};
 
 use super::gpu::Gpus;
+use super::record::{self, Recording};
 use super::{CLEAR_COLOR, RendererJob};
+use crate::frames::frame_time;
 use crate::render::Scene;
 use crate::state::Ri3;
 
@@ -32,7 +34,12 @@ pub struct Headless {
 }
 
 enum Painter {
-    Cpu { renderer: PixmanRenderer, screens: Vec<Screen<pixman::Image<'static, 'static>>> },
+    Cpu {
+        renderer: PixmanRenderer,
+        screens: Vec<Screen<pixman::Image<'static, 'static>>>,
+        /// One per screen, when recording.
+        recordings: Vec<Option<Recording>>,
+    },
     Gpu { gpus: Box<Gpus>, device: DrmDeviceFd, screens: Vec<Screen<GlesTexture>> },
 }
 
@@ -45,8 +52,8 @@ struct Screen<B> {
 }
 
 impl<B> Screen<B> {
-    fn create<R: Offscreen<B>>(renderer: &mut R, outputs: &[Output]) -> Result<Vec<Screen<B>>, String> {
-        let mut buffer = |size: (i32, i32)| renderer.create_buffer(Fourcc::Abgr8888, size.into()).map_err(|err| format!("{err:?}"));
+    fn create<R: Offscreen<B>>(renderer: &mut R, outputs: &[Output], format: Fourcc) -> Result<Vec<Screen<B>>, String> {
+        let mut buffer = |size: (i32, i32)| renderer.create_buffer(format, size.into()).map_err(|err| format!("{err:?}"));
         outputs.iter().map(|output| Ok(Screen::new(output, buffer(size(output))?))).collect()
     }
 
@@ -102,18 +109,25 @@ impl Headless {
         let painter = if gpu {
             let path = render_node_path().ok_or("no GPU render node in /dev/dri")?;
             let (mut gpus, device) = open_gpu(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-            let screens = Screen::create(&mut gpus.renderer(gpus.primary)?, &outputs)?;
+            let screens = Screen::create(&mut gpus.renderer(gpus.primary)?, &outputs, Fourcc::Abgr8888)?;
             Painter::Gpu { gpus: Box::new(gpus), device, screens }
         } else {
             let mut renderer = PixmanRenderer::new()?;
+            let record_dir = std::env::var_os(record::ENV);
+            // A recording is BGRX, as the shared framebuffers are.
+            let format = if record_dir.is_some() { Fourcc::Xrgb8888 } else { Fourcc::Abgr8888 };
+            let recordings = outputs
+                .iter()
+                .map(|output| record_dir.as_ref().map(|dir| Recording::open(Path::new(dir), &output.name())).transpose())
+                .collect::<Result<_, String>>()?;
             let screens = match std::env::var_os(FRAMEBUFFERS_ENV) {
                 Some(dir) => outputs
                     .iter()
                     .map(|output| Ok(Screen::new(output, shared_framebuffer(&Path::new(&dir).join(output.name()), size(output))?)))
                     .collect::<Result<_, String>>()?,
-                None => Screen::create(&mut renderer, &outputs)?,
+                None => Screen::create(&mut renderer, &outputs, format)?,
             };
-            Painter::Cpu { renderer, screens }
+            Painter::Cpu { renderer, screens, recordings }
         };
         Ok(Headless { outputs, painter })
     }
@@ -126,9 +140,12 @@ impl Headless {
     pub fn render(&mut self, scene: &mut Scene) -> bool {
         let mut changed = false;
         match &mut self.painter {
-            Painter::Cpu { renderer, screens } => {
-                for (screen, output) in screens.iter_mut().zip(&self.outputs) {
-                    changed |= screen.render(renderer, scene, output);
+            Painter::Cpu { renderer, screens, recordings } => {
+                for ((screen, output), recording) in screens.iter_mut().zip(&self.outputs).zip(recordings) {
+                    if screen.render(renderer, scene, output) {
+                        changed = true;
+                        record(recording, &screen.buffer);
+                    }
                 }
             }
             Painter::Gpu { gpus, screens, .. } => {
@@ -161,6 +178,18 @@ impl Headless {
             Painter::Cpu { .. } => None,
             Painter::Gpu { device, .. } => Some(device.clone()),
         }
+    }
+}
+
+/// Adds the picture just drawn to the output's recording, if there is one. A failure ends the recording.
+fn record(recording: &mut Option<Recording>, image: &pixman::Image<'static, 'static>) {
+    let Some(recorder) = recording else { return };
+    let (width, height, stride) = (image.width(), image.height(), image.stride());
+    // Safety: the image's own pixels, `stride * height` bytes of them, which nobody draws into while we read them.
+    let pixels = unsafe { std::slice::from_raw_parts(image.data().cast::<u8>(), stride * height) };
+    if let Err(err) = recorder.add(frame_time(), (width as u32, height as u32), stride as u32, pixels) {
+        tracing::warn!(%err, "recording failed, stopped");
+        *recording = None;
     }
 }
 
