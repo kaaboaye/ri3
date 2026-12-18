@@ -123,6 +123,7 @@ Check which windows are running via Xwayland with `ri3-msg -t get_tree`: X11 win
 
 Other app notes:
 
+- **Fullscreen** (`fullscreen`, usually `$mod+f`) gives a window the whole monitor as on i3, and Wayland apps stay as they are: Chromium keeps its tabs and address bar, as it did as an X11 app under i3. Only an app's own fullscreen (F11, the fullscreen button of a video) hides them. `$mod+f` ends that one too, and leaving it (`Escape`) inside the fullscreen of `$mod+f` goes back to it. X11 apps are told that they are fullscreen either way, as on i3, and `fullscreen_mode` in `ri3-msg -t get_tree` is the same for both.
 - **Remote desktops and VMs** receive all keys while focused; press `Super+Escape` to return bindings to ri3 ([configuring.md](configuring.md#remote-desktops-and-virtual-machines)).
 - **AltGr and compose sequences** (`xkb_options compose:menu`) work in all apps. For CJK or other input methods, start `fcitx5` and leave `GTK_IM_MODULE` and `QT_IM_MODULE` unset ([configuring.md](configuring.md#input-methods-dictation-and-programs-that-type)).
 - **Portal configuration:** If you already maintain `~/.config/xdg-desktop-portal/portals.conf`, note that ri3's `ri3-portals.conf` takes precedence under `XDG_CURRENT_DESKTOP=ri3` (see [running.md](running.md#desktop-portals)). Copy custom entries such as `org.freedesktop.impl.portal.Settings=darkman` into `ri3-portals.conf`.
