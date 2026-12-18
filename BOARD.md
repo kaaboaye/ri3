@@ -14,7 +14,6 @@ Goal for speed: no action slower than on i3 without a compositor, every operatio
 | what | where | notes |
 | --- | --- | --- |
 | As quick as i3: the speed fixes of six agents put together into one (pacing to vblank also when idle, windows woken before ri3 draws, each monitor on its own, waiting for focus redraws until the last safe moment, titles cached, new windows know their monitor, the fair measurement tests/perf/monitor.sh), measured against i3 without a compositor | subagent "złożenie poprawek" (Opus) | branches perf-udev-vblank-input-latency, perf/layout-latency-i3-parity, perf/ri3-first-change-ready-frame-latency, perf/window-open-latency-parity, perf-udev-input-to-vblank-latency, perf/faster-window-open-latency. Focus, tab and workspace finished in one frame: 17 → 2–4 ms (i3 2–4). Recorded before it goes live |
-| X11 windows flash black for a frame when they grow (closing a neighbour, resize, tabs, opening: 3–5 of 5 rounds in tests/visual): Xwayland shows the larger buffer before the app painted it; i3 showed the window's background there | subagent "czarne okna X11" | found by the recorder |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -65,6 +64,9 @@ tell the developer what to try, remove the worktree.
   as slow and the next layout no longer waits for it. Passes alone.
 - `restart` in the VM failed once at "and can be unlocked" (after a crash while locked), and `restart_input` let go of
   Shift one letter early, both with four test runs side by side on 2026-12-18; both pass alone.
+- X11 apps that promise to say when they have drawn a new size (`_NET_WM_SYNC_REQUEST`) and never do stay at their old
+  size for half a second at each resize. Resizing next to an xterm took 38 ms instead of 21 once in ten (p95), not
+  explained.
 - Chromium puts its "press Esc" hint off center when a window in tabs goes fullscreen.
 - Every ri3 that starts under `ri3-session` leaves one defunct `Xwayland` child.
 - X11 dock windows (`_NET_WM_STRUT_PARTIAL`) and `_NET_WM_VISIBLE_NAME` are not handled.
@@ -72,7 +74,7 @@ tell the developer what to try, remove the worktree.
   session before.
 - X11 apps are blurry on scaled monitors. Icons of X11 windows from `_NET_WM_ICON`. Tooltips of tray icons.
 - Nothing is sent to smithay (no issue, PR or comment) until the developer says so, and only after the README and docs
-  were cleaned up. Then: the two fixes of the fork (docs/smithay.md), and asking for ri3 in smithay's list of
+  were cleaned up. Then: the fixes of the fork (docs/smithay.md), and asking for ri3 in smithay's list of
   compositors as "i3-compatible tiling Wayland compositor with built-in computer use for AI agents".
 - Windows that have not redrawn at their new size yet are drawn with their last column and row of pixels stretched: in
   foot that is streaks of digits, in xfce4-terminal its scroll bar over half the monitor. Seen after the 30 ms of a
@@ -102,6 +104,10 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 X11 windows no longer flash black or show stretched stripes where they grow or open (xterm, GTK and
+  Chromium on X11; on i3 the X server painted their background there): three fixes in the smithay fork, apps that say
+  when they have drawn (GTK, Qt, Chromium, Firefox) are shown at a new size only then, and layouts wait for X11 windows
+  like for Wayland ones. A stuck Xwayland can no longer hold ri3 up at a resize either.
 - 2026-12-18 A restart no longer closes Chromium (it happened now and then): ri3-session answered a window's newest
   size itself and then let through the app's own answer to an older one, which smithay took for an error; and it
   brought Chromium's windows back in another order (icons), so ri3 mixed them up. ri3 drops such answers now, also
