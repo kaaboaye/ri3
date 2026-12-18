@@ -17,7 +17,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | The rest of Next 1, put together from two agents: frames that answer a key tear at once for 100 ms (finished picture xfce4 resize 24 → 11 ms, foot open 33 → 19), hidden windows configured after the layout is shown (xfce4 tabs 18.6 → 9 ms), the window's background color where it has not drawn yet instead of stretched edges, one option to show layouts at once like X | subagent "dogonić i3" (Opus) | Neon's and Opus's branches; recorded before it goes live |
 | Optimising with the CPU counters (tests/perf/README.md: ri3 does about half the instructions of i3 with its X server and uses fewer cores, but the whole desktop does 10–30 % more, 57 % when a window opens: Wayland clients take new shared-memory buffers for nearly every frame, 2000–4000 page faults an operation, under i3 below 100). Next: release SHM buffers as soon as they are copied, keep pool mappings, SRC instead of OVER where windows are opaque (CPU rendering), no wakeups when idle (1 Hz timer for hidden windows, the session's ping every 5 s), IPC events built only when somebody listens | subagents (Opus, Astra, Neon) | `latency.py --check tests/perf/baseline.json` catches regressions |
 | Moving the mouse costs ri3 a fifth of a core (main thread 21–23 % in htop, another thread 5–8 %, idle 0.7 %; 4K, xfce4-terminal and Chromium): on i3 the X server moves the cursor for almost nothing. Most of it when the pointer crosses windows (focus follows the mouse: a focus change each time), less but still a lot inside one window. Find where it goes (per motion event or per frame), compare with i3 on Xorg moving the same mouse, bring it down | subagent "kursor CPU" (Neon, then Opus): the review found three things next to the fast path (focus can stick on an old window rectangle, a window opened on a hidden workspace gets no frames, titlebar texts pile up while only the cursor moves on a second monitor), being fixed. In the VM at 1000 Hz: inside a terminal 10.3 → 4.6 % (i3 + Xorg 5.1), crossing windows 23.5 → 8.4 % (6.6), over Chromium 14.4 → 6.4 % (3.8); a cursor move no longer redraws the picture, only the cursor plane (Xorg makes a DRM commit for each of 1000 events a second, ri3 one a refresh) | reported by the developer with a video 2026-12-18 |
-| A standing efficiency suite, so that ri3 stays optimised everywhere, not fixed once: everyday workloads in the VM on the real `udev` backend (idle, moving the mouse at 1000 Hz over a terminal and Chromium, typing, scrolling, a video windowed and fullscreen, dragging and resizing a floating window, switching workspaces, 50 windows, sharing the screen) for ri3 and for i3 on Xorg, counting CPU, instructions, cache misses, wakeups, frames drawn, memory growth; limits against i3 and against the last baseline, a `--check` that fails on a regression, run after changes to rendering or input and every day on `main` | subagent "benchmarki wydajności" (Opus), with the CPU counters | asked by the developer 2026-12-18 |
 | MCP: the agent that gave the feedback (GPT Astra, 8/10 after round 1) tests round 2; what it finds goes here and is fixed, round after round, until the MCP is the best there is | Astra's feedback thread | asked by the developer 2026-12-18 |
 | MCP: the accessibility tree (AT-SPI): list, click and fill elements by name (GTK 3, Chromium, Qt 6); `type` with `from_command` checks the page's domain over HTTPS three times (before, right before typing, after), also through iframes and redirects; each agent session has its own accessibility bus | subagent "AT-SPI" (Neon, then Opus): the second security review found it still not safe for real passwords (typing without a domain to check, a page moving the focus between two characters, error messages that echo what was typed, a screenshot in a later call, two windows with the same title); fixed (one character at a time, ri3 itself refuses pictures while a secret may show), in the third review | |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | proofs in tests/security, to become regression tests |
@@ -40,7 +39,12 @@ tell the developer what to try, remove the worktree.
    Xwayland), finished picture: resize, split, float and tabs 6–10 ms (i3 4–7), the rest is the first change (see
    showing a layout at once). GTK on X11 draws a new focus in 4–15 ms, which is GTK and XRender, not ri3 (measured);
    with tearing it often misses half a refresh. XDamage instead of the fixed hold of at most 5 ms was measured: no gain.
-2. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
+2. What the efficiency suite (tests/perf/suite.sh) found ri3 doing more than i3 on Xorg, besides what is in Now: a key
+   that switches the workspace or the focus gives 2–3 frames instead of one; a playing video costs 2–3 times the CPU of
+   Xorg a frame; a pointer crossing windows redraws about 0.6 Mpx 31 times a second (the focus colours); perhaps a
+   regression in `pointer-terminal-125` between fabee27 and 6811481 (20–26 against 42 ms/s, not bisected). Each is in
+   `known` of tests/perf/suite-baseline.json.
+3. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
 
 ## Waiting for the developer
 
@@ -50,6 +54,9 @@ tell the developer what to try, remove the worktree.
 - Try on the real hardware: suspend and wake up (blocked while agents work, the app running them asks for that), the second
   monitor, sharing a window group in a call.
 - One line about ri3 in the global instructions of the developer's agents? (asked, no answer yet)
+- The efficiency suite's VM cannot count instructions: the host's KVM module has `enable_pmu=N`. With `kvm.enable_pmu=1`
+  (a module option of the host) the suite would catch small CPU regressions too, now only ones that about double the
+  cost. Switch it on?
 - pasystray shows no icon: the distribution builds it without libappindicator. Build it with, or live without?
 
 ## Later
@@ -135,6 +142,12 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 A standing efficiency suite (`tests/perf/suite.sh`, in the VM on the real `udev` backend): 21 everyday
+  workloads (moving the mouse inside a window, across windows and over the desktop at 125 and 1000 Hz, typing,
+  scrolling, a screen cast, a video windowed and fullscreen, dragging and resizing, switching workspaces, 50 windows,
+  two monitors) for ri3 and for i3 on Xorg; CPU of all threads, wakeups, page faults, memory, frames, primary-plane
+  redraws and pixels (`ri3-msg -t frames`). `--check` fails against i3, against budgets from the cost of a unit of work
+  and against the baseline; `--quick` after changes to drawing, input or frame timing, the whole suite every night.
 - 2026-12-18 MCP round 2: input goes at the pace of the app that takes it (each app confirms what it took; at most 128
   events ahead), so a batch of 5000 keys no longer kills a GTK app (1000 did, in 150 ms); a window that goes away fails
   the batch with `window_gone` and a picture instead of reporting success; text outside the BMP (emoji) waits for the
