@@ -13,7 +13,7 @@ Goal for speed: no action slower than on i3 without a compositor, every operatio
 
 | what | where | notes |
 | --- | --- | --- |
-| The rest of Next 1 (layouts that resize windows, xfce4-terminal tabs, opening windows), each of three models on its own, the best measured and recorded one goes in; showing a layout at once with the new part in the window's background (as on X) is tried as an option and judged on recordings | subagents "dogonić i3" (Astra, Neon, Opus) | |
+| The rest of Next 1, put together from two agents: frames that answer a key tear at once for 100 ms (finished picture xfce4 resize 24 → 11 ms, foot open 33 → 19), hidden windows configured after the layout is shown (xfce4 tabs 18.6 → 9 ms), the window's background color where it has not drawn yet instead of stretched edges, one option to show layouts at once like X | subagent "dogonić i3" (Opus) | Neon's and Opus's branches; recorded before it goes live |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -83,6 +83,9 @@ tell the developer what to try, remove the worktree.
   `RUST_LOG=ri3::frames=debug` on the real monitor.
 - e2e `session` ("the process that looks after it: starts again") failed 6 times in 14 full runs on the branch of the
   speed work, 0 in 3 on `main` before it: a new agent session ended 80 ms after it started. No link found.
+- After each resize foot sets up a new 512 MB SHM pool and draws its window from scratch (1.7 ms instead of 0.15): ri3
+  still holds the only buffer of the new size. With the GLES renderer ri3 could release SHM buffers once uploaded
+  (smithay fork).
 - Chromium puts its "press Esc" hint off center when a window in tabs goes fullscreen.
 - Every ri3 that starts under `ri3-session` leaves one defunct `Xwayland` child.
 - X11 dock windows (`_NET_WM_STRUT_PARTIAL`) and `_NET_WM_VISIBLE_NAME` are not handled.
