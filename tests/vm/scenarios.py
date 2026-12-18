@@ -875,6 +875,26 @@ print(json.dumps({{"cpu_ms": cpu_ms, "wakeups": wakeups}}))
     run.check("crossing between windows redraws titles and stays cheap",
               mcross["primary_redraws"] >= 2 and mcross["cpu_ms"] < 1200.0, str(mcross))
 
+    # A cursor of a client's own that keeps asking for frames without drawing anything new (an animated one that stands
+    # still): its frames come a refresh apart, neither never nor in a loop without pause.
+    run.msg("'exec target/debug/examples/protocols_client cursor own >/tmp/cursor.log'")
+    run.eventually("a window that sets its own cursor opens", lambda: "own" in run.windows())
+    time.sleep(0.5)
+
+    def rect_of(node, title):
+        if node["name"] == title and node.get("app_id"):
+            return node["rect"]
+        return next(filter(None, (rect_of(child, title) for child in node["nodes"] + node["floating_nodes"])), None)
+
+    own = rect_of(run.get("tree"), "own")
+    run.sh(f"python3 tests/vm/mouse.py warp {own['x'] + own['width'] // 2} {own['y'] + own['height'] // 2} 1280 720", root=True)
+    time.sleep(0.5)
+    cursor_frames = lambda: int(run.sh("grep -c 'cursor frame' /tmp/cursor.log"))
+    before = cursor_frames()
+    time.sleep(2)
+    frames = cursor_frames() - before
+    run.check("its own cursor standing still gets frame callbacks (2 s)", 20 <= frames <= 200, str(frames))
+
     run.stop()
     run.sh(f"echo 0 >{gpu}/enabled", root=True)
 

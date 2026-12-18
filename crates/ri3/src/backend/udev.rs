@@ -1784,6 +1784,10 @@ impl Ri3 {
                     }
                     RenderOutcome::CursorNoDamage => {
                         self.timings.record_no_damage();
+                        // A client's cursor that committed nothing new hears of a frame a refresh later, as below.
+                        if matches!(&self.backend, Backend::Udev(udev) if matches!(udev.cursor_status, CursorImageStatus::Surface(_))) {
+                            self.defer_frame_callbacks(id, &output);
+                        }
                     }
                     RenderOutcome::Failed => {
                         self.schedule_retry(id, &output);
@@ -1847,14 +1851,7 @@ impl Ri3 {
                 if self.lock.locked {
                     self.lock_frame_done(&output);
                 }
-                if let Backend::Udev(udev) = &mut self.backend
-                    && let Some(conn) = udev.connector(id)
-                    && let Some(alarm) = &conn.no_damage_callbacks
-                    && !alarm.is_armed()
-                {
-                    let due = Instant::now() + refresh_period(&output);
-                    alarm.set(&self.loop_handle, due);
-                }
+                self.defer_frame_callbacks(id, &output);
             }
             RenderOutcome::Failed => {
                 self.timings.rendered(false);
@@ -1864,6 +1861,17 @@ impl Ri3 {
                 self.send_frame_callbacks(&output);
                 self.schedule_retry(id, &output);
             }
+        }
+    }
+
+    /// Frame callbacks for `output` a refresh from now, unless they are on their way already.
+    fn defer_frame_callbacks(&mut self, id: OutputId, output: &Output) {
+        if let Backend::Udev(udev) = &mut self.backend
+            && let Some(conn) = udev.connector(id)
+            && let Some(alarm) = &conn.no_damage_callbacks
+            && !alarm.is_armed()
+        {
+            alarm.set(&self.loop_handle, Instant::now() + refresh_period(output));
         }
     }
 

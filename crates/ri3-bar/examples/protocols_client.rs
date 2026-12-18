@@ -11,6 +11,10 @@
 //!                                                  (`pointer-warp`)
 //!     protocols_client gestures TITLE              the same, and prints touchpad gestures (`pointer-gestures`):
 //!                                                  `swipe begin N`, `swipe update DX DY`, `swipe end`, `pinch …`, `hold …`
+//!     protocols_client cursor TITLE                a window that sets a cursor of its own when the pointer comes in, and
+//!                                                  then asks that one for frame callbacks without drawing anything new,
+//!                                                  as an animated cursor that stands still does; prints `cursor frame`
+//!                                                  for each
 //!     protocols_client timed TITLE MS              a window whose second picture is for MS milliseconds later
 //!                                                  (`commit-timing`); prints `shown after N ms` when it is drawn
 //!     protocols_client gamma OUTPUT warm|linear|bad   takes the gamma control of an output (`wlr-gamma-control`),
@@ -127,6 +131,9 @@ struct App {
     warp: Option<(WpPointerWarpV1, f64, f64)>,
     gestures: Option<ZwpPointerGesturesV1>,
     tablet_seat: Option<ZwpTabletSeatV2>,
+    /// `cursor`: whether it sets a cursor of its own, and the surface of that one.
+    own_cursor: bool,
+    cursor: Option<wl_surface::WlSurface>,
     /// `timed`: the timer, how far ahead, and when the picture was sent.
     timer: Option<(WpCommitTimerV1, Duration)>,
     sent: Option<std::time::Instant>,
@@ -180,6 +187,8 @@ fn main() {
         warp: None,
         gestures: None,
         tablet_seat: None,
+        own_cursor: false,
+        cursor: None,
         timer: None,
         sent: None,
         drawn: false,
@@ -262,6 +271,11 @@ fn main() {
             let manager: ZwpTabletManagerV2 = globals.bind(&qh, 1..=1, Noop).expect("zwp_tablet_manager_v2");
             let seat = app.seats.seats().next().expect("seat");
             app.tablet_seat = Some(manager.get_tablet_seat(&seat, &qh, Tablet));
+            let window = app.new_window(&globals, &qh, &arg(1));
+            app.show(window);
+        }
+        Some("cursor") => {
+            app.own_cursor = true;
             let window = app.new_window(&globals, &qh, &arg(1));
             app.show(window);
         }
@@ -502,9 +516,19 @@ impl App {
 }
 
 impl PointerHandler for App {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for event in events {
             let (x, y) = event.position;
+            if let PointerEventKind::Enter { serial } = &event.kind
+                && self.own_cursor
+            {
+                let surface = self.cursor.get_or_insert_with(|| self.compositor.create_surface(qh)).clone();
+                surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
+                let color = std::mem::replace(&mut self.color, 0xff_ff_ff_00);
+                self.fill(&surface, 16, 16);
+                self.color = color;
+                pointer.set_cursor(*serial, Some(&surface), 0, 0);
+            }
             match &event.kind {
                 PointerEventKind::Enter { serial } => {
                     say(&format!("enter {x:.0} {y:.0}"));
@@ -855,7 +879,13 @@ impl SeatHandler for App {
 impl CompositorHandler for App {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+    fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
+        if self.cursor.as_ref() == Some(surface) {
+            say("cursor frame");
+            surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
+            surface.commit();
+            return;
+        }
         if let Some(sent) = self.sent.take() {
             say(&format!("shown after {} ms", sent.elapsed().as_millis()));
             self.exit = true;
