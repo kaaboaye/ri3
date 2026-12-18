@@ -114,6 +114,8 @@ tell the developer what to try, remove the worktree.
 
 ## Decided
 
+- 2026-12-18 `fullscreen` (mod+f) as on i3: a Wayland window gets the whole monitor but is not told it is fullscreen,
+  so Chromium keeps its tabs; an app's own fullscreen (F11, a video) is the real one.
 - 2026-12-18 Speed against i3 without a compositor (the developer's i3): single changes (a key, a command, a click after
   a quiet moment) go to the monitor without waiting for vblank, tearing once like on i3; anything that keeps changing
   (video, scrolling, animations, dragging) stays in step with the monitor. Default on, can be switched off. Whether the
