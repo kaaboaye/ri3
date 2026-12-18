@@ -9,6 +9,22 @@
 //! the last time is not waited for at all, until it is quick again. It gets its place at once, where its old contents
 //! are cut off or continued at the edge (see `crate::render::push_window`) until it has drawn itself.
 //!
+//! Windows that gain or lose the focus are waited for too ([`Ri3::answer_wait`]). On a monitor that shows the next
+//! frame at its next refresh, until the last moment that frame can be started: that costs nothing. Where a frame is
+//! shown as soon as it is drawn (a monitor that may flip without waiting for vblank, headless outputs), at most half a
+//! refresh: what windows draw after a frame without them waits for the next refresh, on average half a refresh, so a
+//! quicker answer is worth the wait. Most windows draw their new state within a millisecond or two, so the first frame
+//! of a change of focus, tab or workspace shows it complete instead of the windows one refresh later. Where waiting
+//! delays the picture, a window that took longer than that is not waited for, until it was quick three times in a row,
+//! and neither is a window still busy with a new size; then no window is, nor when an X11 window gains or loses the
+//! focus (X11 does not say when it drew that): the first frame would not be complete anyway. Meanwhile nothing is drawn,
+//! so that the first frame is the complete one. The pointer does not wait: using it shows the layout at once, so that it meets the windows the user
+//! means, not those of a tab or workspace that is about to go.
+//!
+//! What windows draw in answer to anything else the layout tells them is held back too, without waiting for it: drawn
+//! at once, it would show the new state in the old layout, and on a monitor take the frame the new layout could have
+//! had.
+//!
 //! Keyboard focus does not wait. It follows the tree at once, so typing never goes to the wrong window.
 //!
 //! X11 has no acknowledgement of a resize: an X11 window answers with the first buffer of its new size, or, if it
@@ -20,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use ri3_tree::WindowId;
 use ri3_tree::snapshot::{Item, Placement, Snapshot};
-use ri3_tree::transaction::Transactions;
+use ri3_tree::transaction::{Expect, Transactions};
 use smithay::desktop::Window;
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -40,23 +56,57 @@ use crate::windows::Windows;
 const TIMEOUT: Duration = Duration::from_millis(30);
 /// Overrides [`TIMEOUT`] in milliseconds, for tests.
 const TIMEOUT_ENV: &str = "RI3_LAYOUT_TIMEOUT_MS";
+/// Where a frame is shown at once, how long windows are waited for to draw a new focus (and how quick they have to be
+/// to be waited for again) in milliseconds, instead of half a refresh. `0` turns waiting for a new focus off, also on
+/// monitors in step with vblank.
+const ANSWER_TIME_ENV: &str = "RI3_FOCUS_WAIT_MS";
 
 pub struct Layouts {
     transactions: Transactions<Rc<Snapshot>>,
     /// Commits of windows that drew their new size before the others, in the order they came.
     held: Vec<HeldCommit>,
-    timer: Option<RegistrationToken>,
+    /// Fires when the transaction in flight stops waiting, at this time.
+    timer: Option<(RegistrationToken, Instant)>,
     /// The transaction completes at the end of this event loop iteration.
     finishing: bool,
     timeout: Duration,
+    /// See [`ANSWER_TIME_ENV`].
+    pub answer_time: Option<Duration>,
     /// Windows that have not drawn the size they were asked for, and since when.
     asked: HashMap<WindowId, Instant>,
     /// Windows that took too long the last time: layouts do not wait for them.
     slow: HashSet<WindowId>,
+    /// Windows told that they gained or lost the focus.
+    focus_told: HashMap<WindowId, FocusTold>,
+    /// Windows that took longer than waiting is worth to draw that, and how many quick answers in a row they still owe
+    /// before they are waited for again: some are quick only now and then. Apart for when they were in view and when
+    /// they come into view with it (another tab or workspace): some take much longer then.
+    slow_answers: HashMap<(WindowId, bool), u8>,
 }
 
-/// A window that was asked for a new size, with the serial of that configure.
-type Configured = (WindowId, u32);
+/// How many quick answers in a row make a slow window worth waiting for again.
+const QUICK_AGAIN: u8 = 3;
+
+#[derive(Clone, Copy)]
+struct FocusTold {
+    /// The configure that told it.
+    serial: u32,
+    since: Instant,
+    /// The window was in view before.
+    in_view: bool,
+    /// How quick it has to be to be waited for, see [`AnswerWait::worth`].
+    worth: Duration,
+}
+
+/// How long a new layout may wait for windows to draw a new focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnswerWait {
+    pub until: Instant,
+    /// The picture would be shown earlier without waiting: windows that were slow are not waited for.
+    pub costs: bool,
+    /// Where waiting costs, how long it is worth it: a window that takes longer counts as slow.
+    pub worth: Duration,
+}
 
 struct HeldCommit {
     window: WindowId,
@@ -70,15 +120,18 @@ struct HeldCommit {
 
 impl Default for Layouts {
     fn default() -> Layouts {
-        let timeout = std::env::var(TIMEOUT_ENV).ok().and_then(|v| v.parse().ok()).map(Duration::from_millis);
+        let ms = |name| std::env::var(name).ok().and_then(|v| v.parse().ok()).map(Duration::from_millis);
         Layouts {
             transactions: Transactions::new(Rc::default()),
             held: Vec::new(),
             timer: None,
             finishing: false,
-            timeout: timeout.unwrap_or(TIMEOUT),
+            timeout: ms(TIMEOUT_ENV).unwrap_or(TIMEOUT),
+            answer_time: ms(ANSWER_TIME_ENV),
             asked: HashMap::new(),
             slow: HashSet::new(),
+            focus_told: HashMap::new(),
+            slow_answers: HashMap::new(),
         }
     }
 }
@@ -92,6 +145,12 @@ impl Layouts {
     /// The layout on screen.
     pub fn current(&self) -> Rc<Snapshot> {
         self.transactions.current().clone()
+    }
+
+    /// The layout in flight waits only for windows to draw a new focus, for a short while: nothing is drawn meanwhile,
+    /// so that the next frame shows the change complete.
+    pub fn holds_frames(&self) -> bool {
+        self.transactions.is_in_flight() && self.transactions.missing().is_empty() && !self.transactions.unanswered().is_empty()
     }
 }
 
@@ -112,7 +171,7 @@ impl Ri3 {
             self.start_layouts();
         } else if !self.layouts.transactions.is_in_flight() {
             // Nothing moved, but an X11 client may have changed its own geometry: put it back.
-            self.configure_windows(&layout, &layout);
+            self.configure_windows(&layout, &layout, Instant::now());
         }
         self.update_foreign_toplevels();
         self.update_ewmh();
@@ -122,17 +181,24 @@ impl Ri3 {
     /// Starts the queued layout, unless another one is still waiting for its windows.
     fn start_layouts(&mut self) {
         while let Some(layout) = self.layouts.transactions.take_next() {
-            let (resized, hidden, woken) = self.configure_windows(&layout, &self.layouts.current());
-            self.let_draw(woken.into_iter());
-            let names: Vec<_> = resized.iter().map(|(id, _)| (*id, self.name_in_timings(*id))).collect();
-            self.timings.asked(&names);
             let now = Instant::now();
+            let previous = self.layouts.current();
+            let (configured, woken) = self.configure_windows(&layout, &previous, now);
+            self.let_draw(woken.into_iter());
+            let expected = |which: fn(Expect) -> bool| configured.iter().filter(move |c| which(c.2)).map(|c| c.0);
+            let resized: Vec<WindowId> = expected(|e| e == Expect::Size).collect();
+            let names: Vec<_> = expected(|e| e != Expect::Nothing).map(|id| (id, self.name_in_timings(id))).collect();
+            self.timings.asked(&names);
             // How long a window takes to open says nothing about how quick it is then.
-            let open = resized.iter().map(|(id, _)| *id).filter(|id| self.windows.has_content(*id));
+            let open = resized.iter().copied().filter(|id| self.windows.has_content(*id));
             self.layouts.asked.extend(open.map(|id| (id, now)));
-            let (waited, slow): (Vec<_>, Vec<_>) = resized.into_iter().partition(|(id, _)| !self.layouts.slow.contains(id));
-            let held = slow.into_iter().chain(hidden);
-            if !self.layouts.transactions.begin_holding(layout, waited, held, now + self.layouts.timeout) {
+            // Slow windows are not waited for, but what they draw for it is held back, like that of windows it hides.
+            let slow = |id: &WindowId, expect: Expect| expect == Expect::Size && self.layouts.slow.contains(id);
+            let included: Vec<_> = configured
+                .iter()
+                .map(|&(id, serial, expect)| (id, serial, if slow(&id, expect) { Expect::Nothing } else { expect }))
+                .collect();
+            if !self.layouts.transactions.begin(layout, included, now, now + self.layouts.timeout) {
                 self.arm_layout_timer();
                 return;
             }
@@ -152,10 +218,24 @@ impl Ri3 {
         }
     }
 
+    /// Makes sure the transaction in flight completes when it stops waiting, which comes earlier once only windows
+    /// that were told about their focus are missing.
     fn arm_layout_timer(&mut self) {
-        let timer = Timer::from_duration(self.layouts.timeout);
-        let token = self.loop_handle.insert_source(timer, |_, _, state| {
+        let Some(due) = self.layouts.transactions.due() else { return };
+        if let Some((token, at)) = self.layouts.timer.take() {
+            if at <= due {
+                self.layouts.timer = Some((token, at));
+                return;
+            }
+            self.loop_handle.remove(token);
+        }
+        let token = self.loop_handle.insert_source(Timer::from_deadline(due), |_, _, state| {
             state.layouts.timer = None;
+            if state.layouts.transactions.due().is_some_and(|due| due > Instant::now()) {
+                // Not before the deadline of a window that is still waited for: a timer may fire a little early.
+                state.arm_layout_timer();
+                return TimeoutAction::Drop;
+            }
             let missing = state.layouts.transactions.missing();
             tracing::debug!(?missing, "layout shown without waiting any longer");
             state.layouts.slow.extend(missing.into_iter().filter(|id| state.windows.has_content(*id)));
@@ -163,7 +243,7 @@ impl Ri3 {
             TimeoutAction::Drop
         });
         match token {
-            Ok(token) => self.layouts.timer = Some(token),
+            Ok(token) => self.layouts.timer = Some((token, due)),
             // Without a timer a hung client could block the layout forever: do not wait at all.
             Err(_) => self.finish_layout_soon(),
         }
@@ -183,6 +263,9 @@ impl Ri3 {
         });
         if no_buffer {
             self.keep_contents(&window);
+        }
+        if let Some(serial) = serial {
+            self.answered_focus(id, serial.into());
         }
         if !self.layouts.transactions.is_in_flight() {
             return;
@@ -219,14 +302,43 @@ impl Ri3 {
         true
     }
 
+    /// The pointer is used: a layout that waits only for windows to draw a new focus is shown now, so that the pointer
+    /// meets the windows the user means, not those of the tab or workspace that is about to go.
+    pub fn pointer_used(&mut self) {
+        if self.layouts.transactions.stop_waiting_for_answers() {
+            self.finish_layout();
+        }
+    }
+
+    /// A window committed after it acknowledged the configure `serial`: if that told it about its focus, it drew that.
+    fn answered_focus(&mut self, window: WindowId, serial: u32) {
+        let Some(&told) = self.layouts.focus_told.get(&window) else { return };
+        if serial.wrapping_sub(told.serial) >= u32::MAX / 2 {
+            return;
+        }
+        self.layouts.focus_told.remove(&window);
+        self.timings.drew(window);
+        let key = (window, told.in_view);
+        if told.since.elapsed() > told.worth {
+            self.layouts.slow_answers.insert(key, QUICK_AGAIN);
+        } else if let Some(owed) = self.layouts.slow_answers.get_mut(&key) {
+            *owed -= 1;
+            if *owed == 0 {
+                self.layouts.slow_answers.remove(&key);
+            }
+        }
+    }
+
     /// Counts a window as ready for the layout once the GPU finished its first contents for it.
     fn window_ready(&mut self, window: WindowId) {
         let Some(first) = self.layouts.held.iter().find(|c| c.window == window) else { return };
         if !first.fences.is_empty() {
             return;
         }
-        if self.layouts.transactions.drew(window, first.serial) {
+        if self.layouts.transactions.drew(window, first.serial, Instant::now()) {
             self.finish_layout_soon();
+        } else {
+            self.arm_layout_timer();
         }
         self.window_answered(window);
     }
@@ -261,8 +373,12 @@ impl Ri3 {
     pub fn forget_in_layouts(&mut self, window: WindowId) {
         self.layouts.asked.remove(&window);
         self.layouts.slow.remove(&window);
-        if self.layouts.transactions.forget(window) {
+        self.layouts.focus_told.remove(&window);
+        self.layouts.slow_answers.retain(|(id, _), _| *id != window);
+        if self.layouts.transactions.forget(window, Instant::now()) {
             self.finish_layout_soon();
+        } else {
+            self.arm_layout_timer();
         }
     }
 
@@ -276,8 +392,16 @@ impl Ri3 {
     /// Applies all held commits and shows the layout they belong to.
     fn finish_layout(&mut self) {
         self.layouts.finishing = false;
-        if let Some(timer) = self.layouts.timer.take() {
+        if let Some((timer, _)) = self.layouts.timer.take() {
             self.loop_handle.remove(timer);
+        }
+        let unanswered = self.layouts.transactions.unanswered();
+        if !unanswered.is_empty() {
+            tracing::debug!(?unanswered, "layout shown without the focus drawn");
+            // Not drawn before the next refresh says nothing yet, but longer than waiting is worth does.
+            let told = unanswered.into_iter().filter_map(|id| Some((id, *self.layouts.focus_told.get(&id)?)));
+            let slow = told.filter(|(_, told)| told.since.elapsed() > told.worth).map(|(id, told)| ((id, told.in_view), QUICK_AGAIN));
+            self.layouts.slow_answers.extend(slow.collect::<Vec<_>>());
         }
         if !self.layouts.transactions.complete() {
             return;
@@ -329,37 +453,83 @@ impl Ri3 {
         self.layout_changed = true;
     }
 
-    /// Tells every window its size and state. Returns the ones that have to draw a new size first, with the serial of
-    /// the configure that asks for it: those somebody sees, and those nobody does. And the ones somebody will see that
-    /// were told something or come into view (from `previous`, the layout on screen), to let them draw at once.
-    fn configure_windows(&self, layout: &Snapshot, previous: &Snapshot) -> (Vec<Configured>, Vec<Configured>, Vec<WindowId>) {
-        let (mut resized, mut hidden, mut woken) = (Vec::new(), Vec::new(), Vec::new());
+    /// Tells every window its size and state. Returns the ones that were told something, with the serial of the
+    /// configure and what the layout expects of them: those that have to draw a new size first (waited for where somebody
+    /// sees them, held back elsewhere), and those that are told something else. And the ones somebody will see that were
+    /// told something or come into view (from `previous`, the layout on screen), to let them draw at once.
+    fn configure_windows(
+        &mut self,
+        layout: &Snapshot,
+        previous: &Snapshot,
+        now: Instant,
+    ) -> (Vec<(WindowId, u32, Expect)>, Vec<WindowId>) {
+        let mut configured = Vec::new();
+        let mut woken = Vec::new();
+        let mut answer_wait = None;
+        // A window gains or loses the focus that cannot be waited for (see below).
+        let mut unwaited_focus = false;
         for p in &layout.windows {
             let Some(window) = self.windows.get(p.window) else { continue };
-            let mut told = false;
-            let serial = if let Some(x11) = window.x11_surface() {
-                let serial = crate::xwayland::configure(x11, p.rect, p.visible, p.fullscreen, p.focused);
-                told = serial.is_some();
-                serial
-            } else if let Some(toplevel) = window.toplevel() {
-                let serial = configure_toplevel(toplevel, p);
-                told = serial.is_some();
-                serial.filter(|_| {
-                    !self.windows.is_unborn(p) && !(self.windows.has_content(p.window) && has_drawn(window, toplevel, p))
-                }).map(Into::into)
-            } else {
-                None
-            };
             let seen = layout.is_seen(p);
-            let revealed = !previous.placement(p.window).is_some_and(|old| previous.is_seen(old));
-            if seen && (told || revealed) {
+            let revealed = seen && !previous.placement(p.window).is_some_and(|old| previous.is_seen(old));
+            let resized = if seen { Expect::Size } else { Expect::Nothing };
+            if let Some(x11) = window.x11_surface() {
+                // X11 has no acknowledgement of a new focus, only of a new size.
+                unwaited_focus |= seen && x11.is_activated() != p.focused;
+                let serial = crate::xwayland::configure(x11, p.rect, p.visible, p.fullscreen, p.focused);
+                if let Some(serial) = serial {
+                    configured.push((p.window, serial, resized));
+                }
+                if seen && (serial.is_some() || revealed) {
+                    woken.push(p.window);
+                }
+                continue;
+            }
+            let Some(toplevel) = window.toplevel() else { continue };
+            let Some((serial, focus)) = configure_toplevel(toplevel, p) else {
+                if revealed {
+                    woken.push(p.window);
+                }
+                continue;
+            };
+            let serial = u32::from(serial);
+            let content = self.windows.has_content(p.window);
+            let expect = if !self.windows.is_unborn(p) && !(content && has_drawn(window, toplevel, p)) {
+                resized
+            } else if !content {
+                continue;
+            // A window that has not drawn the last size it was asked for yet is busy with that first.
+            } else if focus && seen && !self.layouts.asked.contains_key(&p.window) {
+                let in_view = self.space.element_location(window).is_some();
+                let wait = *answer_wait.get_or_insert_with(|| self.answer_wait(now));
+                match wait {
+                    Some(wait) => {
+                        self.layouts.focus_told.insert(p.window, FocusTold { serial, since: now, in_view, worth: wait.worth });
+                        let slow = wait.costs && self.layouts.slow_answers.contains_key(&(p.window, in_view));
+                        unwaited_focus |= slow;
+                        if slow { Expect::Nothing } else { Expect::Answer(wait.until) }
+                    }
+                    None => Expect::Nothing,
+                }
+            } else {
+                unwaited_focus |= focus && seen && content;
+                Expect::Nothing
+            };
+            // Windows that are waited for, or come into view, draw at once; others when the layout is shown.
+            if expect != Expect::Nothing || revealed {
                 woken.push(p.window);
             }
-            if let Some(serial) = serial {
-                if seen { &mut resized } else { &mut hidden }.push((p.window, serial));
+            configured.push((p.window, serial, expect));
+        }
+        // Where waiting delays the picture, it is worth it only if the first frame has every new focus in it.
+        if unwaited_focus && answer_wait.flatten().is_some_and(|wait: AnswerWait| wait.costs) {
+            for (_, _, expect) in &mut configured {
+                if matches!(expect, Expect::Answer(_)) {
+                    *expect = Expect::Nothing;
+                }
             }
         }
-        (resized, hidden, woken)
+        (configured, woken)
     }
 
     /// Whether what a window just committed (not held back for a layout) changes the picture. While a layout waits for
@@ -426,9 +596,13 @@ fn has_drawn(window: &Window, toplevel: &ToplevelSurface, p: &Placement) -> bool
     toplevel.with_committed_state(|state| state.and_then(|s| s.size)) == Some(wanted) || window.geometry().size == wanted
 }
 
-/// Sends a toplevel its size and state if they changed.
-fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<Serial> {
+/// Sends a toplevel its size and state if they changed. Returns the configure's serial, and whether it gains or loses
+/// the focus with it.
+fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<(Serial, bool)> {
     use xdg_toplevel::State;
+    let focused = |states: &smithay::wayland::shell::xdg::ToplevelState| states.states.contains(State::Activated);
+    let focus = toplevel.with_committed_state(|state| state.map(focused)) != Some(p.focused)
+        || toplevel.with_pending_state(|state| focused(state)) != p.focused;
     toplevel.with_pending_state(|state| {
         if p.natural_size {
             state.size = None;
@@ -444,9 +618,10 @@ fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<Seria
             }
         }
     });
-    if toplevel.is_initial_configure_sent() {
+    let serial = if toplevel.is_initial_configure_sent() {
         toplevel.send_pending_configure()
     } else {
         Some(toplevel.send_configure())
-    }
+    };
+    serial.map(|serial| (serial, focus))
 }

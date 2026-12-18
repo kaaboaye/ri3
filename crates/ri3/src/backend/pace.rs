@@ -86,6 +86,11 @@ impl Pace {
         }
     }
 
+    /// Whether it is known when the monitor refreshes: by the kernel's `last` vblank or a recent one it reported.
+    pub fn knows_rhythm(&self, last: Option<Duration>, now: Duration) -> bool {
+        last.is_some() || self.last_vblank.is_some_and(|vblank| now.saturating_sub(vblank) < TRUSTED)
+    }
+
     /// The first vblank after `now` a frame drawn now can reach, by the kernel's `last` vblank or the last one this
     /// monitor reported. With a frame `queued`, the one after the vblank that frame waits for.
     fn next_vblank(&self, last: Option<Duration>, timing: Timing, now: Duration, queued: bool) -> Option<Duration> {

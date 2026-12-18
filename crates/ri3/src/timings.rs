@@ -32,7 +32,7 @@ struct Change {
     /// When the windows were asked for their new sizes: later than 0 if another layout was in the way.
     #[serde(skip_serializing_if = "Option::is_none")]
     asked: Option<f64>,
-    /// The windows that had to draw a new size, and when they had. `null`: not yet.
+    /// The windows that had to draw a new size or focus, and when they had. `null`: not yet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     windows: Vec<Drawn>,
     /// When the layout became the one to draw.
@@ -116,7 +116,7 @@ impl Timings {
         self.changes.push_back(Change { cause, at, input, asked, windows, shown, rendered, presented, state: State::Queued });
     }
 
-    /// The queued layout (and those it replaced) got its turn: these windows have to draw a new size.
+    /// The queued layout (and those it replaced) got its turn: these windows have to draw a new size or focus.
     pub fn asked(&mut self, windows: &[(WindowId, String)]) {
         let now = Instant::now();
         for change in self.changes.iter_mut().filter(|c| c.state == State::Queued) {
@@ -126,7 +126,7 @@ impl Timings {
         }
     }
 
-    /// A window drew the size it was asked for last, in time for its layout or late.
+    /// A window drew the size or focus it was told last, in time for its layout or late.
     pub fn drew(&mut self, window: WindowId) {
         let now = Instant::now();
         for change in self.changes.iter_mut().rev().filter(|c| c.state != State::Queued) {

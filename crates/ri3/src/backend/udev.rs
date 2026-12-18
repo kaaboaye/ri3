@@ -1420,6 +1420,7 @@ impl Ri3 {
         if !udev.session.is_active() || udev.interrupted {
             return; // Resuming redraws everything.
         }
+        let held = self.layouts.holds_frames();
         let mut ready = Vec::new();
         for (&node, device) in &mut udev.devices {
             for (&crtc, conn) in &mut device.connectors {
@@ -1433,6 +1434,9 @@ impl Ri3 {
                 }
             }
         }
+        if held {
+            return; // Drawn when the layout is shown.
+        }
         for id in ready {
             self.render_when_due(id, None);
         }
@@ -1442,6 +1446,9 @@ impl Ri3 {
     /// nobody knows when that is, when the frame may flip without waiting for it, and for video and games, which keep
     /// their own pace. `vblank`: the one that just was, if known.
     fn render_when_due(&mut self, id: OutputId, vblank: Option<Duration>) {
+        if self.layouts.holds_frames() {
+            return;
+        }
         let Backend::Udev(udev) = &self.backend else { return };
         let Some(output) = udev.devices.get(&id.node).and_then(|d| d.connectors.get(&id.crtc)).map(|c| c.output.clone())
         else {
@@ -1645,9 +1652,38 @@ impl Ri3 {
         if matches!(conn.frame, FrameState::Waiting(..)) {
             conn.frame = FrameState::Idle;
         }
-        if conn.redraw {
+        if conn.redraw && !self.layouts.holds_frames() {
             self.render_connector(id, paced);
         }
+    }
+
+    /// The last moment at which a frame can be started for every lit monitor to show it at its next refresh, by the
+    /// kernel's last vblank (see `Ri3::answer_wait`), whether a monitor shows frames as soon as they are drawn (one
+    /// that may flip without waiting for vblank, or that does not have one), and the shortest refresh of them all. `None`:
+    /// that moment has passed.
+    pub fn udev_frame_deadline(&self, action: Option<Duration>, now: Duration) -> Option<(Option<Duration>, bool, Duration)> {
+        let Backend::Udev(udev) = &self.backend else { return None };
+        let (mut earliest, mut at_once, mut refresh) = (None::<Duration>, false, None::<Duration>);
+        for device in udev.devices.values() {
+            for conn in device.connectors.values().filter(|c| c.surface.is_some() && !c.powered_off) {
+                let timing = timing(conn);
+                refresh = Some(refresh.map_or(timing.refresh, |r| r.min(timing.refresh)));
+                let own_pace = self.shows_moving_pictures(&conn.output) || self.tearing_window_on(&conn.output).is_some();
+                let last = last_vblank(device.drm.device(), conn);
+                if !udev.late_frames
+                    || own_pace
+                    || (device.async_flip && conn.changes.isolated(action, now))
+                    || !conn.pace.knows_rhythm(last, now)
+                {
+                    at_once = true;
+                    continue;
+                }
+                let queued = matches!(conn.frame, FrameState::Queued);
+                let deadline = conn.pace.deadline(last, timing, now, queued)?;
+                earliest = Some(earliest.map_or(deadline, |e| e.min(deadline)));
+            }
+        }
+        Some((earliest, at_once, refresh?))
     }
 
     /// Frame callbacks for what is on `output`, plus hidden windows (on the first output's pace) and the

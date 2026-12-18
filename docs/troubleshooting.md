@@ -120,7 +120,7 @@ Example output (all times in milliseconds from the triggering command or event):
 - `input`: when the key or button behind the command went down (negative: before the command ran). Large values mean
   ri3 was busy when the key came.
 - `asked`: when affected windows were sent their new sizes.
-- `windows[].drew`: when each window committed its redrawn buffer.
+- `windows[].drew`: when each window that had to redraw (a new size, or gaining or losing the focus) committed its redrawn buffer.
 - `shown`: when the new layout snapshot went live.
 - `rendered`: when the first frame with it was drawn and handed to the monitor.
 - `presented`: when the frame reached the monitor.

@@ -1,6 +1,11 @@
 //! Layout transactions: a new layout is shown only once every window it resizes has drawn itself at its new
 //! size, so the screen goes from one complete layout to the next without half-resized frames in between.
 //!
+//! Windows that gain or lose the focus mostly draw that at once (a terminal's cursor, a toolkit's inactive colors). The
+//! layout waits a little for them too, so its first frame shows the change complete: drawn at once without them, the
+//! next frame would come one refresh of the monitor later. Windows told anything else are not waited for, but what they
+//! draw in answer is held back like the rest: it belongs to the new layout, not to the one on screen.
+//!
 //! At most one transaction is in flight. Layouts computed meanwhile replace each other in a one-element queue:
 //! while a border is dragged, clients are asked for a new size only after they drew the previous one, and
 //! always for the latest one. A deadline keeps clients that do not answer from holding up the others.
@@ -24,7 +29,7 @@ pub struct Transactions<L> {
 #[derive(Debug)]
 struct InFlight<L> {
     layout: L,
-    /// Windows asked for a new size: the configure serial to wait for, and whether they drew it.
+    /// Windows sent a configure: its serial, what is expected of them, and whether they drew it.
     windows: HashMap<WindowId, Wait>,
     deadline: Instant,
 }
@@ -32,9 +37,33 @@ struct InFlight<L> {
 #[derive(Debug, Clone, Copy)]
 struct Wait {
     serial: u32,
+    expect: Expect,
     ready: bool,
-    /// Whether the layout waits for the window. Others only have their commits held back until it is shown.
-    waited: bool,
+}
+
+/// What a transaction expects of a window it sent a configure to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// Its contents at the new size: the layout waits for them until its deadline.
+    Size,
+    /// Its contents in a new state that it usually draws at once, such as having the focus: the layout waits for them
+    /// until this moment, if that is before its deadline.
+    Answer(Instant),
+    /// Nothing in particular: what it draws in answer is held back until the layout is shown, but not waited for. Windows
+    /// the layout hides, or too slow to be waited for, would show their new size in the old layout otherwise.
+    Nothing,
+}
+
+impl Wait {
+    /// Until when the layout waits for the window, if at all.
+    fn until(&self, deadline: Instant) -> Option<Instant> {
+        match self.expect {
+            _ if self.ready => None,
+            Expect::Size => Some(deadline),
+            Expect::Answer(until) => Some(until.min(deadline)),
+            Expect::Nothing => None,
+        }
+    }
 }
 
 /// Whether `serial` is `wanted` or newer, with wrap-around.
@@ -78,31 +107,25 @@ impl<L> Transactions<L> {
         if self.in_flight.is_some() { None } else { self.queued.take() }
     }
 
-    /// Starts a transaction that waits for `windows` (with their configure serials) until `deadline`. Without
-    /// windows to wait for, the layout is current at once; returns whether that happened.
-    pub fn begin(&mut self, layout: L, windows: impl IntoIterator<Item = (WindowId, u32)>, deadline: Instant) -> bool {
-        self.begin_holding(layout, windows, [], deadline)
-    }
-
-    /// Like [`Transactions::begin`], and holds back the commits that answer the configures of `held` too, without
-    /// waiting for them: windows the layout hides, or too slow to be waited for, would show their new size in the old
-    /// layout otherwise.
-    pub fn begin_holding(
+    /// Starts a transaction for the windows that were sent a configure (with its serial), which waits for them as
+    /// they are expected to answer, at most until `deadline`. Without windows to wait for after `now`, the layout is
+    /// current at once; returns whether that happened.
+    pub fn begin(
         &mut self,
         layout: L,
-        waited: impl IntoIterator<Item = (WindowId, u32)>,
-        held: impl IntoIterator<Item = (WindowId, u32)>,
+        windows: impl IntoIterator<Item = (WindowId, u32, Expect)>,
+        now: Instant,
         deadline: Instant,
     ) -> bool {
         debug_assert!(self.in_flight.is_none(), "one transaction at a time");
-        let wait = |waited| move |(id, serial)| (id, Wait { serial, ready: false, waited });
-        let mut windows: HashMap<WindowId, Wait> = held.into_iter().map(wait(false)).collect();
-        windows.extend(waited.into_iter().map(wait(true)));
-        if !windows.values().any(|w| w.waited) {
-            self.current = layout;
+        let windows: HashMap<WindowId, Wait> =
+            windows.into_iter().map(|(id, serial, expect)| (id, Wait { serial, expect, ready: false })).collect();
+        let t = InFlight { layout, windows, deadline };
+        if t.due().is_none_or(|due| due <= now) {
+            self.current = t.layout;
             return true;
         }
-        self.in_flight = Some(InFlight { layout, windows, deadline });
+        self.in_flight = Some(t);
         false
     }
 
@@ -114,8 +137,8 @@ impl<L> Transactions<L> {
     }
 
     /// A window finished drawing contents that the transaction [includes](Transactions::includes). Returns
-    /// whether it was the last one, so the transaction can complete now.
-    pub fn drew(&mut self, window: WindowId, serial: u32) -> bool {
+    /// whether that was the last one waited for at `now`, so the transaction can complete now.
+    pub fn drew(&mut self, window: WindowId, serial: u32, now: Instant) -> bool {
         if !self.includes(window, serial) {
             return false;
         }
@@ -123,24 +146,44 @@ impl<L> Transactions<L> {
         if let Some(wait) = t.windows.get_mut(&window) {
             wait.ready = true;
         }
-        t.is_complete()
+        t.due().is_none_or(|due| due <= now)
     }
 
     /// Stops waiting for a window that went away. Returns whether the transaction can complete now.
-    pub fn forget(&mut self, window: WindowId) -> bool {
+    pub fn forget(&mut self, window: WindowId, now: Instant) -> bool {
         let Some(t) = &mut self.in_flight else { return false };
-        t.windows.remove(&window).is_some() && t.is_complete()
+        t.windows.remove(&window).is_some() && t.due().is_none_or(|due| due <= now)
     }
 
-    /// When the transaction in flight gives up waiting.
-    pub fn deadline(&self) -> Option<Instant> {
-        self.in_flight.as_ref().map(|t| t.deadline)
+    /// Stops waiting for windows to draw a new focus; what they draw for the layout is still held back. Returns whether
+    /// the transaction can complete now.
+    pub fn stop_waiting_for_answers(&mut self) -> bool {
+        let Some(t) = &mut self.in_flight else { return false };
+        for wait in t.windows.values_mut().filter(|w| matches!(w.expect, Expect::Answer(_))) {
+            wait.expect = Expect::Nothing;
+        }
+        t.due().is_none()
+    }
+
+    /// When the transaction in flight gives up waiting for the windows that have not drawn yet: at its deadline,
+    /// or earlier if only answers are missing.
+    pub fn due(&self) -> Option<Instant> {
+        self.in_flight.as_ref().and_then(InFlight::due)
     }
 
     /// The windows that have not drawn their new size yet.
     pub fn missing(&self) -> Vec<WindowId> {
-        let waiting = self.in_flight.iter().flat_map(|t| t.windows.iter());
-        waiting.filter(|(_, w)| w.waited && !w.ready).map(|(id, _)| *id).collect()
+        self.waiting(|expect| expect == Expect::Size)
+    }
+
+    /// The windows that have not drawn the answer the transaction waited for.
+    pub fn unanswered(&self) -> Vec<WindowId> {
+        self.waiting(|expect| matches!(expect, Expect::Answer(_)))
+    }
+
+    fn waiting(&self, which: impl Fn(Expect) -> bool) -> Vec<WindowId> {
+        let windows = self.in_flight.iter().flat_map(|t| t.windows.iter());
+        windows.filter(|(_, w)| !w.ready && which(w.expect)).map(|(id, _)| *id).collect()
     }
 
     /// Makes the layout in flight current, complete or not. Returns whether there was one.
@@ -156,8 +199,9 @@ impl<L> Transactions<L> {
 }
 
 impl<L> InFlight<L> {
-    fn is_complete(&self) -> bool {
-        self.windows.values().all(|w| w.ready || !w.waited)
+    /// Until when windows are waited for; `None` once none is.
+    fn due(&self) -> Option<Instant> {
+        self.windows.values().filter_map(|w| w.until(self.deadline)).max()
     }
 }
 
@@ -170,15 +214,25 @@ mod tests {
     const A: WindowId = WindowId(1);
     const B: WindowId = WindowId(2);
 
+    type Configured = (WindowId, u32, Expect);
+
+    fn now() -> Instant {
+        Instant::now()
+    }
+
     fn soon() -> Instant {
-        Instant::now() + Duration::from_millis(200)
+        now() + Duration::from_millis(200)
     }
 
     /// Queues and starts a layout, like the compositor does when nothing is in flight.
     fn start(t: &mut Transactions<&'static str>, layout: &'static str, windows: &[(WindowId, u32)]) -> bool {
+        start_with(t, layout, &windows.iter().map(|&(id, serial)| (id, serial, Expect::Size)).collect::<Vec<_>>())
+    }
+
+    fn start_with(t: &mut Transactions<&'static str>, layout: &'static str, windows: &[Configured]) -> bool {
         t.queue(layout);
         let next = t.take_next().expect("nothing in flight");
-        t.begin(next, windows.iter().copied(), soon())
+        t.begin(next, windows.iter().copied(), now(), soon())
     }
 
     #[test]
@@ -196,10 +250,10 @@ mod tests {
         assert!(t.is_waiting(A) && t.is_waiting(B) && !t.is_waiting(WindowId(3)));
         assert_eq!(*t.current(), "old");
         assert_eq!(*t.latest(), "new");
-        assert!(t.includes(A, 10) && !t.drew(A, 10));
+        assert!(t.includes(A, 10) && !t.drew(A, 10, now()));
         assert_eq!(*t.current(), "old", "A alone must not show the new layout");
         assert_eq!(t.missing(), [B]);
-        assert!(t.drew(B, 11));
+        assert!(t.drew(B, 11, now()));
         assert!(t.complete());
         assert_eq!(*t.current(), "new");
     }
@@ -210,31 +264,7 @@ mod tests {
         start(&mut t, "new", &[(A, 10)]);
         assert!(!t.includes(A, 9));
         assert!(!t.includes(B, 10), "B is not resized");
-        assert!(t.drew(A, 12), "a newer configure includes the older one");
-    }
-
-    #[test]
-    fn held_windows_are_held_but_not_waited_for() {
-        let mut t = Transactions::new("old");
-        t.queue("new");
-        let next = t.take_next().unwrap();
-        assert!(!t.begin_holding(next, [(A, 10)], [(B, 4)], soon()));
-        assert!(t.includes(B, 4), "B's commit for the new layout is held back");
-        assert_eq!(t.missing(), [A], "but not waited for");
-        assert!(!t.drew(B, 4));
-        assert!(t.drew(A, 10));
-        assert!(t.complete());
-        assert_eq!(*t.current(), "new");
-    }
-
-    #[test]
-    fn a_layout_that_only_holds_is_current_at_once() {
-        let mut t = Transactions::new("old");
-        t.queue("new");
-        let next = t.take_next().unwrap();
-        assert!(t.begin_holding(next, [], [(B, 4)], soon()));
-        assert_eq!(*t.current(), "new");
-        assert!(!t.includes(B, 4));
+        assert!(t.drew(A, 12, now()), "a newer configure includes the older one");
     }
 
     #[test]
@@ -242,7 +272,7 @@ mod tests {
         let mut t = Transactions::new("old");
         start(&mut t, "new", &[(A, u32::MAX)]);
         assert!(!t.includes(A, u32::MAX - 1));
-        assert!(t.drew(A, 3));
+        assert!(t.drew(A, 3, now()));
     }
 
     #[test]
@@ -253,7 +283,7 @@ mod tests {
         t.queue("third");
         assert_eq!(t.take_next(), None, "one transaction at a time");
         assert_eq!(*t.latest(), "third");
-        assert!(t.drew(A, 1));
+        assert!(t.drew(A, 1, now()));
         t.complete();
         assert_eq!(*t.current(), "first");
         assert_eq!(t.take_next(), Some("third"));
@@ -263,23 +293,100 @@ mod tests {
     fn a_closed_window_is_not_waited_for() {
         let mut t = Transactions::new("old");
         start(&mut t, "new", &[(A, 1), (B, 2)]);
-        assert!(t.includes(A, 1) && !t.drew(A, 1));
-        assert!(t.forget(B));
+        assert!(t.includes(A, 1) && !t.drew(A, 1, now()));
+        assert!(t.forget(B, now()));
         assert!(t.complete());
         assert_eq!(*t.current(), "new");
-        assert!(!t.forget(B), "nothing left to complete");
+        assert!(!t.forget(B, now()), "nothing left to complete");
     }
 
     #[test]
     fn at_the_deadline_the_layout_is_shown_without_the_missing_windows() {
         let mut t = Transactions::new("old");
         start(&mut t, "new", &[(A, 1), (B, 2)]);
-        assert!(t.deadline().is_some());
-        assert!(t.includes(A, 1) && !t.drew(A, 1));
+        assert!(t.due().is_some());
+        assert!(t.includes(A, 1) && !t.drew(A, 1, now()));
         assert!(t.complete());
         assert_eq!(*t.current(), "new");
-        assert_eq!(t.deadline(), None);
+        assert_eq!(t.due(), None);
         assert!(!t.includes(B, 2), "B's late commit simply applies");
-        assert!(!t.drew(B, 2), "its GPU finishing later changes nothing");
+        assert!(!t.drew(B, 2, now()), "its GPU finishing later changes nothing");
+    }
+
+    #[test]
+    fn held_windows_are_held_but_not_waited_for() {
+        let mut t = Transactions::new("old");
+        assert!(!start_with(&mut t, "new", &[(A, 10, Expect::Size), (B, 4, Expect::Nothing)]));
+        assert!(t.includes(B, 4), "B's commit for the new layout is held back");
+        assert_eq!(t.missing(), [A], "but not waited for");
+        assert!(!t.drew(B, 4, now()));
+        assert!(t.drew(A, 10, now()));
+        assert!(t.complete());
+        assert_eq!(*t.current(), "new");
+    }
+
+    #[test]
+    fn a_layout_that_only_holds_is_current_at_once() {
+        let mut t = Transactions::new("old");
+        assert!(start_with(&mut t, "new", &[(B, 4, Expect::Nothing)]));
+        assert_eq!(*t.current(), "new");
+        assert!(!t.includes(B, 4));
+    }
+
+    #[test]
+    fn answers_are_held_back_but_not_waited_for() {
+        let mut t = Transactions::new("old");
+        assert!(start_with(&mut t, "focus", &[(A, 3, Expect::Nothing)]), "nothing to wait for");
+        assert!(!t.includes(A, 3), "and nothing in flight to hold answers for");
+        assert!(!start_with(&mut t, "new", &[(A, 4, Expect::Size), (B, 5, Expect::Nothing)]));
+        assert!(t.includes(B, 5), "B's answer belongs to the new layout");
+        assert!(!t.includes(B, 4));
+        assert!(!t.drew(B, 5, now()), "B is not waited for");
+        assert_eq!(t.missing(), [A]);
+        assert!(t.drew(A, 4, now()));
+        assert!(t.complete());
+        assert!(!t.includes(B, 5), "once shown, nothing is held");
+    }
+
+    #[test]
+    fn a_new_focus_is_waited_for_until_its_own_deadline() {
+        let mut t = Transactions::new("old");
+        let begun = now();
+        let quick = begun + Duration::from_millis(5);
+        assert!(!start_with(&mut t, "focus", &[(A, 1, Expect::Answer(quick)), (B, 2, Expect::Answer(quick))]));
+        assert_eq!(t.due(), Some(quick));
+        assert!(!t.drew(A, 1, begun));
+        assert_eq!(t.unanswered(), [B]);
+        assert!(t.drew(B, 2, begun), "both answered");
+        t.complete();
+
+        start_with(&mut t, "both", &[(A, 3, Expect::Size), (B, 4, Expect::Answer(quick))]);
+        assert!(t.due() > Some(quick), "a resize is waited for longer");
+        assert!(!t.drew(A, 3, begun), "B is still waited for");
+        assert_eq!(t.due(), Some(quick));
+        assert!(t.drew(A, 3, quick), "but not after its own deadline");
+        assert_eq!((t.missing(), t.unanswered()), (vec![], vec![B]));
+    }
+
+    #[test]
+    fn answers_are_not_waited_for_once_that_is_called_off() {
+        let mut t = Transactions::new("old");
+        let quick = now() + Duration::from_millis(5);
+        start_with(&mut t, "focus", &[(A, 1, Expect::Answer(quick)), (B, 2, Expect::Size)]);
+        assert!(!t.stop_waiting_for_answers(), "B still has to draw its size");
+        assert!(t.includes(A, 1), "A's answer is still held back");
+        assert!(t.drew(B, 2, now()));
+        assert_eq!(t.unanswered(), Vec::<WindowId>::new(), "A was not late");
+        t.complete();
+        start_with(&mut t, "focus", &[(A, 3, Expect::Answer(quick))]);
+        assert!(t.stop_waiting_for_answers());
+    }
+
+    #[test]
+    fn an_answer_that_cannot_come_in_time_is_not_waited_for() {
+        let mut t = Transactions::new("old");
+        let past = now();
+        assert!(start_with(&mut t, "focus", &[(A, 1, Expect::Answer(past))]));
+        assert_eq!(*t.current(), "focus");
     }
 }

@@ -1,0 +1,84 @@
+#!/bin/sh
+# A change of focus is shown once the windows drew it, so that its first frame has it complete. A window that does not
+# answer delays that only until the deadline and is not waited for the next times, until it was quick three times in a
+# row. Runs as an agent session, for the pointer.
+# Needs RI3_FOCUS_WAIT_MS=3000 and RI3_LAYOUT_TIMEOUT_MS=4000, so the script can look at the screen while the focus
+# waits.
+A="/src/target/debug/ri3-agent --session focus"
+M=/src/target/debug/ri3-msg
+SHOT=/src/target/e2e/focus.png
+fails=0
+check() { # description got want
+    if [ "$2" = "$3" ]; then echo "ok   $1: $2"; else echo "FAIL $1: got '$2', want '$3'"; fails=$((fails + 1)); fi
+}
+# Where the focused window's titlebar starts on screen, by its background color: 1 left, 641 right.
+focused() {
+    /src/target/debug/ri3-agent user-screenshot -o $SHOT >/dev/null
+    python3 /src/tests/e2e/png.py $SHOT row 18 285577
+}
+# The windows ri3 waited for in the last change, and whether each had drawn by then.
+waited() {
+    $M -t timings | python3 -c 'import json, sys
+c = json.load(sys.stdin)[-1]
+print(" ".join(w["window"].split("#")[0] + ("+" if (w["drew"] or 1e9) <= c.get("shown", 0) else "-") for w in c.get("windows", [])))'
+}
+
+foot -T left sh -c 'exec sleep 60' &
+LEFT=$!
+sleep 1
+foot -T right sh -c 'exec sleep 60' &
+RIGHT=$!
+sleep 1
+check "the right window has the focus" "$(focused)" 641
+
+$M 'focus left' >/dev/null
+sleep 0.3
+check "the focus moves at once when both windows draw it" "$(focused)" 1
+check "and both were in the first frame" "$(waited)" "foot+ foot+"
+
+# The right window hangs: the new focus is not shown before it drew it, but not later than the deadline.
+kill -STOP $RIGHT
+$M 'focus right' >/dev/null
+sleep 0.5
+check "the old focus stays while a window draws the new one" "$(focused)" 1
+sleep 3
+check "until the deadline" "$(focused)" 641
+kill -CONT $RIGHT
+sleep 1
+
+# It is not waited for the next time.
+kill -STOP $RIGHT
+$M 'focus left' >/dev/null
+sleep 0.3
+check "a window that was slow is not waited for" "$(focused)" 1
+kill -CONT $RIGHT
+sleep 1
+
+# Once it could, it answered that well within the time it could have been waited for. Twice more, and it is waited for
+# again.
+$M 'focus right' >/dev/null
+sleep 0.5
+$M 'focus left' >/dev/null
+sleep 0.5
+kill -STOP $RIGHT
+$M 'focus right' >/dev/null
+sleep 0.5
+check "once quick again, it is waited for again" "$(focused)" 1
+kill -CONT $RIGHT
+sleep 1
+check "and then the focus moves" "$(focused)" 641
+
+# The pointer does not wait: using it shows the new focus at once, so that it meets the windows the user means.
+kill -STOP $RIGHT
+$M 'focus left' >/dev/null
+sleep 0.5
+check "the new focus waits for the window" "$(focused)" 641
+$A mouse_move 600 400 >/dev/null
+sleep 0.3
+check "but not when the pointer moves" "$(focused)" 1
+kill -CONT $RIGHT
+sleep 1
+
+kill $LEFT $RIGHT
+echo "== $fails failures"
+$M exit >/dev/null

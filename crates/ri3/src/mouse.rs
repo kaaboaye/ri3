@@ -125,6 +125,7 @@ impl Ri3 {
         time: InputTime,
     ) {
         self.user_activity(true);
+        self.pointer_used();
         let pointer = self.seat.get_pointer().unwrap();
         let current = pointer.current_location();
         let target = self.clamp_to_outputs(current, current + delta);
@@ -153,6 +154,7 @@ impl Ri3 {
     /// Moves the pointer to an absolute position (tablets in absolute mode, the nested window, agents).
     pub fn pointer_motion_to(&mut self, location: Point<f64, Logical>, time: InputTime) {
         self.user_activity(true);
+        self.pointer_used();
         self.pointer_moved(location, time);
     }
 
@@ -245,6 +247,7 @@ impl Ri3 {
             self.frame_clock.last_action = Some(crate::frames::frame_time());
         }
         self.user_activity(pressed);
+        self.pointer_used();
         if !pressed {
             self.release_shortcut_input(&Input::Button(i3_button(button)), time);
         }
@@ -388,6 +391,7 @@ impl Ri3 {
     /// otherwise the client under the pointer scrolls.
     pub fn pointer_axis(&mut self, frame: AxisFrame) {
         self.user_activity(true);
+        self.pointer_used();
         let pointer = self.seat.get_pointer().unwrap();
         if self.mouse.drag.is_some() || (self.prompts.is_open() && !self.lock.locked) {
             return;

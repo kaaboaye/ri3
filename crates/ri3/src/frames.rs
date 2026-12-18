@@ -13,6 +13,8 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Clock, Monotonic};
 use smithay::wayland::seat::WaylandFocus;
 
+use crate::backend::Backend;
+use crate::layout::AnswerWait;
 use crate::state::Ri3;
 
 /// Shortest time between two frames of the headless and nested backends (60 Hz).
@@ -43,6 +45,9 @@ impl Ri3 {
     /// interval. Nothing changes → no wakeups. A new layout does not wait for a frame that showed nothing new, as it
     /// does not on a monitor.
     pub fn schedule_render(&mut self) {
+        if self.layouts.holds_frames() {
+            return; // Drawn when the layout is shown.
+        }
         let clock = &mut self.frame_clock;
         let last = if std::mem::take(&mut self.layout_changed) { clock.last_change } else { clock.last_render };
         let now = Instant::now();
@@ -63,10 +68,37 @@ impl Ri3 {
         }
         let token = self.loop_handle.insert_source(Timer::from_deadline(due), |_, _, state| {
             state.frame_clock.scheduled = None;
-            state.render();
+            if !state.layouts.holds_frames() {
+                state.render();
+            }
             TimeoutAction::Drop
         });
         self.frame_clock.scheduled = token.ok().map(|token| (token, due));
+    }
+
+    /// How long a new layout may wait for windows to draw a new focus (see `crate::layout`). `None`: not at all.
+    pub fn answer_wait(&self, now: Instant) -> Option<AnswerWait> {
+        let configured = self.layouts.answer_time;
+        if configured.is_some_and(|time| time.is_zero()) {
+            return None;
+        }
+        // Where a frame is shown as soon as it is drawn, waiting makes it come later. Without waiting, what the windows
+        // draw comes with the next refresh, on average half a refresh after they drew it: waiting is worth that much.
+        match &self.backend {
+            Backend::Headless(_) | Backend::Nested(_) | Backend::Winit(_) => {
+                let worth = configured.unwrap_or(FRAME_INTERVAL / 2);
+                Some(AnswerWait { until: now + worth, costs: true, worth })
+            }
+            Backend::Udev(_) => {
+                let action = self.frame_clock.last_action.filter(|_| self.config.config.tearing_on_input);
+                let clock = frame_time();
+                let (deadline, at_once, refresh) = self.udev_frame_deadline(action, clock)?;
+                let worth = configured.unwrap_or(refresh / 2);
+                let deadline = deadline.map(|deadline| now + deadline.saturating_sub(clock));
+                let until = if at_once { deadline.map_or(now + worth, |d| d.min(now + worth)) } else { deadline? };
+                Some(AnswerWait { until, costs: at_once, worth })
+            }
+        }
     }
 
     /// Renders all outputs and sends frame callbacks.
