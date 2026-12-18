@@ -59,6 +59,130 @@ pub fn restore_session_env(before: SharedEnv) {
     run("systemctl", &["--user", "unset-environment"], unset.into_iter().map(|(name, _)| name).collect());
 }
 
+/// Splits `command` into program and arguments when it uses no shell features (no pipes, redirections,
+/// expansions, env assignments or builtins). Returns `None` when `/bin/sh -c` is needed.
+pub fn simple_command(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' | '\t' => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => current.push(c),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '$' | '`' | '\\' | '!' => return None,
+                        c => current.push(c),
+                    }
+                }
+            }
+            '|' | '&' | ';' | '<' | '>' | '(' | ')' | '$' | '`' | '\\' | '*' | '?' | '[' | ']' | '~' | '#' | '{'
+            | '}' | '!' | '\n' | '\r' => return None,
+            '=' if words.is_empty() => return None,
+            c => {
+                in_word = true;
+                current.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    let first = words.first()?;
+    if first.is_empty() || is_shell_builtin(first) {
+        return None;
+    }
+    Some(words)
+}
+
+fn is_shell_builtin(word: &str) -> bool {
+    matches!(
+        word,
+        "." | ":"
+            | "["
+            | "alias"
+            | "bg"
+            | "break"
+            | "builtin"
+            | "case"
+            | "cd"
+            | "command"
+            | "continue"
+            | "declare"
+            | "dirs"
+            | "do"
+            | "done"
+            | "echo"
+            | "elif"
+            | "else"
+            | "esac"
+            | "eval"
+            | "exec"
+            | "exit"
+            | "export"
+            | "false"
+            | "fc"
+            | "fg"
+            | "fi"
+            | "for"
+            | "function"
+            | "getopts"
+            | "hash"
+            | "help"
+            | "history"
+            | "if"
+            | "in"
+            | "jobs"
+            | "kill"
+            | "let"
+            | "local"
+            | "popd"
+            | "printf"
+            | "pushd"
+            | "pwd"
+            | "read"
+            | "readonly"
+            | "return"
+            | "set"
+            | "shift"
+            | "shopt"
+            | "source"
+            | "suspend"
+            | "test"
+            | "then"
+            | "time"
+            | "times"
+            | "trap"
+            | "true"
+            | "type"
+            | "typeset"
+            | "ulimit"
+            | "umask"
+            | "unalias"
+            | "unset"
+            | "until"
+            | "wait"
+            | "while"
+    )
+}
+
 impl Ri3 {
     /// `sh -c command` in the session environment.
     pub fn session_command(&self, command: &str) -> Command {
@@ -71,8 +195,8 @@ impl Ri3 {
     pub fn session_program(&self, program: &Path) -> Command {
         let mut cmd = Command::new(program);
         cmd.env_remove("DISPLAY").envs(self.session_env());
-        if let Some(dir) = &self.stand_ins {
-            cmd.env("PATH", crate::stand_ins::search_path(dir));
+        if let Some(path) = &self.stand_ins_path {
+            cmd.env("PATH", path);
         }
         cmd
     }
@@ -153,5 +277,77 @@ mod tests {
         let before = std::time::Instant::now();
         assert_eq!(run_in_time(hangs, Duration::from_millis(50)).unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(before.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn simple_commands_skip_the_shell() {
+        assert_eq!(
+            simple_command("foot -e /tmp/text"),
+            Some(vec!["foot".into(), "-e".into(), "/tmp/text".into()])
+        );
+        assert_eq!(
+            simple_command("  xfce4-terminal\t--command   /tmp/text  "),
+            Some(vec!["xfce4-terminal".into(), "--command".into(), "/tmp/text".into()])
+        );
+        assert_eq!(
+            simple_command("chromium --user-data-dir=/tmp/c --app=file:///tmp/page.html"),
+            Some(vec![
+                "chromium".into(),
+                "--user-data-dir=/tmp/c".into(),
+                "--app=file:///tmp/page.html".into(),
+            ])
+        );
+        assert_eq!(
+            simple_command(r#"foot -T "My Terminal" -e '/path/with spaces/run' ''"#),
+            Some(vec!["foot".into(), "-T".into(), "My Terminal".into(), "-e".into(), "/path/with spaces/run".into(), String::new()])
+        );
+    }
+
+    #[test]
+    fn shell_features_still_use_the_shell() {
+        for command in [
+            "",
+            "   ",
+            "FOO=bar foot",
+            "foot | cat",
+            "foot &",
+            "foot; echo done",
+            "foot > /dev/null",
+            "foot $HOME",
+            r#"foot "$HOME""#,
+            "foot `which sh`",
+            "foot *.txt",
+            "foot ~/file",
+            "foot --dir=~/file",
+            "foot # comment",
+            "foot \\n",
+            r#"foot "unclosed"#,
+            "foot 'unclosed",
+            "foot\nbar",
+            "cd /tmp",
+            "exec foot",
+            "true",
+            "export A=1",
+            "'' arg",
+        ] {
+            assert_eq!(simple_command(command), None, "expected shell for {command:?}");
+        }
+    }
+
+    #[test]
+    fn direct_spawn_respects_overridden_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("ri3-env-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("ri3-direct-path-probe");
+        std::fs::write(&script, "#!/bin/sh\necho from-custom-path\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let output = Command::new("ri3-direct-path-probe").env("PATH", &dir).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"from-custom-path\n");
     }
 }

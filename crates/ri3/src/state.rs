@@ -47,6 +47,8 @@ pub struct Ri3 {
     pub ipc_socket: PathBuf,
     /// The directory with `i3-msg`, `i3-nagbar` and so on that comes first in the `PATH` of what ri3 starts.
     pub stand_ins: Option<PathBuf>,
+    /// `PATH` with [`Self::stand_ins`] prepended, built once at startup.
+    pub stand_ins_path: Option<OsString>,
     /// The guide for AI agents.
     pub guide: Option<PathBuf>,
 
@@ -208,6 +210,7 @@ impl Ri3 {
         let process = if keeper.is_some() { std::os::unix::process::parent_id() } else { std::process::id() };
         let ipc_socket = crate::ipc::listen(&loop_handle, options.ipc_socket.as_deref(), process)?;
         let stand_ins = crate::stand_ins::install(&socket_name);
+        let stand_ins_path = stand_ins.as_deref().map(crate::stand_ins::search_path);
         let guide = crate::guide::install();
 
         let mut space = Space::default();
@@ -260,6 +263,7 @@ impl Ri3 {
             socket_name,
             ipc_socket,
             stand_ins,
+            stand_ins_path,
             guide,
             space,
             popups: PopupManager::default(),
@@ -499,12 +503,46 @@ impl Ri3 {
         self.prompt_motion(location);
     }
 
-    /// Starts `command` through `sh -c` in the session environment (with our Xwayland as `DISPLAY`).
+    /// Starts `command` in the session environment (with our Xwayland as `DISPLAY`), directly when it uses no shell
+    /// features and through `sh -c` otherwise.
     pub fn spawn(&self, command: &str) {
+        if let Some(argv) = crate::environment::simple_command(command)
+            && let Ok(child) = self.session_program(std::path::Path::new(&argv[0])).args(&argv[1..]).spawn()
+        {
+            self.reap(child);
+            return;
+        }
         match self.session_command(command).spawn() {
-            // Reap it in the background so it never lingers as a zombie.
-            Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+            Ok(child) => self.reap(child),
             Err(err) => tracing::warn!(%command, ?err, "failed to spawn"),
+        }
+    }
+
+    /// Reaps `child` once it exits so it never lingers as a zombie, without starting a thread per spawn.
+    fn reap(&self, child: std::process::Child) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use smithay::reexports::rustix::process::{Pid, PidfdFlags, pidfd_open};
+
+        let slot = Rc::new(RefCell::new(Some(child)));
+        let pid = Pid::from_child(slot.borrow().as_ref().unwrap());
+        if let Ok(pidfd) = pidfd_open(pid, PidfdFlags::NONBLOCK) {
+            let slot_cb = Rc::clone(&slot);
+            if self
+                .loop_handle
+                .insert_source(Generic::new(pidfd, Interest::READ, Mode::OneShot), move |_, _, _| {
+                    if let Some(mut child) = slot_cb.borrow_mut().take() {
+                        let _ = child.wait();
+                    }
+                    Ok(PostAction::Remove)
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+        if let Some(mut child) = slot.borrow_mut().take() {
+            drop(std::thread::spawn(move || child.wait()));
         }
     }
 
