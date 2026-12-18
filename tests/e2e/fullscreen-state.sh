@@ -18,7 +18,8 @@ told() { tail -n 1 "$DIR/sizes"; }
 after() { # order|command what
     : >"$DIR/sizes"
     if [ "$1" = order ]; then echo "$2" >&3; else run "$2"; fi
-    for _ in $(seq 30); do [ -s "$DIR/sizes" ] && break; sleep 0.1; done
+    # Generous: right after a restart, on a busy machine, the answer may take seconds.
+    for _ in $(seq 100); do [ -s "$DIR/sizes" ] && break; sleep 0.1; done
     sleep 0.2
     tr '\n' ',' <"$DIR/sizes"
 }
