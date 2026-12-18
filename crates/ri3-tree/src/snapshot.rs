@@ -77,6 +77,16 @@ pub enum Side {
     IndicatorBottom,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleIcon {
+    /// The window itself, for per-window icons such as X11's `_NET_WM_ICON`.
+    pub window: Option<WindowId>,
+    /// The application's class or Wayland app id, for `.desktop` / icon theme lookup.
+    pub app: Option<String>,
+    /// Horizontal padding around the icon in pixels.
+    pub padding: i32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Title {
     pub con: ConId,
@@ -85,9 +95,8 @@ pub struct Title {
     pub text: String,
     /// The container's marks as i3 shows them, `[a][b]`, without those starting with `_`.
     pub marks: String,
-    /// The application whose icon to draw (its class or app id) and the icon's horizontal padding, when
-    /// `title_window_icon` is on.
-    pub icon: Option<(String, i32)>,
+    /// When `title_window_icon` is on, which icon to draw and its padding.
+    pub icon: Option<TitleIcon>,
 }
 
 /// Which `client.*` color class a container is drawn in.
@@ -259,14 +268,18 @@ impl Tree {
         }
         let c = self.get(con);
         let marks = c.marks.iter().filter(|m| !m.starts_with('_')).map(|m| format!("[{m}]")).collect();
-        let app = c.window.as_ref().and_then(|w| w.class.clone());
+        let icon = c.window.as_ref().filter(|_| c.window_icon_padding > -1).map(|w| TitleIcon {
+            window: w.id,
+            app: w.class.clone(),
+            padding: c.window_icon_padding.max(1),
+        });
         items.push(Item::Title(Title {
             con,
             rect,
             role: self.role(con),
             text: self.title(con),
             marks,
-            icon: app.filter(|_| c.window_icon_padding > -1).map(|app| (app, c.window_icon_padding.max(1))),
+            icon,
         }));
     }
 
@@ -463,7 +476,10 @@ mod tests {
         let title = s.outputs[0].items.iter().find_map(|i| if let Item::Title(t) = i { Some(t) } else { None }).unwrap();
         assert_eq!(title.text, "w1: w1");
         assert_eq!(title.marks, "[a]");
-        assert_eq!(title.icon, Some(("w1".to_string(), 3)));
+        assert_eq!(
+            title.icon,
+            Some(TitleIcon { window: Some(WindowId(1)), app: Some("w1".to_string()), padding: 3 })
+        );
         // Placeholders inside the title itself are not expanded a second time.
         tree.update_window(con, |w| w.title = Some("100% %class".into()));
         assert_eq!(tree.formatted_title(con).as_deref(), Some("w1: 100% %class"));

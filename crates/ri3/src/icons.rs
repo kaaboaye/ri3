@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc;
 
+use ri3_tree::WindowId;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::reexports::calloop::LoopHandle;
@@ -24,9 +25,62 @@ pub struct Icons {
     cache: HashMap<Key, Option<TextBuffer>>,
     /// How many lookups are running.
     running: usize,
+    /// Raw `_NET_WM_ICON` properties of X11 windows, kept so icons re-scale cleanly on scale/font changes.
+    window_icons: HashMap<WindowId, Vec<u32>>,
+    /// Decoded per-window `_NET_WM_ICON` buffers, keyed by `(window, pixel size)`.
+    window_cache: HashMap<(WindowId, u32), Option<TextBuffer>>,
+}
+
+fn buffer_of(image: ri3_icons::Image) -> TextBuffer {
+    let size = (image.size as i32, image.size as i32);
+    let buffer = MemoryRenderBuffer::from_slice(&image.bgra, Fourcc::Argb8888, size, 1, Transform::Normal, None);
+    TextBuffer { buffer, size }
 }
 
 impl Icons {
+    /// Stores or clears an X11 window's `_NET_WM_ICON` data.
+    pub fn set_window_icon(&mut self, window: WindowId, data: Vec<u32>) {
+        self.window_cache.retain(|(id, _), _| *id != window);
+        if data.is_empty() {
+            self.window_icons.remove(&window);
+        } else {
+            self.window_icons.insert(window, data);
+        }
+    }
+
+    /// Drops cached icons for a closed window.
+    pub fn forget_window(&mut self, window: WindowId) {
+        self.window_icons.remove(&window);
+        self.window_cache.retain(|(id, _), _| *id != window);
+    }
+
+    /// Icon for a titlebar: prefers the window's own `_NET_WM_ICON`, falling back to `.desktop` / icon theme lookup.
+    pub fn get_for(&mut self, window: Option<WindowId>, app: Option<&str>, size: u32) -> Option<TextBuffer> {
+        if size == 0 {
+            return None;
+        }
+        if let Some(id) = window
+            && self.window_icons.contains_key(&id)
+        {
+            if let Some(cached) = self.window_cache.get(&(id, size)) {
+                if cached.is_some() {
+                    return cached.clone();
+                }
+            } else {
+                let decoded = self
+                    .window_icons
+                    .get(&id)
+                    .and_then(|data| ri3_icons::Image::from_net_wm_icon(data, size))
+                    .map(buffer_of);
+                self.window_cache.insert((id, size), decoded.clone());
+                if decoded.is_some() {
+                    return decoded;
+                }
+            }
+        }
+        app.and_then(|app| self.get(app, size))
+    }
+
     /// The icon of `app`, if it is loaded. Asks for it the first time.
     pub fn get(&mut self, app: &str, size: u32) -> Option<TextBuffer> {
         let key = (app.to_string(), size);
@@ -55,9 +109,7 @@ impl Icons {
             let Event::Msg((key, image)) = event else { return };
             state.icons.running = state.icons.running.saturating_sub(1);
             if let Some(image) = image {
-                let size = (image.size as i32, image.size as i32);
-                let buffer = MemoryRenderBuffer::from_slice(&image.bgra, Fourcc::Argb8888, size, 1, Transform::Normal, None);
-                state.icons.cache.insert(key, Some(TextBuffer { buffer, size }));
+                state.icons.cache.insert(key, Some(buffer_of(image)));
                 state.needs_redraw = true;
             }
         });

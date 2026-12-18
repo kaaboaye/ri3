@@ -324,6 +324,7 @@ impl Ri3 {
         }
         self.timings.cause(format!("{} closes", self.name_in_timings(id)));
         self.windows.with_content.remove(&id);
+        self.icons.forget_window(id);
         self.shortcuts.forget(id);
         self.keep_contents(window);
         self.space.unmap_elem(window);

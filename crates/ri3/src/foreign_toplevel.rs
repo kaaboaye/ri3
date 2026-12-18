@@ -96,7 +96,8 @@ impl Ri3 {
             open.insert(id);
             let c = self.tree.get(con);
             let window = c.window.as_ref().expect("a window container");
-            let (title, app_id) = (window.title.as_deref().unwrap_or(""), window.class.as_deref().unwrap_or(""));
+            let title = window.title.as_deref().unwrap_or("");
+            let app_id = window.class.as_deref().or(window.instance.as_deref()).unwrap_or("");
             let output = self.output_of_con(con);
             let state = ToplevelState {
                 activated: focused == Some(con),

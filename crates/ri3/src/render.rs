@@ -200,9 +200,9 @@ impl Scene<'_> {
         }
 
         let icon_size = (r.height - 2).max(0);
-        let icon = t.icon.as_ref().filter(|(_, padding)| icon_size + 2 * padding < r.width).and_then(|(app, padding)| {
+        let icon = t.icon.as_ref().filter(|i| icon_size + 2 * i.padding < r.width).and_then(|i| {
             let pixels = (f64::from(icon_size) * origin.scale).round() as u32;
-            self.icons.get(app, pixels).map(|icon| (icon, *padding))
+            self.icons.get_for(i.window, i.app.as_deref(), pixels).map(|icon| (icon, i.padding))
         });
         let icon_space = icon.as_ref().map_or(0, |(_, padding)| icon_size + 2 * padding);
         let available = r.width - 2 * TITLE_PADDING - icon_space - marks_width;
