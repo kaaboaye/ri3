@@ -1,5 +1,6 @@
 //! Display backends: where outputs come from and how they are drawn.
 
+pub mod counts;
 pub mod cursor;
 pub mod gpu;
 pub mod headless;

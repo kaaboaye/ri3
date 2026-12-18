@@ -122,6 +122,8 @@ pub struct Udev {
     late_frames: bool,
     /// Connectors that rendered since decoration buffers were last cleaned up (see [`Scene::finish_frame`]).
     rendered_since_cleanup: HashSet<OutputId>,
+    /// What the monitors were sent, for `ri3-msg -t frames`.
+    pub counts: super::counts::Counts,
     libinput: Libinput,
     /// Last, so the devices are closed before the seat is given up.
     session: Seat,
@@ -381,6 +383,7 @@ impl Udev {
             planes: PlaneUse::from_env(),
             late_frames: std::env::var("RI3_LATE_FRAMES").as_deref() != Ok("0"),
             rendered_since_cleanup: HashSet::new(),
+            counts: Default::default(),
         })
     }
 
@@ -678,7 +681,7 @@ impl Udev {
         if !self.session.is_active() || self.interrupted {
             return RenderOutcome::Skipped;
         }
-        let Udev { devices, gpus, cursor_status, cursor_theme, planes, .. } = self;
+        let Udev { devices, gpus, cursor_status, cursor_theme, planes, counts, .. } = self;
         let Some(device) = devices.get_mut(&id.node) else { return RenderOutcome::Skipped };
         let render_node = device.render_node.unwrap_or(gpus.primary);
         let Some(conn) = device.connectors.get_mut(&id.crtc) else { return RenderOutcome::Skipped };
@@ -706,7 +709,10 @@ impl Udev {
         elements.extend(scene.output_elements(&mut renderer, &output).into_iter().map(UdevElements::Scene));
 
         let mut reset = false;
-        let outcome = match surface.render_frame(&mut renderer, &elements, CLEAR_COLOR, planes.frame_flags()) {
+        let started = Instant::now();
+        let rendered = surface.render_frame(&mut renderer, &elements, CLEAR_COLOR, planes.frame_flags());
+        let drawn = counts.rendered(&output.name(), rendered.as_ref().ok().filter(|r| !r.is_empty), started.elapsed());
+        let outcome = match rendered {
             Ok(result) if !result.is_empty => {
                 // Where the kernel cannot wait for the GPU to finish the picture, ri3 has to.
                 if result.needs_sync()
@@ -725,6 +731,7 @@ impl Udev {
                 let allow = isolated || window_tears;
                 match surface.with_compositor(|c| c.queue_frame_with_tearing((), allow)) {
                     Ok(asynchronous) => {
+                        counts.sent(&output.name(), drawn, asynchronous);
                         conn.asynchronous = asynchronous;
                         conn.changes.queued(frame_time());
                         if isolated {
@@ -1386,6 +1393,7 @@ impl Ri3 {
                 udev.removed_inputs.push(device.sysname().to_string());
                 self.check_session_soon();
             }
+            InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. } => udev.counts.pointer_motions += 1,
             InputEvent::Keyboard { event } => {
                 use smithay::backend::input::Event;
                 let device = event.device();

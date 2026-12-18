@@ -66,6 +66,8 @@ pub enum MessageType {
     Ri3InputCapture = 0x7269_0014,
     /// ri3 extension: how long the last changes of the layout took to get on screen (JSON out).
     Ri3Timings = 0x7269_0020,
+    /// ri3 extension: frames sent to each monitor since ri3 started, and how many of them ri3 drew anew (JSON out).
+    Ri3Frames = 0x7269_0021,
 }
 
 impl MessageType {
@@ -92,6 +94,7 @@ impl MessageType {
             0x7269_0013 => Ri3RemoteDesktop,
             0x7269_0014 => Ri3InputCapture,
             0x7269_0020 => Ri3Timings,
+            0x7269_0021 => Ri3Frames,
             _ => return None,
         })
     }
