@@ -1062,7 +1062,13 @@ mod tests {
                 scope.spawn(move || {
                     let chunk = vec![0u8; plain];
                     let fds = [pipe_r.as_fd(); 8];
-                    while (&client).write_all(&chunk).is_ok() && send_with_fds(&client, b"x", &fds).is_ok() {}
+                    // Four rounds: until read, descriptors in flight count against RLIMIT_NOFILE of every process of
+                    // the user (this one's, and those of the desktop the tests run on, unless in a user namespace).
+                    for _ in 0..4 {
+                        if (&client).write_all(&chunk).is_err() || send_with_fds(&client, b"x", &fds).is_err() {
+                            break;
+                        }
+                    }
                 });
                 let error = loop {
                     match context.read() {
