@@ -629,7 +629,9 @@ impl Ri3 {
             let Some(toplevel) = window.toplevel() else { continue };
             let needs_resize = self.windows.has_content(p.window) && !has_drawn(&window, toplevel, p);
             let background_tab = needs_resize && layout.windows.iter().any(|o| layout.is_seen(o) && o.rect == p.rect);
-            if configure_toplevel(toplevel, p).is_some() && background_tab {
+            if let Some((_, focus)) = configure_toplevel(toplevel, p)
+                && (background_tab || (focus && !needs_resize))
+            {
                 woken.push(p.window);
             }
         }
