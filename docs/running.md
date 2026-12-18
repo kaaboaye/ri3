@@ -119,7 +119,7 @@ Current Chromium, Electron, Firefox, GTK and Qt apps run natively on Wayland wit
 
 ## Desktop portals
 
-ri3 provides its own `xdg-desktop-portal` backend for [screen sharing](configuring.md#screen-sharing), [app screenshots and color picking](configuring.md#screenshots-for-apps) and [global shortcuts](configuring.md#shortcuts-of-apps). `xdg-desktop-portal-gtk` handles file choosers, settings and remaining portals.
+ri3 provides its own `xdg-desktop-portal` backend for [screen sharing](configuring.md#screen-sharing), [remote control and input capture](configuring.md#remote-control-and-input-capture), [app screenshots and color picking](configuring.md#screenshots-for-apps) and [global shortcuts](configuring.md#shortcuts-of-apps). `xdg-desktop-portal-gtk` handles file choosers, settings and remaining portals.
 
 Install `pipewire`, `wireplumber`, `xdg-desktop-portal` and `xdg-desktop-portal-gtk`, then install the portal files (re-run whenever these files change):
 

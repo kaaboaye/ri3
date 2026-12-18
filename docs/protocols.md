@@ -14,7 +14,7 @@ The gap list below was audited in December 2026 against seven Wayland compositor
 - **Outputs & capture:** `xdg-output`, `wlr-output-management`, `wlr-output-power-management`, `wlr-gamma-control` (night light), `wlr-screencopy`, `ext-image-copy-capture` of outputs and of single windows (`ext-foreign-toplevel-image-capture-source`, `grim -T`).
 - **Sandboxes:** `security-context`. Apps in a Flatpak see none of what would let them watch or act as the user behind the portal's back (screen capture, data control, window and workspace lists, monitor settings and gamma, virtual input and input methods, the lock screen, layer-shell); `sandbox_allow` in the config allows a group for an app ([configuring.md](configuring.md#apps-in-a-sandbox-flatpak)). Programs of agent sessions that connect to the user's desktop get none of it either.
 - **Other:** `wl_fixes`.
-- **Desktop portals:** `ScreenCast`, `Screenshot` (v2, including `PickColor`), `GlobalShortcuts`.
+- **Desktop portals:** `ScreenCast`, `Screenshot` (v2, including `PickColor`), `GlobalShortcuts`, `RemoteDesktop` (v2, D-Bus input and EIS/`libei`, standalone or combined with `ScreenCast`), `InputCapture` (v2, monitor-edge pointer barriers and EIS/`libei`).
 - **IPC:** i3 4.25 IPC protocol (complete).
 
 ## Missing (in planned priority order)
@@ -23,7 +23,6 @@ The gap list below was audited in December 2026 against seven Wayland compositor
 | --- | --- | --- | --- |
 | **Larger features** | | | |
 | `color-management`, `color-representation`, HDR output | 5 of 7 | Requested by 8 of the audited clients | no |
-| Portals `RemoteDesktop`, `InputCapture` (`libei`) | Hyprland | Remote input sharing between machines | — |
 
 **Not planned:** `drm-lease` (VR headsets), `transient-seat`, `export-dmabuf` (superseded by `ext-image-copy-capture`), legacy `text-input` versions, `background-effect` (i3 does not blur backgrounds).
 

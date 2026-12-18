@@ -83,7 +83,10 @@ A floating window follows its own header bar (GTK's, on Wayland and X11) as with
 
 ## Remote desktops and virtual machines
 
-This desktop can also be controlled from elsewhere: `wayvnc` (and other tools using `wlr-virtual-pointer` and a virtual keyboard, like `wlrctl`) move the pointer, click, scroll and type as the user would. Programs started inside an agent session that connect to your desktop instead of their own get neither.
+This desktop can be controlled remotely in two ways:
+
+- **Desktop portals (`RemoteDesktop` and `InputCapture`):** Apps such as RustDesk, GNOME Connections, Chrome Remote Desktop, wayvnc (portal mode) and Input Leap / Deskflow use ri3's `RemoteDesktop` and `InputCapture` portals (both direct D-Bus input and `libei`/EIS, optionally combined with `ScreenCast` in one session). See [Remote control and input capture](#remote-control-and-input-capture).
+- **Direct virtual input protocols:** `wayvnc` and tools like `wlrctl` can also use `wlr-virtual-pointer` and `zwp-virtual-keyboard` outside a sandbox. Programs started inside an agent session that connect to your desktop instead of their own get neither.
 
 Applications displaying another desktop (such as Remmina or virt-manager) can request all keyboard input—including ri3's bindings—while focused via `keyboard-shortcuts-inhibit` (Wayland) or keyboard grabs (X11).
 
@@ -250,6 +253,37 @@ ri3-msg -t screencast                                     # list active casts an
 ri3-msg -t screencast '{"action":"pick","hint":"c"}'      # pick by hint (or "con_id":12, "output":"DP-1")
 ri3-msg -t screencast '{"action":"cancel"}'               # cancel picker
 ri3-msg -t screencast '{"action":"stop","cast":1}'        # stop an active cast
+```
+
+## Remote control and input capture
+
+With [desktop portals](running.md#desktop-portals) installed, ri3 implements `org.freedesktop.impl.portal.RemoteDesktop` (v2) and `org.freedesktop.impl.portal.InputCapture` (v2), including EIS (`libei`) over `ConnectToEIS`:
+
+- **`RemoteDesktop`:** Lets an approved app inject keyboard, pointer and touchscreen events (via D-Bus `Notify*` calls or an EIS sender connection), either standalone or combined with a `ScreenCast` PipeWire stream in the same session.
+- **`InputCapture`:** Lets a KVM-sharing app (such as Input Leap or Deskflow) install pointer barriers on external monitor edges. Moving the cursor across an armed barrier redirects local keyboard and pointer input over an EIS receiver connection until released.
+
+### Consent and safety
+
+- **Explicit consent every time:** Before a session starts, ri3 dims the desktop and displays a consent prompt naming the app and requested devices. Keys and clicks are ignored for 600 ms while you may still be typing. Press `Enter` to allow once, or `Escape` to deny.
+- **No silent persistence:** Even when an app requests `persist_mode` (`restore_token`), pressing `Enter` grants only the current session. Permission is remembered only if you explicitly choose **Allow & remember** (`R`). Combined `RemoteDesktop` + `ScreenCast` sessions open the source picker right after consent.
+- **Visible active indicator:** While a `RemoteDesktop` session is active or an `InputCapture` session is armed/capturing, ri3 draws a status banner in the top-right corner of each monitor (excluded from screen casts and screenshots) with a clickable **Stop** button.
+- **`Super+Escape` always takes control back:** Pressing `Super+Escape` on your keyboard immediately releases active `InputCapture` back to the local desktop, or terminates active `RemoteDesktop` sessions.
+- **Session lock and prompts:** While the screen is locked, all `RemoteDesktop` input is blocked, active `InputCapture` is immediately deactivated, and new sessions are refused. `RemoteDesktop` input is also ignored while any ri3 consent or picker prompt is open.
+
+### IPC control (`ri3-msg -t remote-desktop` and `-t input-capture`)
+
+```sh
+ri3-msg -t remote-desktop                                 # list active sessions and open prompt
+ri3-msg -t remote-desktop '{"action":"allow"}'            # allow open consent prompt once
+ri3-msg -t remote-desktop '{"action":"allow","remember":true}'  # allow and issue restore_token
+ri3-msg -t remote-desktop '{"action":"deny"}'             # deny open prompt or picker
+ri3-msg -t remote-desktop '{"action":"pick","hint":"a"}'  # pick source for combined RemoteDesktop+ScreenCast
+ri3-msg -t remote-desktop '{"action":"stop","all":true}'  # stop all sessions (or "id":1 / "session":"...")
+
+ri3-msg -t input-capture                                  # list active sessions, zones and open prompt
+ri3-msg -t input-capture '{"action":"allow"}'             # allow open consent prompt once
+ri3-msg -t input-capture '{"action":"release"}'           # release ongoing capture
+ri3-msg -t input-capture '{"action":"stop","all":true}'   # stop all sessions (or "id":1 / "session":"...")
 ```
 
 ## Screenshots for apps
