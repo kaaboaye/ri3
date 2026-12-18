@@ -12,6 +12,9 @@ work (subagents leave it to whoever merges their branch).
   runs only those scenarios, as they run in the whole set. After changing anything about
   rendering also `./dev env RI3_E2E_BACKEND=headless-gpu tests/e2e/run-all.sh`, after changing the `udev` backend or
   `ri3-keeper` also `tests/vm/run.sh`.
+- After changing anything about rendering or about when ri3 answers, also record `./dev tests/visual/record.py` and look
+  at its sheets ([tests/visual/README.md](tests/visual/README.md)): no flashes, flicker or half-drawn windows that were
+  not there before.
 - The developer may be working inside ri3. `./update` builds a release, replaces the programs in `dist/` and makes the
   running ri3 switch to them without closing any app. Do that after every fix that is on `main` and passed the checks,
   without asking (the developer wants fixes live at once), but only from the main checkout and only with such code.
