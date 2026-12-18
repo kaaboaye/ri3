@@ -34,6 +34,9 @@ RUN pacman -S --noconfirm --needed electron && pacman -Scc --noconfirm
 RUN pacman -S --noconfirm --needed wlsunset waybar wayvnc vulkan-tools vulkan-swrast wmctrl xdotool xorg-xprop \
         python-libevdev && pacman -Scc --noconfirm
 
+# For tests/visual: contact sheets and videos of recorded frames.
+RUN pacman -S --noconfirm --needed ffmpeg python-pillow && pacman -Scc --noconfirm
+
 ARG UID=1000
 ARG GID=1000
 RUN groupadd -g ${GID} dev && useradd -m -u ${UID} -g ${GID} dev \
