@@ -14,14 +14,16 @@ use smithay::backend::drm::{DrmDeviceFd, DrmNode, DrmSurface};
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
-use smithay::backend::renderer::multigpu::{GpuManager, MultiRenderer};
-use smithay::backend::renderer::{Bind, ImportDma, ImportMemWl};
+use smithay::backend::renderer::multigpu::{GpuManager, MultiRenderer, MultiTexture};
+use smithay::backend::renderer::{Bind, ImportDma, ImportMemWl, Renderer};
+use smithay::desktop::Window;
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
 use smithay::wayland::drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd};
 
 use super::RendererJob;
+use crate::closing::ClosingWindow;
 use crate::screencast::GpuMemory;
 use crate::state::Ri3;
 
@@ -79,6 +81,17 @@ impl Gpus {
 
     pub fn with_renderer<J: RendererJob>(&mut self, job: J) -> Result<J::Output, String> {
         Ok(job.run::<_, GlesTexture>(&mut self.renderer(self.primary)?))
+    }
+
+    /// Captures a closing window's textures detached from each surface's shared `MultiTexture`, so smithay's
+    /// surface destruction hook (`clear_surface_textures`) cannot empty them before the next layout finishes.
+    pub fn contents_of(&mut self, window: &Window) -> Option<ClosingWindow> {
+        let renderer = self.renderer(self.primary).ok()?;
+        let native_id = renderer.as_ref().context_id();
+        ClosingWindow::take_with(&renderer, window, |texture| {
+            let native = texture.get::<Api>(&native_id)?;
+            MultiTexture::from_native_texture::<Api>(&native_id, native)
+        })
     }
 
     /// Imports a client's dmabuf to check it can be used.

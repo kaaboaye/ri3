@@ -903,9 +903,9 @@ def xwayland_stuck(run):
     run.eventually("Wayland apps go on", lambda: run.shows("0000aa", at_least=20))
     run.msg("'exec xterm -T again -e sleep infinity'")
     run.eventually("the next X11 app gets a new Xwayland", lambda: "again" in run.windows(), timeout=10)
-    # What ending Xwayland leads to; the last one also happens without that, see BOARD.md.
+    # What ending Xwayland leads to.
     run.stop(expected=["Xwayland does not answer", "_XWAYLAND_ALLOW_COMMITS", "Broken pipe", "Connection reset by peer",
-                       "Event thread exited", "lost the connection to Xwayland", "import for wrong devices"])
+                       "Event thread exited", "lost the connection to Xwayland"])
 
 
 def hung(run):

@@ -198,6 +198,9 @@ impl Backend {
 
     /// The last contents of a window that is closing.
     pub fn contents_of(&mut self, window: &Window) -> Option<ClosingWindow> {
+        if let Some(gpus) = self.gpus() {
+            return gpus.contents_of(window);
+        }
         struct Job<'a>(&'a Window);
         impl RendererJob for Job<'_> {
             type Output = Option<ClosingWindow>;

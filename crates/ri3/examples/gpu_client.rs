@@ -149,7 +149,7 @@ fn main() {
     surface.commit();
 
     let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("event loop");
-    WaylandSource::new(conn, queue).insert(event_loop.handle()).expect("wayland source");
+    WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).expect("wayland source");
     let (tx, commands) = channel::channel();
     std::thread::spawn(move || std::io::stdin().lock().lines().map_while(Result::ok).try_for_each(|line| tx.send(line)));
     let on_command = |event: calloop::channel::Event<String>, _: &mut (), app: &mut App| {
@@ -163,6 +163,11 @@ fn main() {
     let mut app = App { qh, gbm, dmabuf, surface, sync, acquire, release, size, color, hold: false, buffers: Vec::new(), exit: false };
     // Fails when the compositor exits.
     while !app.exit && event_loop.dispatch(None, &mut app).is_ok() {}
+    toplevel.destroy();
+    xdg_surface.destroy();
+    app.sync.destroy();
+    app.surface.destroy();
+    let _ = conn.flush();
 }
 
 impl Dispatch<XdgSurface, ()> for App {

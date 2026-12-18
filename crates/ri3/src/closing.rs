@@ -71,6 +71,20 @@ impl ClosingWindow {
         R: Renderer,
         R::TextureId: Texture + Clone + 'static,
     {
+        Self::take_with(renderer, window, |texture| Some(texture.clone()))
+    }
+
+    /// Like [`ClosingWindow::take`], transforming each surface texture with `detach` so it no longer shares
+    /// mutable state cleared when the surface is destroyed (e.g. `MultiTexture` in `surface.data_map`).
+    pub fn take_with<R>(
+        renderer: &R,
+        window: &Window,
+        detach: impl Fn(&R::TextureId) -> Option<R::TextureId>,
+    ) -> Option<ClosingWindow>
+    where
+        R: Renderer,
+        R::TextureId: Texture + Clone + 'static,
+    {
         let surface = window.wl_surface()?;
         let context = renderer.context_id();
         let mut surfaces = Vec::new();
@@ -84,10 +98,12 @@ impl ClosingWindow {
             |_, states, parent| {
                 let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
                 let state = data.lock().unwrap();
-                if let (Some(view), Some(texture)) = (state.view(), state.texture(context.clone())) {
+                if let (Some(view), Some(texture)) = (state.view(), state.texture(context.clone()))
+                    && let Some(texture) = detach(texture)
+                {
                     surfaces.push(SurfaceContents {
                         id: Id::new(),
-                        texture: texture.clone(),
+                        texture,
                         offset: *parent + view.offset.to_f64(),
                         view,
                         scale: state.buffer_scale(),

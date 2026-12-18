@@ -14,6 +14,7 @@ split() { python3 /src/tests/e2e/png.py $SHOT row 18 285577; } # where the focus
 work=$(mktemp -d)
 mkfifo "$work/cmd"
 foot -T left sh -c 'exec sleep 60' &
+LEFT=$!
 sleep 1
 /src/target/debug/examples/gpu_client gpu <"$work/cmd" >"$work/out" &
 exec 3>"$work/cmd"
@@ -50,6 +51,14 @@ shot
 echo released >&3
 sleep 0.2
 check "all buffers but the last came back" "$(awk '/^drew/ { n++ } /^released/ { print $4 - $2, n - $4 }' "$work/out")" "1 0"
+
+# A closing dmabuf window keeps its last contents while the remaining window has not redrawn yet.
+kill -STOP $LEFT
+$M '[title="gpu"] kill' >/dev/null
+shot
+check "a closed GPU window stays visible until its place is taken" "$(pixel 960)" 0000cc
+check "no wrong-device texture warning" "$(grep -c 'import for wrong devices' /src/target/e2e/fences.log)" 0
+kill -CONT $LEFT
 
 echo "== $fails failures"
 rm -rf "$work"
