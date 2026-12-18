@@ -51,6 +51,24 @@ echo "portal RemoteDesktop AvailableDeviceTypes: $(gdbus call --session --dest o
     --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Properties.Get \
     org.freedesktop.portal.RemoteDesktop AvailableDeviceTypes)"
 
+# #1: Direct D-Bus call to impl.portal from non-frontend caller must be rejected.
+direct_err=$(gdbus call --session --dest org.freedesktop.impl.portal.desktop.ri3 \
+    --object-path /org/freedesktop/portal/desktop \
+    --method org.freedesktop.impl.portal.RemoteDesktop.CreateSession \
+    /org/freedesktop/portal/desktop/request/1_999/spoof \
+    /org/freedesktop/portal/desktop/session/1_999/spoof \
+    org.spoof.App '{}' 2>&1)
+echo "$direct_err" | grep -q 'AccessDenied' \
+    && pass "direct impl.portal RemoteDesktop.CreateSession rejected with AccessDenied" \
+    || fail "direct RemoteDesktop.CreateSession was not rejected: $direct_err"
+
+# #10: wl_touch must NOT be advertised on the seat when no touchscreen RemoteDesktop session is active.
+if wayland-info -i wl_seat 2>/dev/null | grep -q 'capabilities:.*touch'; then
+    fail "wl_touch advertised before any RemoteDesktop touchscreen session"
+else
+    pass "wl_touch absent during normal desktop use"
+fi
+
 # Open test windows: a key observer on the left and a pointer observer on the right.
 "$TC" keys key-win >"$work/keys" 2>/dev/null &
 wait_for "grep -q '^focus' $work/keys" || { fail "key-win did not open"; finish; }
@@ -104,38 +122,75 @@ exec 3>"$work/cmd2"
 
 wait_for "rd_status | jq -e '.prompt.kind == \"consent\"'" || { fail "second consent prompt did not open"; finish; }
 sleep 0.7
+# #9: Enter must NOT approve RemoteDesktop consent even after the 600 ms grace period.
 wtype -k Return
-wait_for "grep -q '^started devices=7' $work/rd2.out" && pass "consent approved via Enter: $(grep '^started' "$work/rd2.out")" || { fail "start failed: $(cat "$work/rd2.out")"; finish; }
+sleep 0.2
+if rd_status | jq -e '.prompt.kind == "consent"' >/dev/null; then
+    pass "Enter does not approve RemoteDesktop consent"
+else
+    fail "Enter unexpectedly approved RemoteDesktop consent"
+fi
+wtype -k a
+wait_for "grep -q '^started devices=7' $work/rd2.out" && pass "consent approved via A key: $(grep '^started' "$work/rd2.out")" || { fail "start failed: $(cat "$work/rd2.out")"; finish; }
 sleep 0.2
 "$BIN/ri3-agent" user-screenshot -o "$OUT/remote-desktop-active.png" >/dev/null
 
-# Direct D-Bus keyboard (evdev KEY_A=30, keysym 'b'=0x62)
+# #10: wl_touch IS advertised while a touchscreen RemoteDesktop session is active.
+if wayland-info -i wl_seat 2>/dev/null | grep -q 'capabilities:.*touch'; then
+    pass "wl_touch dynamically added during touchscreen RemoteDesktop session"
+else
+    fail "wl_touch missing during touchscreen RemoteDesktop session"
+fi
+
+# #1: Direct impl.portal injection / ConnectToEIS on an ACTIVE session handle must be rejected!
+active_session=$(grep '^started ' "$work/rd2.out" | sed -n 's/.*session=\([^ ]*\).*/\1/p')
+direct_inj=$(gdbus call --session --dest org.freedesktop.impl.portal.desktop.ri3 \
+    --object-path /org/freedesktop/portal/desktop \
+    --method org.freedesktop.impl.portal.RemoteDesktop.NotifyKeyboardKeycode \
+    "$active_session" '{}' 30 1 2>&1)
+echo "$direct_inj" | grep -q 'AccessDenied' \
+    && pass "direct impl.portal NotifyKeyboardKeycode on active session rejected with AccessDenied" \
+    || fail "direct NotifyKeyboardKeycode was not rejected: $direct_inj"
+direct_eis=$(gdbus call --session --dest org.freedesktop.impl.portal.desktop.ri3 \
+    --object-path /org/freedesktop/portal/desktop \
+    --method org.freedesktop.impl.portal.RemoteDesktop.ConnectToEIS \
+    "$active_session" org.ri3.RemoteTest '{}' 2>&1)
+echo "$direct_eis" | grep -q 'AccessDenied' \
+    && pass "direct impl.portal RemoteDesktop.ConnectToEIS on active session rejected with AccessDenied" \
+    || fail "direct ConnectToEIS was not rejected: $direct_eis"
+
+# Direct D-Bus keyboard (evdev KEY_A=30, keysym 'b'=0x62) + #7 out-of-range keycode ignored safely
 clear_logs
 $M -q '[title="^key-win$"] focus'
 sleep 0.1
+echo "key 10000 1" >&3
 echo "key 30 1" >&3
 echo "key 30 0" >&3
 echo "keysym 98 1" >&3
 echo "keysym 98 0" >&3
-wait_for "grep -q '^key a' $work/keys && grep -q '^key b' $work/keys" && pass "D-Bus NotifyKeyboardKeycode and NotifyKeyboardKeysym reach focused window" || fail "D-Bus keys missing: $(keys_seen)"
+wait_for "grep -q '^key a' $work/keys && grep -q '^key b' $work/keys" && pass "D-Bus NotifyKeyboardKeycode/Keysym reach focused window (out-of-range keycode safely ignored)" || fail "D-Bus keys missing: $(keys_seen)"
 
-# Direct D-Bus pointer motion + button + scroll into right-half ptr-win (move right by +960, down by +360)
+# Direct D-Bus pointer motion + button + #3 extreme/NaN scroll values + normal scroll
 clear_logs
 echo "motion 960 360" >&3
 echo "motion 10 5" >&3
 echo "button 272 1" >&3
 echo "button 272 0" >&3
+echo "scroll_axis 0 1e300" >&3
+echo "scroll_axis NaN inf" >&3
 echo "scroll 0 2" >&3
 wait_for "grep -q '^motion ' $work/ptr && grep -q '^button 272 pressed' $work/ptr && grep -q '^axis vertical ' $work/ptr" \
-    && pass "D-Bus pointer motion, button, and scroll reach window" \
+    && pass "D-Bus pointer motion, button, and scroll work (extreme/NaN scroll safely bounded)" \
     || fail "D-Bus pointer missing: $(ptr_seen)"
 
-# EIS (ConnectToEIS) sender: keyboard + pointer
+# EIS (ConnectToEIS) sender: keyboard + pointer + #7 reject second EIS connection on same session
 $M -q '[title="^key-win$"] focus'
 sleep 0.1
 clear_logs
 echo "eis_connect" >&3
 wait_for "grep -q '^eis_ready' $work/rd2.out" && pass "EIS sender connected: $(grep '^eis_ready' "$work/rd2.out")" || fail "EIS connect failed: $(cat "$work/rd2.out")"
+echo "eis_connect" >&3
+wait_for "grep -q '^eis_error ' $work/rd2.out" && pass "second ConnectToEIS on same session rejected" || fail "second ConnectToEIS was not rejected: $(cat "$work/rd2.out")"
 # evdev KEY_E = 18
 echo "eis_key 18 1" >&3
 echo "eis_key 18 0" >&3
@@ -150,16 +205,26 @@ wait_for "grep -q '^motion ' $work/ptr && grep -q '^button 272 pressed' $work/pt
     && pass "EIS pointer motion and button reach window" \
     || fail "EIS pointer missing: $(ptr_seen)"
 
-# ----- 3. Session lock blocks ALL portal input (D-Bus + EIS) and new sessions -----
+# ----- 3. Session lock releases held remote modifiers (#4) and blocks ALL portal input -----
 $M -q '[title="^key-win$"] focus'
 sleep 0.1
 clear_logs
+# Hold Left Shift (evdev 42) from RemoteDesktop right before locking.
+echo "key 42 1" >&3
+sleep 0.1
 rm -f "$work/unlock"
 "$TC" lock "$work/unlock" >"$work/locker.out" 2>/dev/null &
 locker_pid=$!
 wait_for "grep -q '^locked' $work/locker.out" || { fail "locker did not lock"; finish; }
 
+# #4: Typing a lowercase key into the lock screen must produce lowercase 'a' (remote Shift was released on lock).
+wtype -k a
+wait_for "grep -q '^key a' $work/locker.out" \
+    && pass "held remote Shift released before lock (locker received lowercase 'a')" \
+    || fail "held remote Shift leaked into locker: $(cat "$work/locker.out")"
+
 # Try D-Bus key, EIS key, and EIS pointer while locked.
+: >"$work/locker.out"
 echo "key 30 1" >&3
 echo "key 30 0" >&3
 echo "eis_key 18 1" >&3
@@ -187,11 +252,21 @@ echo "eis_key 32 1" >&3
 echo "eis_key 32 0" >&3
 wait_for "grep -q '^key d' $work/keys" && pass "EIS input resumes after unlock" || fail "input did not resume after unlock: $(keys_seen)"
 
-# ----- 4. Super+Escape immediately stops active RemoteDesktop session -----
+# ----- 4. Super+Escape (#2) works even while RemoteDesktop holds Shift AND starts a titlebar drag -----
+echo "key 42 1" >&3
+echo "eis_motion_abs 100 10" >&3
+echo "button 272 1" >&3
+sleep 0.1
 wtype -M logo -k Escape -m logo
-wait_for "rd_status | jq -e '.sessions == []'" && pass "Super+Escape stops active RemoteDesktop session" || fail "Super+Escape did not stop session"
+wait_for "rd_status | jq -e '.sessions == []'" && pass "Super+Escape stops RemoteDesktop even with remote-held Shift and mouse drag" || fail "Super+Escape did not stop session"
 wait_for "grep -q '^closed' $work/rd2.out" && pass "client notified via Session::Closed" || fail "client did not receive Session::Closed"
 wait_for "grep -q '^eis_disconnected' $work/rd2.out" && pass "EIS client disconnected" || fail "EIS client was not disconnected"
+# #10: wl_touch removed again once touchscreen RemoteDesktop session ended.
+if wayland-info -i wl_seat 2>/dev/null | grep -q 'capabilities:.*touch'; then
+    fail "wl_touch still advertised after RemoteDesktop session ended"
+else
+    pass "wl_touch removed after touchscreen RemoteDesktop session ended"
+fi
 clear_logs
 echo "key 30 1" >&3
 echo "key 30 0" >&3
@@ -252,6 +327,9 @@ $M -t remote-desktop "{\"action\":\"pick\",\"hint\":\"$hint\"}" | jq -e '.succes
 wait_for "grep -q '^started ' $work/rd4.out" || { fail "persist session did not start: $(cat "$work/rd4.out")"; finish; }
 tok4=$(grep '^started ' "$work/rd4.out" | sed -n 's/.*restore_token=\([^ ]*\).*/\1/p')
 [ -n "$tok4" ] && pass "Allow & remember issued restore_token" || fail "no restore_token returned on Allow & remember"
+rd_status | jq -e '(.grants | length) == 1' >/dev/null \
+    && pass "ri3-msg -t remote-desktop lists remembered grant" \
+    || fail "remembered grant missing from status: $(rd_status)"
 echo quit >&3
 exec 3>&-
 wait "$pid4" 2>/dev/null
@@ -264,21 +342,38 @@ if [ -n "$tok4" ]; then
     pid5=$!
     exec 3>"$work/cmd5"
     if wait_for "grep -q '^started ' $work/rd5.out" 80; then
-        pass "restored RemoteDesktop+ScreenCast with restore_token without prompting"
+        pass "restored RemoteDesktop+ScreenCast with HMAC-signed restore_token without prompting"
     else
         fail "restore_token did not restore without prompting: $(cat "$work/rd5.out")"
         $M -t remote-desktop '{"action":"deny"}' >/dev/null 2>&1
     fi
-    # Clicking the [Stop] button on the active-session indicator pill ends the session.
+    # #2 + #8: Clicking [Stop] pill works even during a remote-held mouse drag AND revokes the remembered grant!
+    echo "motion_abs 0 100 10" >&3
+    echo "button 272 1" >&3
     sleep 0.2
     "$PC" vpointer abs 975 25 click >/dev/null
     wait_for "rd_status | jq -e '.sessions == []'" 50 \
-        && pass "clicking the on-screen [Stop] indicator pill stops the session" \
+        && pass "clicking [Stop] indicator pill stops session even during remote drag" \
         || fail "clicking [Stop] pill did not stop session"
+    rd_status | jq -e '(.grants | length) == 0' >/dev/null \
+        && pass "user Stop revoked remembered RemoteDesktop grant" \
+        || fail "grant still present after user Stop: $(rd_status)"
     echo quit >&3
     exec 3>&-
     wait "$pid5" 2>/dev/null
     rm -f "$work/cmd5"
+
+    # #8: Re-using the revoked restore_token must now open the consent prompt again!
+    "$RD" --app org.ri3.RemoteTest --devices 3 --cast-types 1 --persist-mode 2 --restore-token "$tok4" \
+        </dev/null >"$work/rd6.out" 2>"$OUT/remote-desktop-6.log" &
+    pid6=$!
+    if wait_for "rd_status | jq -e '.prompt.kind == \"consent\"'" 50; then
+        pass "revoked restore_token no longer bypasses consent"
+        $M -t remote-desktop '{"action":"deny"}' >/dev/null
+    else
+        fail "revoked restore_token bypassed consent: $(cat "$work/rd6.out")"
+    fi
+    wait "$pid6" 2>/dev/null
 fi
 
 finish

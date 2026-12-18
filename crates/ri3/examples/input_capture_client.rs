@@ -65,10 +65,11 @@ fn parse_args() -> Options {
     o
 }
 
-fn connect_eis_receiver(fd: std::os::fd::OwnedFd) {
+fn connect_eis_receiver(fd: std::os::fd::OwnedFd, expected_devices: u32) -> UnixStream {
+    let stream = UnixStream::from(fd);
+    let handle = stream.try_clone().expect("clone EIS stream");
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let stream = UnixStream::from(fd);
         let context = ei::Context::new(stream).expect("ei context");
         let (conn, events) = context.handshake_blocking("ri3-ic-test", ContextType::Receiver).expect("ei handshake");
         let mut ready_tx = Some(ready_tx);
@@ -94,7 +95,7 @@ fn connect_eis_receiver(fd: std::os::fd::OwnedFd) {
                 }
                 EiEvent::DeviceResumed(_) => {
                     resumed += 1;
-                    if resumed >= 2
+                    if resumed >= expected_devices
                         && let Some(tx) = ready_tx.take()
                     {
                         let _ = tx.send(());
@@ -133,6 +134,7 @@ fn connect_eis_receiver(fd: std::os::fd::OwnedFd) {
     });
     let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(5));
     say("eis_ready");
+    handle
 }
 
 async fn run(o: Options) -> zbus::Result<u32> {
@@ -184,7 +186,7 @@ async fn run(o: Options) -> zbus::Result<u32> {
         .get("restore_token")
         .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
         .unwrap_or_default();
-    say(&format!("started capabilities={caps} restore_token={token}"));
+    say(&format!("started capabilities={caps} restore_token={token} session={session}"));
 
     let (tx, mut rx) = mpsc::unbounded::<String>();
     std::thread::spawn(move || {
@@ -197,6 +199,8 @@ async fn run(o: Options) -> zbus::Result<u32> {
 
     let mut seq = 0u32;
     let mut session_closed = false;
+    let mut eis_handle: Option<UnixStream> = None;
+    let expected_devices = u32::from((caps & 1) != 0) + u32::from((caps & 2) != 0);
     loop {
         enum Next {
             Cmd(String),
@@ -305,12 +309,19 @@ async fn run(o: Options) -> zbus::Result<u32> {
                 }
             }
             ["eis_connect"] => {
-                let fd: zbus::OwnedFd = conn
-                    .call_method(Some(DEST), PATH, Some(IC), "ConnectToEIS", &(&session, Vardict::new()))
-                    .await?
-                    .body()
-                    .deserialize()?;
-                connect_eis_receiver(fd.into());
+                match conn.call_method(Some(DEST), PATH, Some(IC), "ConnectToEIS", &(&session, Vardict::new())).await {
+                    Ok(reply) => match reply.body().deserialize::<zbus::OwnedFd>() {
+                        Ok(fd) => eis_handle = Some(connect_eis_receiver(fd.into(), expected_devices.max(1))),
+                        Err(err) => say(&format!("eis_error {err}")),
+                    },
+                    Err(err) => say(&format!("eis_error {err}")),
+                }
+            }
+            ["eis_disconnect"] => {
+                if let Some(stream) = eis_handle.take() {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+                say("eis_closed");
             }
             ["enable"] => {
                 conn.call_method(Some(DEST), PATH, Some(IC), "Enable", &(&session, Vardict::new())).await?;

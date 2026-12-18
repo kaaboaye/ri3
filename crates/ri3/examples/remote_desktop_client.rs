@@ -254,7 +254,7 @@ async fn run(o: Options) -> zbus::Result<u32> {
         .get("restore_token")
         .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
         .unwrap_or_default();
-    say(&format!("started devices={devices} streams={} restore_token={token}", stream_ids.join(",")));
+    say(&format!("started devices={devices} streams={} restore_token={token} session={session}", stream_ids.join(",")));
 
     let (tx, mut rx) = mpsc::unbounded::<String>();
     std::thread::spawn(move || {
@@ -330,6 +330,11 @@ async fn run(o: Options) -> zbus::Result<u32> {
                 let _ = conn.call_method(Some(DEST), PATH, Some(RD), "NotifyPointerAxisDiscrete", &(&session, Vardict::new(), axis, steps)).await;
                 say("ok");
             }
+            ["scroll_axis", dx, dy] => {
+                let (dx, dy): (f64, f64) = (dx.parse().unwrap(), dy.parse().unwrap());
+                let _ = conn.call_method(Some(DEST), PATH, Some(RD), "NotifyPointerAxis", &(&session, Vardict::new(), dx, dy)).await;
+                say("ok");
+            }
             ["touch_down", stream, slot, x, y] => {
                 let stream: u32 = stream.parse().unwrap();
                 let slot: u32 = slot.parse().unwrap();
@@ -343,12 +348,13 @@ async fn run(o: Options) -> zbus::Result<u32> {
                 say("ok");
             }
             ["eis_connect"] => {
-                let fd: zbus::OwnedFd = conn
-                    .call_method(Some(DEST), PATH, Some(RD), "ConnectToEIS", &(&session, Vardict::new()))
-                    .await?
-                    .body()
-                    .deserialize()?;
-                eis = Some(connect_eis_sender(fd.into()));
+                match conn.call_method(Some(DEST), PATH, Some(RD), "ConnectToEIS", &(&session, Vardict::new())).await {
+                    Ok(reply) => match reply.body().deserialize::<zbus::OwnedFd>() {
+                        Ok(fd) => eis = Some(connect_eis_sender(fd.into())),
+                        Err(err) => say(&format!("eis_error {err}")),
+                    },
+                    Err(err) => say(&format!("eis_error {err}")),
+                }
             }
             ["eis_key", code, state] => {
                 let code: u32 = code.parse().unwrap();

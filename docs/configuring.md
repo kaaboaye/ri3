@@ -264,26 +264,28 @@ With [desktop portals](running.md#desktop-portals) installed, ri3 implements `or
 
 ### Consent and safety
 
-- **Explicit consent every time:** Before a session starts, ri3 dims the desktop and displays a consent prompt naming the app and requested devices. Keys and clicks are ignored for 600 ms while you may still be typing. Press `Enter` to allow once, or `Escape` to deny.
-- **No silent persistence:** Even when an app requests `persist_mode` (`restore_token`), pressing `Enter` grants only the current session. Permission is remembered only if you explicitly choose **Allow & remember** (`R`). Combined `RemoteDesktop` + `ScreenCast` sessions open the source picker right after consent.
-- **Visible active indicator:** While a `RemoteDesktop` session is active or an `InputCapture` session is armed/capturing, ri3 draws a status banner in the top-right corner of each monitor (excluded from screen casts and screenshots) with a clickable **Stop** button.
-- **`Super+Escape` always takes control back:** Pressing `Super+Escape` on your keyboard immediately releases active `InputCapture` back to the local desktop, or terminates active `RemoteDesktop` sessions.
-- **Session lock and prompts:** While the screen is locked, all `RemoteDesktop` input is blocked, active `InputCapture` is immediately deactivated, and new sessions are refused. `RemoteDesktop` input is also ignored while any ri3 consent or picker prompt is open.
+- **Explicit consent every time:** Before a session starts, ri3 dims the desktop and displays a consent prompt naming the app and requested devices. Keys and clicks are ignored for 600 ms (reset on any key or click during that window) while you may still be typing or clicking. `Enter` is deliberately ignored; press `A` (or click **Allow once: A**) to allow once, or `Escape` to deny.
+- **No silent persistence (HMAC-signed grants):** Even when an app requests `persist_mode` (`restore_token`), allowing once (`A`) grants only the current session. Permission is remembered only if you explicitly choose **Allow & remember** (`R`). Restore tokens are signed with HMAC-SHA256 using a per-user secret in `$XDG_STATE_HOME/ri3/portal-secret` (`0600`) and bound to the app id, device mask, and active grant record in `$XDG_STATE_HOME/ri3/portal-grants.json` (`0600`). Stopping a session as the user (**Stop** button, `Super+Escape`, or `ri3-msg ... stop`) automatically revokes its remembered grant. Combined `RemoteDesktop` + `ScreenCast` sessions open the source picker right after consent.
+- **Visible active indicator:** While a `RemoteDesktop` session is active or an `InputCapture` session is armed/capturing, ri3 draws a status banner in the top-right corner of each monitor (above drag icons and IM popups, excluded from screen casts and screenshots) with a clickable **Stop** button that works even during a remote-initiated drag.
+- **`Super+Escape` always takes control back:** Pressing `Super+Escape` on a local keyboard is evaluated using only local modifiers—before prompts, drags, bindings, and shortcut inhibitors—so a remote app holding modifiers or a drag cannot block it. It immediately releases active `InputCapture` back to the local desktop, or terminates active `RemoteDesktop` sessions.
+- **Session lock, isolation, and limits:** All `impl.portal` methods reject any D-Bus sender other than the current owner of `org.freedesktop.portal.Desktop`. When the screen locks, held remote keys/buttons/touches are released cleanly before locking, all `RemoteDesktop` input is blocked, active `InputCapture` is deactivated, and new sessions are refused. `wl_touch` is advertised on the seat only while a touchscreen `RemoteDesktop` session is active. `RemoteDesktop` and `InputCapture` sessions close cleanly across `./update` restarts.
 
 ### IPC control (`ri3-msg -t remote-desktop` and `-t input-capture`)
 
 ```sh
-ri3-msg -t remote-desktop                                 # list active sessions and open prompt
+ri3-msg -t remote-desktop                                 # list active sessions, remembered grants, and open prompt
 ri3-msg -t remote-desktop '{"action":"allow"}'            # allow open consent prompt once
-ri3-msg -t remote-desktop '{"action":"allow","remember":true}'  # allow and issue restore_token
+ri3-msg -t remote-desktop '{"action":"allow","remember":true}'  # allow and issue signed restore_token
 ri3-msg -t remote-desktop '{"action":"deny"}'             # deny open prompt or picker
 ri3-msg -t remote-desktop '{"action":"pick","hint":"a"}'  # pick source for combined RemoteDesktop+ScreenCast
-ri3-msg -t remote-desktop '{"action":"stop","all":true}'  # stop all sessions (or "id":1 / "session":"...")
+ri3-msg -t remote-desktop '{"action":"stop","all":true}'  # stop all sessions and revoke their grants (or "id":1 / "session":"...")
+ri3-msg -t remote-desktop '{"action":"revoke","all":true}' # revoke remembered grants (or "id":"..." / "app_id":"...")
 
-ri3-msg -t input-capture                                  # list active sessions, zones and open prompt
+ri3-msg -t input-capture                                  # list active sessions, zones, remembered grants, and open prompt
 ri3-msg -t input-capture '{"action":"allow"}'             # allow open consent prompt once
 ri3-msg -t input-capture '{"action":"release"}'           # release ongoing capture
-ri3-msg -t input-capture '{"action":"stop","all":true}'   # stop all sessions (or "id":1 / "session":"...")
+ri3-msg -t input-capture '{"action":"stop","all":true}'   # stop all sessions and revoke their grants (or "id":1 / "session":"...")
+ri3-msg -t input-capture '{"action":"revoke","all":true}' # revoke remembered grants (or "id":"..." / "app_id":"...")
 ```
 
 ## Screenshots for apps
