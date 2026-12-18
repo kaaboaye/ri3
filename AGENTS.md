@@ -35,7 +35,8 @@ work (subagents leave it to whoever merges their branch).
 - Clean up when something actually grows, without micromanaging: `./dev cargo clean` once `target/` passes ~15 GB.
 - After rebuilding the `ri3-dev` image, remove the previous image by its ID (`docker image rm <old id>`).
   Never run global prunes (`docker system/image/builder prune`): other projects' images and cache live there.
-- Scratch files go in `/tmp/claude-1000/ri3`; delete them when done. Screenshots and logs from e2e runs go in
+- Scratch files go in a directory of your own under `/tmp/claude-1000/ri3/` (e.g. `/tmp/claude-1000/ri3/<branch>`); delete
+  that one when done, never the shared parent: other agents work in there at the same time. Screenshots and logs from e2e runs go in
   `target/e2e/` so `cargo clean` removes them too.
 
 ## Keeping compile times low
