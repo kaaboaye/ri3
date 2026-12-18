@@ -114,15 +114,18 @@ ri3-msg -t timings | jq -c '.[]'
 Example output (all times in milliseconds from the triggering command or event):
 
 ```json
-{"cause":"resize set width 70 ppt","ago":4236.0,"asked":0.1,"windows":[{"window":"chromium#1","drew":61.0},{"window":"foot#2","drew":7.0}],"shown":7.1,"presented":14.9}
+{"cause":"resize set width 70 ppt","ago":4236.0,"input":-0.2,"asked":0.1,"windows":[{"window":"chromium#1","drew":61.0},{"window":"foot#2","drew":7.0}],"shown":7.1,"rendered":9.3,"presented":14.9}
 ```
 
+- `input`: when the key or button behind the command went down (negative: before the command ran). Large values mean
+  ri3 was busy when the key came.
 - `asked`: when affected windows were sent their new sizes.
 - `windows[].drew`: when each window committed its redrawn buffer.
 - `shown`: when the new layout snapshot went live.
+- `rendered`: when the first frame with it was drawn and handed to the monitor.
 - `presented`: when the frame reached the monitor.
 
-Notice that `shown` (7.1 ms) did not wait for `chromium#1` (61.0 ms): ri3 waits at most 30 ms per transaction and skips waiting for windows that missed the deadline previously.
+Notice that `shown` (7.1 ms) did not wait for `chromium#1` (61.0 ms): ri3 waits at most 30 ms per transaction and skips waiting for windows that missed the deadline previously. From `rendered` to `presented` the frame waited for the monitor's refresh.
 
 For display-specific troubleshooting:
 

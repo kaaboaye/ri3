@@ -6,8 +6,10 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use ri3_tree::WindowId;
+use smithay::backend::input::InputTime;
 use serde::{Serialize, Serializer};
 
+use crate::frames::frame_time;
 use crate::state::Ri3;
 
 /// How many changes are kept.
@@ -23,6 +25,10 @@ struct Change {
     /// How long ago that was when somebody asked for this list.
     #[serde(serialize_with = "ago", rename = "ago")]
     at: Instant,
+    /// When the key or button that caused it went down, by the kernel's clock: negative, by as long as it waited to be
+    /// handled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<f64>,
     /// When the windows were asked for their new sizes: later than 0 if another layout was in the way.
     #[serde(skip_serializing_if = "Option::is_none")]
     asked: Option<f64>,
@@ -32,6 +38,9 @@ struct Change {
     /// When the layout became the one to draw.
     #[serde(skip_serializing_if = "Option::is_none")]
     shown: Option<f64>,
+    /// When the first picture with it was drawn and on its way to a monitor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rendered: Option<f64>,
     /// When the first picture with it was on a monitor. Missing if it looked the same as before.
     #[serde(skip_serializing_if = "Option::is_none")]
     presented: Option<f64>,
@@ -62,8 +71,10 @@ enum State {
 #[derive(Default)]
 pub struct Timings {
     changes: VecDeque<Change>,
-    /// What happened last, and when.
-    cause: Option<(String, Instant)>,
+    /// What happened last, when, and when the input that led to it happened (ms before).
+    cause: Option<(String, Instant, Option<f64>)>,
+    /// When the key or button being handled went down (`CLOCK_MONOTONIC`).
+    input: Option<Duration>,
 }
 
 fn ms(since: Instant, until: Instant) -> f64 {
@@ -78,21 +89,31 @@ impl Timings {
     /// Something happens that may change the layout. The first cause counts: a command may lead to others.
     pub fn cause(&mut self, what: impl Into<String>) {
         let now = Instant::now();
-        if self.cause.as_ref().is_none_or(|(_, at)| now.duration_since(*at) >= RELATED) {
-            self.cause = Some((what.into(), now));
+        if self.cause.as_ref().is_none_or(|(_, at, _)| now.duration_since(*at) >= RELATED) {
+            let input = self.input.map(|at| -(frame_time().saturating_sub(at).as_secs_f64() * 10_000.0).round() / 10.0);
+            self.cause = Some((what.into(), now, input));
         }
+    }
+
+    /// A key or button went down or up at `time`, and is being handled until [`Timings::handled`].
+    pub fn input(&mut self, time: InputTime) {
+        self.input = Some(Duration::from_micros(time.micros()));
+    }
+
+    pub fn handled(&mut self) {
+        self.input = None;
     }
 
     /// There is a new layout to show.
     pub fn queued(&mut self) {
         let now = Instant::now();
-        let related = self.cause.take().filter(|(_, at)| now.duration_since(*at) < RELATED);
-        let (cause, at) = related.unwrap_or_else(|| ("a window".into(), now));
+        let related = self.cause.take().filter(|(_, at, _)| now.duration_since(*at) < RELATED);
+        let (cause, at, input) = related.unwrap_or_else(|| ("a window".into(), now, None));
         if self.changes.len() == KEPT {
             self.changes.pop_front();
         }
-        let (asked, shown, presented) = (None, None, None);
-        self.changes.push_back(Change { cause, at, asked, windows: Vec::new(), shown, presented, state: State::Queued });
+        let (asked, shown, rendered, presented, windows) = (None, None, None, None, Vec::new());
+        self.changes.push_back(Change { cause, at, input, asked, windows, shown, rendered, presented, state: State::Queued });
     }
 
     /// The queued layout (and those it replaced) got its turn: these windows have to draw a new size.
@@ -128,8 +149,10 @@ impl Timings {
 
     /// A frame was drawn: it is on its way to the monitor, or no different from the one that is there.
     pub fn rendered(&mut self, damage: bool) {
+        let now = Instant::now();
         for change in self.changes.iter_mut().filter(|c| c.state == State::Shown) {
             change.state = if damage { State::Rendered } else { State::Done };
+            change.rendered = damage.then(|| ms(change.at, now));
         }
     }
 
@@ -169,7 +192,9 @@ mod tests {
     #[test]
     fn a_layout_is_followed_to_the_monitor() {
         let mut t = Timings::default();
+        t.input(InputTime::from_micros(frame_time().saturating_sub(Duration::from_millis(2)).as_micros() as u64));
         t.cause("split h");
+        t.handled();
         t.queued();
         t.asked(&[(A, "a".into())]);
         t.queued();
@@ -180,8 +205,9 @@ mod tests {
         let first = &t.changes[0];
         assert_eq!((first.cause.as_str(), first.state), ("split h", State::Done));
         assert!(first.windows[0].drew.is_some() && first.shown.is_some() && first.presented.is_some());
+        assert!(first.rendered.is_some() && first.input.is_some_and(|ms| ms <= -2.0), "{first:?}");
         let second = &t.changes[1];
-        assert_eq!((second.cause.as_str(), second.state, second.asked), ("a window", State::Queued, None));
+        assert_eq!((second.cause.as_str(), second.state, second.asked, second.input), ("a window", State::Queued, None, None));
     }
 
     #[test]

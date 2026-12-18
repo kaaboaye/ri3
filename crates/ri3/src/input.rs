@@ -43,7 +43,9 @@ impl Ri3 {
         match event {
             InputEvent::Keyboard { event, .. } => {
                 self.use_real_keyboard();
+                self.timings.input(Event::time(&event));
                 self.handle_key(event.key_code(), event.state(), Event::time(&event));
+                self.timings.handled();
             }
             InputEvent::PointerMotion { event, .. } => {
                 self.frame_clock.last_action = None;
@@ -58,7 +60,9 @@ impl Ri3 {
                 self.pointer_motion_to(pos, event.time());
             }
             InputEvent::PointerButton { event, .. } => {
+                self.timings.input(event.time());
                 self.pointer_button(event.button_code(), event.state(), event.time());
+                self.timings.handled();
             }
             InputEvent::PointerAxis { event, .. } => {
                 self.frame_clock.last_action = None;
