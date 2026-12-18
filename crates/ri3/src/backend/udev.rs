@@ -175,6 +175,8 @@ struct Connector {
     cursor_on_primary: bool,
     /// The currently queued frame only updated the hardware cursor plane (no scene changes).
     cursor_only_frame: bool,
+    /// A new layout is to be drawn: its frame does not wait for windows' answers.
+    layout: bool,
     /// Turned off through output power management: not drawn until it is turned on again.
     powered_off: bool,
     /// Clients waiting to hear when the queued frame reaches the screen (`presentation-time`).
@@ -228,8 +230,12 @@ mod frame_schedule {
             matches!(self.state, State::Queued)
         }
 
-        pub(super) fn is_retrying(&self) -> bool {
-            matches!(self.state, State::Waiting(Wait::Retry))
+        /// What the next frame waits for, if it waits.
+        pub(super) fn waiting(&self) -> Option<Wait> {
+            match self.state {
+                State::Waiting(wait) => Some(wait),
+                _ => None,
+            }
         }
 
         pub(super) fn set_idle(&mut self, handle: &LoopHandle<'static, Ri3>) {
@@ -283,6 +289,9 @@ enum Wait {
     Retry,
     /// There is time until the next vblank, in which more may change.
     Pace,
+    /// The frame answers an action and may be shown at once, but more windows still have to draw their answer to it,
+    /// which it waits for (see `Layouts::answers_owed_until`).
+    Answers,
 }
 
 /// What may be shown by the display controller itself instead of being drawn into the monitor's framebuffer.
@@ -1456,6 +1465,7 @@ impl Ri3 {
             cursor_on_plane: false,
             cursor_on_primary: false,
             cursor_only_frame: false,
+            layout: false,
             powered_off: asleep,
             feedback: None,
             locked_frame: false,
@@ -1708,7 +1718,12 @@ impl Ri3 {
                 conn.cursor_redraw |=
                     !self.cursor_damaged_outputs.is_empty() && self.cursor_damaged_outputs.contains(&conn.output);
                 conn.cursor_image_dirty |= cursor_image;
-                if at_once && conn.frame.is_retrying() {
+                conn.layout |= at_once;
+                // A new layout does not wait for a retry, nor for answers, and once they are all there neither does the
+                // frame that waited for them.
+                let answered = || self.layouts.answers_owed_until(Instant::now(), refresh_period(&conn.output)).is_none();
+                let waiting = conn.frame.waiting();
+                if (at_once && waiting.is_some_and(|wait| wait != Wait::Pace)) || (waiting == Some(Wait::Answers) && answered()) {
                     conn.frame.set_idle(&self.loop_handle);
                 }
                 // A monitor whose frame waits for the layout is drawn when the layout is shown.
@@ -1753,20 +1768,27 @@ impl Ri3 {
         let Some(device) = udev.devices.get_mut(&id.node) else { return };
         let Some(conn) = device.connectors.get_mut(&id.crtc) else { return };
         let now = frame_time();
-        let at_once = !late_frames || own_pace || (!cursor_only && device.async_flip && conn.changes.isolated(action, now));
-        let start = if at_once {
-            None
+        let answers = !cursor_only && device.async_flip && conn.changes.isolated(action, now);
+        let at_once = !late_frames || own_pace || answers;
+        // What windows draw in answer to the action waits for the others' answers, at most a refresh after the change.
+        let owed = (answers && !own_pace && !conn.layout)
+            .then(|| self.layouts.answers_owed_until(Instant::now(), refresh_period(&conn.output)))
+            .flatten();
+        let (start, wait) = if let Some(owed) = owed {
+            (Some(now + owed.saturating_duration_since(Instant::now())), Wait::Answers)
+        } else if at_once {
+            (None, Wait::Pace)
         } else {
             let last = vblank.or_else(|| {
                 (!conn.pace.has_fresh_vblank(now)).then(|| last_vblank(device.drm.device(), conn)).flatten()
             });
             let start = conn.pace.start(last, timing(conn), now);
             tracing::debug!(target: "ri3::frames", output = conn.output.name(), ?now, ?last, ?start, pace = ?conn.pace, "pace");
-            start
+            (start, Wait::Pace)
         };
         let waiting = start.is_some_and(|start| {
             let due = Instant::now() + start.saturating_sub(now);
-            conn.frame.wait(&self.loop_handle, due, Wait::Pace)
+            conn.frame.wait(&self.loop_handle, due, wait)
         });
         if !waiting {
             self.render_connector(id, false);
@@ -1810,6 +1832,11 @@ impl Ri3 {
             && let Some(conn) = udev.connector(id)
         {
             conn.pace.queued(started, frame_time(), paced);
+        }
+        if !matches!(outcome, RenderOutcome::Skipped)
+            && let Some(conn) = udev.connector(id)
+        {
+            conn.layout = false;
         }
         if !matches!(outcome, RenderOutcome::Skipped) {
             // Decoration buffers not used for a while are dropped once every lit monitor drew a frame.

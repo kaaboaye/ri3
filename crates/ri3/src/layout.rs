@@ -198,6 +198,17 @@ impl Layouts {
     pub fn holds_frames_on(&self, output: &str) -> bool {
         self.held_outputs.iter().any(|o| o == output) && self.holds_frames()
     }
+
+    /// Until when a frame that answers a change may wait for more windows to draw their answer to it, so that their
+    /// answers come in one frame instead of one each (on a monitor that tears for them, a tear each): windows told
+    /// about their focus, or asked for a new size and not known to take longer than a layout waits, that have not drawn
+    /// it yet. At most a `refresh` after they were told, when, kept in step with the monitor, the frame would have come
+    /// anyway.
+    pub fn answers_owed_until(&self, now: Instant, refresh: Duration) -> Option<Instant> {
+        let told = self.focus_told.values().map(|told| told.since);
+        let asked = self.asked.iter().filter(|(id, _)| !self.slow.contains(*id)).map(|(_, since)| *since);
+        told.chain(asked).map(|since| since + refresh).filter(|until| *until > now).max()
+    }
 }
 
 impl Ri3 {
@@ -859,4 +870,30 @@ fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<(Seri
 fn output_of(layout: &Snapshot, window: WindowId) -> Option<&str> {
     let shows = |item: &Item| matches!(item, Item::Window { window: w, .. } if *w == window);
     layout.outputs.iter().find(|o| o.items.iter().any(shows)).map(|o| o.name.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REFRESH: Duration = Duration::from_micros(16_667);
+
+    #[test]
+    fn a_frame_waits_for_the_answers_still_owed_to_a_change_at_most_a_refresh() {
+        let event_loop = smithay::reexports::calloop::EventLoop::<'static, Ri3>::try_new().expect("event loop");
+        let mut layouts = Layouts::new(&event_loop.handle());
+        let now = Instant::now();
+        assert_eq!(layouts.answers_owed_until(now, REFRESH), None, "nobody was told anything");
+        let told = now - Duration::from_millis(2);
+        let worth = Duration::from_millis(8);
+        layouts.focus_told.insert(WindowId(1), FocusTold { serial: 1, since: told, in_view: true, worth });
+        assert_eq!(layouts.answers_owed_until(now, REFRESH), Some(told + REFRESH));
+        assert_eq!(layouts.answers_owed_until(told + REFRESH, REFRESH), None, "not after a refresh");
+        layouts.focus_told.clear();
+        layouts.asked.insert(WindowId(2), told);
+        layouts.slow.insert(WindowId(2));
+        assert_eq!(layouts.answers_owed_until(now, REFRESH), None, "a window that took longer than a layout waits");
+        layouts.slow.clear();
+        assert_eq!(layouts.answers_owed_until(now, REFRESH), Some(told + REFRESH), "a new size");
+    }
 }

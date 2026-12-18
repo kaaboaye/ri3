@@ -4,6 +4,11 @@
 //! tab that comes into view and draws itself after the layout did not wait for it. Kept in step with vblank, each of those
 //! would come a refresh after the one before. Only a few frames, and only shortly after the action: anything that keeps
 //! changing stays in step. The start of an animation triggered by a click is indistinguishable from such an answer.
+//!
+//! Each of those frames would be a tear of its own. So a frame with what one window drew waits for the others that were
+//! told something by the same change and have not drawn it yet, at most until it would have come in step with the
+//! monitor (`Layouts::answers_owed_until`): windows the layout did not wait for, because they were slow before, come in
+//! one frame after it, not one each.
 
 use std::time::Duration;
 

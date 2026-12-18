@@ -70,16 +70,19 @@ impl Ri3 {
     /// Headless and nested outputs have no vblank: render once something changed, at most once per frame
     /// interval. Nothing changes → no wakeups. A new layout does not wait for a frame that showed nothing new, as it
     /// does not on a monitor, and neither do the frames that answer an action, as they would not on a monitor that may
-    /// tear for them.
+    /// tear for them; except to have the answers of all windows told something by the change in one frame.
     pub fn schedule_render(&mut self) {
         if self.layouts.holds_frames() {
             return; // Drawn when the layout is shown.
         }
         let answers = self.answers_action().is_some();
-        let clock = &mut self.frame_clock;
-        let last = if std::mem::take(&mut self.layout_changed) { clock.last_change } else { clock.last_render };
+        let layout = std::mem::take(&mut self.layout_changed);
         let now = Instant::now();
-        let due = if answers { now } else { last.map_or(now, |at| (at + FRAME_INTERVAL).max(now)) };
+        let owed = self.layouts.answers_owed_until(now, FRAME_INTERVAL).filter(|_| answers && !layout);
+        let clock = &mut self.frame_clock;
+        let last = if layout { clock.last_change } else { clock.last_render };
+        let throttled = last.map_or(now, |at| (at + FRAME_INTERVAL).max(now));
+        let due = if answers { owed.map_or(now, |owed| owed.min(throttled)) } else { throttled };
         if due <= now {
             if let Some(scheduled) = &clock.scheduled {
                 scheduled.cancel(&self.loop_handle);
