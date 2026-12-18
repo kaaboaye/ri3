@@ -92,6 +92,20 @@ Gtk.main()
 
 PHASES = ("recv", "conn", "action", "settle", "capture", "encode", "base64", "ipc", "send")
 
+# Ten actions in the entry box, as an agent would send them in one batch.
+TEN = [
+    {"action": "left_click", "coordinate": [640, 20]},
+    {"action": "key", "text": "ctrl+a"},
+    {"action": "key", "text": "BackSpace"},
+    {"action": "type", "text": "search term"},
+    {"action": "key", "text": "Home"},
+    {"action": "key", "text": "Right"},
+    {"action": "key", "text": "Right"},
+    {"action": "mouse_move", "coordinate": [300, 300]},
+    {"action": "key", "text": "End"},
+    {"action": "type", "text": "!"},
+]
+
 
 def percentile(values, p):
     if not values:
@@ -330,26 +344,14 @@ def run_benchmark(args):
             ("screenshot", lambda: mcp.call("screenshot", **shot_extra), None),
             (
                 "batch(10+shot)",
-                lambda: mcp.call(
-                    "batch",
-                    actions=[
-                        {"action": "left_click", "coordinate": [640, 20]},
-                        {"action": "key", "text": "ctrl+a"},
-                        {"action": "key", "text": "BackSpace"},
-                        {"action": "type", "text": "search term"},
-                        {"action": "key", "text": "Home"},
-                        {"action": "key", "text": "Right"},
-                        {"action": "key", "text": "Right"},
-                        {"action": "mouse_move", "coordinate": [300, 300]},
-                        {"action": "key", "text": "End"},
-                        {"action": "type", "text": "!"},
-                    ],
-                    screenshot=True,
-                    **shot_extra,
-                ),
+                lambda: mcp.call("batch", actions=TEN, screenshot=True, **shot_extra),
                 None,
             ),
         ]
+
+        # The same batch with a picture that only waits for what the app drew for the input (older ri3-agents ignore
+        # settle and wait for reactions as above).
+        cases.append(("batch(10+input)", lambda: mcp.call("batch", actions=TEN, screenshot=True, settle="input", **shot_extra), None))
 
         if args.big_batch:
             big_actions = [{"action": "key", "text": "Right" if i % 2 == 0 else "Left"} for i in range(500)]
