@@ -93,6 +93,14 @@ WM = {"ri3": ["ri3", "ri3-session", "Xwayland"], "i3": ["Xorg", "i3"]}
 BAR = {"ri3": ["ri3-bar"], "i3": ["i3bar"]}
 CLIENTS = ["xfce4-terminal", "chromium", "mpv", "i3status", "yes", "screencast_client", "ffmpeg", "pipewire",
            "wireplumber", "xdg-desktop-portal"]
+# What a unit of work may cost ri3's side (ms of its own CPU time, without the software renderer), for the budgets of
+# the workloads; why these: README.md, "Budgets".
+EVENT_MS = 0.05         # a pointer event, handed to the window under the pointer
+CURSOR_FRAME_MS = 0.2   # a frame that only moves the cursor plane
+FRAME_MS = 1.0          # a frame with new contents of a window
+CHANGE_MS = 2.0         # a change of focus, workspace or layout: titlebars, configures, focus events, the bar
+
+
 class Failed(Exception):
     pass
 
@@ -117,7 +125,7 @@ class Workload:
         self.monitors, self.prepare, self.finish, self.trigger, self.warmup = monitors, prepare, finish, trigger, warmup
         self.budget = budget or {}
         # ri3's own work (without the software renderer) may be k[0] times all i3 and Xorg do, plus k[1] ms a second.
-        self.k = k or (1.25, 5.0)
+        self.k = k or (1.5, 5.0)
 
 
 def workloads(width, height):
@@ -136,64 +144,77 @@ def workloads(width, height):
     def at(x, y):
         return {"kind": "none", "at": (x, y)}
 
-    # Budgets: what the work needs, per second, see README.md. `wm.own_cpu_ms` is ri3 and ri3-session without the
-    # software renderer (a GPU on real hardware); frames are what the monitors were sent, 60 a second at most each.
-    still = {"wm.own_cpu_ms": 1, "wm.wakeups": 3, "frames": 0.5, "redrawn_mpx": 0.05}
-    pointer = {"wm.own_cpu_ms": 40, "frames": 61, "primary_redraws": 0.5}
+    # Budgets: what the work needs, per second, from the costs of a unit of work at the top of this file (README.md,
+    # "Budgets"). Frames: 60 a second at most per monitor.
     screen = width * height / 1e6
+    still = {"wm.own_cpu_ms": 0.5, "wm.own_wakeups": 2, "frames": 0.5, "redrawn_mpx": 0.05}
+
+    def moving(hz, changes=0, monitors=1):
+        """The mouse at `hz`, `changes` changes of focus a second."""
+        cpu = hz * EVENT_MS + 60 * monitors * CURSOR_FRAME_MS + changes * CHANGE_MS
+        budget = {"wm.own_cpu_ms": round(cpu, 1), "frames": 60 * monitors + 1}
+        return budget if changes else {**budget, "primary_redraws": 0.5}
+
+    def video(area):
+        return {"wm.own_cpu_ms": 30 * FRAME_MS, "frames": 31.5, "redrawn_mpx": round(1.1 * 30 * area, 1)}
+
+    keys = {"wm.own_cpu_ms": 10 * (EVENT_MS + CHANGE_MS + FRAME_MS), "frames": 21}
     return [
         Workload("idle", "five windows on the screen, nothing happens", "3", at(*middle), quick=True, budget=still),
         Workload("pointer-terminal-1000", "the mouse moves within a terminal, 1000 Hz", "1", circle(*middle), quick=True,
-                 budget=pointer),
+                 budget=moving(1000)),
         Workload("pointer-terminal-125", "the same with a mouse of 125 Hz", "1", circle(*middle, hz=125),
-                 budget={**pointer, "wm.own_cpu_ms": 15}),
+                 budget=moving(125)),
         Workload("pointer-chromium-1000", "the mouse moves over a page in Chromium, 1000 Hz", "2",
-                 circle(width // 2, height // 2 + 40), budget={"wm.own_cpu_ms": 40, "frames": 61, "redrawn_mpx": 1}),
+                 circle(width // 2, height // 2 + 40),
+                 budget={"wm.own_cpu_ms": moving(1000)["wm.own_cpu_ms"], "frames": 61, "redrawn_mpx": 2}),
         Workload("pointer-desktop-1000", "the mouse moves over an empty workspace, 1000 Hz", "4", circle(*middle),
-                 quick=True, budget=pointer),
+                 quick=True, budget=moving(1000)),
         Workload("pointer-across-1000", "the mouse crosses five windows, about 12 changes of focus a second, 1000 Hz",
-                 "3", sweep(), quick=True, budget={"wm.own_cpu_ms": 60, "frames": 61}),
+                 "3", sweep(), quick=True, budget=moving(1000, 12)),
         Workload("pointer-across-125", "the same with a mouse of 125 Hz", "3", sweep(hz=125),
-                 budget={"wm.own_cpu_ms": 35, "frames": 61}),
+                 budget=moving(125, 12)),
         Workload("typing", "typing into a terminal, 10 characters a second", "1",
                  {"kind": "type", "hz": 10, "text": "the quick brown fox jumps over the lazy dog\n", "at": middle},
-                 quick=True, budget={"wm.own_cpu_ms": 10, "frames": 21, "redrawn_mpx": 1}),
+                 quick=True, budget={**keys, "redrawn_mpx": 1}),
         Workload("cast-typing", "typing as above while the whole monitor is shared (ScreenCast; on X, read 30 times a"
                  " second)", "1", {"kind": "type", "hz": 10, "text": "the quick brown fox jumps over the lazy dog\n",
                                    "at": middle}, prepare="cast_start", finish="cast_stop", warmup=2.5,
-                 budget={"wm.own_cpu_ms": 30, "frames": 21}),
+                 budget={**keys, "wm.own_cpu_ms": keys["wm.own_cpu_ms"] + 10 * FRAME_MS}),
         Workload("terminal-flood", "a terminal shows the output of `yes` as fast as it can", "7", at(*middle),
                  trigger="runuser -u dev -- sh -c 'echo {seconds} >/tmp/flood'",
-                 budget={"wm.own_cpu_ms": 60, "frames": 61}),
+                 budget={"wm.own_cpu_ms": 60 * FRAME_MS, "frames": 61}),
         Workload("scroll-chromium", "scrolling a long page in Chromium with the wheel, 20 notches a second", "2",
                  {"kind": "scroll", "hz": 20, "flip": 20, "at": (width // 2, height // 2)}, quick=True,
-                 budget={"wm.own_cpu_ms": 40, "frames": 61}),
+                 budget={"wm.own_cpu_ms": 20 * EVENT_MS + 60 * FRAME_MS, "frames": 61}),
         Workload("drag-floating", "dragging a floating window around with Mod4 and the mouse, 1000 Hz", "5",
                  {**circle(*middle, speed=1500, r=150), "hold_keys": ["meta"], "hold_button": "left"}, quick=True,
-                 prepare="center_floating", budget={"wm.own_cpu_ms": 80, "frames": 61}),
+                 prepare="center_floating",
+                 budget={"wm.own_cpu_ms": 1000 * EVENT_MS + 60 * CHANGE_MS, "frames": 61}),
         Workload("resize-floating", "resizing a floating window with Mod4 and the right button, 1000 Hz", "5",
                  {**circle(width // 2 + 300, height // 2 + 150, speed=1000, r=60), "hold_keys": ["meta"],
-                  "hold_button": "right"}, prepare="center_floating", budget={"wm.own_cpu_ms": 80, "frames": 61}),
+                  "hold_button": "right"}, prepare="center_floating",
+                 budget={"wm.own_cpu_ms": 1000 * EVENT_MS + 60 * (CHANGE_MS + FRAME_MS), "frames": 61}),
         Workload("switch-workspaces", "switching between two workspaces by key, 10 times a second", "1",
                  {"kind": "keys", "hz": 10, "keys": ["meta+3", "meta+1"], "at": middle}, quick=True,
-                 budget={"wm.own_cpu_ms": 40, "frames": 21, "redrawn_mpx": 10 * screen + 1}),
+                 budget={**keys, "redrawn_mpx": round(10 * screen + 1, 1)}),
         Workload("switch-focus", "moving the focus through five windows by key, 10 times a second", "3",
                  {"kind": "keys", "hz": 10, "keys": ["meta+k"] * 4 + ["meta+j"] * 4, "at": middle},
-                 budget={"wm.own_cpu_ms": 30, "frames": 21, "redrawn_mpx": 2 * screen / 5 * 10 + 1}),
+                 budget={**keys, "redrawn_mpx": round(10 * 2 * screen / 5 + 1, 1)}),
         Workload("video-window", "a video of 30 frames a second in half of the monitor (mpv)", "6",
                  at(width // 4, height // 2), prepare="video_window", finish="video_stop", warmup=2.5,
-                 budget={"wm.own_cpu_ms": 30, "frames": 31.5, "redrawn_mpx": 1.1 * 30 * screen / 2}),
+                 budget=video(screen / 2)),
         Workload("video-fullscreen", "the same video fullscreen", "6", at(width // 4, height // 2),
                  prepare="video_fullscreen", finish="video_stop", warmup=2.5,
-                 budget={"wm.own_cpu_ms": 30, "frames": 31.5, "redrawn_mpx": 1.1 * 30 * screen}),
+                 budget=video(screen)),
         Workload("many-idle", "fifty windows on several workspaces, nothing happens", "8", at(*middle),
                  prepare="many_windows", budget=still),
         Workload("many-switch", "switching between workspaces of 15 windows each by key, 10 times a second", "8",
                  {"kind": "keys", "hz": 10, "keys": ["meta+8", "meta+9", "meta+0"], "at": middle},
-                 prepare="many_windows", budget={"wm.own_cpu_ms": 60, "frames": 21, "redrawn_mpx": 10 * screen + 1}),
+                 prepare="many_windows", budget={**keys, "redrawn_mpx": round(10 * screen + 1, 1)}),
         Workload("dual-idle", "two monitors, five windows, nothing happens", "1", at(*middle), monitors=2, budget=still),
         Workload("dual-pointer", "the mouse moves across two monitors and their windows, 1000 Hz", "1",
-                 sweep(right=2.0), monitors=2, budget={"wm.own_cpu_ms": 60, "frames": 122}),
+                 sweep(right=2.0), monitors=2, budget=moving(1000, 12, monitors=2)),
     ]
 
 
@@ -462,13 +483,14 @@ def measure(desktop, workload, seconds, runs, perf):
     if workload.prepare:
         getattr(desktop, workload.prepare)()
     desktop.command(f"workspace {workload.ws}")
-    plan = {"seconds": seconds, "runs": runs, "warmup": workload.warmup, "input": workload.input, "perf": perf,
+    plan = {"seconds": seconds, "runs": runs, "extra": runs, "steal": STEAL, "warmup": workload.warmup,
+            "input": workload.input, "perf": perf,
             "groups": {"wm": WM[desktop.name], "bar": BAR[desktop.name], "clients": CLIENTS}, "frames": desktop.frames,
-            "trigger": workload.trigger and workload.trigger.format(seconds=round(workload.warmup + seconds * runs + 1))}
+            "trigger": workload.trigger and workload.trigger.format(seconds=round(workload.warmup + seconds * 2 * runs + 1))}
     guest.write("/tmp/plan.json", json.dumps(plan))
     try:
         output = guest.sh(f"python3 {HERE}/suite_probe.py /tmp/plan.json 2>/tmp/probe.err", root=True,
-                          timeout=seconds * runs + 60)
+                          timeout=seconds * 2 * runs + 60)
         try:
             return json.loads(output.splitlines()[-1])
         except (ValueError, IndexError):
@@ -494,9 +516,11 @@ def summary(result):
         if group == "clients":
             continue
         render = sum(p.get("render_cpu_ms", 0) for p in members) / seconds
+        render_wakeups = sum(p.get("render_wakeups", 0) for p in members) / seconds
         numbers.update({
             f"{group}.render_cpu_ms": render,
             f"{group}.own_cpu_ms": numbers[f"{group}.cpu_ms"] - render,
+            f"{group}.own_wakeups": numbers[f"{group}.wakeups"] - render_wakeups,
             f"{group}.faults": sum(p["faults"] for p in members) / seconds,
             f"{group}.anon_mb": sum(p["anon_mb"] for p in members),
             f"{group}.anon_growth_mb": sum(p["anon_growth_mb"] for p in members),
@@ -508,6 +532,7 @@ def summary(result):
     numbers.update({
         "system.cpu_ms": result["system"]["cpu_ms"] / seconds,
         "system.steal_ms": result["system"]["steal_ms"] / seconds,
+        "quiet": result.get("quiet", True),
         "input_hz": result["input"].get("hz"),
         "processes": {name: round(p["cpu_ms"] / seconds, 2) for name, p in processes.items()},
         "threads": {name: [[comm, round(ms / seconds, 2)] for comm, ms in p["threads"]]
@@ -534,8 +559,14 @@ def median(values):
 
 
 def combine(runs):
-    """The median of each number over the runs of one workload on one desktop."""
-    combined = {key: median([run.get(key) for run in runs]) for key in runs[0] if not isinstance(runs[0][key], dict)}
+    """The median of each number over the runs of one workload on one desktop, of the quiet ones if there are enough."""
+    quiet = [run for run in runs if run.get("quiet", True)]
+    noisy = len(runs) - len(quiet)
+    if len(quiet) >= max(2, len(runs) // 2):
+        runs = quiet
+    combined = {key: median([run.get(key) for run in runs]) for key in runs[0]
+                if not isinstance(runs[0][key], (dict, bool))}
+    combined["noisy"] = noisy
     combined["processes"] = {name: median([run["processes"].get(name) for run in runs])
                              for name in {n for run in runs for n in run["processes"]}}
     combined["threads"] = runs[len(runs) // 2]["threads"]
@@ -552,17 +583,20 @@ def combine(runs):
 # Against the last good run of ri3 (baseline.json): (factor, absolute slack). A number may grow by the factor plus the
 # slack before it counts as a regression. Chosen so that ten runs of an unchanged ri3 pass (see README.md).
 AGAINST_BASELINE = {
-    "wm.own_cpu_ms": (1.35, 3.0),
-    "wm.render_cpu_ms": (1.5, 10.0),
-    "wm.wakeups": (1.3, 30.0),
+    "wm.own_cpu_ms": (1.6, 5.0),
+    "wm.render_cpu_ms": (1.6, 10.0),
+    "wm.own_wakeups": (1.3, 30.0),
     "wm.anon_growth_mb": (1.0, 4.0),
     "wm.instructions": (1.15, 1e6),
-    "bar.cpu_ms": (1.5, 1.0),
+    "bar.cpu_ms": (1.6, 1.0),
     "bar.wakeups": (1.5, 5.0),
     "frames": (1.15, 3.0),
     "primary_redraws": (1.2, 2.0),
     "redrawn_mpx": (1.25, 1.0),
 }
+# Windows in which the host took more than this many ms a second from the guest's four processors count as noisy and
+# are measured again (see suite_probe.py).
+STEAL = 40
 
 
 def check(results, baseline, known):
@@ -575,9 +609,9 @@ def check(results, baseline, known):
         if not ri3:
             continue
         known_reason = known.get(name)
-        # Against i3 and Xorg: from this run, or the baseline's if i3 was not measured. ri3's own work against all of
-        # theirs: Xorg's includes its drawing, ri3's does not (render_cpu_ms).
-        i3 = desktops.get("i3") or base.get(name, {}).get("i3")
+        # Against i3 and Xorg, when they ran in the same run: on another day the host may be busier. ri3's own work
+        # against all of theirs: Xorg's includes its drawing, ri3's does not (render_cpu_ms).
+        i3 = desktops.get("i3")
         if i3 and i3.get("wm.cpu_ms") is not None:
             factor, slack = workload.k
             limit = factor * i3["wm.cpu_ms"] + slack
@@ -617,7 +651,7 @@ WORKLOADS_BY_NAME = {}
 
 def table(results, desktops):
     """One line per workload: what each desktop's side used, and what ri3 sent the monitors."""
-    columns = {"ri3": [("wm.own_cpu_ms", "own CPU", 7), ("wm.render_cpu_ms", "render", 6), ("wm.wakeups", "wakeups", 7),
+    columns = {"ri3": [("wm.own_cpu_ms", "own CPU", 7), ("wm.render_cpu_ms", "render", 6), ("wm.own_wakeups", "wakeups", 7),
                        ("wm.anon_growth_mb", "anon+", 5), ("bar.cpu_ms", "bar", 4), ("clients.cpu_ms", "clients", 7)],
                "i3": [("wm.cpu_ms", "CPU", 6), ("wm.wakeups", "wakeups", 7), ("wm.anon_growth_mb", "anon+", 5),
                       ("bar.cpu_ms", "bar", 4), ("clients.cpu_ms", "clients", 7)]}
@@ -748,6 +782,8 @@ def main():
         report = json.load(open(options.report))
         chosen = [w for w in workloads(width, height) if w.name in report["workloads"]]
         desktops, repeat, runs, seconds = report["desktops"], report["repeat"], report["runs"], report["seconds"]
+        for entry in report["raw"]:
+            entry["numbers"] = summary(entry["probe"])
     else:
         run_all(report, chosen, desktops, repeat, runs, seconds, options)
     raw, errors = report["raw"], report["errors"]

@@ -2,24 +2,26 @@
 """Plays one workload of the efficiency suite inside the virtual machine of tests/vm (as root) and counts what it cost.
 Started by suite.py, see README.md.
 
-    suite_probe.py PLAN    PLAN: JSON, {"seconds", "runs", "warmup", "input", "groups", "frames", "trigger", "perf"}
+    suite_probe.py PLAN    PLAN: JSON, {"seconds", "runs", "extra", "steal", "warmup", "input", "groups", "frames",
+                                         "trigger", "perf"}
 
 The input comes from a mouse and a keyboard of the probe's own (uinput), written at a fixed rate by a process of its
 own, so that both desktops get the same events at the same moments and the counting does not hold them up. After
 `warmup` seconds of it, the probe reads what the processes of `groups` used so far from /proc, and again every
-`seconds`, `runs` times; it prints the differences as a JSON list of objects:
+`seconds`, until `runs` windows were quiet (the host took at most `steal` ms a second from the guest) or `runs + extra`
+were measured; it prints the differences as a JSON list of objects:
 
-    {"seconds": …, "system": {"cpu_ms", "steal_ms"}, "input": {"events", "late"},
-     "processes": {NAME: {"group", "count", "cpu_ms", "render_cpu_ms", "wakeups", "voluntary", "faults", "anon_mb",
-                          "anon_growth_mb", "rss_mb", "threads": [[THREAD, cpu_ms], …], "instructions", "cycles",
-                          "cache_misses"}},
+    {"seconds": …, "quiet": …, "system": {"cpu_ms", "steal_ms"}, "input": {"events", "late"},
+     "processes": {NAME: {"group", "count", "cpu_ms", "render_cpu_ms", "wakeups", "render_wakeups", "voluntary",
+                          "faults", "anon_mb", "anon_growth_mb", "rss_mb", "threads": [[THREAD, cpu_ms], …],
+                          "instructions", "cycles", "cache_misses"}},
      "frames": the difference of two answers of `ri3-msg -t frames`, if `frames` is a command that gives one}
 
 CPU time is the scheduler's (`/proc/PID/task/*/schedstat`, nanoseconds, all threads); wakeups are context switches,
 voluntary (a thread waited for something and was woken up) or not, as `./health` and cpu.py count them; faults are
 minor and major page faults; anon is the memory a process allocated itself (`Anonymous` in smaps_rollup). Threads that
-ended within the window are missing. `render_cpu_ms` is the part of Mesa's software renderer (llvmpipe), which does
-what a GPU would.
+ended within the window are missing. `render_cpu_ms` and `render_wakeups` are the part of Mesa's software renderer
+(llvmpipe), which does what a GPU would.
 """
 import fcntl
 import json
@@ -133,17 +135,18 @@ def position(pattern, t):
 
 
 def play(pattern, until, stats):
-    """Writes the pattern's events until `until` (CLOCK_MONOTONIC seconds) on a fixed schedule; how many it wrote and how
-    many ticks came more than a tick late go to `stats` (a pipe)."""
+    """Writes the pattern's events until `until` (CLOCK_MONOTONIC seconds) or SIGTERM on a fixed schedule; how many it
+    wrote and how many ticks came more than a tick late go to `stats` (a pipe)."""
     device = INPUT
     kind, hz = pattern["kind"], pattern.get("hz", 1000)
+    stopped = []
+    signal.signal(signal.SIGTERM, lambda *_: stopped.append(True))
     start = time.monotonic()
     events = late = tick = 0
-    wheel = 0
     while True:
         due = start + tick / hz
         now = time.monotonic()
-        if due >= until:
+        if due >= until or stopped:
             break
         if due > now:
             time.sleep(due - now)
@@ -164,7 +167,6 @@ def play(pattern, until, stats):
             # A notch at a time, `flip` notches down, as many up.
             direction = 1 if (tick // pattern["flip"]) % 2 == 0 else -1
             device.mouse.send((EV_REL, REL_WHEEL, -direction))
-            wheel += 1
             events += 1
         tick += 1
     os.write(stats, json.dumps({"events": events, "late": late, "hz": events / max(1e-9, time.monotonic() - start)}).encode())
@@ -255,7 +257,7 @@ def difference(before, after, names, groups):
         old = before.get(pid, {"threads": {}, "faults": 0, "anon_kb": new["anon_kb"], "rss_kb": 0})
         name = names[pid]
         entry = result.setdefault(name, {"group": group_of[name], "count": 0, "cpu_ms": 0.0, "render_cpu_ms": 0.0,
-                                         "wakeups": 0, "voluntary": 0, "faults": 0, "anon_mb": 0.0, "anon_growth_mb": 0.0,
+                                         "wakeups": 0, "render_wakeups": 0, "voluntary": 0, "faults": 0, "anon_mb": 0.0, "anon_growth_mb": 0.0,
                                          "rss_mb": 0.0, "threads": {}})
         entry["count"] += 1
         for tid, (comm, run, voluntary, involuntary) in new["threads"].items():
@@ -264,6 +266,7 @@ def difference(before, after, names, groups):
             entry["cpu_ms"] += ms
             if comm.startswith(RENDERER):
                 entry["render_cpu_ms"] += ms
+                entry["render_wakeups"] += voluntary - voluntary0 + involuntary - involuntary0
             entry["wakeups"] += voluntary - voluntary0 + involuntary - involuntary0
             entry["voluntary"] += voluntary - voluntary0
             entry["threads"][comm] = entry["threads"].get(comm, 0.0) + ms
@@ -362,7 +365,7 @@ def main():
             subprocess.run(plan["trigger"], shell=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         runs = plan.get("runs", 1)
         start = time.monotonic()
-        until = start + plan["warmup"] + plan["seconds"] * runs
+        until = start + plan["warmup"] + plan["seconds"] * (runs + plan.get("extra", 0)) + 0.5
         reader, writer = os.pipe()
         child = None
         if pattern["kind"] != "none":
@@ -382,7 +385,11 @@ def main():
         windows = []
         frames_before, system_before, before = frames(plan.get("frames")), system(), sample(names)
         began = time.monotonic()
-        for run in range(runs):
+        # Windows in which the host took more than `steal` ms a second from the guest's processors are noisy: up to
+        # `runs` more are measured, while the input goes on, until `runs` of them were quiet.
+        for run in range(runs + plan.get("extra", 0)):
+            if sum(w["quiet"] for w in windows) >= runs:
+                break
             wm = [pid for pid, name in names.items() if name in groups.get("wm", [])]
             counters = perf_start(wm) if plan.get("perf", True) else {}
             time.sleep(max(0.0, began + plan["seconds"] - time.monotonic()))
@@ -395,14 +402,16 @@ def main():
             processes = difference(before, after, names, groups)
             for name, values in counted.items():
                 processes[name].update(values)
-            windows.append({"seconds": round(ended - began, 3), "system": system_difference(system_before, system_after),
-                            "pmu": has_pmu(), "processes": processes,
-                            "frames": frames_difference(frames_before, frames_after)})
+            took = system_difference(system_before, system_after)
+            windows.append({"seconds": round(ended - began, 3), "system": took, "pmu": has_pmu(),
+                            "quiet": took["steal_ms"] <= plan.get("steal", 1e9) * (ended - began),
+                            "processes": processes, "frames": frames_difference(frames_before, frames_after)})
             # The next window starts where this one ended.
             began, frames_before, system_before, before = ended, frames_after, system_after, after
 
         played = {}
         if child:
+            os.kill(child, signal.SIGTERM)
             os.waitpid(child, 0)
             played = json.loads(os.read(reader, 4096) or b"{}")
         os.close(reader)

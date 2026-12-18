@@ -26,8 +26,8 @@ MEMORY_LIMIT = {"ri3": 150, "ri3-session": 12, "ri3-bar": 40}
 SLOW_CHANGE = 60
 # While the developer happens to move the mouse: what ri3 and ri3-session use in the seconds of the look in which ri3 got
 # at least MOVING pointer motion events (`ri3-msg -t frames`; nothing is moved for this). A cursor that moves on its own
-# plane needs little: i3 with Xorg uses 7 % of a core for a mouse of 1000 Hz in tests/perf/suite.sh's virtual machine,
-# whose processors are slower than this one's (pointer-terminal-1000, README there).
+# plane needs little: i3 with Xorg uses about 6 % of a core for a mouse of 1000 Hz over a terminal in the virtual machine
+# of tests/perf/suite.sh (pointer-terminal-1000; README there), whose processors are slower than this one's.
 POINTER_LIMIT = 10.0
 MOVING = 50
 HARMLESS = [
