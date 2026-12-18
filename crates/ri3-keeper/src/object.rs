@@ -83,8 +83,8 @@ pub enum Detail {
     InputMethod(InputMethod),
     /// `zwp_linux_buffer_params_v1`: the arguments of `create`, until the buffer arrives.
     Params(Option<Vec<Value>>),
-    /// `wp_linux_drm_syncobj_surface_v1`: the acquire and release point requests of the last contents.
-    Sync(Vec<(u16, Vec<Value>)>),
+    /// `wp_linux_drm_syncobj_surface_v1`: double-buffered acquire/release point requests.
+    Sync(SyncPoints),
     /// `ext_idle_notification_v1`: the client was told the user is idle.
     Idle(bool),
     /// A source of the keeper's own, offering what this one of the client's has.
@@ -115,6 +115,15 @@ pub struct Surface {
     pub sync: Weak<Object>,
     /// As a subsurface: what it belongs to.
     pub parent: Weak<Object>,
+}
+
+/// `wp_linux_drm_syncobj_surface_v1`: acquire and release points are double-buffered on the surface.
+#[derive(Default)]
+pub struct SyncPoints {
+    /// Set since the last commit, not yet committed.
+    pub pending: Vec<(u16, Vec<Value>)>,
+    /// Committed with the surface's current buffer.
+    pub committed: Vec<(u16, Vec<Value>)>,
 }
 
 /// `zwp_text_input_v3`. The compositor names the number of commits it has seen, which the client compares with its own.
@@ -159,7 +168,7 @@ impl Object {
             "zwp_text_input_v3" => Detail::TextInput(TextInput::default()),
             "zwp_input_method_v2" => Detail::InputMethod(InputMethod::default()),
             "zwp_linux_buffer_params_v1" => Detail::Params(None),
-            "wp_linux_drm_syncobj_surface_v1" => Detail::Sync(Vec::new()),
+            "wp_linux_drm_syncobj_surface_v1" => Detail::Sync(SyncPoints::default()),
             "wp_linux_drm_syncobj_timeline_v1" => Detail::Timeline(0),
             "ext_idle_notification_v1" => Detail::Idle(false),
             _ => Detail::None,

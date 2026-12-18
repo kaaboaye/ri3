@@ -808,3 +808,83 @@ fn replaced_session_does_not_get_a_second_replaced_on_restart() {
         "duplicate replaced emitted on restart: {events:?}"
     );
 }
+
+#[test]
+fn destroyed_only_registry_still_restores_window() {
+    let mut w = World::new();
+    w.bind(9, "wl_fixes");
+    w.request(4, "create_pool", &[new(10), fd(), n(100)]);
+    w.window_at(11, 10);
+    // Destroy the only registry after binding globals.
+    w.request(9, "destroy_registry", &[o(2)]);
+    w.server();
+    w.event(1, "delete_id", &[n(2)]);
+    assert!(w.connection.client.get(2).is_none());
+
+    w.objects = HashMap::from([(1, WlDisplay::interface())]);
+    w.connection.restart();
+    let initial = w.server();
+    assert!(initial.iter().any(|m| m.contains("get_registry")), "keeper must query globals: {initial:?}");
+    let callback = w.id_of("wl_callback");
+    let globals: Vec<_> = GLOBALS.iter().chain(&w.more).map(|(name, i, v)| (name + 100, *i, *v)).collect();
+    w.announce(&globals);
+    w.synchronized(callback);
+    let asked = w.server();
+    assert!(asked.iter().any(|m| m.contains("get_toplevel")), "window must be recreated: {asked:?}");
+    assert!(!w.connection.is_live(), "waiting for configure");
+    w.event(w.on_server(12), "configure", &[n(99)]);
+    let shown = w.server();
+    assert!(shown.iter().any(|m| m.contains("ack_configure(99)")), "{shown:?}");
+    assert!(w.connection.is_live());
+}
+
+#[test]
+fn destroyed_toplevel_does_not_wait_for_configure() {
+    let mut w = World::new();
+    w.window();
+    // Client destroys the xdg_toplevel role while keeping the xdg_surface and wl_surface alive.
+    w.request(11, "destroy", &[]);
+    w.server();
+    w.client();
+    let asked = w.restart();
+    assert!(!asked.iter().any(|m| m.contains("get_toplevel")), "{asked:?}");
+    assert!(w.connection.is_live(), "roleless xdg_surface must not block restoration waiting for configure");
+}
+
+#[test]
+fn uncommitted_sync_points_do_not_attach_to_previous_buffer() {
+    const SYNC: (u32, &str, u32) = (7, "wp_linux_drm_syncobj_manager_v1", 1);
+    let mut w = World::new();
+    w.announce(&[SYNC]);
+    w.window();
+    w.request(2, "bind", &[n(7), s(SYNC.1), n(1), new(14)]);
+    w.request(14, "get_surface", &[new(15), o(9)]);
+    w.request(14, "import_timeline", &[new(16), fd()]);
+    // Frame 1 committed with acquire=3, release=4.
+    w.request(15, "set_acquire_point", &[o(16), n(0), n(3)]);
+    w.request(15, "set_release_point", &[o(16), n(0), n(4)]);
+    w.request(9, "attach", &[o(13), n(0), n(0)]);
+    w.request(9, "commit", &[]);
+    w.server();
+    // Frame 2 starts preparing (sets acquire=5, release=6) but does NOT commit before restart.
+    w.request(15, "set_acquire_point", &[o(16), n(0), n(5)]);
+    w.request(15, "set_release_point", &[o(16), n(0), n(6)]);
+    w.server();
+
+    w.objects = HashMap::from([(1, WlDisplay::interface())]);
+    w.connection.restart();
+    w.server();
+    w.announce(&GLOBALS);
+    w.announce(&[SYNC]);
+    w.synchronized(3);
+    w.server();
+    w.configure(1);
+    let shown = w.server();
+    let commit_pos = shown.iter().position(|l| l.contains("wl_surface") && l.contains(".commit(")).unwrap();
+    let before_commit = &shown[..commit_pos];
+    let after_commit = &shown[commit_pos + 1..];
+    assert!(before_commit.iter().any(|l| l.contains("set_acquire_point") && l.contains(", 0, 3)")), "{shown:#?}");
+    assert!(!before_commit.iter().any(|l| l.contains("set_acquire_point") && l.contains(", 0, 5)")), "{shown:#?}");
+    assert!(after_commit.iter().any(|l| l.contains("set_acquire_point") && l.contains(", 0, 5)")), "{shown:#?}");
+    assert!(after_commit.iter().any(|l| l.contains("set_release_point") && l.contains(", 0, 6)")), "{shown:#?}");
+}

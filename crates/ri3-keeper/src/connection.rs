@@ -270,12 +270,9 @@ impl Connection {
                 true
             }
             ("wp_linux_drm_syncobj_surface_v1", "set_acquire_point" | "set_release_point") => {
-                if let Detail::Sync(points) = &mut *target.detail.borrow_mut() {
-                    points.retain(|(o, _)| *o != opcode);
-                    points.push((opcode, args.clone()));
-                }
-                if let (true, Some((timeline, point))) = (desc.name == "set_release_point", timeline_point(&args)) {
-                    *timeline.detail.borrow_mut() = Detail::Timeline(point);
+                if let Detail::Sync(sync) = &mut *target.detail.borrow_mut() {
+                    sync.pending.retain(|(o, _)| *o != opcode);
+                    sync.pending.push((opcode, args.clone()));
                 }
                 true
             }
@@ -366,6 +363,10 @@ impl Connection {
     fn destroyed(&mut self, object: &Rc<Object>) {
         object.ended.set(true);
         if object.is("xdg_toplevel") {
+            // The parent xdg_surface no longer has a role; do not commit or wait for a configure on it.
+            if let Some(creation) = &*object.creation.borrow() {
+                creation.target.shell(|shell| shell.ready = false);
+            }
             // Its icon goes with it, see `Keep::AboutLate`.
             let about = |k: &Kept| same(k.args.first().and_then(as_object), Some(object));
             for manager in self.client.iter().filter(|o| o.is("xdg_toplevel_icon_manager_v1")) {
@@ -412,13 +413,36 @@ impl Connection {
     }
 
     fn committed(&mut self, surface: &Rc<Object>) {
-        let pending = surface.surface(|s| {
+        let Some((pending, sync)) = surface.surface(|s| {
             s.committed = true;
-            s.pending.take()
-        });
-        let Some(Some(buffer)) = pending else { return };
+            (s.pending.take(), s.sync.upgrade())
+        }) else {
+            return;
+        };
+        let Some(buffer) = pending else {
+            if let Some(sync) = sync
+                && let Detail::Sync(points) = &mut *sync.detail.borrow_mut()
+            {
+                points.pending.clear();
+            }
+            return;
+        };
         if let Some(buffer) = &buffer {
             *buffer.detail.borrow_mut() = Detail::Buffer { busy: true };
+        }
+        if let Some(sync) = sync
+            && let Detail::Sync(points) = &mut *sync.detail.borrow_mut()
+        {
+            if buffer.is_some() {
+                points.committed = std::mem::take(&mut points.pending);
+                let release = sync.request("set_release_point");
+                if let Some((timeline, point)) = points.committed.iter().find(|(o, _)| *o == release).and_then(|(_, args)| timeline_point(args)) {
+                    *timeline.detail.borrow_mut() = Detail::Timeline(point);
+                }
+            } else {
+                points.pending.clear();
+                points.committed.clear();
+            }
         }
         let old = surface.surface(|s| std::mem::replace(&mut s.buffer, buffer)).flatten();
         drop(old);
@@ -683,8 +707,13 @@ impl Connection {
             self.ensure(registry);
         }
         if registries.is_empty() {
-            // Nothing was bound, so there is nothing to wait for.
-            return self.globals_known();
+            if self.globals.is_empty() {
+                // Nothing was bound, so there is nothing to wait for.
+                return self.globals_known();
+            }
+            // The client bound globals and then destroyed its registry (e.g. via wl_fixes): query the new
+            // compositor's globals with a registry of our own so its objects can be restored.
+            self.own_child(&self.display.clone(), "get_registry", vec![Value::Itself]);
         }
         self.synchronize();
     }
@@ -900,7 +929,7 @@ impl Connection {
                 let damage = if surface.version >= 4 { "damage_buffer" } else { "damage" };
                 self.send(&surface, surface.request(damage), &[zero(), zero(), all(), all()], None);
                 if let Some(sync) = sync.filter(|s| !s.ended.get()) {
-                    let points = if let Detail::Sync(points) = &*sync.detail.borrow() { points.clone() } else { Vec::new() };
+                    let points = if let Detail::Sync(sync) = &*sync.detail.borrow() { sync.committed.clone() } else { Vec::new() };
                     for (opcode, args) in points {
                         if self.ensure_all(&args) {
                             self.send(&sync, opcode, &args, None);
@@ -910,11 +939,20 @@ impl Connection {
             }
             self.send(&surface, surface.request("commit"), &[], None);
         }
-        // What the client attached but did not commit yet.
+        // What the client attached or prepared for sync, but did not commit yet.
         for surface in self.client.iter().filter(|o| o.is("wl_surface")).cloned().collect::<Vec<_>>() {
-            let Some(buffer) = surface.surface(|s| s.pending.clone()).flatten() else { continue };
-            let zero = || Value::Plain(Arg::Number(0));
-            self.send(&surface, surface.request("attach"), &[Value::Object(buffer), zero(), zero()], None);
+            if let Some(buffer) = surface.surface(|s| s.pending.clone()).flatten() {
+                let zero = || Value::Plain(Arg::Number(0));
+                self.send(&surface, surface.request("attach"), &[Value::Object(buffer), zero(), zero()], None);
+            }
+            if let Some(sync) = surface.surface(|s| s.sync.upgrade()).flatten().filter(|s| !s.ended.get()) {
+                let points = if let Detail::Sync(sync) = &*sync.detail.borrow() { sync.pending.clone() } else { Vec::new() };
+                for (opcode, args) in points {
+                    if self.ensure_all(&args) {
+                        self.send(&sync, opcode, &args, None);
+                    }
+                }
+            }
         }
         self.offer_selections();
         self.signal_old_points();
@@ -929,9 +967,9 @@ impl Connection {
             .iter()
             .filter_map(|o| o.surface(|s| s.buffer.as_ref().and(s.sync.upgrade())).flatten())
             .filter_map(|sync| {
-                let Detail::Sync(points) = &*sync.detail.borrow() else { return None };
+                let Detail::Sync(sync_points) = &*sync.detail.borrow() else { return None };
                 let release = sync.request("set_release_point");
-                points.iter().find(|(o, _)| *o == release).and_then(|(_, args)| timeline_point(args))
+                sync_points.committed.iter().find(|(o, _)| *o == release).and_then(|(_, args)| timeline_point(args))
             })
             .collect();
         for timeline in self.client.iter().filter(|o| o.is("wp_linux_drm_syncobj_timeline_v1")) {

@@ -89,7 +89,7 @@ impl Client {
         if self.abandoned.take().is_some() || had_server {
             self.from_server = Inbox::default();
             self.connection.restart();
-            self.restoring = Some(now);
+            self.restoring = (!self.connection.is_live()).then_some(now);
         }
         Ok(())
     }
@@ -280,5 +280,20 @@ mod tests {
         assert_eq!(inbox.fds.len(), 100);
         drop(a);
         assert!(!fill(b.as_fd(), &mut inbox).unwrap());
+    }
+
+    #[test]
+    fn idle_client_without_registry_restores_at_once() {
+        let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+        let (client_end, _client_peer) = socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).unwrap();
+        let (server_1, _peer_1) = socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).unwrap();
+        let (server_2, _peer_2) = socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).unwrap();
+        let mut client = Client::new(1, 0, client_end);
+        client.attach(server_1, Instant::now()).unwrap();
+        assert!(client.restoring.is_none());
+        // After a restart, a client that never created a registry is live right away and must not hold up Restored.
+        client.attach(server_2, Instant::now()).unwrap();
+        assert!(client.connection.is_live());
+        assert!(client.restoring.is_none());
     }
 }

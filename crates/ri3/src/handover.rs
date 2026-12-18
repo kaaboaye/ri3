@@ -16,7 +16,9 @@ use smithay::desktop::layer_map_for_output;
 use smithay::output::Output;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::compositor::with_states;
 use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::shell::wlr_layer::LayerSurfaceData;
 
 use crate::backend::{AnyRenderer, Backend, RendererJob};
 use crate::render::Scene;
@@ -67,6 +69,13 @@ impl Handover {
 
 fn has_contents(surface: &WlSurface) -> bool {
     with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false)
+}
+
+fn layer_waiting_for_contents(surface: &WlSurface) -> bool {
+    let configured = with_states(surface, |states| {
+        states.data_map.get::<LayerSurfaceData>().is_some_and(|d| d.lock().unwrap().initial_configure_sent)
+    });
+    configured && !has_contents(surface)
 }
 
 /// Draws an output without showing it anywhere.
@@ -193,20 +202,37 @@ impl Ri3 {
         if self.icons.are_loading() {
             return Some("icons".into());
         }
-        if self.layout_is_torn() {
-            return Some("the new size of a window".into());
-        }
         let layout = self.layouts.current();
+        if self.layout_is_torn() {
+            let torn = layout.windows.iter().filter(|p| p.visible).find_map(|p| {
+                let w = self.windows.get(p.window)?;
+                let t = w.toplevel()?;
+                let wanted = (p.rect.width, p.rect.height);
+                let committed = t.with_committed_state(|s| s.and_then(|s| s.size));
+                let geo = w.geometry().size;
+                (committed != Some(wanted.into()) && geo != wanted.into()).then(|| {
+                    let app = self.tree.find_window(p.window).and_then(|c| self.tree.get(c).window.as_ref()?.class.clone());
+                    format!("the new size of window {} ({app:?}: wanted {wanted:?}, committed {committed:?}, geo {geo:?})", p.window.0)
+                })
+            });
+            return Some(torn.unwrap_or_else(|| "the new size of a window".into()));
+        }
         let is_there = |id| {
             let surface = self.windows.get(id).and_then(|w| w.wl_surface().map(|s| has_contents(&s)));
             surface.unwrap_or(false)
         };
         if let Some(window) = layout.windows.iter().find(|p| p.visible && !is_there(p.window)) {
-            return Some(format!("window {}", window.window.0));
+            let app = self.tree.find_window(window.window).and_then(|c| self.tree.get(c).window.as_ref()?.class.clone());
+            let reason = match self.windows.get(window.window) {
+                None => "not back",
+                Some(w) if w.wl_surface().is_none() => "no surface",
+                Some(_) => "no buffer",
+            };
+            return Some(format!("window {} ({app:?}: {reason})", window.window.0));
         }
         outputs.find_map(|output| {
             let map = layer_map_for_output(output);
-            if let Some(layer) = map.layers().find(|l| !has_contents(l.wl_surface())) {
+            if let Some(layer) = map.layers().find(|l| layer_waiting_for_contents(l.wl_surface())) {
                 return Some(format!("the contents of {} on {}", layer.namespace(), output.name()));
             }
             let geometry = self.space.output_geometry(output)?;
