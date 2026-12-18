@@ -10,8 +10,11 @@ fails=0
 
 msg() { $M -s "$SOCK" "$@"; }
 win() { xdotool search --name "^$1\$" 2>/dev/null | head -1; }
-# Generous: a busy machine may take seconds to start an xterm, and a workspace left empty is gone.
-wait_win() { for _ in $(seq 200); do [ -n "$(win "$1")" ] && return; sleep 0.1; done; }
+# Until the window manager took the window (it has a desktop), not only until it exists: a window manager that is
+# slow to take it puts it on whichever workspace is current by then. Generous: a busy machine may take seconds to start
+# an xterm, and a workspace left empty is gone.
+managed() { id=$(win "$1") && [ -n "$id" ] && xprop -id "$id" _NET_WM_DESKTOP 2>/dev/null | grep -q =; }
+wait_win() { for _ in $(seq 200); do managed "$1" && return; sleep 0.1; done; }
 # Until the window manager handled what came before (i3's I3_SYNC, which ri3 answers too), and its changes are written.
 settle() { $W --sync >/dev/null; sleep 0.2; }
 # Where a window is, as the tree says: workspace, output, floating, sticky, fullscreen, urgent.
