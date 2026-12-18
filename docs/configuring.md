@@ -273,7 +273,7 @@ With [desktop portals](running.md#desktop-portals) installed, ri3 implements `or
 ### IPC control (`ri3-msg -t remote-desktop` and `-t input-capture`)
 
 ```sh
-ri3-msg -t remote-desktop                                 # list active sessions, remembered grants, and open prompt
+ri3-msg -t remote-desktop                                 # list active sessions ("eis": an EIS client is connected), remembered grants, and open prompt
 ri3-msg -t remote-desktop '{"action":"allow"}'            # allow open consent prompt once
 ri3-msg -t remote-desktop '{"action":"allow","remember":true}'  # allow and issue signed restore_token
 ri3-msg -t remote-desktop '{"action":"deny"}'             # deny open prompt or picker

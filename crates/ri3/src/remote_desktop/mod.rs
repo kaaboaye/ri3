@@ -985,6 +985,7 @@ impl Ri3 {
                     "devices": s.devices,
                     "label": describe_devices(s.devices, false),
                     "grant_id": s.grant_id,
+                    "eis": self.eis.has_session(&s.session),
                 })
             })
             .collect();

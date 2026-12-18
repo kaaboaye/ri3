@@ -388,4 +388,77 @@ if [ -n "$tok4" ]; then
     wait "$pid6" 2>/dev/null
 fi
 
+# ----- 6. An EIS client can neither leave file descriptors in ri3 nor stall it with a flood -----
+ri3_pid=$$
+while [ "$ri3_pid" -gt 1 ] && [ "$(cat "/proc/$ri3_pid/comm")" != ri3 ]; do ri3_pid=$(awk '{ print $4 }' "/proc/$ri3_pid/stat"); done
+# Descriptors of ri3 that are the memfd the client sends.
+client_fds_in_ri3() { ls -l "/proc/$ri3_pid/fd" | grep -c 'memfd:ri3-e2e-eis-fd'; }
+mkfifo "$work/cmd7"
+"$RD" --app org.ri3.RemoteTest --devices 3 <"$work/cmd7" >"$work/rd7.out" 2>"$OUT/remote-desktop-7.log" &
+pid7=$!
+exec 3>"$work/cmd7"
+wait_for "rd_status | jq -e '.prompt.kind == \"consent\"'" || { fail "consent prompt for the EIS checks did not open"; finish; }
+$M -t remote-desktop '{"action":"allow"}' | jq -e '.success' >/dev/null || fail "allow once failed"
+wait_for "grep -q '^started ' $work/rd7.out" || { fail "session for the EIS checks did not start: $(cat "$work/rd7.out")"; finish; }
+echo "eis_connect" >&3
+wait_for "grep -q '^eis_ready' $work/rd7.out" || { fail "EIS connect failed: $(cat "$work/rd7.out")"; finish; }
+rd_status | jq -e '.sessions[0].eis == true' >/dev/null \
+    && pass "ri3-msg -t remote-desktop shows the session's EIS client" \
+    || fail "status does not show the EIS client: $(rd_status)"
+
+# While a client writes requests as fast as its socket takes them, ri3 keeps answering, and the client still works.
+echo "eis_flood 2000" >&3
+sleep 0.3
+slowest=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    t0=$(date +%s%N)
+    $M -t get_version >/dev/null
+    ms=$((($(date +%s%N) - t0) / 1000000))
+    [ "$ms" -gt "$slowest" ] && slowest=$ms
+    sleep 0.1
+done
+wait_for "grep -q '^eis_flood_done' $work/rd7.out" 50 || fail "EIS flood did not end"
+[ "$slowest" -lt 1000 ] \
+    && pass "ri3 answers IPC within $slowest ms while an EIS client floods it ($(grep '^eis_flood_done' "$work/rd7.out") requests)" \
+    || fail "ri3 took $slowest ms to answer IPC while an EIS client flooded it"
+$M -q '[title="^key-win$"] focus'
+sleep 0.2
+clear_logs
+echo "eis_key 18 1" >&3
+echo "eis_key 18 0" >&3
+wait_for "grep -q '^key e' $work/keys" && pass "EIS input works after the flood" || fail "EIS key missing after the flood: $(keys_seen)"
+
+# Frames carrying 16 descriptors each, every one right after an ordinary frame, while a flood keeps ri3 reading (so
+# that they also come in while ri3 reads the socket): ri3 never holds one of the descriptors, disconnects the client
+# at the first, and forgets it.
+echo "eis_flood 3000" >&3
+sleep 0.2
+echo "eis_fds 50" >&3
+most=0
+for _ in $(seq 50); do
+    held=$(client_fds_in_ri3)
+    [ "$held" -gt "$most" ] && most=$held
+    sleep 0.01
+done
+wait_for "grep -q '^eis_fds_sent' $work/rd7.out" || fail "client did not send the descriptors"
+wait_for "grep -q '^eis_disconnected' $work/rd7.out" \
+    && pass "EIS client that sent file descriptors is disconnected ($(grep '^eis_fds_sent' "$work/rd7.out") frames with them got out)" \
+    || fail "EIS client that sent file descriptors stays connected"
+held=$(client_fds_in_ri3)
+[ "$most" = 0 ] && [ "$held" = 0 ] \
+    && pass "ri3 never holds a descriptor the EIS client sent" \
+    || fail "ri3 held up to $most descriptors the EIS client sent ($held after the disconnect)"
+grep -q 'ei client sent file descriptors' "$OUT/remote-desktop-ri3.log" \
+    && pass "ri3 logs why it disconnected the EIS client" \
+    || fail "no log line about the descriptors from the EIS client"
+wait_for "rd_status | jq -e '.sessions[0].eis == false'" \
+    && pass "ri3 forgets the disconnected EIS client (the session stays)" \
+    || fail "ri3 still lists the disconnected EIS client: $(rd_status)"
+$M -t remote-desktop '{"action":"stop","all":true}' | jq -e '.success' >/dev/null || fail "IPC stop failed"
+wait_for "grep -q '^closed' $work/rd7.out"
+echo quit >&3
+exec 3>&-
+wait "$pid7" 2>/dev/null
+rm -f "$work/cmd7"
+
 finish

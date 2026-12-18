@@ -21,6 +21,11 @@
 //!   eis_motion_abs X Y         send absolute motion over EIS
 //!   eis_button BTN 1|0         send button over EIS
 //!   eis_stop                   send stop_emulating over EIS
+//!   eis_fds N                  N times, 5 ms apart: a frame, then at once a frame carrying 16 file descriptors
+//!                              (SCM_RIGHTS) of a memfd named `ri3-e2e-eis-fd`; prints `eis_fds_sent K` (those sent
+//!                              before ri3 hung up)
+//!   eis_flood MS               for MS milliseconds write motion and frame requests as fast as the socket takes them;
+//!                              prints `eis_flood_done N` (requests written)
 //!   quit                       close session and exit
 
 #[path = "common/portal.rs"]
@@ -94,6 +99,8 @@ fn parse_args() -> Options {
 
 #[derive(Default)]
 struct EisSenderState {
+    /// The EIS socket itself, for writing what reis would not (file descriptors).
+    raw: Option<UnixStream>,
     connection: Option<EiConnection>,
     keyboard: Option<Device>,
     pointer: Option<Device>,
@@ -107,6 +114,7 @@ fn connect_eis_sender(fd: std::os::fd::OwnedFd) -> Arc<Mutex<EisSenderState>> {
     let state_bg = Arc::clone(&state);
     std::thread::spawn(move || {
         let stream = UnixStream::from(fd);
+        state_bg.lock().unwrap().raw = stream.try_clone().ok();
         let context = ei::Context::new(stream).expect("ei context");
         let (conn, events) = context.handshake_blocking("ri3-rd-test", ContextType::Sender).expect("ei handshake");
         state_bg.lock().unwrap().connection = Some(conn.clone());
@@ -173,6 +181,63 @@ fn connect_eis_sender(fd: std::os::fd::OwnedFd) -> Arc<Mutex<EisSenderState>> {
     drop(st);
     say(&format!("eis_ready devices={}", devs.join(",")));
     state
+}
+
+/// Sends `n` times, 5 ms apart, a frame through reis and then, straight after, a frame of the pointer carrying 16
+/// descriptors of one memfd (only once reis has written all it had, so that both stay whole messages also during
+/// `eis_flood`). Prints `eis_fds_sent K`: how many of those went out before ri3 hung up.
+fn send_fd_frames(state: Arc<Mutex<EisSenderState>>, n: usize) {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+    use std::os::fd::AsFd;
+
+    let memfd = rustix::fs::memfd_create("ri3-e2e-eis-fd", rustix::fs::MemfdFlags::CLOEXEC).expect("memfd");
+    let fds = [memfd.as_fd(); 16];
+    let mut sent = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    'rounds: for _ in 0..n {
+        let mut framed = false;
+        loop {
+            let st = state.lock().unwrap();
+            let (Some(raw), Some(conn), Some(dev)) = (&st.raw, &st.connection, &st.pointer) else { break 'rounds };
+            if !framed && let Some(ptr) = dev.interface::<ei::Pointer>() {
+                ptr.motion_relative(1.0, 0.0);
+                dev.device().frame(conn.serial(), 1);
+                framed = true;
+            }
+            match conn.flush() {
+                Ok(()) => {}
+                Err(rustix::io::Errno::AGAIN) if std::time::Instant::now() < deadline => {
+                    // The socket is full (`eis_flood`): try again as soon as ri3 has read some.
+                    drop(st);
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                    continue;
+                }
+                Err(_) => break 'rounds,
+            }
+            // ei_device.frame (opcode 3): object id, length, opcode, last serial, timestamp.
+            let mut frame = Vec::with_capacity(28);
+            frame.extend(reis::Interface::as_object(dev.device()).id().to_ne_bytes());
+            frame.extend(28u32.to_ne_bytes());
+            frame.extend(3u32.to_ne_bytes());
+            frame.extend(conn.serial().to_ne_bytes());
+            frame.extend(1u64.to_ne_bytes());
+            let mut space = vec![std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(fds.len()))];
+            let mut ancillary = SendAncillaryBuffer::new(&mut space);
+            ancillary.push(SendAncillaryMessage::ScmRights(&fds));
+            match sendmsg(raw, &[std::io::IoSlice::new(&frame)], &mut ancillary, SendFlags::NOSIGNAL) {
+                Ok(_) => sent += 1,
+                Err(rustix::io::Errno::AGAIN) if std::time::Instant::now() < deadline => {
+                    drop(st);
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                    continue;
+                }
+                Err(_) => break 'rounds,
+            }
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    say(&format!("eis_fds_sent {sent}"));
 }
 
 async fn run(o: Options) -> zbus::Result<u32> {
@@ -425,6 +490,50 @@ async fn run(o: Options) -> zbus::Result<u32> {
                     }
                 }
                 say("ok");
+            }
+            ["eis_fds", n] => {
+                let n: usize = n.parse().unwrap();
+                match eis.clone() {
+                    Some(st) => drop(std::thread::spawn(move || send_fd_frames(st, n))),
+                    None => say("eis_fds_sent 0"),
+                }
+            }
+            ["eis_flood", ms] => {
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(ms.parse().unwrap());
+                let Some(st) = eis.clone() else {
+                    say("eis_flood_done 0");
+                    continue;
+                };
+                std::thread::spawn(move || {
+                    let mut written = 0u64;
+                    // New requests only once reis has written the last ones, so that nothing is left waiting in
+                    // reis when the flood ends (later requests would wait behind it).
+                    let mut unwritten = false;
+                    let give_up = until + std::time::Duration::from_secs(5);
+                    while (unwritten && std::time::Instant::now() < give_up) || std::time::Instant::now() < until {
+                        let st = st.lock().unwrap();
+                        let (Some(conn), Some(dev)) = (&st.connection, &st.pointer) else { break };
+                        let Some(ptr) = dev.interface::<ei::Pointer>() else { break };
+                        if !unwritten {
+                            for _ in 0..256 {
+                                ptr.motion_relative(0.0, 0.0);
+                                dev.device().frame(conn.serial(), 1);
+                            }
+                            written += 512;
+                        }
+                        match conn.flush() {
+                            Ok(()) => unwritten = false,
+                            // The socket is full: ri3 reads what it takes per round of its loop.
+                            Err(rustix::io::Errno::AGAIN) => {
+                                unwritten = true;
+                                drop(st);
+                                std::thread::sleep(std::time::Duration::from_micros(100));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    say(&format!("eis_flood_done {written}"));
+                });
             }
             ["quit"] => break,
             [] => {}
