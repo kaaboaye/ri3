@@ -14,6 +14,7 @@ Goal for speed: no action slower than on i3 without a compositor, every operatio
 | what | where | notes |
 | --- | --- | --- |
 | The rest of Next 1 (layouts that resize windows, xfce4-terminal tabs, opening windows), each of three models on its own, the best measured and recorded one goes in; showing a layout at once with the new part in the window's background (as on X) is tried as an option and judged on recordings | subagents "dogonić i3" (Astra, Neon, Opus) | |
+| X11 apps as quick as on i3 (the X11 rows of Next 1), each of three models on its own | subagents "X11 jak i3" (Astra, Neon, Opus) | |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -29,7 +30,9 @@ tell the developer what to try, remove the worktree.
 1. Still slower than i3 (tests/perf/latency.py headless, first change | finished): a layout that resizes windows
    5–9 ms | 6–8 ms (i3 1 | 4–5: ri3 shows it once the windows drew their new size); xfce4-terminal finishes a tab switch
    in 18.5 ms (i3 10); opening a terminal 33 ms (foot; xterm on i3 18), xfce4-terminal 70 (61). On the monitor the first
-   change waits for the refresh: measured on the real GPU once the developer has tried tearing.
+   change waits for the refresh: measured on the real GPU once the developer has tried tearing. X11 apps (xterm through
+   Xwayland) are further behind: finished picture after focus 17 ms (i3 1.4), workspace 18 (2.7), tab 12 (3.8),
+   split and float 22 (4.6), close 35 (5.8), open 51 (18): what they draw in answer comes a frame later.
 2. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
 3. xdg-toplevel-drag (browser tabs dragged out as windows), portals RemoteDesktop and InputCapture, tablets,
    xdg-session-management.
