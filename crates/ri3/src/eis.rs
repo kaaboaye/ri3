@@ -177,41 +177,12 @@ impl EisServer {
     }
 }
 
-/// Peeks the next queued message on an EIS client socket to detect unsolicited `SCM_RIGHTS` file descriptors
-/// (no client->server EI protocol message carries an fd). Any peeked fds are immediately closed on drop.
-fn socket_has_scm_rights(socket: &UnixStream) -> bool {
-    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg};
-    use std::io::IoSliceMut;
-    use std::mem::MaybeUninit;
+/// [`EisRequestSource`] with one last `None` event once reis removes it, so that ri3 forgets the client also when reis
+/// ends it without an event of its own: after a failed handshake (a bad message, the client closing, or file
+/// descriptors from it, which the patched reis in `vendor/reis` refuses in the read that takes the bytes).
+struct EisSource(EisRequestSource);
 
-    let mut buf = [0u8; 1];
-    let mut iov = [IoSliceMut::new(&mut buf)];
-    let mut cmsg_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(32))];
-    let mut ancillary = RecvAncillaryBuffer::new(&mut cmsg_space);
-    match recvmsg(socket, &mut iov, &mut ancillary, RecvFlags::PEEK | RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC) {
-        Ok(res) => {
-            let mut found = res.flags.contains(ReturnFlags::CTRUNC);
-            for msg in ancillary.drain() {
-                if let RecvAncillaryMessage::ScmRights(fds) = msg {
-                    for _fd in fds {
-                        found = true;
-                    }
-                }
-            }
-            found
-        }
-        Err(_) => false,
-    }
-}
-
-/// Wraps [`EisRequestSource`] to reject clients that send unsolicited `SCM_RIGHTS` file descriptors before
-/// `reis` reads them into its internal queue.
-struct GuardedEisSource {
-    inner: EisRequestSource,
-    socket: UnixStream,
-}
-
-impl EventSource for GuardedEisSource {
+impl EventSource for EisSource {
     type Event = Option<Result<EisRequestSourceEvent, reis::Error>>;
     type Metadata = Option<Connection>;
     type Ret = std::io::Result<PostAction>;
@@ -221,27 +192,26 @@ impl EventSource for GuardedEisSource {
     where
         F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
     {
-        if socket_has_scm_rights(&self.socket) {
-            let mut none = None;
-            let _ = cb(None, &mut none);
-            return Ok(PostAction::Remove);
+        let action = self.0.process_events(readiness, token, |event, connection| {
+            let mut connection = Some(connection.clone());
+            cb(Some(event), &mut connection)
+        })?;
+        if action == PostAction::Remove {
+            cb(None, &mut None)?;
         }
-        self.inner.process_events(readiness, token, |ev, conn| {
-            let mut meta = Some(conn.clone());
-            cb(Some(ev), &mut meta)
-        })
+        Ok(action)
     }
 
     fn register(&mut self, poll: &mut Poll, token_factory: &mut TokenFactory) -> smithay::reexports::calloop::Result<()> {
-        self.inner.register(poll, token_factory)
+        self.0.register(poll, token_factory)
     }
 
     fn reregister(&mut self, poll: &mut Poll, token_factory: &mut TokenFactory) -> smithay::reexports::calloop::Result<()> {
-        self.inner.reregister(poll, token_factory)
+        self.0.reregister(poll, token_factory)
     }
 
     fn unregister(&mut self, poll: &mut Poll) -> smithay::reexports::calloop::Result<()> {
-        self.inner.unregister(poll)
+        self.0.unregister(poll)
     }
 }
 
@@ -276,18 +246,16 @@ impl Ri3 {
         }
         let (server, client) = UnixStream::pair().map_err(|err| format!("socketpair failed: {err}"))?;
         server.set_nonblocking(true).map_err(|err| format!("nonblocking failed: {err}"))?;
-        let peek_socket = server.try_clone().map_err(|err| format!("clone socket failed: {err}"))?;
         let context = eis::Context::new(server).map_err(|err| format!("EIS context failed: {err}"))?;
         self.eis.next_id += 1;
         let id = self.eis.next_id;
-        let source = GuardedEisSource { inner: EisRequestSource::new(context, 1), socket: peek_socket };
+        let source = EisSource(EisRequestSource::new(context, 1));
         let token = self
             .loop_handle
             .insert_source(source, move |event, connection, state| match (event, connection.as_mut()) {
                 (Some(event), Some(conn)) => Ok(state.eis_event(id, event, conn)),
                 _ => {
-                    tracing::warn!(id, "disconnecting EIS client that sent unsolicited SCM_RIGHTS file descriptors");
-                    state.eis_drop_client(id, true);
+                    state.eis_source_ended(id);
                     Ok(PostAction::Remove)
                 }
             })
@@ -319,6 +287,14 @@ impl Ri3 {
         let ids: Vec<u64> = self.eis.clients.iter().filter(|c| c.role.session() == session).map(|c| c.id).collect();
         for id in ids {
             self.eis_drop_client(id, true);
+        }
+    }
+
+    /// Forgets a client whose source reis removed without an event: its handshake failed.
+    fn eis_source_ended(&mut self, id: u64) {
+        if self.eis.clients.iter().any(|c| c.id == id) {
+            tracing::warn!(id, "EIS client failed the handshake, disconnected");
+            self.eis_drop_client(id, false);
         }
     }
 
@@ -359,7 +335,12 @@ impl Ri3 {
         let event = match event {
             Ok(event) => event,
             Err(err) => {
-                tracing::debug!(id, %err, "EIS connection ended");
+                // reis has told the client why (`disconnected`), except when it closed the socket itself.
+                if matches!(&err, reis::Error::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof) {
+                    tracing::debug!(id, "EIS client closed its socket");
+                } else {
+                    tracing::warn!(id, %err, "disconnecting EIS client");
+                }
                 self.eis_drop_client(id, false);
                 return PostAction::Remove;
             }
@@ -1027,32 +1008,116 @@ mod tests {
         assert_eq!(norm[1].offset_x, 1280);
     }
 
-    #[test]
-    fn socket_peek_detects_unsolicited_scm_rights_and_allows_plain_bytes() {
+    /// Sends `bytes` with `fds` attached (`SCM_RIGHTS`), as a client of an EIS socket could.
+    fn send_with_fds(socket: &UnixStream, bytes: &[u8], fds: &[std::os::fd::BorrowedFd<'_>]) -> rustix::io::Result<usize> {
         use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
-        use std::io::{IoSlice, Write};
-        use std::mem::MaybeUninit;
+        let mut space = vec![std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(fds.len()))];
+        let mut ancillary = SendAncillaryBuffer::new(&mut space);
+        assert!(ancillary.push(SendAncillaryMessage::ScmRights(fds)));
+        sendmsg(socket, &[std::io::IoSlice::new(bytes)], &mut ancillary, SendFlags::NOSIGNAL)
+    }
+
+    /// How many descriptors of this process are an end of the pipe `inode` (other tests running at the same time
+    /// cannot change that).
+    fn pipe_fds(inode: u64) -> usize {
+        let target = format!("pipe:[{inode}]");
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|link| link.as_os_str() == target.as_str()))
+            .count()
+    }
+
+    #[test]
+    fn eis_server_refuses_client_fds_and_keeps_none() {
+        use std::io::Write;
         use std::os::fd::AsFd;
 
-        let (server, mut client) = UnixStream::pair().unwrap();
-        server.set_nonblocking(true).unwrap();
+        let (pipe_r, mut pipe_w) = std::io::pipe().unwrap();
+        let inode = rustix::fs::fstat(&pipe_r).unwrap().st_ino;
+        assert_eq!(pipe_fds(inode), 2);
+        // Plain bytes of these lengths and messages carrying the same descriptor 8 times take turns, sent while the
+        // server reads: the first descriptors come in the first read, at the end of one read's 32 KiB, or later.
+        for plain in [0, 1, 100, 2047, 2048, 40_000, 100_000] {
+            let (server, client) = UnixStream::pair().unwrap();
+            let context = eis::Context::new(server).unwrap();
+            std::thread::scope(|scope| {
+                let pipe_r = &pipe_r;
+                scope.spawn(move || {
+                    let chunk = vec![0u8; plain];
+                    let fds = [pipe_r.as_fd(); 8];
+                    while (&client).write_all(&chunk).is_ok() && send_with_fds(&client, b"x", &fds).is_ok() {}
+                });
+                let error = loop {
+                    match context.read() {
+                        Ok(_) => assert_eq!(pipe_fds(inode), 2, "the server got a descriptor of the client"),
+                        Err(err) => break err,
+                    }
+                };
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+                assert_eq!(pipe_fds(inode), 2, "the server got a descriptor of the client");
+                // Hang up, which ends the client's writes.
+                drop(context);
+            });
+        }
+        // No copy is left anywhere, here or queued in a socket: with this read end closed, nobody can read the pipe.
+        drop(pipe_r);
+        assert_eq!(pipe_w.write(b"x").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
 
-        // Plain data without SCM_RIGHTS is allowed.
-        client.write_all(b"hello").unwrap();
-        assert!(!socket_has_scm_rights(&server));
+    #[test]
+    fn eis_server_read_is_bounded_while_client_floods() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        // Drain plain bytes, then send a message carrying an SCM_RIGHTS fd.
-        let mut drain = [0u8; 5];
-        std::io::Read::read_exact(&mut (&server), &mut drain).unwrap();
+        let (server, client) = UnixStream::pair().unwrap();
+        let context = eis::Context::new(server).unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let chunk = [0u8; 4096];
+                while !stop.load(Ordering::Relaxed) {
+                    if (&client).write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+            });
+            // Let the client fill the socket.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let reads: Vec<usize> = (0..200).map(|_| context.read().unwrap()).collect();
+            stop.store(true, Ordering::Relaxed);
+            client.shutdown(std::net::Shutdown::Both).unwrap();
+            assert!(reads.iter().all(|&n| n <= 32 * 1024), "one read() took more than 32 KiB: {reads:?}");
+            assert!(reads.contains(&(32 * 1024)), "the client did not keep the socket full: {reads:?}");
+        });
+    }
 
-        let (fd_a, _fd_b) = UnixStream::pair().unwrap();
-        let iov = [IoSlice::new(b"x")];
-        let fds = [fd_a.as_fd()];
-        let mut cmsg_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-        let mut ancillary = SendAncillaryBuffer::new(&mut cmsg_space);
-        assert!(ancillary.push(SendAncillaryMessage::ScmRights(&fds)));
-        sendmsg(&client, &iov, &mut ancillary, SendFlags::empty()).unwrap();
+    #[test]
+    fn eis_source_ends_with_none_when_the_handshake_fails() {
+        use smithay::reexports::calloop::EventLoop;
+        use std::os::fd::AsFd;
 
-        assert!(socket_has_scm_rights(&server));
+        let (pipe_r, _pipe_w) = std::io::pipe().unwrap();
+        let inode = rustix::fs::fstat(&pipe_r).unwrap().st_ino;
+        let mut event_loop: EventLoop<Vec<&str>> = EventLoop::try_new().unwrap();
+        let (server, client) = UnixStream::pair().unwrap();
+        let source = EisSource(EisRequestSource::new(eis::Context::new(server).unwrap(), 1));
+        event_loop
+            .handle()
+            .insert_source(source, |event, _, seen| {
+                seen.push(match event {
+                    Some(Ok(_)) => "event",
+                    Some(Err(_)) => "error",
+                    None => "ended",
+                });
+                Ok(PostAction::Continue)
+            })
+            .unwrap();
+        // Descriptors instead of the handshake: reis removes the source without an event of its own.
+        send_with_fds(&client, b"x", &[pipe_r.as_fd()]).unwrap();
+        let mut seen = Vec::new();
+        event_loop.dispatch(Some(std::time::Duration::from_secs(5)), &mut seen).unwrap();
+        assert_eq!(seen, ["ended"]);
+        assert_eq!(pipe_fds(inode), 2);
     }
 }

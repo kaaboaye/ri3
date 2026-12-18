@@ -72,6 +72,26 @@ pub fn recv_with_fds(
     Ok(response.bytes)
 }
 
+// ri3 patch: what a server reads from an ei client, which must not send file descriptors (no ei request carries
+// one). There is no room for control messages, so the kernel installs none of the descriptors a client attaches: it
+// closes them and sets `MSG_CTRUNC`, reported here as `Errno::BADMSG`. The check is in the same `recvmsg` that takes
+// the bytes, so nothing the client sends later can slip past it.
+pub fn recv_without_fds(socket: &UnixStream, buf: &mut [u8]) -> rustix::io::Result<usize> {
+    let mut no_cmsg_space = net::RecvAncillaryBuffer::default();
+    let response = retry_on_intr(|| {
+        net::recvmsg(
+            socket,
+            &mut [IoSliceMut::new(buf)],
+            &mut no_cmsg_space,
+            net::RecvFlags::CMSG_CLOEXEC,
+        )
+    })?;
+    if response.flags.contains(net::ReturnFlags::CTRUNC) {
+        return Err(rustix::io::Errno::BADMSG);
+    }
+    Ok(response.bytes)
+}
+
 #[derive(Debug)]
 pub struct UnlinkOnDrop<T> {
     inner: T,

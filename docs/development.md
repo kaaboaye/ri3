@@ -99,3 +99,4 @@ To keep monitors from blanking for 1–2 seconds during a restart, `ri3-session`
    - ri3 uses smithay's `master` from a fork that carries fixes not upstream yet; [smithay.md](smithay.md) lists them and how to move to a newer smithay.
    - `crates/ri3-config/specs/*.spec` are copied from `i3/parser-specs` and drive the config and command parsers at runtime.
 4. **Licensing rules:** ri3 is MIT-licensed. i3 (BSD-3-Clause), sway, wlroots and smithay (MIT) are permissively licensed; any code ported from them must keep its copyright notice. niri and cosmic-comp are GPL-3.0: read them for ideas only, never copy code.
+5. **Patched crates:** `vendor/` holds third-party crates ri3 builds with a patch of its own, each with its license and a note of what changed and why (`vendor/reis/RI3.md`). The root `Cargo.toml` puts them in place of the crates.io release (`[patch.crates-io]`) and keeps them out of the workspace, so they are not linted or tested as ri3's crates.

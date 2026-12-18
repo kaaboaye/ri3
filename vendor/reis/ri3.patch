@@ -1,0 +1,82 @@
+diff --git a/src/util.rs b/src/util.rs
+index 5a72c5a..8bbc0a8 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -72,6 +72,26 @@ pub fn recv_with_fds(
+     Ok(response.bytes)
+ }
+ 
++// ri3 patch: what a server reads from an ei client, which must not send file descriptors (no ei request carries
++// one). There is no room for control messages, so the kernel installs none of the descriptors a client attaches: it
++// closes them and sets `MSG_CTRUNC`, reported here as `Errno::BADMSG`. The check is in the same `recvmsg` that takes
++// the bytes, so nothing the client sends later can slip past it.
++pub fn recv_without_fds(socket: &UnixStream, buf: &mut [u8]) -> rustix::io::Result<usize> {
++    let mut no_cmsg_space = net::RecvAncillaryBuffer::default();
++    let response = retry_on_intr(|| {
++        net::recvmsg(
++            socket,
++            &mut [IoSliceMut::new(buf)],
++            &mut no_cmsg_space,
++            net::RecvFlags::CMSG_CLOEXEC,
++        )
++    })?;
++    if response.flags.contains(net::ReturnFlags::CTRUNC) {
++        return Err(rustix::io::Errno::BADMSG);
++    }
++    Ok(response.bytes)
++}
++
+ #[derive(Debug)]
+ pub struct UnlinkOnDrop<T> {
+     inner: T,
+diff --git a/src/wire/backend.rs b/src/wire/backend.rs
+index 248e87b..c7e393a 100644
+--- a/src/wire/backend.rs
++++ b/src/wire/backend.rs
+@@ -24,6 +24,11 @@ use crate::{
+ // 1 MiB. Matches `max_msglen` in libei
+ const MAX_MSGLEN: u32 = 1024 * 1024;
+ 
++// ri3 patch: how many reads a server makes per `read()` (with the 2 KiB buffer at most 32 KiB), so that a client
++// writing without pause cannot keep the server in `read()` or make it buffer without end. The rest stays in the
++// socket: a level-triggered poll (as `calloop::EisRequestSource` does) wakes the server again for it.
++const SERVER_MAX_READS: usize = 16;
++
+ #[derive(Debug, Default)]
+ struct Buffer {
+     buf: VecDeque<u8>,
+@@ -143,14 +148,33 @@ impl Backend {
+     /// Reads any pending data on the socket into the backend's internal buffer.
+     ///
+     /// Returns `UnexpectedEof` if end-of-file is reached.
++    ///
++    /// ri3 patch: a server returns `InvalidData` if the client sent file descriptors (none of them is kept), and
++    /// reads at most `SERVER_MAX_READS` times per call.
+     pub fn read(&self) -> io::Result<usize> {
+         let mut read = self.0.read.lock().unwrap();
+ 
+         // TODO read into read.buf with iov?
+         let mut buf = [0; 2048];
+         let mut total_count = 0;
++        let mut reads_left = if self.0.client { usize::MAX } else { SERVER_MAX_READS };
+         loop {
+-            match util::recv_with_fds(&self.0.socket, &mut buf, &mut read.fds) {
++            if reads_left == 0 {
++                return Ok(total_count);
++            }
++            reads_left -= 1;
++            let received = if self.0.client {
++                util::recv_with_fds(&self.0.socket, &mut buf, &mut read.fds)
++            } else {
++                util::recv_without_fds(&self.0.socket, &mut buf)
++            };
++            match received {
++                Err(Errno::BADMSG) if !self.0.client => {
++                    return Err(io::Error::new(
++                        io::ErrorKind::InvalidData,
++                        "ei client sent file descriptors",
++                    ));
++                }
+                 Ok(0) if total_count == 0 => {
+                     return Err(io::Error::new(
+                         io::ErrorKind::UnexpectedEof,
