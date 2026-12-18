@@ -1,7 +1,6 @@
 //! Titlebar text, drawn with pango and cairo like i3 does, cached between frames.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use pangocairo::cairo;
 use pangocairo::pango;
@@ -38,6 +37,17 @@ struct Key {
     scale: u32,
 }
 
+impl Key {
+    fn matches(&self, text: &str, font: &str, color: [u8; 4], width: i32, height: i32, scale: u32) -> bool {
+        self.width == width
+            && self.height == height
+            && self.scale == scale
+            && self.color == color
+            && self.text == text
+            && self.font == font
+    }
+}
+
 /// Rendered text and its size in buffer pixels.
 #[derive(Clone)]
 pub struct TextBuffer {
@@ -46,14 +56,15 @@ pub struct TextBuffer {
 }
 
 struct CachedText {
+    key: Key,
     buffer: TextBuffer,
     last_used: u64,
 }
 
 #[derive(Default)]
 pub struct Text {
-    cache: HashMap<Key, CachedText>,
-    widths: RefCell<HashMap<(String, String), i32>>,
+    cache: Vec<CachedText>,
+    widths: RefCell<Vec<(String, String, i32)>>,
     frame: u64,
 }
 
@@ -82,8 +93,8 @@ impl Text {
         if text.is_empty() {
             return 0;
         }
-        let key = (text.to_string(), font.unwrap_or("").to_string());
-        if let Some(&width) = self.widths.borrow().get(&key) {
+        let font_str = font.unwrap_or("");
+        if let Some(&(_, _, width)) = self.widths.borrow().iter().find(|(t, f, _)| t == text && f == font_str) {
             return width;
         }
         let Some((_, layout)) = layout_for(&font_description(font)) else { return 0 };
@@ -94,7 +105,7 @@ impl Text {
         if widths.len() >= MAX_CACHED_WIDTHS {
             widths.clear();
         }
-        widths.insert(key, width);
+        widths.push((text.to_string(), font_str.to_string(), width));
         width
     }
 
@@ -112,18 +123,25 @@ impl Text {
         if width <= 0 || height <= 0 || text.is_empty() {
             return None;
         }
-        let key = Key {
-            text: text.to_string(),
-            font: font.unwrap_or("").to_string(),
-            color: color.map(|c| (c * 255.0).round() as u8),
-            width,
-            height,
-            scale: (scale * 120.0).round() as u32,
-        };
-        if let Some(entry) = self.cache.get_mut(&key) {
+        let font_str = font.unwrap_or("");
+        let color_u8 = color.map(|c| (c * 255.0).round() as u8);
+        let scale_key = (scale * 120.0).round() as u32;
+        if let Some(entry) = self
+            .cache
+            .iter_mut()
+            .find(|e| e.key.matches(text, font_str, color_u8, width, height, scale_key))
+        {
             entry.last_used = self.frame;
             return Some(entry.buffer.clone());
         }
+        let key = Key {
+            text: text.to_string(),
+            font: font_str.to_string(),
+            color: color_u8,
+            width,
+            height,
+            scale: scale_key,
+        };
 
         let (buffer_width, buffer_height) = ((width as f64 * scale).round() as i32, (height as f64 * scale).round() as i32);
         if buffer_width <= 0 || buffer_height <= 0 {
@@ -167,17 +185,17 @@ impl Text {
             MemoryRenderBuffer::from_slice(&packed, Fourcc::Argb8888, (buffer_width, buffer_height), 1, Transform::Normal, None)
         };
         let text = TextBuffer { buffer, size: (buffer_width, buffer_height) };
-        self.cache.insert(key, CachedText { buffer: text.clone(), last_used: self.frame });
+        self.cache.push(CachedText { key, buffer: text.clone(), last_used: self.frame });
         Some(text)
     }
 
     pub fn finish_frame(&mut self) {
         self.frame += 1;
         if self.cache.len() > MAX_CACHED_TEXT {
-            let mut stamps: Vec<u64> = self.cache.values().map(|e| e.last_used).collect();
+            let mut stamps: Vec<u64> = self.cache.iter().map(|e| e.last_used).collect();
             stamps.sort_unstable();
             let cutoff = stamps[stamps.len() - MAX_CACHED_TEXT / 2];
-            self.cache.retain(|_, e| e.last_used >= cutoff);
+            self.cache.retain(|e| e.last_used >= cutoff);
         }
     }
 }

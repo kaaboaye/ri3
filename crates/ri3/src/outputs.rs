@@ -172,7 +172,7 @@ impl Ri3 {
 
     /// The smithay output showing a tree container's workspace.
     pub fn output_of_con(&self, con: ri3_tree::ConId) -> Option<Output> {
-        let name = self.tree.get(self.tree.output_of(con)?).name().to_string();
+        let name = self.tree.get(self.tree.output_of(con)?).name();
         self.space.outputs().find(|o| o.name() == name).cloned()
     }
 }

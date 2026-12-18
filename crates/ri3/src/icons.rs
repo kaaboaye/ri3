@@ -73,7 +73,7 @@ struct WindowIcon {
 pub struct Icons {
     worker: Option<mpsc::Sender<Job>>,
     /// Finished lookups; `None` while one is running and for applications without an icon.
-    cache: HashMap<Key, Option<TextBuffer>>,
+    cache: Vec<(String, u32, Option<TextBuffer>)>,
     /// How many lookups are running.
     running: usize,
     /// Active X11 display and connection generation for background `_NET_WM_ICON` reads.
@@ -210,14 +210,13 @@ impl Icons {
 
     /// The icon of `app`, if it is loaded. Asks for it the first time.
     pub fn get(&mut self, app: &str, size: u32) -> Option<TextBuffer> {
-        let key = (app.to_string(), size);
-        if let Some(icon) = self.cache.get(&key) {
+        if let Some((_, _, icon)) = self.cache.iter().find(|(a, s, _)| *s == size && a == app) {
             return icon.clone();
         }
         if let Some(worker) = &self.worker {
-            let job = Job::App { app: key.0.clone(), size };
+            let job = Job::App { app: app.to_string(), size };
             self.running += usize::from(worker.send(job).is_ok());
-            self.cache.insert(key, None);
+            self.cache.push((app.to_string(), size, None));
         }
         None
     }
@@ -239,7 +238,11 @@ impl Icons {
             match reply {
                 Reply::App { key, image } => {
                     if let Some(image) = image {
-                        state.icons.cache.insert(key, Some(buffer_of(image)));
+                        let icon = Some(buffer_of(image));
+                        match state.icons.cache.iter_mut().find(|(a, s, _)| *s == key.1 && *a == key.0) {
+                            Some(slot) => slot.2 = icon,
+                            None => state.icons.cache.push((key.0, key.1, icon)),
+                        }
                         state.needs_redraw = true;
                     }
                 }

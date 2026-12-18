@@ -186,6 +186,9 @@ fn update<T: PartialEq + Clone>(last: &mut Option<T>, now: T, write: impl FnOnce
 impl Ri3 {
     /// Brings what X11 apps read about desktops and windows in line with the tree. Runs after every change of it.
     pub fn update_ewmh(&mut self) {
+        if self.xwayland.conn.as_ref().and_then(|x| x.ewmh.as_ref()).is_none() {
+            return;
+        }
         self.x11_messages();
         let tree = &self.tree;
         let desktops = tree.ewmh_desktops();
