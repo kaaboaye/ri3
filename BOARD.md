@@ -15,7 +15,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | what | where | notes |
 | --- | --- | --- |
 | The rest of Next 1, put together from two agents: frames that answer a key tear at once for 100 ms (finished picture xfce4 resize 24 → 11 ms, foot open 33 → 19), hidden windows configured after the layout is shown (xfce4 tabs 18.6 → 9 ms), the window's background color where it has not drawn yet instead of stretched edges, one option to show layouts at once like X | subagent "dogonić i3" (Opus) | Neon's and Opus's branches; recorded before it goes live |
-| Optimising with the CPU counters (tests/perf/README.md: ri3 does about half the instructions of i3 with its X server and uses fewer cores, but the whole desktop does 10–30 % more, 57 % when a window opens: Wayland clients take new shared-memory buffers for nearly every frame, 2000–4000 page faults an operation, under i3 below 100). Next: release SHM buffers as soon as they are copied, keep pool mappings, SRC instead of OVER where windows are opaque (CPU rendering), no wakeups when idle (1 Hz timer for hidden windows, the session's ping every 5 s), IPC events built only when somebody listens | subagents (Opus, Astra, Neon) | `latency.py --check tests/perf/baseline.json` catches regressions |
+| Optimising with the CPU counters (tests/perf/README.md: ri3 does about half the instructions of i3 with its X server and uses fewer cores, but the whole desktop does 10–30 % more, 57 % when a window opens: Wayland clients take new shared-memory buffers for nearly every frame, 2000–4000 page faults an operation, under i3 below 100). Next: release SHM buffers as soon as they are copied, keep pool mappings, SRC instead of OVER where windows are opaque (CPU rendering), IPC events built only when somebody listens | subagents (Opus, Astra, Neon) | `latency.py --check tests/perf/baseline.json` catches regressions |
 | MCP: the agent that gave the feedback (GPT Astra, 8/10 after round 1) tests round 2; what it finds goes here and is fixed, round after round, until the MCP is the best there is | Astra's feedback thread | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | proofs in tests/security, to become regression tests |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
@@ -143,6 +143,11 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 Idle means no wakeups, like i3: ri3, ri3-session, ri3-bar and Xwayland 0 a second (were 1.2, 0.4, 0, 0).
+  The hidden windows' timer fires only for a frame callback or FIFO barrier that waits; the session no longer pings ri3
+  every 5 s: ri3 tells it when one turn of its loop takes over 3 s (also for keys), and a stopped or ended ri3 is seen
+  through SIGCHLD (signalfd) and a pidfd; an older ri3 is still pinged. `latency.py --check` has an idle wakeup budget.
+  The live session's ri3-session predates any hang watch: from the next login on.
 - 2026-12-18 A wait of the agent for an app's answer no longer keeps the session's event loop turning: `wait_for_idle`
   on an app that answers 1.5 s late cost 86 000 turns and 1.5 s of a core, now 11 turns and nothing measurable. The
   waits' timer is due when something can change by time alone (the timeout, the end of the quiet, input that stops
