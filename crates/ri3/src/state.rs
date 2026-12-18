@@ -662,7 +662,7 @@ impl Ri3 {
         if let Some(hit) = self.lock_surface_under(pos) {
             return hit;
         }
-        if self.prompts.is_open() || self.input_capture.is_capturing_capability(crate::eis::DEV_POINTER) {
+        if self.prompts.is_open() || self.is_capturing_capability(crate::eis::DEV_POINTER) {
             return None;
         }
         if let Some(hit) = self.input_method.popup_under(pos) {

@@ -98,6 +98,13 @@ pub struct AppShortcuts {
     interrupted: Vec<Pressed>,
 }
 
+impl AppShortcuts {
+    /// Whether any global shortcut key or button is currently held down.
+    pub fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+}
+
 impl Default for AppShortcuts {
     fn default() -> AppShortcuts {
         let path = Store::path();

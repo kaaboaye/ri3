@@ -46,6 +46,8 @@ pub struct Mouse {
     scroll: [f64; 2],
     /// Global pointer cursor image (kept separate from stylus tool cursors).
     pointer_cursor: CursorImageStatus,
+    /// Local pointer buttons currently pressed (excluding RemoteDesktop portal injection).
+    local_buttons: Vec<u32>,
 }
 
 impl Default for Mouse {
@@ -57,7 +59,15 @@ impl Default for Mouse {
             hover: None,
             scroll: [0.0; 2],
             pointer_cursor: CursorImageStatus::default_named(),
+            local_buttons: Vec::new(),
         }
+    }
+}
+
+impl Mouse {
+    /// Whether any local pointer button or compositor drag/consumed/armed `--release` button is currently held.
+    pub fn has_held_buttons(&self) -> bool {
+        self.drag.is_some() || !self.consumed.is_empty() || !self.armed.is_empty() || !self.local_buttons.is_empty()
     }
 }
 
@@ -163,7 +173,7 @@ impl Ri3 {
         self.pointer_used();
         if !self.remote_desktop.injecting
             && !self.lock.locked
-            && self.input_capture.is_capturing_capability(crate::eis::DEV_POINTER)
+            && self.is_capturing_capability(crate::eis::DEV_POINTER)
         {
             self.input_capture_forward_motion(delta.x, delta.y);
             return;
@@ -313,34 +323,49 @@ impl Ri3 {
         }
         self.user_activity(pressed);
         self.pointer_used();
-        if !self.remote_desktop.injecting
-            && !self.lock.locked
-            && self.input_capture.is_capturing_capability(crate::eis::DEV_POINTER)
-        {
-            self.input_capture_forward_button(button, pressed);
-            return;
-        }
-        if !pressed {
-            self.release_shortcut_input(&Input::Button(i3_button(button)), time);
+        if !self.remote_desktop.injecting {
+            if pressed {
+                if !self.mouse.local_buttons.contains(&button) {
+                    self.mouse.local_buttons.push(button);
+                }
+            } else {
+                self.mouse.local_buttons.retain(|&b| b != button);
+            }
         }
         let location = self.seat.get_pointer().unwrap().current_location();
-        // Clicking the `[Stop]` pill from a local device works even during a remote-started mouse drag or open prompt.
+        // Clicking the `[Stop]` pill from a local device works even during active InputCapture,
+        // a remote-started mouse drag, or an open prompt.
         if pressed
             && !self.lock.locked
             && !self.remote_desktop.injecting
             && let Some(target) = self.prompts.indicator.hit_stop(location)
         {
             self.cancel_mouse_drag();
-            match target {
+            let err = match target {
                 crate::prompt::indicator::StopTarget::RemoteDesktop(id) => {
-                    self.end_remote_desktop_by_id(id, Some("stopped by the user"), true);
+                    self.end_remote_desktop_by_id(id, Some("stopped by the user"), true)
                 }
                 crate::prompt::indicator::StopTarget::InputCapture(id) => {
-                    self.end_input_capture_by_id(id, Some("stopped by the user"), true);
+                    self.end_input_capture_by_id(id, Some("stopped by the user"), true)
                 }
+            };
+            if let Some(err) = err {
+                self.show_message(&format!(
+                    "Session stopped, but revoking its remembered permission could not be saved (revoked until restart): {err}"
+                ));
             }
             self.mouse.consumed.push(button);
             return;
+        }
+        if !self.remote_desktop.injecting
+            && !self.lock.locked
+            && self.is_capturing_capability(crate::eis::DEV_POINTER)
+        {
+            self.input_capture_forward_button(button, pressed);
+            return;
+        }
+        if !pressed {
+            self.release_shortcut_input(&Input::Button(i3_button(button)), time);
         }
         if let Some(drag) = &self.mouse.drag {
             if !pressed && drag.button == button {
@@ -484,7 +509,7 @@ impl Ri3 {
         self.pointer_used();
         if !self.remote_desktop.injecting
             && !self.lock.locked
-            && self.input_capture.is_capturing_capability(crate::eis::DEV_POINTER)
+            && self.is_capturing_capability(crate::eis::DEV_POINTER)
         {
             self.input_capture_forward_axis(&frame);
             return;

@@ -91,6 +91,8 @@ pub struct RemoteSession {
     held_buttons: Vec<u32>,
     /// Active touch slots.
     held_touches: Vec<u32>,
+    /// True after a touch down/motion/up was accepted and before its `touch_frame` is sent.
+    touch_frame_pending: bool,
     rate: RateLimiter,
 }
 
@@ -257,7 +259,7 @@ impl Ri3 {
             return;
         }
         let devices = request.devices.types & (DEV_KEYBOARD | DEV_POINTER | DEV_TOUCHSCREEN);
-        let persist_mode = if remember { effective_persist_mode(&request) } else { 0 };
+        let mut persist_mode = if remember { effective_persist_mode(&request) } else { 0 };
         let (grant_id, restore) = if let Some(existing_id) = restored_grant {
             let signed = if persist_mode != 0 {
                 self.portal_grants
@@ -270,8 +272,14 @@ impl Ri3 {
             };
             (Some(existing_id), signed)
         } else if persist_mode != 0 {
-            let (id, signed) = self.portal_grants.issue(GrantKind::RemoteDesktop, &request.app_id, devices, cast_restore);
-            (Some(id), Some(signed))
+            match self.portal_grants.issue(GrantKind::RemoteDesktop, &request.app_id, devices, cast_restore) {
+                Ok((id, signed)) => (Some(id), Some(signed)),
+                Err(err) => {
+                    tracing::error!(app = %request.app_id, %err, "failed to persist remote desktop grant; granting once only");
+                    persist_mode = 0;
+                    (None, None)
+                }
+            }
         } else {
             (None, None)
         };
@@ -296,6 +304,7 @@ impl Ri3 {
             held_keysyms: Vec::new(),
             held_buttons: Vec::new(),
             held_touches: Vec::new(),
+            touch_frame_pending: false,
             rate: RateLimiter::new(Instant::now()),
         });
         self.sync_touch_capability();
@@ -326,24 +335,39 @@ impl Ri3 {
 
     /// Stops all active RemoteDesktop sessions (e.g. `Super+Escape` or compositor exit).
     /// When `revoke_grants` is true (user-initiated stop), remembered grants backing those sessions are revoked.
-    pub fn end_all_remote_desktop(&mut self, reason: &str, revoke_grants: bool) {
+    /// Returns an error description if stopping succeeded but durable grant revocation failed to write to disk.
+    pub fn end_all_remote_desktop(&mut self, reason: &str, revoke_grants: bool) -> Option<String> {
         let ids: Vec<u64> = self.remote_desktop.sessions.iter().map(|s| s.id).collect();
+        let mut first_err = None;
         for id in ids {
-            self.end_remote_desktop_by_id(id, Some(reason), revoke_grants);
+            if let Some(err) = self.end_remote_desktop_by_id(id, Some(reason), revoke_grants)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
+        first_err
     }
 
     /// Stops one RemoteDesktop session. With `Some(reason)`, notifies the app via `Session::Closed`.
     /// When `revoke_grant` is true (user clicked Stop, pressed Super+Escape, or ran IPC stop), revokes its saved grant.
-    pub fn end_remote_desktop_by_id(&mut self, id: u64, reason: Option<&str>, revoke_grant: bool) {
-        let Some(pos) = self.remote_desktop.sessions.iter().position(|s| s.id == id) else { return };
+    /// Always stops the session and revokes in memory; returns `Some(err)` if writing the revocation to disk failed.
+    pub fn end_remote_desktop_by_id(&mut self, id: u64, reason: Option<&str>, revoke_grant: bool) -> Option<String> {
+        let pos = self.remote_desktop.sessions.iter().position(|s| s.id == id)?;
         let session = self.remote_desktop.sessions.remove(pos);
         tracing::info!(id, session = %session.session, reason = reason.unwrap_or("closed by app"), revoke_grant, "remote desktop ended");
-        if revoke_grant
-            && let Some(grant_id) = &session.grant_id
-            && self.portal_grants.revoke_by_id(grant_id)
-        {
-            tracing::info!(grant = %grant_id, app = %session.app_id, "revoked remembered remote desktop grant");
+        let mut revoke_err = None;
+        if revoke_grant && let Some(grant_id) = &session.grant_id {
+            match self.portal_grants.revoke_by_id(grant_id) {
+                Ok(true) => {
+                    tracing::info!(grant = %grant_id, app = %session.app_id, "revoked remembered remote desktop grant");
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::error!(grant = %grant_id, app = %session.app_id, %err, "remote desktop grant revoked in memory only");
+                    revoke_err = Some(err);
+                }
+            }
         }
         self.release_remote_session_inputs(session.held_keys, session.held_keysyms, session.held_buttons, session.held_touches);
         self.eis_disconnect_session(&session.session);
@@ -353,6 +377,7 @@ impl Ri3 {
             self.tell_portal(ToPortal::SessionClosed(session.session));
         }
         self.needs_redraw = true;
+        revoke_err
     }
 
     /// Releases any held keys/buttons/touches for `session` (e.g. on EIS `stop_emulating` or disconnect).
@@ -594,12 +619,15 @@ impl Ri3 {
                 false
             }
         });
+        // Only forward releases for buttons actually held by this session (prevents rate-limit bypass and
+        // prevents releasing buttons held by the local user).
+        if !was_held {
+            return;
+        }
         if self.prompts.is_open() {
-            if was_held {
-                self.remote_desktop.injecting = true;
-                self.release_remote_button(button, InputTime::now());
-                self.remote_desktop.injecting = false;
-            }
+            self.remote_desktop.injecting = true;
+            self.release_remote_button(button, InputTime::now());
+            self.remote_desktop.injecting = false;
             return;
         }
         self.remote_desktop.injecting = true;
@@ -650,12 +678,15 @@ impl Ri3 {
                 false
             }
         });
+        // Only forward releases for keys actually held by this session (prevents rate-limit bypass and
+        // prevents releasing keys/modifiers held by the local user).
+        if !was_held {
+            return;
+        }
         if self.prompts.is_open() {
-            if was_held {
-                self.remote_desktop.injecting = true;
-                self.release_remote_key(Keycode::new(xkb_code), InputTime::now());
-                self.remote_desktop.injecting = false;
-            }
+            self.remote_desktop.injecting = true;
+            self.release_remote_key(Keycode::new(xkb_code), InputTime::now());
+            self.remote_desktop.injecting = false;
             return;
         }
         self.remote_desktop.injecting = true;
@@ -747,6 +778,7 @@ impl Ri3 {
                 return;
             }
             s.held_touches.push(slot);
+            s.touch_frame_pending = true;
         }
         self.remote_desktop.injecting = true;
         self.touch_down(slot, pos, InputTime::now());
@@ -756,6 +788,12 @@ impl Ri3 {
     pub fn remote_desktop_touch_motion_logical(&mut self, session: &str, slot: u32, x: f64, y: f64) {
         if !self.may_inject(session, DEV_TOUCHSCREEN) || !x.is_finite() || !y.is_finite() {
             return;
+        }
+        if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session) {
+            if !s.held_touches.contains(&slot) {
+                return;
+            }
+            s.touch_frame_pending = true;
         }
         let current = self.seat.get_pointer().map(|p| p.current_location()).unwrap_or_default();
         let pos = self.clamp_to_outputs(current, (x, y).into());
@@ -771,12 +809,13 @@ impl Ri3 {
         let was_held = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session).is_some_and(|s| {
             if let Some(pos) = s.held_touches.iter().position(|&id| id == slot) {
                 s.held_touches.remove(pos);
+                s.touch_frame_pending = true;
                 true
             } else {
                 false
             }
         });
-        if self.prompts.is_open() && !was_held {
+        if !was_held {
             return;
         }
         self.remote_desktop.injecting = true;
@@ -788,8 +827,17 @@ impl Ri3 {
         if !self.may_release_held(session, DEV_TOUCHSCREEN) {
             return;
         }
-        if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session) {
-            s.held_touches.clear();
+        let had_touches = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session).is_some_and(|s| {
+            s.touch_frame_pending = false;
+            if s.held_touches.is_empty() {
+                false
+            } else {
+                s.held_touches.clear();
+                true
+            }
+        });
+        if !had_touches {
+            return;
         }
         self.remote_desktop.injecting = true;
         self.touch_cancel();
@@ -798,6 +846,15 @@ impl Ri3 {
 
     pub fn remote_desktop_touch_frame(&mut self, session: &str) {
         if !self.may_release_held(session, DEV_TOUCHSCREEN) {
+            return;
+        }
+        let pending = self
+            .remote_desktop
+            .sessions
+            .iter_mut()
+            .find(|s| s.session == session)
+            .is_some_and(|s| std::mem::take(&mut s.touch_frame_pending));
+        if !pending {
             return;
         }
         self.remote_desktop.injecting = true;
@@ -850,8 +907,10 @@ impl Ri3 {
             }
             "stop" => {
                 if request["all"].as_bool() == Some(true) {
-                    self.end_all_remote_desktop("stopped by the user", true);
-                    return json!({ "success": true });
+                    return match self.end_all_remote_desktop("stopped by the user", true) {
+                        None => json!({ "success": true }),
+                        Some(err) => json!({ "success": false, "stopped": true, "revocation_persisted": false, "error": err }),
+                    };
                 }
                 let id = request["id"].as_u64().or_else(|| {
                     let path = request["session"].as_str()?;
@@ -863,23 +922,30 @@ impl Ri3 {
                 if !self.remote_desktop.sessions.iter().any(|s| s.id == id) {
                     return json!({ "success": false, "error": "no such session" });
                 }
-                self.end_remote_desktop_by_id(id, Some("stopped by the user"), true);
-                json!({ "success": true })
+                match self.end_remote_desktop_by_id(id, Some("stopped by the user"), true) {
+                    None => json!({ "success": true }),
+                    Some(err) => json!({ "success": false, "stopped": true, "revocation_persisted": false, "error": err }),
+                }
             }
             "revoke" => {
                 if request["all"].as_bool() == Some(true) {
-                    let removed = self.portal_grants.revoke_all(GrantKind::RemoteDesktop);
-                    return json!({ "success": true, "revoked": removed });
+                    return match self.portal_grants.revoke_all(GrantKind::RemoteDesktop) {
+                        Ok(removed) => json!({ "success": true, "revoked": removed }),
+                        Err(err) => json!({ "success": false, "revoked_in_memory": true, "error": err }),
+                    };
                 }
                 if let Some(id) = request["id"].as_str() {
-                    if self.portal_grants.revoke_by_id(id) {
-                        return json!({ "success": true, "revoked": 1 });
-                    }
-                    return json!({ "success": false, "error": "no such grant" });
+                    return match self.portal_grants.revoke_by_id(id) {
+                        Ok(true) => json!({ "success": true, "revoked": 1 }),
+                        Ok(false) => json!({ "success": false, "error": "no such grant" }),
+                        Err(err) => json!({ "success": false, "revoked_in_memory": true, "error": err }),
+                    };
                 }
                 if let Some(app_id) = request["app_id"].as_str() {
-                    let removed = self.portal_grants.revoke_by_app(GrantKind::RemoteDesktop, app_id);
-                    return json!({ "success": true, "revoked": removed });
+                    return match self.portal_grants.revoke_by_app(GrantKind::RemoteDesktop, app_id) {
+                        Ok(removed) => json!({ "success": true, "revoked": removed }),
+                        Err(err) => json!({ "success": false, "revoked_in_memory": true, "error": err }),
+                    };
                 }
                 json!({ "success": false, "error": "specify \"id\", \"app_id\", or \"all\": true" })
             }

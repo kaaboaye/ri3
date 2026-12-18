@@ -75,11 +75,6 @@ impl InputCapture {
         self.active.is_some()
     }
 
-    pub fn is_capturing_capability(&self, cap: u32) -> bool {
-        let Some(active) = &self.active else { return false };
-        self.sessions.iter().any(|s| s.session == active.session && (s.capabilities & cap) != 0)
-    }
-
     pub fn has_enabled(&self) -> bool {
         self.sessions.iter().any(|s| s.started && s.enabled)
     }
@@ -90,6 +85,28 @@ impl InputCapture {
 }
 
 impl Ri3 {
+    /// Whether `cap` (`DEV_KEYBOARD` or `DEV_POINTER`) is currently captured by an active InputCapture session
+    /// whose EIS receiver actually has a live, bound virtual device for that capability.
+    pub fn is_capturing_capability(&self, cap: u32) -> bool {
+        let Some(active) = &self.input_capture.active else { return false };
+        let granted = self
+            .input_capture
+            .sessions
+            .iter()
+            .find(|s| s.session == active.session)
+            .map_or(0, |s| s.capabilities);
+        (granted & self.eis.ready_receiver_capabilities(&active.session) & cap) != 0
+    }
+
+    /// Whether any local button, key, modifier, drag, consumed/armed `--release` button, or global shortcut
+    /// is currently held down (barrier activation waits until all local inputs are released).
+    pub fn has_held_local_input(&self) -> bool {
+        self.mouse.has_held_buttons()
+            || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
+            || self.seat.get_keyboard().is_some_and(|k| !k.pressed_keys().is_empty())
+            || self.local_mods.any_held()
+            || self.app_shortcuts.has_held()
+    }
     pub fn input_capture_request(&mut self, request: InputCaptureRequest) {
         match request {
             InputCaptureRequest::Create { session, app_id, reply } => {
@@ -213,7 +230,7 @@ impl Ri3 {
             let _ = request.reply.send(StartOutcome::Failed("session closed".into()));
             return;
         }
-        let persist_mode = if remember { request.persist_mode } else { 0 };
+        let mut persist_mode = if remember { request.persist_mode } else { 0 };
         let (grant_id, restore) = if let Some(existing_id) = restored_grant {
             let signed = if persist_mode != 0 {
                 self.portal_grants
@@ -226,8 +243,14 @@ impl Ri3 {
             };
             (Some(existing_id), signed)
         } else if persist_mode != 0 {
-            let (id, signed) = self.portal_grants.issue(GrantKind::InputCapture, &request.app_id, capabilities, None);
-            (Some(id), Some(signed))
+            match self.portal_grants.issue(GrantKind::InputCapture, &request.app_id, capabilities, None) {
+                Ok((id, signed)) => (Some(id), Some(signed)),
+                Err(err) => {
+                    tracing::error!(app = %request.app_id, %err, "failed to persist input capture grant; granting once only");
+                    persist_mode = 0;
+                    (None, None)
+                }
+            }
         } else {
             (None, None)
         };
@@ -362,16 +385,11 @@ impl Ri3 {
     /// Checks whether a relative pointer move `from -> to` crosses any armed InputCapture barrier.
     /// Returns `true` if capture activated and took the event.
     pub fn input_capture_check_barrier(&mut self, from: Point<f64, Logical>, to: Point<f64, Logical>) -> bool {
-        if self.lock.locked
-            || self.prompts.is_open()
-            || self.mouse_dragging()
-            || self.input_capture.is_capturing()
-            || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
-        {
+        if self.lock.locked || self.prompts.is_open() || self.input_capture.is_capturing() || self.has_held_local_input() {
             return false;
         }
         let hit = self.input_capture.sessions.iter().find_map(|s| {
-            if !s.started || !s.enabled || !self.eis.has_ready_receiver(&s.session) {
+            if !s.started || !s.enabled || (s.capabilities & self.eis.ready_receiver_capabilities(&s.session)) == 0 {
                 return None;
             }
             let barrier_id = crossed_barrier(&s.barriers, from, to)?;
@@ -507,24 +525,38 @@ impl Ri3 {
         }
     }
 
-    pub fn end_all_input_capture(&mut self, reason: &str, revoke_grants: bool) {
+    pub fn end_all_input_capture(&mut self, reason: &str, revoke_grants: bool) -> Option<String> {
         let ids: Vec<u64> = self.input_capture.sessions.iter().map(|s| s.id).collect();
+        let mut first_err = None;
         for id in ids {
-            self.end_input_capture_by_id(id, Some(reason), revoke_grants);
+            if let Some(err) = self.end_input_capture_by_id(id, Some(reason), revoke_grants)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
+        first_err
     }
 
     /// Stops an InputCapture session. With `Some(reason)`, emits `Deactivated` (if active), `Disabled`, and `Closed`.
     /// When `revoke_grant` is true (user clicked Stop or ran IPC stop), revokes its saved grant.
-    pub fn end_input_capture_by_id(&mut self, id: u64, reason: Option<&str>, revoke_grant: bool) {
-        let Some(pos) = self.input_capture.sessions.iter().position(|s| s.id == id) else { return };
+    /// Always stops the session and revokes in memory; returns `Some(err)` if writing the revocation to disk failed.
+    pub fn end_input_capture_by_id(&mut self, id: u64, reason: Option<&str>, revoke_grant: bool) -> Option<String> {
+        let pos = self.input_capture.sessions.iter().position(|s| s.id == id)?;
         let session = self.input_capture.sessions.remove(pos);
         tracing::info!(id, session = %session.session, reason = reason.unwrap_or("closed by app"), revoke_grant, "input capture ended");
-        if revoke_grant
-            && let Some(grant_id) = &session.grant_id
-            && self.portal_grants.revoke_by_id(grant_id)
-        {
-            tracing::info!(grant = %grant_id, app = %session.app_id, "revoked remembered input capture grant");
+        let mut revoke_err = None;
+        if revoke_grant && let Some(grant_id) = &session.grant_id {
+            match self.portal_grants.revoke_by_id(grant_id) {
+                Ok(true) => {
+                    tracing::info!(grant = %grant_id, app = %session.app_id, "revoked remembered input capture grant");
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::error!(grant = %grant_id, app = %session.app_id, %err, "input capture grant revoked in memory only");
+                    revoke_err = Some(err);
+                }
+            }
         }
         if self.input_capture.active_session() == Some(session.session.as_str()) {
             self.deactivate_input_capture(reason.is_some());
@@ -537,6 +569,7 @@ impl Ri3 {
             self.tell_portal(ToPortal::SessionClosed(session.session));
         }
         self.needs_redraw = true;
+        revoke_err
     }
 
     // ----- IPC: `ri3-msg -t input-capture` -----
@@ -576,8 +609,10 @@ impl Ri3 {
             }
             "stop" => {
                 if request["all"].as_bool() == Some(true) {
-                    self.end_all_input_capture("stopped by the user", true);
-                    return json!({ "success": true });
+                    return match self.end_all_input_capture("stopped by the user", true) {
+                        None => json!({ "success": true }),
+                        Some(err) => json!({ "success": false, "stopped": true, "revocation_persisted": false, "error": err }),
+                    };
                 }
                 let id = request["id"].as_u64().or_else(|| {
                     let path = request["session"].as_str()?;
@@ -589,23 +624,30 @@ impl Ri3 {
                 if !self.input_capture.sessions.iter().any(|s| s.id == id) {
                     return json!({ "success": false, "error": "no such session" });
                 }
-                self.end_input_capture_by_id(id, Some("stopped by the user"), true);
-                json!({ "success": true })
+                match self.end_input_capture_by_id(id, Some("stopped by the user"), true) {
+                    None => json!({ "success": true }),
+                    Some(err) => json!({ "success": false, "stopped": true, "revocation_persisted": false, "error": err }),
+                }
             }
             "revoke" => {
                 if request["all"].as_bool() == Some(true) {
-                    let removed = self.portal_grants.revoke_all(GrantKind::InputCapture);
-                    return json!({ "success": true, "revoked": removed });
+                    return match self.portal_grants.revoke_all(GrantKind::InputCapture) {
+                        Ok(removed) => json!({ "success": true, "revoked": removed }),
+                        Err(err) => json!({ "success": false, "revoked_in_memory": true, "error": err }),
+                    };
                 }
                 if let Some(id) = request["id"].as_str() {
-                    if self.portal_grants.revoke_by_id(id) {
-                        return json!({ "success": true, "revoked": 1 });
-                    }
-                    return json!({ "success": false, "error": "no such grant" });
+                    return match self.portal_grants.revoke_by_id(id) {
+                        Ok(true) => json!({ "success": true, "revoked": 1 }),
+                        Ok(false) => json!({ "success": false, "error": "no such grant" }),
+                        Err(err) => json!({ "success": false, "revoked_in_memory": true, "error": err }),
+                    };
                 }
                 if let Some(app_id) = request["app_id"].as_str() {
-                    let removed = self.portal_grants.revoke_by_app(GrantKind::InputCapture, app_id);
-                    return json!({ "success": true, "revoked": removed });
+                    return match self.portal_grants.revoke_by_app(GrantKind::InputCapture, app_id) {
+                        Ok(removed) => json!({ "success": true, "revoked": removed }),
+                        Err(err) => json!({ "success": false, "revoked_in_memory": true, "error": err }),
+                    };
                 }
                 json!({ "success": false, "error": "specify \"id\", \"app_id\", or \"all\": true" })
             }

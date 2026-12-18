@@ -73,6 +73,12 @@ impl LocalModifiers {
         let other_on = !self.other_mods.is_empty() || self.virtual_mods.is_some_and(|(_, other)| other);
         super_on && !other_on
     }
+
+    pub fn any_held(&self) -> bool {
+        !self.super_keys.is_empty()
+            || !self.other_mods.is_empty()
+            || self.virtual_mods.is_some_and(|(logo, other)| logo || other)
+    }
 }
 
 /// What a key press does besides reaching the focused client.
@@ -200,8 +206,7 @@ impl Ri3 {
         let serial = SERIAL_COUNTER.next_serial();
         let release = key_state == KeyState::Released;
         let from_remote = self.remote_desktop.injecting;
-        let capturing =
-            !from_remote && !self.lock.locked && self.input_capture.is_capturing_capability(crate::eis::DEV_KEYBOARD);
+        let capturing = !from_remote && !self.lock.locked && self.is_capturing_capability(crate::eis::DEV_KEYBOARD);
         self.user_activity(!release);
         if !from_remote && release {
             self.local_mods.release(keycode.raw());
@@ -327,7 +332,11 @@ impl Ri3 {
             Some(KeyAction::StopRemoteDesktop) => {
                 tracing::info!("Super+Escape: stopping active remote desktop control");
                 self.cancel_mouse_drag();
-                self.end_all_remote_desktop("stopped with Super+Escape", true);
+                if let Some(err) = self.end_all_remote_desktop("stopped with Super+Escape", true) {
+                    self.show_message(&format!(
+                        "Remote desktop stopped, but revoking its remembered permission could not be saved (revoked until restart): {err}"
+                    ));
+                }
             }
             Some(KeyAction::CapturedKey(evdev)) => {
                 self.input_capture_forward_key(evdev, !release);

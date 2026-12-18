@@ -25,7 +25,7 @@ use reis::enumflags2::BitFlags;
 use reis::request::{Connection, Device, DeviceCapability, EisRequest, Seat};
 use smithay::backend::input::{Axis, AxisSource, InputTime};
 use smithay::input::pointer::AxisFrame;
-use smithay::reexports::calloop::{PostAction, RegistrationToken};
+use smithay::reexports::calloop::{EventSource, Poll, PostAction, Readiness, RegistrationToken, Token, TokenFactory};
 use smithay::utils::{Clock, Monotonic};
 
 use crate::state::Ri3;
@@ -154,13 +154,94 @@ impl EisServer {
         self.clients.iter().any(|c| c.role.session() == session)
     }
 
+    /// Bitmask (`DEV_KEYBOARD | DEV_POINTER`) of capabilities for which `session` currently has
+    /// a connected EIS receiver with a live, bound virtual device.
+    pub fn ready_receiver_capabilities(&self, session: &str) -> u32 {
+        let mut mask = 0u32;
+        for c in &self.clients {
+            if matches!(&c.role, EisRole::Receiver { session: s, .. } if s == session) && c.connection.is_some() {
+                if c.keyboard.is_some() {
+                    mask |= DEV_KEYBOARD;
+                }
+                if c.pointer.is_some() {
+                    mask |= DEV_POINTER;
+                }
+            }
+        }
+        mask
+    }
+
     /// Whether `session` has a connected EIS receiver with at least one bound virtual device ready to receive events.
     pub fn has_ready_receiver(&self, session: &str) -> bool {
-        self.clients.iter().any(|c| {
-            matches!(&c.role, EisRole::Receiver { session: s, .. } if s == session)
-                && c.connection.is_some()
-                && (c.keyboard.is_some() || c.pointer.is_some())
+        self.ready_receiver_capabilities(session) != 0
+    }
+}
+
+/// Peeks the next queued message on an EIS client socket to detect unsolicited `SCM_RIGHTS` file descriptors
+/// (no client->server EI protocol message carries an fd). Any peeked fds are immediately closed on drop.
+fn socket_has_scm_rights(socket: &UnixStream) -> bool {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg};
+    use std::io::IoSliceMut;
+    use std::mem::MaybeUninit;
+
+    let mut buf = [0u8; 1];
+    let mut iov = [IoSliceMut::new(&mut buf)];
+    let mut cmsg_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(32))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut cmsg_space);
+    match recvmsg(socket, &mut iov, &mut ancillary, RecvFlags::PEEK | RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC) {
+        Ok(res) => {
+            let mut found = res.flags.contains(ReturnFlags::CTRUNC);
+            for msg in ancillary.drain() {
+                if let RecvAncillaryMessage::ScmRights(fds) = msg {
+                    for _fd in fds {
+                        found = true;
+                    }
+                }
+            }
+            found
+        }
+        Err(_) => false,
+    }
+}
+
+/// Wraps [`EisRequestSource`] to reject clients that send unsolicited `SCM_RIGHTS` file descriptors before
+/// `reis` reads them into its internal queue.
+struct GuardedEisSource {
+    inner: EisRequestSource,
+    socket: UnixStream,
+}
+
+impl EventSource for GuardedEisSource {
+    type Event = Option<Result<EisRequestSourceEvent, reis::Error>>;
+    type Metadata = Option<Connection>;
+    type Ret = std::io::Result<PostAction>;
+    type Error = std::io::Error;
+
+    fn process_events<F>(&mut self, readiness: Readiness, token: Token, mut cb: F) -> std::io::Result<PostAction>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        if socket_has_scm_rights(&self.socket) {
+            let mut none = None;
+            let _ = cb(None, &mut none);
+            return Ok(PostAction::Remove);
+        }
+        self.inner.process_events(readiness, token, |ev, conn| {
+            let mut meta = Some(conn.clone());
+            cb(Some(ev), &mut meta)
         })
+    }
+
+    fn register(&mut self, poll: &mut Poll, token_factory: &mut TokenFactory) -> smithay::reexports::calloop::Result<()> {
+        self.inner.register(poll, token_factory)
+    }
+
+    fn reregister(&mut self, poll: &mut Poll, token_factory: &mut TokenFactory) -> smithay::reexports::calloop::Result<()> {
+        self.inner.reregister(poll, token_factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> smithay::reexports::calloop::Result<()> {
+        self.inner.unregister(poll)
     }
 }
 
@@ -195,13 +276,21 @@ impl Ri3 {
         }
         let (server, client) = UnixStream::pair().map_err(|err| format!("socketpair failed: {err}"))?;
         server.set_nonblocking(true).map_err(|err| format!("nonblocking failed: {err}"))?;
+        let peek_socket = server.try_clone().map_err(|err| format!("clone socket failed: {err}"))?;
         let context = eis::Context::new(server).map_err(|err| format!("EIS context failed: {err}"))?;
         self.eis.next_id += 1;
         let id = self.eis.next_id;
-        let source = EisRequestSource::new(context, 1);
+        let source = GuardedEisSource { inner: EisRequestSource::new(context, 1), socket: peek_socket };
         let token = self
             .loop_handle
-            .insert_source(source, move |event, connection, state| Ok(state.eis_event(id, event, connection)))
+            .insert_source(source, move |event, connection, state| match (event, connection.as_mut()) {
+                (Some(event), Some(conn)) => Ok(state.eis_event(id, event, conn)),
+                _ => {
+                    tracing::warn!(id, "disconnecting EIS client that sent unsolicited SCM_RIGHTS file descriptors");
+                    state.eis_drop_client(id, true);
+                    Ok(PostAction::Remove)
+                }
+            })
             .map_err(|err| format!("cannot register EIS source: {err}"))?;
         tracing::info!(id, session = role.session(), "EIS client connected");
         self.eis.clients.push(EisClient {
@@ -321,9 +410,11 @@ impl Ri3 {
                 let mut receiver_session = None;
                 if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
                     if client.keyboard.as_ref() == Some(&closed.device) {
+                        client.receiver_keys.clear();
                         client.keyboard = None;
                     }
                     if client.pointer.as_ref() == Some(&closed.device) {
+                        client.receiver_buttons.clear();
                         client.pointer = None;
                     }
                     if client.pointer_abs.as_ref() == Some(&closed.device) {
@@ -336,11 +427,8 @@ impl Ri3 {
                         receiver_session = Some(session.clone());
                     }
                 }
-                if let Some(session) = receiver_session
-                    && self.input_capture.active_session() == Some(session.as_str())
-                    && !self.eis.has_ready_receiver(&session)
-                {
-                    self.deactivate_input_capture(true);
+                if let Some(session) = receiver_session {
+                    self.sync_active_capture_devices(&session);
                 }
             }
             EisRequest::DeviceStopEmulating(_) => {
@@ -532,6 +620,8 @@ impl Ri3 {
         };
         let (origin, regions) = normalize_regions(&raw_regions);
         let keymap = self.seat.get_keyboard().map(|k| k.keymap_file());
+        let modifiers = self.serialized_modifiers();
+        let time = now_micros();
 
         let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) else { return };
         client.region_origin = origin;
@@ -548,8 +638,27 @@ impl Ri3 {
                 }
             });
             device.resumed();
+            if client.emulating {
+                device.start_emulating(client.last_sequence);
+                if let Some(iface) = device.interface::<eis::Keyboard>() {
+                    let (depressed, latched, locked, group) = modifiers;
+                    connection.with_next_serial(|serial| iface.modifiers(serial, depressed, locked, latched, group));
+                }
+            }
             client.keyboard = Some(device);
         } else if !want_kbd && let Some(dev) = client.keyboard.take() {
+            if client.emulating {
+                if !client.receiver_keys.is_empty()
+                    && let Some(iface) = dev.interface::<eis::Keyboard>()
+                {
+                    for key in client.receiver_keys.drain(..) {
+                        iface.key(key, EisKeyState::Released);
+                    }
+                    dev.frame(time);
+                }
+                dev.stop_emulating();
+            }
+            client.receiver_keys.clear();
             dev.remove();
         }
 
@@ -560,8 +669,23 @@ impl Ri3 {
         if want_rel && client.pointer.is_none() {
             let device = seat.add_device(Some("ri3-pointer"), DeviceType::Virtual, rel_caps, |_| {});
             device.resumed();
+            if client.emulating {
+                device.start_emulating(client.last_sequence);
+            }
             client.pointer = Some(device);
         } else if !want_rel && let Some(dev) = client.pointer.take() {
+            if client.emulating {
+                if !client.receiver_buttons.is_empty()
+                    && let Some(iface) = dev.interface::<eis::Button>()
+                {
+                    for button in client.receiver_buttons.drain(..) {
+                        iface.button(button, EisButtonState::Released);
+                    }
+                    dev.frame(time);
+                }
+                dev.stop_emulating();
+            }
+            client.receiver_buttons.clear();
             dev.remove();
         }
 
@@ -594,11 +718,27 @@ impl Ri3 {
         }
 
         let _ = connection.flush();
-        if let EisRole::Receiver { session, .. } = &role
-            && self.input_capture.active_session() == Some(session.as_str())
-            && !self.eis.has_ready_receiver(session)
-        {
+        if let EisRole::Receiver { session, .. } = &role {
+            self.sync_active_capture_devices(session);
+        }
+    }
+
+    /// Updates local focus or deactivates InputCapture when the active receiver's bound devices change.
+    fn sync_active_capture_devices(&mut self, session: &str) {
+        if self.input_capture.active_session() != Some(session) {
+            return;
+        }
+        let granted = self
+            .input_capture
+            .sessions
+            .iter()
+            .find(|s| s.session == session)
+            .map_or(0, |s| s.capabilities);
+        if (granted & self.eis.ready_receiver_capabilities(session)) == 0 {
             self.deactivate_input_capture(true);
+        } else {
+            self.update_keyboard_focus();
+            self.refresh_pointer_focus();
         }
     }
 
@@ -885,5 +1025,34 @@ mod tests {
         assert_eq!(origin, (0, 0));
         assert_eq!(norm[0].offset_x, 0);
         assert_eq!(norm[1].offset_x, 1280);
+    }
+
+    #[test]
+    fn socket_peek_detects_unsolicited_scm_rights_and_allows_plain_bytes() {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+        use std::io::{IoSlice, Write};
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsFd;
+
+        let (server, mut client) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+
+        // Plain data without SCM_RIGHTS is allowed.
+        client.write_all(b"hello").unwrap();
+        assert!(!socket_has_scm_rights(&server));
+
+        // Drain plain bytes, then send a message carrying an SCM_RIGHTS fd.
+        let mut drain = [0u8; 5];
+        std::io::Read::read_exact(&mut (&server), &mut drain).unwrap();
+
+        let (fd_a, _fd_b) = UnixStream::pair().unwrap();
+        let iov = [IoSlice::new(b"x")];
+        let fds = [fd_a.as_fd()];
+        let mut cmsg_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut ancillary = SendAncillaryBuffer::new(&mut cmsg_space);
+        assert!(ancillary.push(SendAncillaryMessage::ScmRights(&fds)));
+        sendmsg(&client, &iov, &mut ancillary, SendFlags::empty()).unwrap();
+
+        assert!(socket_has_scm_rights(&server));
     }
 }

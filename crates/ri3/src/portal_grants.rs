@@ -7,8 +7,8 @@
 //! granted device/capability mask, and optional ScreenCast target, and is accepted only while that grant
 //! remains in `portal-grants.json`.
 
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use hmac::{Hmac, Mac};
@@ -21,6 +21,8 @@ type HmacSha256 = Hmac<Sha256>;
 const SECRET_FILE: &str = "portal-secret";
 const GRANTS_FILE: &str = "portal-grants.json";
 const VERSION: u32 = 1;
+/// Cap on state file size read from disk (prevents unbounded allocations on corrupt/malicious files).
+const MAX_STATE_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,20 +102,23 @@ impl PortalGrants {
         PortalGrants { dir, secret, grants }
     }
 
-    /// Creates and persists a new remembered grant, returning `(grant_id, signed_restore_data)`.
+    /// Creates and durably persists a new remembered grant, returning `(grant_id, signed_restore_data)`.
     pub fn issue(
         &mut self,
         kind: GrantKind,
         app_id: &str,
         mask: u32,
         cast: Option<String>,
-    ) -> (String, String) {
+    ) -> Result<(String, String), String> {
         let id = hex_encode(&random_bytes::<16>());
         let grant = PortalGrant { id: id.clone(), kind, app_id: app_id.to_string(), mask, cast };
         let signed = self.sign(&grant);
         self.grants.push(grant);
-        self.save();
-        (id, signed)
+        if let Err(err) = self.save() {
+            self.grants.pop();
+            return Err(err);
+        }
+        Ok((id, signed))
     }
 
     /// Re-encodes an existing grant as signed `restore_data` (used when restoring without duplicating the entry).
@@ -143,37 +148,40 @@ impl PortalGrants {
         })
     }
 
-    /// Revokes one grant by id. Returns whether a grant was removed.
-    pub fn revoke_by_id(&mut self, id: &str) -> bool {
+    /// Revokes one grant by id. Always removes the grant from memory (so it stays revoked until restart),
+    /// and returns `Ok(true)` only once the updated store has been durably synced to disk.
+    pub fn revoke_by_id(&mut self, id: &str) -> Result<bool, String> {
         let before = self.grants.len();
         self.grants.retain(|g| g.id != id);
-        let removed = self.grants.len() != before;
-        if removed {
-            self.save();
+        if self.grants.len() == before {
+            return Ok(false);
         }
-        removed
+        self.save()?;
+        Ok(true)
     }
 
-    /// Revokes every grant of `kind` for `app_id`. Returns the number removed.
-    pub fn revoke_by_app(&mut self, kind: GrantKind, app_id: &str) -> usize {
+    /// Revokes every grant of `kind` for `app_id`. Always removes from memory; returns `Ok(n)` only after durable save.
+    pub fn revoke_by_app(&mut self, kind: GrantKind, app_id: &str) -> Result<usize, String> {
         let before = self.grants.len();
         self.grants.retain(|g| !(g.kind == kind && g.app_id == app_id));
         let removed = before - self.grants.len();
-        if removed > 0 {
-            self.save();
+        if removed == 0 {
+            return Ok(0);
         }
-        removed
+        self.save()?;
+        Ok(removed)
     }
 
-    /// Revokes every grant of `kind`. Returns the number removed.
-    pub fn revoke_all(&mut self, kind: GrantKind) -> usize {
+    /// Revokes every grant of `kind`. Always removes from memory; returns `Ok(n)` only after durable save.
+    pub fn revoke_all(&mut self, kind: GrantKind) -> Result<usize, String> {
         let before = self.grants.len();
         self.grants.retain(|g| g.kind != kind);
         let removed = before - self.grants.len();
-        if removed > 0 {
-            self.save();
+        if removed == 0 {
+            return Ok(0);
         }
-        removed
+        self.save()?;
+        Ok(removed)
     }
 
     pub fn list(&self, kind: GrantKind) -> Vec<&PortalGrant> {
@@ -196,55 +204,121 @@ impl PortalGrants {
         serde_json::to_string(&signed).expect("SignedRestore serializes")
     }
 
-    fn save(&self) {
+    fn save(&self) -> Result<(), String> {
         let path = self.dir.join(GRANTS_FILE);
         let file = GrantFile { grants: self.grants.clone() };
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(&self.dir)?;
-            let tmp = path.with_extension("json.new");
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            f.write_all(serde_json::to_string_pretty(&file)?.as_bytes())?;
-            f.write_all(b"\n")?;
-            std::fs::rename(tmp, &path)
-        };
-        if let Err(err) = write() {
-            tracing::warn!(path = %path.display(), %err, "cannot save portal grants");
-        }
+        let mut bytes = serde_json::to_vec_pretty(&file).map_err(|err| format!("serialize grants failed: {err}"))?;
+        bytes.push(b'\n');
+        write_private_atomic(&self.dir, &path, &bytes).inspect_err(|err| {
+            tracing::error!(path = %path.display(), %err, "cannot durably save portal grants");
+        })
     }
+}
+
+/// Validates that an already-open file is a regular file owned by the current effective UID with exact mode `0600`.
+fn validate_private_file(file: &std::fs::File, path: &Path) -> Result<(), String> {
+    let meta = file.metadata().map_err(|err| format!("stat {} failed: {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(format!("{} is owned by uid {}, expected {euid}", path.display(), meta.uid()));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode != 0o600 {
+        return Err(format!("{} has mode {:04o}, expected 0600", path.display(), mode));
+    }
+    if meta.len() > MAX_STATE_FILE_BYTES {
+        return Err(format!("{} exceeds maximum size ({MAX_STATE_FILE_BYTES} bytes)", path.display()));
+    }
+    Ok(())
+}
+
+/// Opens `path` with `O_NOFOLLOW`, validates ownership and `0600` permissions via `fstat`, and reads its contents.
+fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let mut file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("open {} failed: {err}", path.display())),
+    };
+    validate_private_file(&file, path)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).map_err(|err| format!("read {} failed: {err}", path.display()))?;
+    Ok(Some(buf))
+}
+
+/// Writes `data` atomically to `path` via a random temporary file created with `O_CREAT|O_EXCL|O_NOFOLLOW` (`0600`),
+/// calls `fsync` on the file, renames it into place, and calls `fsync` on the containing directory.
+fn write_private_atomic(dir: &Path, path: &Path, data: &[u8]) -> Result<(), String> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir).map_err(|err| format!("create_dir_all {} failed: {err}", dir.display()))?;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let dir_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|err| format!("open dir {} failed: {err}", dir.display()))?;
+
+    let tmp = dir.join(format!(".portal-{}.tmp", hex_encode(&random_bytes::<8>())));
+    let write_and_sync = || -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    };
+    if let Err(err) = write_and_sync() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write temp file {} failed: {err}", tmp.display()));
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename {} -> {} failed: {err}", tmp.display(), path.display()));
+    }
+    dir_file.sync_all().map_err(|err| format!("fsync dir {} failed: {err}", dir.display()))?;
+    Ok(())
 }
 
 fn load_or_create_secret(dir: &Path) -> [u8; 32] {
     let path = dir.join(SECRET_FILE);
-    if let Ok(bytes) = std::fs::read(&path)
-        && let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice())
-    {
-        return key;
+    match read_private_file(&path) {
+        Ok(Some(bytes)) => {
+            if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                return key;
+            }
+            tracing::warn!(path = %path.display(), len = bytes.len(), "portal secret has invalid length; rotating");
+        }
+        Ok(None) => {}
+        Err(err) => {
+            // Reject symlinks, wrong owner, or permissions != 0600; keep a fresh ephemeral key in memory so
+            // no token signed by an untrusted file can verify.
+            tracing::error!(path = %path.display(), %err, "refusing untrusted portal secret; using ephemeral key");
+            return random_bytes::<32>();
+        }
     }
     let key = random_bytes::<32>();
-    let write = || -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        let tmp = dir.join(format!("{SECRET_FILE}.new"));
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.write_all(&key)?;
-        std::fs::rename(tmp, &path)
-    };
-    if let Err(err) = write() {
+    if let Err(err) = write_private_atomic(dir, &path, &key) {
         tracing::warn!(path = %path.display(), %err, "cannot persist portal secret, keeping ephemeral key in memory");
     }
     key
 }
 
 fn load_grants(path: &Path) -> Vec<PortalGrant> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    let bytes = match read_private_file(path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Vec::new(),
         Err(err) => {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(path = %path.display(), %err, "cannot read portal grants");
-            }
+            tracing::error!(path = %path.display(), %err, "refusing untrusted portal grants file");
             return Vec::new();
         }
     };
-    match serde_json::from_str::<GrantFile>(&text) {
+    match serde_json::from_slice::<GrantFile>(&bytes) {
         Ok(file) => file.grants,
         Err(err) => {
             let aside = path.with_extension("json.broken");
@@ -331,12 +405,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = PortalGrants::load(dir.clone());
 
-        let (id, token) = store.issue(
-            GrantKind::RemoteDesktop,
-            "com.example.App",
-            3,
-            Some("{\"kind\":\"output\",\"output\":\"OUT-1\"}".into()),
-        );
+        let (id, token) = store
+            .issue(
+                GrantKind::RemoteDesktop,
+                "com.example.App",
+                3,
+                Some("{\"kind\":\"output\",\"output\":\"OUT-1\"}".into()),
+            )
+            .unwrap();
 
         // Secret and grants files are 0600.
         assert_eq!(std::fs::metadata(dir.join(SECRET_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
@@ -360,9 +436,52 @@ mod tests {
         assert_eq!(reloaded.verify(GrantKind::RemoteDesktop, "com.example.App", 3, &token).unwrap().id, id);
 
         // Revoking invalidates the token even though its MAC is still cryptographically valid.
-        assert!(reloaded.revoke_by_id(&id));
+        assert_eq!(reloaded.revoke_by_id(&id), Ok(true));
         assert!(reloaded.verify(GrantKind::RemoteDesktop, "com.example.App", 3, &token).is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grants_reject_wrong_permissions_and_symlinks_and_propagate_write_errors() {
+        let dir = std::env::temp_dir().join(format!("ri3-grants-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = PortalGrants::load(dir.clone());
+        let (id, token) = store.issue(GrantKind::InputCapture, "org.test.Kvm", 3, None).unwrap();
+
+        // 1. Wrong permissions (0644) on portal-grants.json must be rejected on load.
+        std::fs::set_permissions(dir.join(GRANTS_FILE), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let bad_perms = PortalGrants::load(dir.clone());
+        assert!(bad_perms.verify(GrantKind::InputCapture, "org.test.Kvm", 3, &token).is_none());
+        std::fs::set_permissions(dir.join(GRANTS_FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 2. Wrong permissions (0644) on portal-secret must be rejected (ephemeral key refuses old token).
+        std::fs::set_permissions(dir.join(SECRET_FILE), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let bad_secret = PortalGrants::load(dir.clone());
+        assert!(bad_secret.verify(GrantKind::InputCapture, "org.test.Kvm", 3, &token).is_none());
+        std::fs::set_permissions(dir.join(SECRET_FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 3. Symlink at portal-grants.json must be rejected on load.
+        let real_copy = dir.join("real-grants.json");
+        std::fs::rename(dir.join(GRANTS_FILE), &real_copy).unwrap();
+        std::os::unix::fs::symlink(&real_copy, dir.join(GRANTS_FILE)).unwrap();
+        let symlink_store = PortalGrants::load(dir.clone());
+        assert!(symlink_store.verify(GrantKind::InputCapture, "org.test.Kvm", 3, &token).is_none());
+        std::fs::remove_file(dir.join(GRANTS_FILE)).unwrap();
+        std::fs::rename(&real_copy, dir.join(GRANTS_FILE)).unwrap();
+
+        // 4. Write error on revocation must return Err while keeping the grant revoked in memory.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Only run read-only dir check when not running as root (root bypasses DAC mode 0500).
+        if unsafe { libc::geteuid() } != 0 {
+            let err = store.revoke_by_id(&id);
+            assert!(err.is_err(), "revoke must propagate disk write failure");
+            assert!(store.verify(GrantKind::InputCapture, "org.test.Kvm", 3, &token).is_none(), "must stay revoked in memory");
+            // Issuing into read-only dir must also fail without keeping an unpersisted grant in memory.
+            assert!(store.issue(GrantKind::RemoteDesktop, "org.test.Fail", 1, None).is_err());
+            assert!(store.list(GrantKind::RemoteDesktop).is_empty());
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

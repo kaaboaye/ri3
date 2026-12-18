@@ -82,10 +82,53 @@ pub enum RemoteDesktopRequest {
 const MAX_SESSIONS_PER_APP: usize = 8;
 const MAX_SESSIONS_TOTAL: usize = 32;
 
+#[derive(Debug, Clone)]
+struct SessionSlot {
+    app_id: String,
+    options: DeviceOptions,
+    /// False while `sessions.add().await` is still in flight; prevents concurrent `CreateSession` calls from
+    /// pruning or bypassing the reservation before the D-Bus object is exported.
+    ready: bool,
+}
+
+/// Reserves a slot under the lock before `.await`, pruning closed ready sessions first.
+fn reserve_slot(
+    slots: &mut HashMap<String, SessionSlot>,
+    path: &str,
+    app_id: &str,
+    is_open: impl Fn(&str) -> bool,
+) -> bool {
+    slots.retain(|session, slot| !slot.ready || is_open(session));
+    if slots.contains_key(path) {
+        return false;
+    }
+    let per_app = slots.values().filter(|s| s.app_id == app_id).count();
+    if slots.len() >= MAX_SESSIONS_TOTAL || per_app >= MAX_SESSIONS_PER_APP {
+        return false;
+    }
+    slots.insert(path.to_string(), SessionSlot { app_id: app_id.to_string(), options: DeviceOptions::default(), ready: false });
+    true
+}
+
+/// RAII guard that releases an uncommitted slot if `sessions.add().await` fails or is cancelled.
+struct ReservationGuard<'a> {
+    slots: &'a Mutex<HashMap<String, SessionSlot>>,
+    path: String,
+    committed: bool,
+}
+
+impl Drop for ReservationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.slots.lock().unwrap().remove(&self.path);
+        }
+    }
+}
+
 pub struct RemoteDesktopPortal {
     sessions: Sessions,
-    /// Open sessions: `session_handle -> (app_id, DeviceOptions)`.
-    devices: Mutex<HashMap<String, (String, DeviceOptions)>>,
+    /// Open and in-flight sessions: `session_handle -> SessionSlot`.
+    devices: Mutex<HashMap<String, SessionSlot>>,
     /// Shared with [`crate::screencast::portal::ScreenCastPortal`] so `ScreenCast.SelectSources` on a
     /// RemoteDesktop session attaches to the same session handle.
     cast_sources: Arc<Mutex<HashMap<String, SourceOptions>>>,
@@ -113,19 +156,19 @@ impl RemoteDesktopPortal {
         tracing::info!(session = %path, app = %app_id, "remote desktop session");
         {
             let mut devices = self.devices.lock().unwrap();
-            devices.retain(|session, _| self.sessions.is_open(session));
-            let per_app = devices.values().filter(|(owner, _)| owner == &app_id).count();
-            if devices.len() >= MAX_SESSIONS_TOTAL || per_app >= MAX_SESSIONS_PER_APP {
-                tracing::warn!(app = %app_id, total = devices.len(), per_app, "remote desktop session limit reached");
+            if !reserve_slot(&mut devices, &path, &app_id, |s| self.sessions.is_open(s)) {
+                tracing::warn!(app = %app_id, total = devices.len(), "remote desktop session limit reached");
                 return Ok((FAILED, Vardict::new()));
             }
         }
+        let mut guard = ReservationGuard { slots: &self.devices, path: path.clone(), committed: false };
         if !self.sessions.add(server, &session_handle).await {
             return Ok((FAILED, Vardict::new()));
         }
-        let mut devices = self.devices.lock().unwrap();
-        devices.retain(|session, _| self.sessions.is_open(session));
-        devices.insert(path.clone(), (app_id, DeviceOptions::default()));
+        if let Some(slot) = self.devices.lock().unwrap().get_mut(&path) {
+            slot.ready = true;
+            guard.committed = true;
+        }
         Ok((SUCCESS, HashMap::from([("session_id".to_string(), variant(path))])))
     }
 
@@ -139,11 +182,11 @@ impl RemoteDesktopPortal {
     ) -> zbus::fdo::Result<Response> {
         self.sessions.require_frontend(&header).await?;
         let mut devices = self.devices.lock().unwrap();
-        let Some((_, entry)) = devices.get_mut(session_handle.as_str()) else {
+        let Some(slot) = devices.get_mut(session_handle.as_str()).filter(|s| s.ready) else {
             return Ok((FAILED, Vardict::new()));
         };
-        *entry = parse_device_options(&options);
-        tracing::debug!(?entry, "remote desktop devices");
+        slot.options = parse_device_options(&options);
+        tracing::debug!(options = ?slot.options, "remote desktop devices");
         Ok((SUCCESS, Vardict::new()))
     }
 
@@ -160,7 +203,7 @@ impl RemoteDesktopPortal {
     ) -> zbus::fdo::Result<Response> {
         self.sessions.require_frontend(&header).await?;
         let session = session_handle.to_string();
-        let mut devices = match self.devices.lock().unwrap().get(&session).map(|(_, d)| d.clone()) {
+        let mut devices = match self.devices.lock().unwrap().get(&session).filter(|s| s.ready).map(|s| s.options.clone()) {
             Some(d) if self.sessions.is_open(&session) => d,
             _ => return Ok((FAILED, Vardict::new())),
         };
@@ -424,5 +467,23 @@ mod tests {
         assert_eq!(parsed.types, DEV_KEYBOARD | DEV_POINTER | DEV_TOUCHSCREEN);
         assert_eq!(parsed.persist_mode, 0);
         assert!(parsed.restore.is_none());
+    }
+
+    #[test]
+    fn slot_reservation_enforces_limits_for_inflight_sessions() {
+        let slots = Mutex::new(HashMap::new());
+        for i in 0..MAX_SESSIONS_PER_APP {
+            let path = format!("/s/{i}");
+            // In-flight reservations (ready = false) are not yet in `sessions.is_open`, yet must count against limit.
+            assert!(reserve_slot(&mut slots.lock().unwrap(), &path, "org.test.App", |_| false));
+        }
+        // 9th concurrent session for the same app must be rejected before `.await`.
+        assert!(!reserve_slot(&mut slots.lock().unwrap(), "/s/overflow", "org.test.App", |_| false));
+
+        // Dropping an uncommitted ReservationGuard frees the slot immediately.
+        {
+            let _guard = ReservationGuard { slots: &slots, path: "/s/0".into(), committed: false };
+        }
+        assert!(reserve_slot(&mut slots.lock().unwrap(), "/s/replacement", "org.test.App", |_| false));
     }
 }
