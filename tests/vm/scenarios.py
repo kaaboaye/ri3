@@ -805,7 +805,8 @@ def gestures(run):
 
 def crash(run):
     """ri3 dies without a chance to clean up."""
-    run.start()
+    # Plain ri3 also under RI3_VM_PROGRAM=ri3-session, which would start it again (that is `hung`).
+    run.start(program="ri3")
     run.color_window("red", "aa0000")
     run.sh("pkill -9 -x ri3")
     run.eventually("killed", run.exit_code, "137")
@@ -815,7 +816,7 @@ def crash(run):
     run.eventually("consoles can be switched", run.active_vt, "tty2")
     run.vm.key("ctrl-alt-f1")
     run.eventually("and back", run.active_vt, "tty1")
-    run.start()
+    run.start(program="ri3")
     run.check("ri3 starts again", run.primary_plane_owner() == "ri3")
     sockets = run.sh("ls -d /run/user/1000/ri3/ipc-socket.*").split()
     run.check("the dead one's socket is cleaned up", len(sockets) == 1, sockets)
