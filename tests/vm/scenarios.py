@@ -1509,10 +1509,36 @@ END""", root=True)
     run.stop()
 
 
+def accessibility_bus(run):
+    """After an X11 session, ri3 resets a stale at-spi-dbus-bus so apps reach a fresh accessibility bus."""
+    run.sh("Xvfb :9 -screen 0 640x480x24 >/dev/null 2>&1 & echo $! >/tmp/xvfb.pid")
+    time.sleep(0.5)
+    run.sh("dbus-update-activation-environment --systemd DISPLAY=:9")
+    run.sh("systemctl --user unset-environment WAYLAND_DISPLAY")
+    old_addr = run.sh("gdbus call --session -d org.a11y.Bus -o /org/a11y/bus -m org.a11y.Bus.GetAddress").strip("(',)")
+    old_pid = run.sh("pgrep -x at-spi-bus-laun")
+    run.check("old X11 session started at-spi bus", "bus_9" in old_addr and old_pid != "", f"{old_addr} pid={old_pid}")
+    run.sh("kill $(cat /tmp/xvfb.pid); rm -f /tmp/xvfb.pid; sleep 0.3")
+
+    run.start(program="ri3-session")
+    addr = run.sh("gdbus call --session -d org.a11y.Bus -o /org/a11y/bus -m org.a11y.Bus.GetAddress").strip("(',)")
+    pid = run.sh("pgrep -x at-spi-bus-laun")
+    env = run.sh(f"tr '\\0' '\\n' </proc/{pid}/environ | grep -E '^(WAYLAND_DISPLAY|DISPLAY)='") if pid else ""
+    run.check("at-spi bus is fresh for ri3", pid not in ("", old_pid) and "bus_9" not in addr, f"{addr} pid={pid}")
+    run.check("at-spi bus has WAYLAND_DISPLAY", "WAYLAND_DISPLAY=wayland-" in env, env)
+    ping = run.sh(f"gdbus call --address '{addr}' -d org.a11y.atspi.Registry -o /org/a11y/atspi/accessible/root "
+                  "-m org.freedesktop.DBus.Peer.Ping 2>&1")
+    run.check("a11y registry answers", ping == "()", ping)
+    # A restart of ri3 keeps the running accessibility bus so existing apps stay connected.
+    wait_restart(run, lambda: run.msg("restart"))
+    run.check("restart keeps at-spi bus", run.sh("pgrep -x at-spi-bus-laun") == pid, run.sh("pgrep -x at-spi-bus-laun"))
+    run.stop()
+
+
 SCENARIOS = [xwayland_stuck, hung, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch,
              lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, gestures, tablet, crash, restart, restart_apps,
              restart_apps_old, restart_input, restart_plain, restart_away, restart_never, app_shortcuts, screenshots,
-             display_manager, start_errors]
+             accessibility_bus, display_manager, start_errors]
 
 
 def main():

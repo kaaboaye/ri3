@@ -43,6 +43,9 @@ fn shared_env(names: impl Iterator<Item = &'static str>) -> SharedEnv {
 /// Puts back what [`Ri3::export_session_env`] replaced, so services started after ri3 is gone find the session that
 /// is still there.
 pub fn restore_session_env(before: SharedEnv) {
+    if before.is_empty() {
+        return;
+    }
     let run = |program: &str, args: &[&str], values: Vec<String>| {
         if !values.is_empty() {
             let mut command = Command::new(program);
@@ -57,6 +60,18 @@ pub fn restore_session_env(before: SharedEnv) {
     let assignments = set.into_iter().map(|(name, value)| format!("{name}={}", value.unwrap_or_default())).collect();
     run("dbus-update-activation-environment", &["--systemd"], assignments);
     run("systemctl", &["--user", "unset-environment"], unset.into_iter().map(|(name, _)| name).collect());
+    stop_accessibility_bus();
+}
+
+/// Stops any accessibility bus left over from a previous session (e.g. an X11 session before login) so D-Bus
+/// activation starts a fresh one with the current session's environment.
+fn stop_accessibility_bus() {
+    let mut stop = Command::new("systemctl");
+    stop.args(["--user", "stop", "at-spi-dbus-bus.service"]);
+    match run_in_time(stop, PATIENCE) {
+        Ok(output) if output.status.success() => {}
+        result => tracing::debug!(?result, "could not stop at-spi-dbus-bus.service"),
+    }
 }
 
 /// Splits `command` into program and arguments when it uses no shell features (no pipes, redirections,
@@ -194,7 +209,7 @@ impl Ri3 {
     /// `program` in the session environment.
     pub fn session_program(&self, program: &Path) -> Command {
         let mut cmd = Command::new(program);
-        cmd.env_remove("DISPLAY").envs(self.session_env());
+        cmd.env_remove("DISPLAY").env_remove("AT_SPI_BUS_ADDRESS").envs(self.session_env());
         if let Some(path) = &self.stand_ins_path {
             cmd.env("PATH", path);
         }
@@ -241,7 +256,8 @@ impl Ri3 {
         }
         // After a restart that is already known: the services have what the previous ri3 gave them.
         if systemd && self.env_before.is_empty() {
-            self.env_before = shared_env(self.session_env().into_iter().map(|(name, _)| name));
+            let names = self.session_env().into_iter().map(|(name, _)| name).chain(["AT_SPI_BUS_ADDRESS"]);
+            self.env_before = shared_env(names);
         }
         let mut cmd = Command::new("dbus-update-activation-environment");
         cmd.args(systemd.then_some("--systemd"));
@@ -250,9 +266,18 @@ impl Ri3 {
             assignment.push(value);
             cmd.arg(assignment);
         }
-        let update = move || match run_in_time(cmd, PATIENCE) {
-            Ok(output) if output.status.success() => {}
-            result => tracing::warn!(?result, "could not update D-Bus's environment; portals may not work"),
+        let fresh_systemd = systemd && self.handover.is_none();
+        let update = move || {
+            match run_in_time(cmd, PATIENCE) {
+                Ok(output) if output.status.success() => {}
+                result => tracing::warn!(?result, "could not update D-Bus's environment; portals may not work"),
+            }
+            if fresh_systemd {
+                let mut unset = Command::new("systemctl");
+                unset.args(["--user", "unset-environment", "AT_SPI_BUS_ADDRESS"]);
+                let _ = run_in_time(unset, PATIENCE);
+                stop_accessibility_bus();
+            }
         };
         if self.handover.is_some() {
             // Hardly anything is new after a restart, so nobody has to wait for it.
