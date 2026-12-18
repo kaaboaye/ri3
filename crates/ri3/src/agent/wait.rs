@@ -130,6 +130,7 @@ struct InputWait {
     /// The action whose recipients it waits for; `sync`: input from after this.
     action: u64,
     since: Option<Instant>,
+    started: Instant,
 }
 
 struct IdleWait {
@@ -508,14 +509,18 @@ impl Ri3 {
     /// Holds back the reply to an input action until the apps took enough of the input, or the text is typed.
     pub(super) fn defer_input_reply(&mut self, client_id: u64, message_type: u32, reply: Value, typed: bool) -> Option<Value> {
         let action = self.agent.acks.current_action();
-        self.start_input_wait(client_id, message_type, InputWait { reply, typed, all: false, action, since: None })
+        let wait = InputWait { reply, typed, all: false, action, since: None, started: Instant::now() };
+        self.start_input_wait(client_id, message_type, wait)
     }
 
-    /// `sync`: answers once the apps took all of the agent's input. A batch ends with it. Input an app has not taken
-    /// for longer than [`super::ack::PATIENCE`] is not waited for: that app hung before, and was reported.
+    /// `sync`: answers once the apps took all of the agent's input, and went through what they made of it (asked once
+    /// more: GTK may answer before it handles what it read, but reads the second question only after). A batch ends
+    /// with it, so an app that crashes on its last keys fails it. Input an app has not taken for longer than
+    /// [`super::ack::PATIENCE`] is not waited for: that app hung before, and was reported.
     pub(super) fn start_sync(&mut self, client_id: u64, message_type: u32) -> Option<Value> {
-        let since = Instant::now().checked_sub(super::ack::PATIENCE);
-        let wait = InputWait { reply: json!({ "success": true }), typed: true, all: true, action: 0, since };
+        let started = Instant::now();
+        let since = started.checked_sub(super::ack::PATIENCE);
+        let wait = InputWait { reply: json!({ "success": true }), typed: true, all: true, action: 0, since, started };
         self.start_input_wait(client_id, message_type, wait)
     }
 
@@ -541,9 +546,10 @@ impl Ri3 {
         let acks = &self.agent.acks;
         let owing = if wait.all { acks.owing(wait.since) } else { acks.behind(wait.action) };
         let typing = wait.typed && self.agent.typing.pending() > 0;
-        if owing.is_none() && !typing {
+        if owing.is_none() && !typing && (!wait.all || self.agent_probe(2)) {
             return Some(wait.reply.clone());
         }
+        let owing = owing.or((wait.all && !typing).then_some(wait.started));
         if owing.is_some_and(|since| now >= since + super::ack::PATIENCE) {
             let left = self.agent.typing.pending();
             let mut message = format!(

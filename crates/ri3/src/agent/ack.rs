@@ -114,6 +114,11 @@ impl Recipient {
         Recipient { peer, name, fresh: 0, asked: None, owing_since: None, quiet_rounds: 0, touched: 0, touched_at: Instant::now() }
     }
 
+    /// Whether it got input in the last [`RECENT`]: an app that has not answered for longer hangs, and is not waited for.
+    fn recent(&self) -> bool {
+        self.touched_at.elapsed() < RECENT
+    }
+
     fn unconfirmed(&self) -> u32 {
         self.fresh + self.asked.as_ref().map_or(0, |a| a.covers)
     }
@@ -185,9 +190,9 @@ impl Acks {
         self.gone.take()
     }
 
-    /// Whether every app was asked `rounds` times in a row without new input in between.
+    /// Whether every app that got input lately was asked `rounds` times in a row without new input in between.
     fn quiet_for(&self, rounds: u8) -> bool {
-        self.recipients.iter().all(|r| r.unconfirmed() == 0 && r.quiet_rounds >= rounds)
+        self.recipients.iter().filter(|r| r.recent()).all(|r| r.unconfirmed() == 0 && r.quiet_rounds >= rounds)
     }
 }
 
@@ -422,7 +427,7 @@ impl Ri3 {
         }
         for i in 0..self.agent.acks.recipients.len() {
             let recipient = &self.agent.acks.recipients[i];
-            if recipient.asked.is_some() || recipient.unconfirmed() > 0 || recipient.quiet_rounds >= rounds {
+            if recipient.asked.is_some() || recipient.unconfirmed() > 0 || recipient.quiet_rounds >= rounds || !recipient.recent() {
                 continue;
             }
             let peer = recipient.peer.clone();
