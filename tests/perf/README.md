@@ -376,6 +376,62 @@ and redrawn pixels within 5 %, wakeups within 10 % (not while idle: a handful a 
   suite counts them and checks them within 15 %.
 - Ten `--quick --check` runs on an unchanged `main` passed: see "Where ri3 stands".
 
+### Where ri3 stands
+
+The baseline (2026-12-18, `main` at 6811481, three rounds of two 4 s windows; ms of CPU time and wakeups a second; what
+ri3 sent the monitors; the clients' CPU time on both sides):
+
+| workload | ri3 own CPU | ri3 render | ri3 wakeups | i3+Xorg CPU | i3+Xorg wakeups | frames | redraws | Mpx | clients ri3 \| i3 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| idle | 0.3 | 0.1 | 3.6 | 0.0 | 0.4 | 0.1 | 0.1 | 0.0 | 1.5 \| 1.4 |
+| pointer-terminal-1000 | 128 | 1.0 | 2097 | 70 | 3004 | 60 | 0.5 | 0.0 | 89 \| 107 |
+| pointer-terminal-125 | 36 | 1.0 | 373 | 14 | 376 | 60 | 0.5 | 0.0 | 34 \| 18 |
+| pointer-chromium-1000 | 155 | 66 | 2125 | 81 | 2024 | 60 | 3.6 | 6.4 | 268 \| 259 |
+| pointer-desktop-1000 | 82 | 1.1 | 1102 | 76 | 3004 | 60 | 0.5 | 0.0 | 1.5 \| 1.3 |
+| pointer-across-1000 | 178 | 299 | 2268 | 172 | 2550 | 60 | 31 | 19 | 322 \| 354 |
+| pointer-across-125 | 101 | 325 | 733 | 104 | 488 | 60 | 28 | 19 | 228 \| 214 |
+| typing | 40 | 334 | 142 | 74 | 71 | 10 | 10 | 20 | 98 \| 14 |
+| cast-typing | 59 | 467 | 166 | 125 | 161 | 10 | 10 | 20 | 105 \| 23 |
+| terminal-flood | 99 | 721 | 1228 | 152 | 598 | 59 | 59 | 113 | 1094 \| 1441 |
+| scroll-chromium | 24 | 169 | 348 | 56 | 232 | 20 | 20 | 37 | 1045 \| 994 |
+| drag-floating | 248 | 317 | 3888 | 291 | 7008 | 60 | 60 | 26 | 72 \| 15 |
+| resize-floating | 300 | 155 | 7546 | 295 | 7425 | 60 | 60 | 22 | 181 \| 122 |
+| switch-workspaces | 97 | 656 | 439 | 129 | 336 | 30 | 30 | 46 | 192 \| 153 |
+| switch-focus | 68 | 326 | 369 | 61 | 232 | 29 | 29 | 16 | 159 \| 107 |
+| video-window | 65 | 492 | 315 | 18 | 60 | 30 | 30 | 30 | 219 \| 128 |
+| video-fullscreen | 81 | 892 | 321 | 46 | 64 | 30 | 30 | 63 | 319 \| 490 |
+| many-idle | 0.9 | 0.7 | 7.9 | 0.1 | 0.2 | 0.2 | 0.2 | 0.0 | 0.3 \| 0.4 |
+| many-switch | 139 | 633 | 1422 | 194 | 992 | 21 | 21 | 42 | 78 \| 101 |
+| dual-idle | 0.6 | 1.0 | 4.0 | 0.0 | 0.2 | 0.5 | 0.5 | 0.1 | 1.7 \| 1.4 |
+| dual-pointer | 107 | 116 | 1798 | 56 | 2572 | 64 | 22 | 11 | 113 \| 108 |
+
+Where ri3 does more than it should (the baseline's `known`):
+
+- Moving the mouse: over a terminal ri3 and ri3-session need 1.6 to 2.6 times what Xorg does, over Chromium twice,
+  every motion event costs ri3 about a wakeup and ri3-session (forwarding it) another; crossing windows (12 changes of
+  focus a second) 125 to 180 ms a second of ri3's own work, and 31 redraws of about 0.6 megapixels each.
+- A key typed into the terminal redraws its whole window (2 megapixels), and the terminal itself works 7 times as hard
+  as on X, probably because it has to draw everything into a new buffer while ri3 still holds the last one (as foot
+  after a resize, "Later" on the board).
+- Idle: 3 to 8 wakeups a second where i3 and Xorg have 0.2, more with more windows (hidden windows get a frame callback
+  every second, which may be it), and the clock in the bar makes ri3 redraw half a megapixel.
+- Switching workspaces or focus: 2 to 3 frames per key instead of one, two screens of pixels per workspace switch.
+- A video: 1.3 to 2.7 ms of ri3's own work per frame, two to three times Xorg's.
+- Dragging a floating terminal makes it work 5 times as hard as on X.
+
+### Where i3 does more than it needs
+
+What ri3 already does better, and should keep:
+
+- Every pointer event wakes Xorg twice (its input thread, then its main thread): 3000 wakeups a second at 1000 Hz
+  against ri3's 1100 over an empty workspace; i3 itself also wakes for the pointer over its root window.
+- Sharing the screen on X means reading all of it 30 times a second whether it changed or not: Xorg's work grows by
+  40 to 70 % while typing; ri3 sends a frame only when something changed.
+- On X, a window that is uncovered or shown again draws itself anew: switching workspaces costs i3, Xorg and the
+  clients more than ri3, which keeps their pictures, dragging a window costs Xorg more than ri3, and fifty windows make
+  workspace switches dearer on X (`many-switch`).
+- A terminal flooding its window: Xorg draws the text, 40 to 50 % more CPU time than ri3's own work.
+
 ### What it does not see
 
 - A GPU: llvmpipe composites what a GPU would, and Chromium and mpv draw with the processor. `wm.own_cpu_ms` is the
