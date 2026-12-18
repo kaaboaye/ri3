@@ -118,8 +118,9 @@ tell the developer what to try, remove the worktree.
 
 ## Decided
 
-- 2026-12-18 Subagents: mostly Gemini 4 Neon, freely (finds the most, its changes need a careful review for shortcuts),
-  some Opus (merging, reviews, what must work the first time). GPT Astra no more.
+- 2026-12-18 Subagents: whichever model fits the task, freely. So far Gemini 4 Neon finds the most (its changes need a
+  careful review for shortcuts), Opus for merging, reviews and what must work the first time, GPT Astra for precise
+  measurements and diagnosis.
 - 2026-12-18 `fullscreen` (mod+f) as on i3: a Wayland window gets the whole monitor but is not told it is fullscreen,
   so Chromium keeps its tabs; an app's own fullscreen (F11, a video) is the real one.
 - 2026-12-18 Speed against i3 without a compositor (the developer's i3): single changes (a key, a command, a click after
