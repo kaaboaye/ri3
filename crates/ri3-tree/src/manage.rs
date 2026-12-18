@@ -385,6 +385,7 @@ impl Tree {
                 if let Some(dockarea) = self.output_dockarea(target, side) {
                     self.detach(con);
                     self.attach(con, dockarea, true);
+                    self.get_mut(con).displaced = None;
                     changed = true;
                 }
             }

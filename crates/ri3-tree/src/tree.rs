@@ -569,6 +569,30 @@ impl Tree {
             self.show_workspace_on_output(ws);
         }
 
+        // Return dock clients that were displaced when this output went away (e.g. a sleeping DisplayPort monitor).
+        for other in self.outputs_of(&owner) {
+            if other == output {
+                continue;
+            }
+            for child in self.get(other).nodes.clone() {
+                if self.get(child).kind != ConKind::Dockarea {
+                    continue;
+                }
+                for dock in self.get(child).nodes.clone() {
+                    if self.get(dock).displaced.as_ref().is_none_or(|d| d.output != name) {
+                        continue;
+                    }
+                    let side = self.get(dock).window.as_ref().map_or(Dock::Top, |w| w.dock);
+                    let side = if side == Dock::None { Dock::Top } else { side };
+                    if let Some(dest) = self.output_dockarea(output, side) {
+                        self.detach(dock);
+                        self.attach(dock, dest, true);
+                        self.get_mut(dock).displaced = None;
+                    }
+                }
+            }
+        }
+
         if self.visible_workspace(output).is_none() {
             let ws_name = self.free_workspace_name_for(output);
             let ws = self.create_workspace(&ws_name, output);
@@ -620,7 +644,8 @@ impl Tree {
             self.transfer_workspace(ws, target);
             self.get_mut(ws).displaced = Some(displaced);
         }
-        // Move dock clients to the surviving output's matching dockarea, like i3's move_content.
+        // Move dock clients to the surviving output's matching dockarea, like i3's move_content, remembering their
+        // original output so they return when it wakes up.
         for child in self.get(output).nodes.clone() {
             if self.get(child).kind != ConKind::Dockarea {
                 continue;
@@ -629,8 +654,11 @@ impl Tree {
                 let side = self.get(dock).window.as_ref().map_or(Dock::Top, |w| w.dock);
                 let side = if side == Dock::None { Dock::Top } else { side };
                 if let Some(dest) = self.output_dockarea(target, side) {
+                    let here = Displaced { output: name.clone(), visible: true };
+                    let displaced = self.get_mut(dock).displaced.take().unwrap_or(here);
                     self.detach(dock);
                     self.attach(dock, dest, true);
+                    self.get_mut(dock).displaced = Some(displaced);
                 }
             }
         }

@@ -331,12 +331,25 @@ fn dock_criteria_reconfigure_output_and_remove_output() {
     assert_eq!(tree.output_of(dock), Some(out2));
     assert_eq!(tree.get(dock).rect, Rect::new(1000, 0, 1000, 30));
 
-    // Removing the dock's output moves the dock to the surviving output.
+    // Removing the dock's output moves the dock to the surviving output, and waking it returns the dock.
+    let dock1 = tree.manage(dock_window(3, (0, 0), (1000, 25), ReservedEdges::default()));
     tree.remove_output(out2);
     tree.render(&[]);
     assert!(tree.exists(dock));
     assert_eq!(tree.output_of(dock), Some(out1));
-    assert_eq!(tree.get(dock).rect, Rect::new(0, 0, 1000, 30));
+    assert_eq!(tree.get(dock1).rect, Rect::new(0, 0, 1000, 25));
+    assert_eq!(tree.get(dock).rect, Rect::new(0, 25, 1000, 30));
+
+    let out2_back = tree.add_output("OUT-2", Rect::new(1000, 0, 1000, 600), Owner::User);
+    tree.render(&[]);
+    assert_eq!(tree.output_of(dock), Some(out2_back), "displaced dock returns when its output comes back");
+    assert_eq!(tree.output_of(dock1), Some(out1));
+    assert_eq!(tree.get(dock1).rect, Rect::new(0, 0, 1000, 25));
+    assert_eq!(tree.get(dock).rect, Rect::new(1000, 0, 1000, 30));
+    assert_eq!(tree.get(app).rect, Rect::new(0, 25, 1000, 575));
+    tree.close(dock1);
+    tree.remove_output(out2_back);
+    tree.render(&[]);
 
     // Save and restore preserves the dock in its dockarea.
     let saved = tree.save();
