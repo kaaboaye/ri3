@@ -193,7 +193,10 @@ finished picture, ri3's CPU time, instructions and wakeups, the clients' instruc
 and, doing nothing, ri3's CPU time, instructions and wakeups. Something regressed if it is over the baseline by more
 than its limit (`LIMITS`), and also over the baseline scaled by how i3 did in the same run, so that a busy machine,
 which slows both, does not count. Times count only from rounds in which other programs took at most a tenth of the desktop's
-processors (`foreign`); an operation with fewer than four such rounds has its times left out, and the check says so. Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from
+processors (`foreign`); an operation with fewer than four such rounds has its times left out, and the check says so.
+The limits were set so that ten runs of `main` next to other agents' work all passed, each against a baseline of the
+other nine; they notice ri3 doing a fifth more work for an operation, five more wakeups a second when idle, or taking a
+third longer plus 2 ms, not less (2026-12-18). Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from
 what it needs: a budget the baseline kept has to be kept; `baseline.py budgets RUN.json` lists the rest.
 
 The budgets go by what pixman needs on this machine's performance cores for a 1920x1080 picture: 1.6 M instructions

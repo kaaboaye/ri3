@@ -1,76 +1,76 @@
 {
- "made": "2026-12-18, main at fabee27: two runs of RI3_PERF=1 latency.py --clients fast,xfce4 --rounds 10, with other agents' tests running",
+ "made": "2026-12-18, main at fabee27: ten runs of RI3_PERF=1 latency.py --clients fast,xfce4 --rounds 10 next to other agents' work (load 1 to 17)",
  "values": {
   "fast/close": {
    "i3": {
-    "clients.cpu_ms": 1.268,
-    "clients.instructions": 8266000.0,
-    "final": 8.143,
-    "first": 1.585,
-    "pixels": 347400.0,
-    "wm.cpu_ms": 6.822,
-    "wm.cycles": 33950000.0,
-    "wm.instructions": 35950000.0,
-    "wm.wakeups": 66.88
+    "clients.cpu_ms": 1.156,
+    "clients.instructions": 8179000.0,
+    "final": 6.075,
+    "first": 1.278,
+    "pixels": 347300.0,
+    "wm.cpu_ms": 5.855,
+    "wm.cycles": 29330000.0,
+    "wm.instructions": 35730000.0,
+    "wm.wakeups": 41.14
    },
    "ri3": {
-    "clients.cpu_ms": 25.92,
-    "clients.instructions": 246600000.0,
-    "final": 12.07,
-    "first": 10.58,
+    "clients.cpu_ms": 26.3,
+    "clients.instructions": 251500000.0,
+    "final": 9.159,
+    "first": 8.206,
     "pixels": 890900.0,
-    "wm.cpu_ms": 3.791,
-    "wm.cycles": 18670000.0,
-    "wm.instructions": 21040000.0,
-    "wm.wakeups": 35.44
+    "wm.cpu_ms": 3.333,
+    "wm.cycles": 16460000.0,
+    "wm.instructions": 20370000.0,
+    "wm.wakeups": 31.55
    }
   },
   "fast/float": {
    "i3": {
-    "clients.cpu_ms": 0.9663,
-    "clients.instructions": 7932000.0,
-    "final": 7.614,
-    "first": 1.56,
+    "clients.cpu_ms": 0.8722,
+    "clients.instructions": 7894000.0,
+    "final": 4.908,
+    "first": 1.196,
     "pixels": 294800.0,
-    "wm.cpu_ms": 5.619,
-    "wm.cycles": 28060000.0,
-    "wm.instructions": 25710000.0,
-    "wm.wakeups": 30.84
+    "wm.cpu_ms": 4.531,
+    "wm.cycles": 22780000.0,
+    "wm.instructions": 25770000.0,
+    "wm.wakeups": 19.61
    },
    "ri3": {
-    "clients.cpu_ms": 17.37,
-    "clients.instructions": 161800000.0,
-    "final": 11.02,
-    "first": 9.705,
+    "clients.cpu_ms": 17.8,
+    "clients.instructions": 165900000.0,
+    "final": 8.015,
+    "first": 6.878,
     "pixels": 919100.0,
-    "wm.cpu_ms": 2.781,
-    "wm.cycles": 13850000.0,
-    "wm.instructions": 17400000.0,
-    "wm.wakeups": 14.94
+    "wm.cpu_ms": 2.378,
+    "wm.cycles": 11880000.0,
+    "wm.instructions": 17360000.0,
+    "wm.wakeups": 12.53
    }
   },
   "fast/focus": {
    "i3": {
-    "clients.cpu_ms": 0.156,
-    "clients.instructions": 201700.0,
-    "final": 1.893,
-    "first": 1.344,
+    "clients.cpu_ms": 0.1569,
+    "clients.instructions": 196800.0,
+    "final": 1.527,
+    "first": 1.185,
     "pixels": 54560.0,
-    "wm.cpu_ms": 1.077,
-    "wm.cycles": 5290000.0,
-    "wm.instructions": 2781000.0,
-    "wm.wakeups": 12.56
+    "wm.cpu_ms": 0.9867,
+    "wm.cycles": 4878000.0,
+    "wm.instructions": 2751000.0,
+    "wm.wakeups": 8.512
    },
    "ri3": {
-    "clients.cpu_ms": 2.448,
-    "clients.instructions": 6405000.0,
-    "final": 3.462,
-    "first": 3.06,
+    "clients.cpu_ms": 2.283,
+    "clients.instructions": 6369000.0,
+    "final": 2.248,
+    "first": 1.986,
     "pixels": 54620.0,
-    "wm.cpu_ms": 0.7727,
-    "wm.cycles": 3738000.0,
-    "wm.instructions": 2076000.0,
-    "wm.wakeups": 10.41
+    "wm.cpu_ms": 0.6065,
+    "wm.cycles": 2941000.0,
+    "wm.instructions": 1677000.0,
+    "wm.wakeups": 8.188
    }
   },
   "fast/idle": {
@@ -83,534 +83,534 @@
     "wm.wakeups": 0.0
    },
    "ri3": {
-    "clients.cpu_ms": 0.096,
-    "clients.instructions": 176500.0,
-    "wm.cpu_ms": 0.1228,
-    "wm.cycles": 538900.0,
-    "wm.instructions": 81450.0,
-    "wm.wakeups": 2.499
+    "clients.cpu_ms": 0.1555,
+    "clients.instructions": 174700.0,
+    "wm.cpu_ms": 0.1926,
+    "wm.cycles": 432100.0,
+    "wm.instructions": 82090.0,
+    "wm.wakeups": 2.527
    }
   },
   "fast/open": {
    "i3": {
-    "clients.cpu_ms": 20.88,
-    "clients.instructions": 156100000.0,
-    "final": 26.31,
-    "first": 19.42,
-    "pixels": 347400.0,
-    "wm.cpu_ms": 8.833,
-    "wm.cycles": 41700000.0,
-    "wm.instructions": 49510000.0,
-    "wm.wakeups": 325.8
+    "clients.cpu_ms": 18.98,
+    "clients.instructions": 156000000.0,
+    "final": 21.02,
+    "first": 15.91,
+    "pixels": 347300.0,
+    "wm.cpu_ms": 7.938,
+    "wm.cycles": 37570000.0,
+    "wm.instructions": 49580000.0,
+    "wm.wakeups": 305.8
    },
    "ri3": {
-    "clients.cpu_ms": 42.07,
-    "clients.instructions": 371000000.0,
-    "final": 44.38,
-    "first": 23.2,
+    "clients.cpu_ms": 40.74,
+    "clients.instructions": 375000000.0,
+    "final": 35.71,
+    "first": 18.55,
     "pixels": 890900.0,
-    "wm.cpu_ms": 5.732,
-    "wm.cycles": 28370000.0,
-    "wm.instructions": 29820000.0,
-    "wm.wakeups": 39.25
+    "wm.cpu_ms": 5.001,
+    "wm.cycles": 24730000.0,
+    "wm.instructions": 28930000.0,
+    "wm.wakeups": 34.67
    }
   },
   "fast/resize": {
    "i3": {
-    "clients.cpu_ms": 0.888,
-    "clients.instructions": 7445000.0,
-    "final": 6.303,
-    "first": 1.385,
+    "clients.cpu_ms": 0.8598,
+    "clients.instructions": 7413000.0,
+    "final": 4.797,
+    "first": 1.265,
     "pixels": 282400.0,
-    "wm.cpu_ms": 4.944,
-    "wm.cycles": 24750000.0,
-    "wm.instructions": 30080000.0,
-    "wm.wakeups": 21.72
+    "wm.cpu_ms": 4.4,
+    "wm.cycles": 21860000.0,
+    "wm.instructions": 30070000.0,
+    "wm.wakeups": 14.43
    },
    "ri3": {
-    "clients.cpu_ms": 15.42,
-    "clients.instructions": 143500000.0,
-    "final": 9.859,
-    "first": 8.548,
+    "clients.cpu_ms": 15.85,
+    "clients.instructions": 146500000.0,
+    "final": 7.306,
+    "first": 6.366,
     "pixels": 791900.0,
-    "wm.cpu_ms": 2.4,
-    "wm.cycles": 11900000.0,
-    "wm.instructions": 15950000.0,
-    "wm.wakeups": 13.75
+    "wm.cpu_ms": 2.077,
+    "wm.cycles": 10330000.0,
+    "wm.instructions": 15800000.0,
+    "wm.wakeups": 11.69
    }
   },
   "fast/send away": {
    "i3": {
-    "clients.cpu_ms": 0.7196,
-    "clients.instructions": 6530000.0,
-    "final": 5.767,
-    "first": 1.315,
+    "clients.cpu_ms": 0.6272,
+    "clients.instructions": 6507000.0,
+    "final": 4.179,
+    "first": 1.089,
     "pixels": 235400.0,
-    "wm.cpu_ms": 4.336,
-    "wm.cycles": 21600000.0,
-    "wm.instructions": 21480000.0,
-    "wm.wakeups": 29.69
+    "wm.cpu_ms": 3.691,
+    "wm.cycles": 18470000.0,
+    "wm.instructions": 21410000.0,
+    "wm.wakeups": 20.19
    },
    "ri3": {
-    "clients.cpu_ms": 10.77,
-    "clients.instructions": 98680000.0,
-    "final": 8.614,
-    "first": 7.552,
+    "clients.cpu_ms": 11.07,
+    "clients.instructions": 99470000.0,
+    "final": 6.23,
+    "first": 5.353,
     "pixels": 732800.0,
-    "wm.cpu_ms": 2.322,
-    "wm.cycles": 11540000.0,
-    "wm.instructions": 15390000.0,
-    "wm.wakeups": 14.88
+    "wm.cpu_ms": 2.077,
+    "wm.cycles": 10340000.0,
+    "wm.instructions": 15320000.0,
+    "wm.wakeups": 13.03
    }
   },
   "fast/six quick keys": {
    "i3": {
-    "clients.cpu_ms": 3.785,
-    "clients.instructions": 29650000.0,
-    "final": 1.683,
-    "first": 1.373,
+    "clients.cpu_ms": 3.599,
+    "clients.instructions": 29540000.0,
+    "final": 1.236,
+    "first": 1.197,
     "pixels": 0.0,
-    "wm.cpu_ms": 21.8,
-    "wm.cycles": 109200000.0,
-    "wm.instructions": 128000000.0,
-    "wm.wakeups": 113.9
+    "wm.cpu_ms": 18.11,
+    "wm.cycles": 91060000.0,
+    "wm.instructions": 127700000.0,
+    "wm.wakeups": 71.22
    },
    "ri3": {
-    "clients.cpu_ms": 68.13,
-    "clients.instructions": 596200000.0,
-    "final": 1.564,
-    "first": 8.723,
+    "clients.cpu_ms": 67.17,
+    "clients.instructions": 593600000.0,
+    "final": 1.255,
+    "first": 6.379,
     "pixels": 0.0,
-    "wm.cpu_ms": 10.9,
-    "wm.cycles": 54040000.0,
-    "wm.instructions": 69590000.0,
-    "wm.wakeups": 81.31
+    "wm.cpu_ms": 9.505,
+    "wm.cycles": 47200000.0,
+    "wm.instructions": 69420000.0,
+    "wm.wakeups": 64.53
    }
   },
   "fast/split direction": {
    "i3": {
-    "clients.cpu_ms": 0.835,
-    "clients.instructions": 6996000.0,
-    "final": 6.842,
-    "first": 1.404,
+    "clients.cpu_ms": 0.7496,
+    "clients.instructions": 6992000.0,
+    "final": 4.779,
+    "first": 1.19,
     "pixels": 454000.0,
-    "wm.cpu_ms": 5.339,
-    "wm.cycles": 26650000.0,
-    "wm.instructions": 23710000.0,
-    "wm.wakeups": 33.41
+    "wm.cpu_ms": 4.42,
+    "wm.cycles": 22180000.0,
+    "wm.instructions": 23610000.0,
+    "wm.wakeups": 20.28
    },
    "ri3": {
-    "clients.cpu_ms": 14.83,
-    "clients.instructions": 132800000.0,
-    "final": 10.55,
-    "first": 9.222,
+    "clients.cpu_ms": 15.05,
+    "clients.instructions": 136000000.0,
+    "final": 7.139,
+    "first": 6.151,
     "pixels": 992700.0,
-    "wm.cpu_ms": 2.805,
-    "wm.cycles": 13960000.0,
-    "wm.instructions": 18270000.0,
-    "wm.wakeups": 16.28
+    "wm.cpu_ms": 2.355,
+    "wm.cycles": 11760000.0,
+    "wm.instructions": 17990000.0,
+    "wm.wakeups": 12.76
    }
   },
   "fast/swap": {
    "i3": {
-    "clients.cpu_ms": 0.299,
-    "clients.instructions": 2681000.0,
-    "final": 3.901,
-    "first": 1.381,
+    "clients.cpu_ms": 0.2709,
+    "clients.instructions": 2674000.0,
+    "final": 3.224,
+    "first": 1.209,
     "pixels": 457200.0,
-    "wm.cpu_ms": 3.146,
-    "wm.cycles": 15840000.0,
+    "wm.cpu_ms": 2.841,
+    "wm.cycles": 14320000.0,
     "wm.instructions": 12940000.0,
-    "wm.wakeups": 6.375
+    "wm.wakeups": 5.55
    },
    "ri3": {
     "clients.cpu_ms": 0.0,
     "clients.instructions": 0.0,
-    "final": 1.818,
-    "first": 0.5949,
+    "final": 1.425,
+    "first": 0.4918,
     "pixels": 889000.0,
-    "wm.cpu_ms": 1.348,
-    "wm.cycles": 6785000.0,
-    "wm.instructions": 10480000.0,
-    "wm.wakeups": 1.719
+    "wm.cpu_ms": 1.214,
+    "wm.cycles": 6128000.0,
+    "wm.instructions": 10430000.0,
+    "wm.wakeups": 1.531
    }
   },
   "fast/switch tab": {
    "i3": {
-    "clients.cpu_ms": 0.4665,
-    "clients.instructions": 4999000.0,
-    "final": 5.206,
-    "first": 0.5788,
+    "clients.cpu_ms": 0.4255,
+    "clients.instructions": 4967000.0,
+    "final": 3.933,
+    "first": 0.457,
     "pixels": 344300.0,
-    "wm.cpu_ms": 3.915,
-    "wm.cycles": 19650000.0,
-    "wm.instructions": 19390000.0,
-    "wm.wakeups": 15.62
+    "wm.cpu_ms": 3.47,
+    "wm.cycles": 17460000.0,
+    "wm.instructions": 18820000.0,
+    "wm.wakeups": 9.844
    },
    "ri3": {
-    "clients.cpu_ms": 3.916,
-    "clients.instructions": 11620000.0,
-    "final": 6.236,
-    "first": 3.855,
+    "clients.cpu_ms": 3.626,
+    "clients.instructions": 11600000.0,
+    "final": 3.596,
+    "first": 3.454,
     "pixels": 46080.0,
-    "wm.cpu_ms": 1.829,
-    "wm.cycles": 9058000.0,
-    "wm.instructions": 11130000.0,
-    "wm.wakeups": 11.19
+    "wm.cpu_ms": 1.515,
+    "wm.cycles": 7514000.0,
+    "wm.instructions": 11060000.0,
+    "wm.wakeups": 8.956
    }
   },
   "fast/switch workspace": {
    "i3": {
-    "clients.cpu_ms": 0.5156,
-    "clients.instructions": 5298000.0,
-    "final": 4.285,
-    "first": 0.6151,
-    "pixels": 292300.0,
-    "wm.cpu_ms": 2.969,
-    "wm.cycles": 14720000.0,
-    "wm.instructions": 18460000.0,
-    "wm.wakeups": 29.22
+    "clients.cpu_ms": 0.4624,
+    "clients.instructions": 5302000.0,
+    "final": 2.792,
+    "first": 0.4773,
+    "pixels": 235400.0,
+    "wm.cpu_ms": 2.448,
+    "wm.cycles": 12240000.0,
+    "wm.instructions": 18790000.0,
+    "wm.wakeups": 14.68
    },
    "ri3": {
-    "clients.cpu_ms": 1.593,
-    "clients.instructions": 3935000.0,
-    "final": 2.748,
-    "first": 1.699,
+    "clients.cpu_ms": 1.552,
+    "clients.instructions": 3938000.0,
+    "final": 2.312,
+    "first": 1.419,
     "pixels": 732800.0,
-    "wm.cpu_ms": 1.752,
-    "wm.cycles": 8704000.0,
-    "wm.instructions": 11910000.0,
-    "wm.wakeups": 11.62
+    "wm.cpu_ms": 1.635,
+    "wm.cycles": 8141000.0,
+    "wm.instructions": 11950000.0,
+    "wm.wakeups": 9.606
    }
   },
   "fast/to tabs": {
    "i3": {
-    "clients.cpu_ms": 1.011,
-    "clients.instructions": 8724000.0,
-    "final": 9.904,
-    "first": 1.486,
+    "clients.cpu_ms": 0.9467,
+    "clients.instructions": 8668000.0,
+    "final": 7.163,
+    "first": 1.056,
     "pixels": 430300.0,
-    "wm.cpu_ms": 8.328,
-    "wm.cycles": 41810000.0,
-    "wm.instructions": 32880000.0,
-    "wm.wakeups": 36.16
+    "wm.cpu_ms": 6.968,
+    "wm.cycles": 35120000.0,
+    "wm.instructions": 32760000.0,
+    "wm.wakeups": 20.88
    },
    "ri3": {
-    "clients.cpu_ms": 20.74,
-    "clients.instructions": 188300000.0,
-    "final": 13.82,
-    "first": 12.38,
+    "clients.cpu_ms": 21.08,
+    "clients.instructions": 195900000.0,
+    "final": 9.044,
+    "first": 8.058,
     "pixels": 707500.0,
-    "wm.cpu_ms": 3.368,
-    "wm.cycles": 16780000.0,
-    "wm.instructions": 21890000.0,
-    "wm.wakeups": 17.0
+    "wm.cpu_ms": 2.718,
+    "wm.cycles": 13610000.0,
+    "wm.instructions": 21370000.0,
+    "wm.wakeups": 12.9
    }
   },
   "xfce4/close": {
    "i3": {
-    "clients.cpu_ms": 5.536,
-    "clients.instructions": 53200000.0,
-    "final": 27.35,
-    "first": 2.019,
+    "clients.cpu_ms": 5.412,
+    "clients.instructions": 53830000.0,
+    "final": 32.47,
+    "first": 1.888,
     "pixels": 646700.0,
-    "wm.cpu_ms": 10.71,
-    "wm.cycles": 54130000.0,
-    "wm.instructions": 53700000.0,
-    "wm.wakeups": 27.12
+    "wm.cpu_ms": 11.37,
+    "wm.cycles": 57520000.0,
+    "wm.instructions": 55880000.0,
+    "wm.wakeups": 27.99
    },
    "ri3": {
-    "clients.cpu_ms": 10.75,
-    "clients.instructions": 93330000.0,
-    "final": 25.76,
-    "first": 8.708,
+    "clients.cpu_ms": 10.86,
+    "clients.instructions": 93110000.0,
+    "final": 25.59,
+    "first": 8.726,
     "pixels": 678400.0,
-    "wm.cpu_ms": 3.672,
-    "wm.cycles": 18220000.0,
-    "wm.instructions": 24250000.0,
-    "wm.wakeups": 25.25
+    "wm.cpu_ms": 3.656,
+    "wm.cycles": 18120000.0,
+    "wm.instructions": 24210000.0,
+    "wm.wakeups": 25.38
    }
   },
   "xfce4/float": {
    "i3": {
-    "clients.cpu_ms": 4.478,
-    "clients.instructions": 53090000.0,
-    "final": 25.07,
-    "first": 1.218,
+    "clients.cpu_ms": 4.631,
+    "clients.instructions": 53200000.0,
+    "final": 25.02,
+    "first": 1.191,
     "pixels": 732200.0,
-    "wm.cpu_ms": 10.41,
-    "wm.cycles": 52690000.0,
-    "wm.instructions": 47970000.0,
-    "wm.wakeups": 16.84
+    "wm.cpu_ms": 10.38,
+    "wm.cycles": 52590000.0,
+    "wm.instructions": 48020000.0,
+    "wm.wakeups": 17.26
    },
    "ri3": {
-    "clients.cpu_ms": 11.17,
-    "clients.instructions": 97710000.0,
-    "final": 25.17,
-    "first": 8.411,
+    "clients.cpu_ms": 11.11,
+    "clients.instructions": 97890000.0,
+    "final": 25.12,
+    "first": 8.232,
     "pixels": 849400.0,
-    "wm.cpu_ms": 4.038,
-    "wm.cycles": 20080000.0,
-    "wm.instructions": 27210000.0,
-    "wm.wakeups": 20.22
+    "wm.cpu_ms": 3.933,
+    "wm.cycles": 19600000.0,
+    "wm.instructions": 27450000.0,
+    "wm.wakeups": 20.24
    }
   },
   "xfce4/focus": {
    "i3": {
-    "clients.cpu_ms": 2.088,
-    "clients.instructions": 20510000.0,
-    "final": 6.33,
-    "first": 1.224,
+    "clients.cpu_ms": 2.105,
+    "clients.instructions": 20520000.0,
+    "final": 6.336,
+    "first": 1.187,
     "pixels": 88240.0,
-    "wm.cpu_ms": 4.353,
-    "wm.cycles": 21980000.0,
-    "wm.instructions": 29130000.0,
-    "wm.wakeups": 10.06
+    "wm.cpu_ms": 4.361,
+    "wm.cycles": 22060000.0,
+    "wm.instructions": 29120000.0,
+    "wm.wakeups": 9.806
    },
    "ri3": {
-    "clients.cpu_ms": 5.33,
-    "clients.instructions": 48600000.0,
-    "final": 7.178,
-    "first": 5.879,
+    "clients.cpu_ms": 5.54,
+    "clients.instructions": 48640000.0,
+    "final": 7.356,
+    "first": 5.912,
     "pixels": 87970.0,
-    "wm.cpu_ms": 2.344,
-    "wm.cycles": 11690000.0,
-    "wm.instructions": 17010000.0,
-    "wm.wakeups": 11.19
+    "wm.cpu_ms": 2.441,
+    "wm.cycles": 12170000.0,
+    "wm.instructions": 17100000.0,
+    "wm.wakeups": 11.41
    }
   },
   "xfce4/idle": {
    "i3": {
-    "clients.cpu_ms": 0.0,
-    "clients.instructions": 0.0,
+    "clients.cpu_ms": 0.002376,
+    "clients.instructions": 1735.0,
     "wm.cpu_ms": 0.0,
     "wm.cycles": 0.0,
     "wm.instructions": 0.0,
     "wm.wakeups": 0.0
    },
    "ri3": {
-    "clients.cpu_ms": 0.0,
-    "clients.instructions": 0.0,
-    "wm.cpu_ms": 0.05926,
-    "wm.cycles": 256600.0,
-    "wm.instructions": 35560.0,
-    "wm.wakeups": 1.374
+    "clients.cpu_ms": 0.3692,
+    "clients.instructions": 3084000.0,
+    "wm.cpu_ms": 0.1771,
+    "wm.cycles": 654500.0,
+    "wm.instructions": 520300.0,
+    "wm.wakeups": 2.122
    }
   },
   "xfce4/open": {
    "i3": {
-    "clients.cpu_ms": 36.08,
-    "clients.instructions": 308100000.0,
-    "final": 62.81,
-    "first": 21.58,
+    "clients.cpu_ms": 35.39,
+    "clients.instructions": 306400000.0,
+    "final": 61.84,
+    "first": 21.18,
     "pixels": 646700.0,
-    "wm.cpu_ms": 13.0,
-    "wm.cycles": 64760000.0,
-    "wm.instructions": 70880000.0,
-    "wm.wakeups": 108.8
+    "wm.cpu_ms": 13.05,
+    "wm.cycles": 65020000.0,
+    "wm.instructions": 70850000.0,
+    "wm.wakeups": 109.7
    },
    "ri3": {
-    "clients.cpu_ms": 59.86,
-    "clients.instructions": 555800000.0,
-    "final": 70.68,
-    "first": 53.5,
+    "clients.cpu_ms": 60.54,
+    "clients.instructions": 551500000.0,
+    "final": 70.98,
+    "first": 53.7,
     "pixels": 678400.0,
-    "wm.cpu_ms": 6.262,
-    "wm.cycles": 30960000.0,
-    "wm.instructions": 36070000.0,
-    "wm.wakeups": 41.69
+    "wm.cpu_ms": 6.183,
+    "wm.cycles": 30530000.0,
+    "wm.instructions": 35980000.0,
+    "wm.wakeups": 41.94
    }
   },
   "xfce4/resize": {
    "i3": {
-    "clients.cpu_ms": 4.436,
-    "clients.instructions": 47900000.0,
-    "final": 25.57,
-    "first": 1.307,
+    "clients.cpu_ms": 4.286,
+    "clients.instructions": 47890000.0,
+    "final": 27.71,
+    "first": 1.352,
     "pixels": 757000.0,
-    "wm.cpu_ms": 10.41,
-    "wm.cycles": 52700000.0,
-    "wm.instructions": 49380000.0,
-    "wm.wakeups": 10.22
+    "wm.cpu_ms": 10.58,
+    "wm.cycles": 52610000.0,
+    "wm.instructions": 49330000.0,
+    "wm.wakeups": 10.21
    },
    "ri3": {
-    "clients.cpu_ms": 9.484,
-    "clients.instructions": 83990000.0,
-    "final": 24.09,
-    "first": 7.098,
+    "clients.cpu_ms": 9.533,
+    "clients.instructions": 83970000.0,
+    "final": 23.92,
+    "first": 7.045,
     "pixels": 797700.0,
-    "wm.cpu_ms": 3.414,
-    "wm.cycles": 16970000.0,
-    "wm.instructions": 22840000.0,
-    "wm.wakeups": 20.16
+    "wm.cpu_ms": 3.401,
+    "wm.cycles": 16880000.0,
+    "wm.instructions": 22770000.0,
+    "wm.wakeups": 19.91
    }
   },
   "xfce4/send away": {
    "i3": {
-    "clients.cpu_ms": 5.234,
-    "clients.instructions": 62570000.0,
-    "final": 23.6,
-    "first": 1.433,
-    "pixels": 885600.0,
-    "wm.cpu_ms": 10.9,
-    "wm.cycles": 55150000.0,
-    "wm.instructions": 66950000.0,
-    "wm.wakeups": 22.59
+    "clients.cpu_ms": 5.442,
+    "clients.instructions": 62690000.0,
+    "final": 23.77,
+    "first": 1.439,
+    "pixels": 842700.0,
+    "wm.cpu_ms": 11.1,
+    "wm.cycles": 56190000.0,
+    "wm.instructions": 67300000.0,
+    "wm.wakeups": 22.81
    },
    "ri3": {
-    "clients.cpu_ms": 10.04,
-    "clients.instructions": 86970000.0,
-    "final": 25.34,
-    "first": 8.564,
+    "clients.cpu_ms": 9.939,
+    "clients.instructions": 87030000.0,
+    "final": 25.21,
+    "first": 8.452,
     "pixels": 677900.0,
-    "wm.cpu_ms": 3.503,
-    "wm.cycles": 17410000.0,
-    "wm.instructions": 23280000.0,
-    "wm.wakeups": 20.34
+    "wm.cpu_ms": 3.49,
+    "wm.cycles": 17340000.0,
+    "wm.instructions": 23440000.0,
+    "wm.wakeups": 20.23
    }
   },
   "xfce4/six quick keys": {
    "i3": {
-    "clients.cpu_ms": 19.58,
-    "clients.instructions": 228700000.0,
-    "final": 6.31,
-    "first": 1.286,
+    "clients.cpu_ms": 21.22,
+    "clients.instructions": 231600000.0,
+    "final": 6.502,
+    "first": 1.282,
     "pixels": 0.0,
-    "wm.cpu_ms": 46.18,
-    "wm.cycles": 231900000.0,
-    "wm.instructions": 238200000.0,
-    "wm.wakeups": 57.5
+    "wm.cpu_ms": 47.71,
+    "wm.cycles": 241100000.0,
+    "wm.instructions": 239700000.0,
+    "wm.wakeups": 59.81
    },
    "ri3": {
-    "clients.cpu_ms": 47.49,
-    "clients.instructions": 434500000.0,
-    "final": 6.934,
-    "first": 6.998,
+    "clients.cpu_ms": 48.42,
+    "clients.instructions": 437000000.0,
+    "final": 7.051,
+    "first": 6.945,
     "pixels": 0.0,
-    "wm.cpu_ms": 17.19,
-    "wm.cycles": 85210000.0,
-    "wm.instructions": 124800000.0,
-    "wm.wakeups": 108.0
+    "wm.cpu_ms": 17.32,
+    "wm.cycles": 85470000.0,
+    "wm.instructions": 124000000.0,
+    "wm.wakeups": 108.9
    }
   },
   "xfce4/split direction": {
    "i3": {
-    "clients.cpu_ms": 3.921,
-    "clients.instructions": 46170000.0,
-    "final": 24.11,
-    "first": 1.271,
+    "clients.cpu_ms": 3.968,
+    "clients.instructions": 46190000.0,
+    "final": 24.1,
+    "first": 1.297,
     "pixels": 793900.0,
-    "wm.cpu_ms": 9.079,
-    "wm.cycles": 45880000.0,
-    "wm.instructions": 42280000.0,
-    "wm.wakeups": 18.72
+    "wm.cpu_ms": 9.127,
+    "wm.cycles": 46170000.0,
+    "wm.instructions": 42550000.0,
+    "wm.wakeups": 19.34
    },
    "ri3": {
-    "clients.cpu_ms": 9.031,
-    "clients.instructions": 81150000.0,
-    "final": 23.68,
-    "first": 6.828,
+    "clients.cpu_ms": 9.199,
+    "clients.instructions": 81170000.0,
+    "final": 23.71,
+    "first": 6.86,
     "pixels": 837700.0,
-    "wm.cpu_ms": 3.384,
-    "wm.cycles": 16830000.0,
-    "wm.instructions": 22940000.0,
-    "wm.wakeups": 20.31
+    "wm.cpu_ms": 3.446,
+    "wm.cycles": 17100000.0,
+    "wm.instructions": 22850000.0,
+    "wm.wakeups": 20.26
    }
   },
   "xfce4/swap": {
    "i3": {
-    "clients.cpu_ms": 0.1438,
-    "clients.instructions": 128500.0,
-    "final": 2.433,
-    "first": 1.231,
+    "clients.cpu_ms": 0.1281,
+    "clients.instructions": 128600.0,
+    "final": 2.444,
+    "first": 1.185,
     "pixels": 88240.0,
-    "wm.cpu_ms": 2.239,
-    "wm.cycles": 11300000.0,
-    "wm.instructions": 6175000.0,
-    "wm.wakeups": 4.375
+    "wm.cpu_ms": 2.211,
+    "wm.cycles": 11160000.0,
+    "wm.instructions": 6194000.0,
+    "wm.wakeups": 4.562
    },
    "ri3": {
-    "clients.cpu_ms": 0.01889,
-    "clients.instructions": 16620.0,
-    "final": 1.758,
-    "first": 0.9803,
+    "clients.cpu_ms": 0.02099,
+    "clients.instructions": 16710.0,
+    "final": 1.613,
+    "first": 1.071,
     "pixels": 87970.0,
-    "wm.cpu_ms": 1.468,
-    "wm.cycles": 7416000.0,
-    "wm.instructions": 11540000.0,
-    "wm.wakeups": 1.812
+    "wm.cpu_ms": 1.526,
+    "wm.cycles": 7697000.0,
+    "wm.instructions": 11290000.0,
+    "wm.wakeups": 2.044
    }
   },
   "xfce4/switch tab": {
    "i3": {
-    "clients.cpu_ms": 3.424,
+    "clients.cpu_ms": 3.605,
     "clients.instructions": 36400000.0,
-    "final": 10.11,
-    "first": 0.5551,
-    "pixels": 662300.0,
-    "wm.cpu_ms": 8.667,
-    "wm.cycles": 43970000.0,
-    "wm.instructions": 54700000.0,
-    "wm.wakeups": 12.0
+    "final": 10.0,
+    "first": 0.6096,
+    "pixels": 637600.0,
+    "wm.cpu_ms": 8.709,
+    "wm.cycles": 44190000.0,
+    "wm.instructions": 54680000.0,
+    "wm.wakeups": 12.57
    },
    "ri3": {
-    "clients.cpu_ms": 9.614,
-    "clients.instructions": 87440000.0,
+    "clients.cpu_ms": 9.761,
+    "clients.instructions": 87490000.0,
     "final": 18.52,
-    "first": 1.211,
+    "first": 1.158,
     "pixels": 46080.0,
-    "wm.cpu_ms": 4.282,
-    "wm.cycles": 21520000.0,
-    "wm.instructions": 31570000.0,
-    "wm.wakeups": 12.38
+    "wm.cpu_ms": 4.365,
+    "wm.cycles": 21940000.0,
+    "wm.instructions": 31670000.0,
+    "wm.wakeups": 12.56
    }
   },
   "xfce4/switch workspace": {
    "i3": {
-    "clients.cpu_ms": 3.757,
-    "clients.instructions": 34970000.0,
-    "final": 23.97,
-    "first": 1.241,
+    "clients.cpu_ms": 3.7,
+    "clients.instructions": 34910000.0,
+    "final": 22.45,
+    "first": 1.207,
     "pixels": 646800.0,
-    "wm.cpu_ms": 10.72,
-    "wm.cycles": 54310000.0,
-    "wm.instructions": 68750000.0,
-    "wm.wakeups": 15.78
+    "wm.cpu_ms": 10.52,
+    "wm.cycles": 53320000.0,
+    "wm.instructions": 68610000.0,
+    "wm.wakeups": 16.21
    },
    "ri3": {
-    "clients.cpu_ms": 7.494,
-    "clients.instructions": 66870000.0,
-    "final": 14.76,
-    "first": 3.995,
+    "clients.cpu_ms": 7.562,
+    "clients.instructions": 66890000.0,
+    "final": 15.33,
+    "first": 3.4,
     "pixels": 677900.0,
-    "wm.cpu_ms": 3.199,
-    "wm.cycles": 16020000.0,
-    "wm.instructions": 23160000.0,
-    "wm.wakeups": 11.81
+    "wm.cpu_ms": 3.365,
+    "wm.cycles": 16850000.0,
+    "wm.instructions": 24340000.0,
+    "wm.wakeups": 12.27
    }
   },
   "xfce4/to tabs": {
    "i3": {
-    "clients.cpu_ms": 5.761,
-    "clients.instructions": 69730000.0,
-    "final": 28.12,
-    "first": 1.15,
-    "pixels": 808300.0,
-    "wm.cpu_ms": 14.87,
-    "wm.cycles": 75290000.0,
-    "wm.instructions": 69210000.0,
-    "wm.wakeups": 17.5
+    "clients.cpu_ms": 5.908,
+    "clients.instructions": 69640000.0,
+    "final": 28.23,
+    "first": 1.189,
+    "pixels": 800800.0,
+    "wm.cpu_ms": 15.35,
+    "wm.cycles": 77800000.0,
+    "wm.instructions": 68890000.0,
+    "wm.wakeups": 17.7
    },
    "ri3": {
-    "clients.cpu_ms": 11.99,
-    "clients.instructions": 110900000.0,
-    "final": 26.43,
-    "first": 9.612,
+    "clients.cpu_ms": 12.14,
+    "clients.instructions": 111000000.0,
+    "final": 26.39,
+    "first": 9.544,
     "pixels": 652500.0,
-    "wm.cpu_ms": 3.618,
-    "wm.cycles": 17990000.0,
-    "wm.instructions": 24460000.0,
-    "wm.wakeups": 20.34
+    "wm.cpu_ms": 3.679,
+    "wm.cycles": 18260000.0,
+    "wm.instructions": 24780000.0,
+    "wm.wakeups": 20.23
    }
   }
  }
