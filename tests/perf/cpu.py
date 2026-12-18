@@ -456,7 +456,7 @@ def add_arguments(parser):
                        help="auto: the processor's counters where allowed (RI3_PERF=1 ./dev), else CPU time from /proc")
     group.add_argument("--uncounted", choices=["i3", "ri3", "before"],
                        help="count nothing on this desktop: next to --before of the same build, what counting does to times")
-    group.add_argument("--idle", type=float, default=4, metavar="SECONDS",
+    group.add_argument("--idle", type=float, default=10, metavar="SECONDS",
                        help="count each desktop doing nothing this long before the operations (0: not)")
     group.add_argument("--allocations", action="store_true",
                        help="also count malloc in every program (a run of its own: it makes everything slower)")

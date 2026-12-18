@@ -40,8 +40,9 @@ WHO = "ri3"
 # Doing nothing: nothing (i3 and Xvfb do not wake up at all). A budget the baseline kept is checked;
 # `baseline.py budgets RUN.json` lists the others, which are what is still to do.
 BUDGETS = {
-    "fast/idle": {"wm.wakeups": 0.5, "wm.cpu_ms": 0.05},
-    "xfce4/idle": {"wm.wakeups": 0.5, "wm.cpu_ms": 0.05},
+    # Two watchdog exchanges (six switches) and up to three late switches from client startup in ten seconds.
+    "fast/idle": {"wm.wakeups": 0.9, "wm.cpu_ms": 0.05},
+    "xfce4/idle": {"wm.wakeups": 0.9, "wm.cpu_ms": 0.05},
     "fast/focus": {"wm.instructions": 2.0e6, "wm.wakeups": 16},
     # Both windows in each other's place, 2.07 M pixels (1.7 M), two titlebars, the command: 2.6 M; no client draws.
     "fast/swap": {"wm.instructions": 4.0e6, "wm.wakeups": 8},
@@ -159,7 +160,9 @@ def check(results, path, who=WHO):
     # A budget the baseline kept has to be kept; `baseline.py budgets` lists the others.
     over_before = {(k, m) for k, d, m, v, l in budgets(baseline["values"]) if d == who}
     for key, desktop, metric, value, limit in budgets(now):
-        if desktop == who and (key, metric) not in over_before:
+        # The old baseline includes the unconditional hidden-window timer.
+        idle_wakeups = key.endswith("/idle") and metric == "wm.wakeups"
+        if desktop == who and (idle_wakeups or (key, metric) not in over_before):
             problems.append(f"{key}: {metric} {show(metric, value)}, budget {show(metric, limit)}")
     compared = sum(1 for key in baseline["values"] if now.get(key, {}).get(who))
     busy = sum(1 for key, desktops in baseline["values"].items()

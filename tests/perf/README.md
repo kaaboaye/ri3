@@ -112,7 +112,7 @@ Run them like every benchmark here while the machine is quiet, and where other a
 - Counting hardly changes the times. Next to the same build as `--before` with `--uncounted before` (and the other way
   round), the counted ri3 was 0.1 ms slower in the median of all operations, first change and finished picture alike;
   `open` about 1 ms, as a new program inherits the counters. `--counters off` for times alone.
-- `doing nothing`: each desktop with its windows, `--idle` seconds (4) before the first round, per second, and which
+- `doing nothing`: each desktop with its windows, `--idle` seconds (10) before the first round, per second, and which
   threads woke up (`woke`).
 - Memory: resident and Anonymous (what the programs allocated themselves, as `./health` counts) of each group before
   the first and after the last round. With a constant workload, Anonymous should not grow.
@@ -177,9 +177,14 @@ Where ri3 stands (2026-12-18, ten runs of `--rounds 10`, medians; millions of in
   paints window backgrounds the clients paint over, clears new pixmaps (i3's frames, 8.5 MB a resize) and copies.
 - Drawing with the GPU (`--backend headless-gpu`) ri3 executes 30 to 85 % fewer instructions but needs about as much
   CPU time or more (the GL driver).
-- Doing nothing, i3 and Xvfb never wake up. ri3 wakes 1.5 times a second (a 1 Hz timer for windows on hidden
-  workspaces' frame callbacks, `frames.rs`, armed while any window is hidden, and ri3-session's ping every 5 s);
-  ri3-session as often.
+- Doing nothing, i3 and Xvfb never woke up. Those runs predate the change to `frames.rs`: hidden windows now
+  get a one-shot timer only for outstanding frame callbacks or FIFO barriers. ri3-session still pings every 5 s.
+  Its pidfd reports an exit, but a hung or stopped compositor can keep every socket open without answering.
+  The ping gives it 10 s to answer, so recovery starts within 15 s even on a quiet desktop.
+  In a separate 20 s headless run (five foot windows and one xterm on three workspaces, static status),
+  ri3 and ri3-session together went from 1.65 to 0.60 switches/s and 0.135 to 0.030 ms CPU/s
+  (`/proc/PID/task/TID/schedstat`). Xwayland and ri3-bar never woke up. With i3status writing every second
+  (`tests/e2e/bar.config`), ri3-bar took 0.31 ms CPU/s and switched 3 times/s.
 - Allocations: ri3 allocates as often as i3 and Xvfb together but far fewer bytes (100 to 300 kB an operation against
   8 to 57 MB of pixmaps); more often for switching workspaces (2300 against 640), sending a window away (2400 against
   840) and switching tabs (1400 against 710). A third of them build the JSON of IPC events (`Tree::dump_node` into
@@ -198,9 +203,11 @@ than its limit (`LIMITS`), and also over the baseline scaled by how i3 did in th
 which slows both, does not count. Times count only from rounds in which other programs took at most a tenth of the desktop's
 processors (`foreign`); an operation with fewer than four such rounds has its times left out, and the check says so.
 The limits were set so that ten runs of `main` next to other agents' work all passed, each against a baseline of the
-other nine; they notice ri3 doing a fifth more work for an operation, five more wakeups a second when idle, or taking a
-third longer plus 2 ms, not less (2026-12-18). Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from
-what it needs: a budget the baseline kept has to be kept; `baseline.py budgets RUN.json` lists the rest.
+other nine; they notice ri3 doing a fifth more work for an operation or taking a third longer plus 2 ms (2026-12-18).
+For `fast` and `xfce4`, the idle wakeup budget applies even to older baselines that exceeded it. The default ten
+seconds cover two watchdog exchanges (six switches) and allow three more switches for late client activity.
+A 1 Hz timer alone would exceed the 0.9 switches/s limit.
+Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from what it needs: a budget the baseline kept has to be kept; `baseline.py budgets RUN.json` lists the rest.
 
 The budgets go by what pixman needs on this machine's performance cores for a 1920x1080 picture: 1.6 M instructions
 to copy it (SRC, 0.8 a pixel), 8.9 M to put it over another one when it is opaque (OVER, 4.3 a pixel), 22.8 M when it
