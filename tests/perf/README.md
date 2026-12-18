@@ -151,16 +151,19 @@ with the GPU on a monitor, so there its drawing costs the processor less than he
 or the processor (glamor or not). `--backend headless-gpu` counts ri3 drawing through the render node; its times are by
 ri3's own account.
 
-Where ri3 stands (2026-12-18, seven runs of `--rounds 10`, medians; millions of instructions, user and kernel mode):
+Where ri3 stands (2026-12-18, ten runs of `--rounds 10`, medians; millions of instructions, user and kernel mode):
 
 | operation | `fast` i3 + Xvfb | ri3 + ri3-session | `xfce4` i3 + Xvfb | ri3 + ri3-session | `xfce4`, whole desktop: i3 | ri3 |
 | --- | --- | --- | --- | --- | --- | --- |
-| open | 49.5 | 29.0 | 71.0 | 36.2 | 379 | 594 |
-| resize | 30.3 | 15.8 | 49.6 | 22.5 | 99 | 107 |
-| swap | 13.1 | 9.9 | 6.6 | 10.8 | 6 | 11 |
-| focus | 2.8 | 1.7 | 29.1 | 16.7 | 50 | 65 |
-| switch tab | 18.8 | 11.1 | 54.7 | 31.7 | 95 | 119 |
-| switch workspace | 18.3 | 11.6 | 68.8 | 25.5 | 104 | 92 |
+| open | 49.5 | 28.8 | 70.8 | 36.2 | 377 | 591 |
+| close | 35.7 | 20.5 | 53.0 | 24.2 | 106 | 117 |
+| resize | 30.3 | 15.7 | 49.3 | 22.5 | 99 | 107 |
+| swap | 12.8 | 9.9 | 6.6 | 10.8 | 7 | 11 |
+| focus | 2.7 | 1.7 | 29.1 | 16.9 | 50 | 66 |
+| to tabs | 35.4 | 16.7 | 77.7 | 25.0 | 150 | 134 |
+| switch tab | 18.7 | 11.0 | 54.7 | 31.7 | 95 | 119 |
+| switch workspace | 18.9 | 11.6 | 68.9 | 25.1 | 104 | 92 |
+| send away | 21.1 | 15.7 | 71.2 | 23.2 | 147 | 109 |
 
 - ri3 with ri3-session does about half the work of i3 with Xvfb for the same operation and takes 0.1 to 0.3 cores
   (i3 and Xvfb 0.4 to 0.9): it is not quicker by using more cores. Only swapping two xfce4-terminals costs it more.
