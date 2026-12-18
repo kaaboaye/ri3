@@ -28,7 +28,6 @@ const DRAG_THRESHOLD: f64 = 15.0;
 /// Scroll distance that counts as one wheel click for touchpads and other continuous sources.
 const SCROLL_STEP: f64 = 15.0;
 
-#[derive(Default)]
 pub struct Mouse {
     drag: Option<Drag>,
     /// Buttons (evdev codes) whose press ri3 took: their release does not reach the client either.
@@ -39,6 +38,21 @@ pub struct Mouse {
     hover: Option<Option<ConId>>,
     /// Continuous scrolling not yet turned into wheel clicks, per axis.
     scroll: [f64; 2],
+    /// Global pointer cursor image (kept separate from stylus tool cursors).
+    pointer_cursor: CursorImageStatus,
+}
+
+impl Default for Mouse {
+    fn default() -> Self {
+        Self {
+            drag: None,
+            consumed: Vec::new(),
+            armed: Vec::new(),
+            hover: None,
+            scroll: [0.0; 2],
+            pointer_cursor: CursorImageStatus::default_named(),
+        }
+    }
 }
 
 struct Drag {
@@ -83,8 +97,22 @@ fn point(p: Point<f64, Logical>) -> (i32, i32) {
 }
 
 impl Ri3 {
-    /// Changes how the pointer looks, on the screen and in screen casts.
+    /// Changes how the regular pointer looks, on the screen and in screen casts, without letting a stylus
+    /// tool cursor clobber it.
     pub fn set_cursor_image(&mut self, image: CursorImageStatus) {
+        self.mouse.pointer_cursor = image;
+        if !self.tablet.is_showing_tool_cursor() {
+            self.apply_active_cursor();
+        }
+    }
+
+    /// Applies whichever cursor image is currently active (tablet tool cursor while the stylus is over a
+    /// tablet-aware client, otherwise the global pointer cursor).
+    pub fn apply_active_cursor(&mut self) {
+        let image = self
+            .tablet
+            .active_tool_cursor()
+            .unwrap_or_else(|| self.mouse.pointer_cursor.clone());
         self.screencast.cursor_image = image.clone();
         self.backend.set_cursor(image);
         // Called from inside smithay's pointer lock, so do not lock `PointerHandle` here.
@@ -125,6 +153,7 @@ impl Ri3 {
         time: InputTime,
     ) {
         self.user_activity(true);
+        self.restore_pointer_cursor_from_tablet();
         self.pointer_used();
         let pointer = self.seat.get_pointer().unwrap();
         let current = pointer.current_location();
@@ -156,6 +185,25 @@ impl Ri3 {
         self.user_activity(true);
         self.pointer_used();
         self.pointer_moved(location, time);
+    }
+
+    /// Moves the visible cursor to `location` and clears `wl_pointer` focus so a client receiving `tablet-v2`
+    /// events does not also receive duplicate `wl_pointer` enter/motion events.
+    pub fn move_cursor_without_pointer_focus(&mut self, location: Point<f64, Logical>, time: InputTime) {
+        self.user_activity(true);
+        self.pointer_used();
+        let pointer = self.seat.get_pointer().unwrap();
+        let previous = pointer.current_location();
+        let serial = SERIAL_COUNTER.next_serial();
+        if self.draws_pointer() {
+            self.damage_outputs_near(previous, 64.0);
+            self.damage_outputs_near(location, 64.0);
+        }
+        pointer.motion(self, None, &MotionEvent { location, serial, time });
+        pointer.frame(self);
+        let (x, y) = point(location);
+        self.tree.set_pointer_position(&Owner::User, x, y);
+        self.focus_follows_mouse_at(location);
     }
 
     /// Whether moving the pointer changes a picture ri3 draws: the screen itself or a screen cast.

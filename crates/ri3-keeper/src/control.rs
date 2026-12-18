@@ -28,6 +28,10 @@ pub const WAIT_ENV: &str = "RI3_KEEPER_WAIT";
 /// Set by keepers that leave monitors alone which were unplugged. Older ones bind them again for the apps, which ends
 /// GTK ones, so ri3 does not restart under those after a monitor went away.
 pub const FORGETS_ENV: &str = "RI3_KEEPER_FORGETS_OUTPUTS";
+/// Set by keepers that send `removed` farewells for tablet objects and drop `set_cursor` on restart. Older ones keep
+/// tablet objects alive across restarts, duplicating devices and leaving a stylus stuck down, so ri3 does not advertise
+/// `zwp_tablet_manager_v2` under them.
+pub const TABLET_ENV: &str = "RI3_KEEPER_TABLET_FAREWELLS";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToCompositor {

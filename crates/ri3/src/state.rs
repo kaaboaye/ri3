@@ -158,6 +158,8 @@ pub struct Ri3 {
     pub input: crate::input_config::InputState,
     /// Mouse bindings, drags and focus-follows-mouse.
     pub mouse: crate::mouse::Mouse,
+    /// Drawing tablet stylus routing, pointer emulation and tool cursor state.
+    pub tablet: crate::tablet::TabletState,
     pub text_fields: crate::text_input::TextFields,
     pub input_method: crate::input_method::InputMethod,
     /// Apps that want ri3's key bindings for themselves.
@@ -200,7 +202,8 @@ impl Ri3 {
         let fractional_scale_state = FractionalScaleManagerState::new::<Ri3>(&dh);
         let output_management = crate::output_management::OutputManagementState::new(&dh);
         let lock = crate::lock::Lock::new(&dh, loop_handle.clone());
-        let protocols = crate::protocols::Protocols::new(&dh, &primary_selection_state);
+        let advertise_tablet = keeper.as_ref().is_none_or(|k| k.tablet_farewells);
+        let protocols = crate::protocols::Protocols::new(&dh, &primary_selection_state, advertise_tablet);
         let pacing = crate::pacing::Pacing::new(&dh);
         crate::ext_workspace::create_global(&dh);
         crate::tearing_control::create_global(&dh);
@@ -354,6 +357,7 @@ impl Ri3 {
             output_power,
             input: Default::default(),
             mouse: Default::default(),
+            tablet: Default::default(),
             shortcuts,
             text_fields: Default::default(),
             input_method: Default::default(),

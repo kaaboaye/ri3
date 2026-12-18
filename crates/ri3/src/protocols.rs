@@ -100,12 +100,16 @@ pub struct Protocols {
     _fixes: FixesState,
     _pointer_warp: PointerWarpManager,
     _pointer_gestures: PointerGesturesState,
-    _tablet_manager: TabletManagerState,
+    _tablet_manager: Option<TabletManagerState>,
     _security_context: smithay::wayland::security_context::SecurityContextState,
 }
 
 impl Protocols {
-    pub fn new(dh: &DisplayHandle, primary_selection: &smithay::wayland::selection::primary_selection::PrimarySelectionState) -> Protocols {
+    pub fn new(
+        dh: &DisplayHandle,
+        primary_selection: &smithay::wayland::selection::primary_selection::PrimarySelectionState,
+        advertise_tablet: bool,
+    ) -> Protocols {
         let clock = Clock::<Monotonic>::new();
         Protocols {
             wlr_data_control: wlr_data_control::DataControlState::new::<Ri3, _>(dh, Some(primary_selection), may_read_clipboard),
@@ -130,7 +134,7 @@ impl Protocols {
             _fixes: FixesState::new::<Ri3>(dh),
             _pointer_warp: PointerWarpManager::new::<Ri3>(dh),
             _pointer_gestures: PointerGesturesState::new::<Ri3>(dh),
-            _tablet_manager: TabletManagerState::new::<Ri3>(dh),
+            _tablet_manager: advertise_tablet.then(|| TabletManagerState::new::<Ri3>(dh)),
             _security_context: crate::security::create_global(dh),
         }
     }
@@ -156,7 +160,7 @@ impl smithay::input::tablet::TabletSeatHandler for Ri3 {
         _tool: &smithay::backend::input::TabletToolDescriptor,
         image: smithay::input::pointer::CursorImageStatus,
     ) {
-        self.set_cursor_image(image);
+        self.set_tablet_tool_cursor(image);
     }
 }
 

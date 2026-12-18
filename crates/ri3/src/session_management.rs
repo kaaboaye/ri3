@@ -438,12 +438,12 @@ impl Ri3 {
             let tick = self.session_management.next_tick();
             placement.last_used = tick;
             let mut changed = false;
-            if let Some(stored) = self.session_management.store.sessions.get_mut(&session_id) {
-                if !stored.toplevels.get(&name).is_some_and(|old| old.same_layout(&placement)) {
-                    stored.toplevels.insert(name, placement);
-                    stored.last_used = tick;
-                    changed = true;
-                }
+            if let Some(stored) = self.session_management.store.sessions.get_mut(&session_id)
+                && !stored.toplevels.get(&name).is_some_and(|old| old.same_layout(&placement))
+            {
+                stored.toplevels.insert(name, placement);
+                stored.last_used = tick;
+                changed = true;
             }
             if changed {
                 self.session_management.enforce_toplevel_limit(&session_obj, &session_id);

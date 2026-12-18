@@ -781,7 +781,7 @@ impl Dispatch2<ZwpTabletToolV2, App> for Tablet {
             Event::ProximityOut => say("proximity_out"),
             Event::Down { .. } => say("down"),
             Event::Up => say("up"),
-            Event::Motion { x, y } => say(&format!("motion {:.0} {:.0}", x, y)),
+            Event::Motion { x, y } => say(&format!("tablet_motion {:.0} {:.0}", x, y)),
             Event::Pressure { pressure } => say(&format!("pressure {pressure}")),
             Event::Tilt { tilt_x, tilt_y } => say(&format!("tilt {:.1} {:.1}", tilt_x, tilt_y)),
             Event::Button { button, state, .. } => say(&format!("button {button} {state:?}")),

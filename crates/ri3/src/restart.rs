@@ -70,6 +70,8 @@ pub struct Keeper {
     replaces: bool,
     /// See [`control::FORGETS_ENV`].
     forgets_outputs: bool,
+    /// See [`control::TABLET_ENV`].
+    pub tablet_farewells: bool,
     /// A monitor was disconnected since the keeper started.
     pub lost_output: bool,
     /// The next ri3 is getting ready.
@@ -185,6 +187,7 @@ impl Keeper {
             waits: take(control::WAIT_ENV).is_some(),
             replaces: seat.is_some(),
             forgets_outputs: take(control::FORGETS_ENV).is_some(),
+            tablet_farewells: take(control::TABLET_ENV).is_some(),
             lost_output: false,
             seat,
             replacing: false,

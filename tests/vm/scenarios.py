@@ -815,7 +815,7 @@ def tablet(run):
     run.eventually("tool announced", lambda: "tool added" in said())
     run.eventually("proximity in and out", lambda: "proximity_in" in said() and "proximity_out" in said())
     run.eventually("tip down and up", lambda: "down" in said() and "up" in said())
-    run.eventually("motion received", lambda: "motion " in said())
+    run.eventually("tablet motion received", lambda: "tablet_motion " in said())
     run.eventually(
         "non-zero pressure",
         lambda: any(
@@ -833,6 +833,31 @@ def tablet(run):
     run.eventually(
         "stylus button pressed and released",
         lambda: "Pressed" in said() and "Released" in said() and "button 331" in said(),
+    )
+    run.check(
+        "tablet client gets no duplicate pointer events",
+        not any(
+            line.startswith("motion ") or line.startswith("button 272 ")
+            for line in said().splitlines()
+        ),
+        said(),
+    )
+
+    # A client without a tablet seat receives emulated pointer motion and clicks instead.
+    run.msg("'[title=canvas] kill'")
+    run.eventually("canvas closed", lambda: "canvas" in run.windows(), False)
+    run.msg(f"exec '{client} pointer plain >/tmp/plain'")
+    run.wait(lambda: "plain" in run.windows())
+    plain = lambda: run.sh("cat /tmp/plain")
+    run.sh("python3 tests/vm/tablet.py stroke", root=True)
+    run.eventually("non-tablet client gets emulated pointer motion", lambda: "motion " in plain())
+    run.eventually(
+        "non-tablet client gets emulated left click on tip",
+        lambda: "button 272 pressed" in plain() and "button 272 released" in plain(),
+    )
+    run.eventually(
+        "non-tablet client gets emulated right click on stylus button",
+        lambda: "button 273 pressed" in plain() and "button 273 released" in plain(),
     )
     run.stop()
 
