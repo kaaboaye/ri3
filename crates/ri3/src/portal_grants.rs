@@ -6,6 +6,13 @@
 //! to `xdg-desktop-portal` is authenticated with HMAC-SHA256 over the grant id, portal kind, `app_id`,
 //! granted device/capability mask, and optional ScreenCast target, and is accepted only while that grant
 //! remains in `portal-grants.json`.
+//!
+//! This keeps apps in a sandbox (Flatpak, snap), which cannot see these files, from making up or widening a grant,
+//! and keeps a grant the user revoked revoked. It is no barrier against programs of the same user outside a sandbox:
+//! the files are theirs, so such a program can add a grant and sign `restore_data` with the key. It need not, though:
+//! ri3's IPC socket (`exec`, as in i3), the config file and `~/.profile` already let it do anything. The boundary is
+//! the sandbox and the user's consent, not file permissions; the mode and the checks on read only keep out other
+//! users, symlinks and damaged files.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
