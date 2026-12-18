@@ -17,7 +17,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | The rest of Next 1, put together from two agents: frames that answer a key tear at once for 100 ms (finished picture xfce4 resize 24 → 11 ms, foot open 33 → 19), hidden windows configured after the layout is shown (xfce4 tabs 18.6 → 9 ms), the window's background color where it has not drawn yet instead of stretched edges, one option to show layouts at once like X | subagent "dogonić i3" (Opus) | Neon's and Opus's branches; recorded before it goes live |
 | The benchmark counts CPU work too (perf counters: instructions, cycles, CPU time over all threads, context switches, how many cores at once; cache and TLB misses, page faults, allocations, memory growth), for i3 with its X server and ri3 with Xwayland and ri3-session, per operation and idle: ri3 must not be quicker only by using more cores or doing more. Then Astra, Neon and Opus each analyse and optimise with it | subagent "liczniki CPU" (Opus), then three | asked by the developer 2026-12-18 |
 | Portals RemoteDesktop and InputCapture (libei): done, two rounds of security review fixed (Super+Escape and `[Stop]` reachable while capturing, no capture while a key is held, signed `restore_data`, durable revoking, and more). The third round found one thing left: an app with a granted EIS session can pass file descriptors that ri3 keeps, until ri3 runs out of them | subagent "portale" (Opus, after Neon) | the session bus check for all portals is on `main` |
-| Restarts and saving: the layout saved half a second late (a crash forgets the last change), a restart that sometimes holds the old picture for a second, a window hidden by an empty buffer that comes back empty, the accessibility bus after the first login, `surface missing from known popups` | subagent "restart i drobne" (Neon) | from Later |
 | Moving the mouse costs ri3 a fifth of a core (main thread 21–23 % in htop, another thread 5–8 %, idle 0.7 %; 4K, xfce4-terminal and Chromium): on i3 the X server moves the cursor for almost nothing. Most of it when the pointer crosses windows (focus follows the mouse: a focus change each time), less but still a lot inside one window. Find where it goes (per motion event or per frame), compare with i3 on Xorg moving the same mouse, bring it down | subagent "kursor CPU" (Neon, then Opus): the review found three things next to the fast path (focus can stick on an old window rectangle, a window opened on a hidden workspace gets no frames, titlebar texts pile up while only the cursor moves on a second monitor), being fixed. In the VM at 1000 Hz: inside a terminal 10.3 → 4.6 % (i3 + Xorg 5.1), crossing windows 23.5 → 8.4 % (6.6), over Chromium 14.4 → 6.4 % (3.8); a cursor move no longer redraws the picture, only the cursor plane (Xorg makes a DRM commit for each of 1000 events a second, ri3 one a refresh) | reported by the developer with a video 2026-12-18 |
 | A standing efficiency suite, so that ri3 stays optimised everywhere, not fixed once: everyday workloads in the VM on the real `udev` backend (idle, moving the mouse at 1000 Hz over a terminal and Chromium, typing, scrolling, a video windowed and fullscreen, dragging and resizing a floating window, switching workspaces, 50 windows, sharing the screen) for ri3 and for i3 on Xorg, counting CPU, instructions, cache misses, wakeups, frames drawn, memory growth; limits against i3 and against the last baseline, a `--check` that fails on a regression, run after changes to rendering or input and every day on `main` | subagent "benchmarki wydajności" (Opus), with the CPU counters | asked by the developer 2026-12-18 |
 | MCP: the agent that gave the feedback (GPT Astra, 9/10) tests the quicker MCP again; what it finds goes here and is fixed, round after round, until the MCP is the best there is | Astra's feedback thread | asked by the developer 2026-12-18 |
@@ -57,19 +56,8 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
-- The layout is saved half a second after a change, so a crash right then forgets the change. `restart.sh` fails for that
-  reason now and then on a busy machine ("the same tree after a crash").
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
   `display_manager` watches for it.
-- `surface missing from known popups` in the log, now and then in everyday work (Thunderbird, Chromium): most likely
-  an app asks for a grab for a menu and destroys it before its next commit; smithay keeps the asked grab and only logs.
-  Harmless; smithay could forget the grab when the popup goes (`wayland/shell/xdg/mod.rs`). Found by `./health`.
-- `zbus::connection: Failed to parse NameLost signal … failed to receive message` (span `monitor_name_lost`, name
-  `org.freedesktop.impl.portal.desktop.ri3session`) after agent sessions end: the session's dbus-daemon goes before the
-  nested ri3's portal settings bridge (`agent/settings.rs`). Harmless. Found by `./health` 2026-12-18.
-- `calloop::loop_logic: Received an event for non-existent source` twice an hour in everyday work: a timer removed and
-  inserted again (about 3 times a second) while its event was waiting; the event is dropped, which is right. Moving the
-  deadline of the existing timer instead would avoid it. Found by `./health` 2026-12-18.
 - `Failed to render texture …, import for wrong devices` in the log now and then: a window's contents were not drawn for a
   frame. Found by `./health` on 2026-12-17.
 - `vt_switch` failed once at its first step (Mod+Return opened no terminal), not seen again in 40 runs.
@@ -145,6 +133,11 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 Restarts and saving: the layout is saved right after a change (at most ten times a second while dragging),
+  not half a second later, so a crash no longer forgets it; a restart no longer holds the old picture for a second; a
+  window that showed an empty buffer comes back with its contents; a stale accessibility bus from an X11 login is
+  replaced at the first ri3 login. Gone from the log: `surface missing from known popups` (smithay fork), the zbus
+  `NameLost` warning after agent sessions, calloop's `event for non-existent source` (timers are moved, not removed).
 - 2026-12-18 MCP and `ri3-agent` quicker: a screenshot 272 → 13 ms, zoom 259 → 2, a batch of 500 actions 373 → 11 ms
   (keymap cached, IPC connections reused, the picture read straight from the session's framebuffer). `settled: true`
   now means a frame drawn after the action and quiet after it, no longer idle time from before. Batches can wait and
