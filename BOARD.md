@@ -13,7 +13,6 @@ Goal of the three latency agents: no action slower than on i3, every operation, 
 
 | what | where | notes |
 | --- | --- | --- |
-| Small protocols of group 2 and the X11 requests i3 answers (sticky, `_NET_WM_DESKTOP`, EWMH lists for wmctrl/xdotool, fullscreen X11 windows on their monitor) | subagent "małe protokoły" | |
 | As quick as i3, A: from a command to the finished picture (first change 5–10 ms vs 1 ms; focus, tab, workspace finished after 17 ms vs 2–5 ms) | subagent (Opus); Astra and Gemini done | Gemini (branch perf/layout-latency-i3-parity, nothing merged yet): windows that leave the screen no longer use up a frame, windows get their frame callback and messages before ri3 draws (send away 14.8 → 7.9 ms), titles kept between frames (focus 1.1 → 0.4 ms); the same fix as Gemini on C, so merged together after Opus and recordings. The i3-like layout (RI3_IMMEDIATE_LAYOUT) gives the first change at once, but with vsync costs the finished picture one refresh, and growing windows look bad: not the default; it comes back with tearing |
 | As quick as i3, B: opening windows (GTK terminal 54 ms vs 22 ms) | subagent (Opus); Astra and Gemini done | ri3's own share is 0.09 ms; exec without a shell is live (1.5–2.5 ms). The rest is the apps on Wayland: GTK 3 loads the cursor theme itself (5–7 ms) and waits a fixed 16 ms after its first configure, foot spends 4.4 ms on the keymap. The benchmark gives i3 8.5 ms with GTK (no XSETTINGS on its Xvfb). Waiting for a recording: new windows learn their monitor before their first frame (branch perf/faster-window-open-latency) |
 | As quick as i3, C: real monitors and keyboard (key press to picture, vblank, udev), a fair comparison with i3 | subagent (Opus); Gemini done | Gemini (branch perf-udev-vblank-input-latency, rebased, with a fix so tearing is not held back by pacing): ri3 knows the vblank phase also when idle and draws just before it (a key after a mouse move 28.8 → 12.4 ms; 144 Hz pacing worked never before), windows get their frame callbacks before ri3 draws (focus and workspace in one refresh, 27 → 12.5 ms), each monitor redraws on its own (typing next to an animation on the other one 17 → 11 ms). Merged after a recording. On a 60 Hz monitor i3 without a compositor is half a refresh ahead in the middle of the screen; tearing covers that |
@@ -71,6 +70,7 @@ tell the developer what to try, remove the worktree.
   Shift one letter early, both with four test runs side by side on 2026-12-18; both pass alone.
 - Chromium puts its "press Esc" hint off center when a window in tabs goes fullscreen.
 - Every ri3 that starts under `ri3-session` leaves one defunct `Xwayland` child.
+- X11 dock windows (`_NET_WM_STRUT_PARTIAL`) and `_NET_WM_VISIBLE_NAME` are not handled.
 - Programs started after the first login complain that they cannot reach the accessibility bus: it still belongs to the X
   session before.
 - X11 apps are blurry on scaled monitors. Icons of X11 windows from `_NET_WM_ICON`. Tooltips of tray icons.
@@ -97,6 +97,13 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 X11 pagers, wmctrl and xdotool get i3's answers (desktops, sticky, closing, moving; compared step by
+  step with the real i3), floating windows move by their own header bar, night light (wlsunset, gammastep), workspaces
+  for other bars (waybar), Flatpak apps see only their own windows (`sandbox_allow` to allow more), capture of single
+  windows (`grim -T`), touchpad gestures, wayvnc, games that ask may tear when fullscreen, dialogs float, the bell
+  marks a window urgent, fifo and commit-timing. Workspaces for other bars, Flatpak isolation, pointer-warp and wl_fixes
+  from the next login (they need the new ri3-session). Programs of agent sessions that reach the user's desktop get
+  none of the protocols that watch or act for the user.
 - 2026-12-18 Tearing for single changes (`tearing_on_input`, on by default): the first change after a key or mouse
   button press on a quiet monitor flips without waiting for vblank, like i3 without a compositor; anything that keeps
   changing stays in step. smithay's fork got the asynchronous flip (docs/smithay.md). Needs the developer's eyes: the
