@@ -1,7 +1,8 @@
 #!/bin/sh
 # The smaller protocols, each with crates/ri3-bar/examples/protocols_client.rs: dialogs float, the bell makes a window
 # urgent, a window drawn half transparent, a virtual pointer moves, clicks and scrolls (and a program of an agent
-# session gets none in the user's ri3), a client moves the pointer in its window, wl_fixes, gestures are offered.
+# session gets none in the user's ri3), a client moves the pointer in its window, a window gets its buffers back at
+# once, wl_fixes, gestures are offered.
 M=/src/target/debug/ri3-msg
 A=/src/target/debug/ri3-agent
 P=/src/target/debug/examples/protocols_client
@@ -59,6 +60,10 @@ sleep 0.5
 grim "$DIR/alpha.png"
 check "drawn half transparent" "$(python3 /src/tests/e2e/png.py "$DIR/alpha.png" 640 400 | sed 's/^80/7f/')" 7f0000
 $M '[app_id="protocols_client"] kill' >/dev/null
+
+# wl_buffer.release: a window gets its shared memory buffer back before it draws the next picture, so it can draw into
+# the same buffer instead of taking new memory each time (GTK 3 does that, foot for every second picture).
+check "a window draws each picture into the same buffer" "$(timeout 10 $P reuse reuse 4 | xargs)" "reused reused reused reused"
 
 # content-type is taken (what it changes is the pace of real monitors).
 $P content film video >/dev/null 2>"$DIR/content" &

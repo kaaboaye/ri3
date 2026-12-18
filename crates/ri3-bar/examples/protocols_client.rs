@@ -18,6 +18,10 @@
 //!     protocols_client fifo TITLE                  two commits after a pause, the second waits for the first
 //!     protocols_client timed TITLE MS              a window whose second picture is for MS milliseconds later
 //!                                                  (`commit-timing`); prints `shown after N ms` when it is drawn
+//!     protocols_client reuse TITLE N               a window that draws N more pictures, each when the compositor
+//!                                                  says it showed the last (`wl_surface.frame`, as GTK does), into
+//!                                                  its last buffer if it got it back by then (`wl_buffer.release`):
+//!                                                  prints `reused`, or `held` and takes a new one
 //!     protocols_client gamma OUTPUT warm|linear|bad   takes the gamma control of an output (`wlr-gamma-control`),
 //!                                                  prints `size N` and sets a warm, linear or wrongly sized table
 //!                                                  (`set`), or prints `failed`; stays until killed
@@ -141,6 +145,10 @@ struct App {
     fifo: Option<WpFifoV1>,
     sent: Option<std::time::Instant>,
     drawn: bool,
+    /// `reuse`: pictures still to draw, their size, and the buffer of the last one.
+    reuse_left: Option<u32>,
+    reuse_size: (i32, i32),
+    reuse_buffer: Option<smithay_client_toolkit::shm::slot::Buffer>,
     workspaces: Workspaces,
     record: Record,
 }
@@ -196,6 +204,9 @@ fn main() {
         timer: None,
         sent: None,
         drawn: false,
+        reuse_left: None,
+        reuse_size: (0, 0),
+        reuse_buffer: None,
         workspaces: Workspaces::default(),
         record: Record::default(),
     };
@@ -294,6 +305,12 @@ fn main() {
             let manager: WpCommitTimingManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("wp_commit_timing_manager_v1");
             let timer = manager.get_timer(window.wl_surface(), &qh, Noop);
             app.timer = Some((timer, Duration::from_millis(arg(2).parse().unwrap_or_else(|_| usage()))));
+            app.show(window);
+        }
+        Some("reuse") => {
+            let window = app.new_window(&globals, &qh, &arg(1));
+            let pictures = arg(2).parse().unwrap_or_else(|_| usage());
+            app.reuse_left = Some(pictures);
             app.show(window);
         }
         Some("gamma") => {
@@ -402,6 +419,33 @@ impl App {
         }
         buffer.attach_to(surface).expect("attach");
         surface.damage_buffer(0, 0, w, h);
+        surface.commit();
+    }
+
+    /// `reuse`: the next picture, into the buffer of the last one if the compositor gave that back, else into a new
+    /// one, as GTK 3 does; with a frame callback for the one after it.
+    fn draw_reusing(&mut self, qh: &QueueHandle<App>) {
+        let Some(window) = &self.window else { return };
+        let surface = window.wl_surface().clone();
+        let (w, h) = self.reuse_size;
+        let pool = self.pool.get_or_insert_with(|| SlotPool::new((w * h * 4) as usize, &self.shm).expect("pool"));
+        let free = self.reuse_buffer.as_ref().is_some_and(|buffer| buffer.canvas(pool).is_some());
+        if self.reuse_buffer.is_some() {
+            say(if free { "reused" } else { "held" });
+        }
+        if !free {
+            self.reuse_buffer = Some(pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888).expect("buffer").0);
+        }
+        // Another picture each time.
+        self.color ^= 0x00_40_00_00;
+        let buffer = self.reuse_buffer.as_ref().expect("a buffer");
+        let canvas = buffer.canvas(pool).expect("a free buffer");
+        for pixel in canvas.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&self.color.to_le_bytes());
+        }
+        buffer.attach_to(&surface).expect("attach");
+        surface.damage_buffer(0, 0, w, h);
+        surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
         surface.commit();
     }
 
@@ -849,6 +893,14 @@ impl WindowHandler for App {
 
     fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, window: &Window, configure: WindowConfigure, _: u32) {
         let (w, h) = (configure.new_size.0.map_or(300, |w| w.get()), configure.new_size.1.map_or(200, |h| h.get()));
+        if self.reuse_left.is_some() {
+            // Its first picture, then one at each frame callback.
+            if self.reuse_buffer.is_none() {
+                self.reuse_size = (w as i32, h as i32);
+                self.draw_reusing(qh);
+            }
+            return;
+        }
         let surface = window.wl_surface().clone();
         self.fill(&surface, w, h);
         if (self.timer.is_some() || self.fifo.is_some()) && !std::mem::replace(&mut self.drawn, true) {
@@ -909,6 +961,14 @@ impl CompositorHandler for App {
         if let Some(sent) = self.sent.take() {
             say(&format!("shown after {} ms", sent.elapsed().as_millis()));
             self.exit = true;
+        }
+        if let Some(left) = self.reuse_left.as_mut() {
+            if *left == 0 {
+                self.exit = true;
+                return;
+            }
+            *left -= 1;
+            self.draw_reusing(qh);
         }
     }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
