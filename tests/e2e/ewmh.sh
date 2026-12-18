@@ -117,8 +117,10 @@ for n in $(seq 90 120); do
     [ -e "/tmp/.X$n-lock" ] && continue
     Xvfb ":$n" -screen 0 2304x768x24 >/dev/null 2>&1 &
     xvfb=$!
-    for _ in $(seq 30); do [ -e "/tmp/.X11-unix/X$n" ] && break; sleep 0.1; done
-    kill -0 $xvfb 2>/dev/null && echo "$n" >"$DIR/display" && break
+    # A busy machine may need seconds; the display counts only once its socket is there.
+    for _ in $(seq 100); do [ -e "/tmp/.X11-unix/X$n" ] && break; kill -0 $xvfb 2>/dev/null || break; sleep 0.1; done
+    [ -e "/tmp/.X11-unix/X$n" ] && kill -0 $xvfb 2>/dev/null && echo "$n" >"$DIR/display" && break
+    kill $xvfb 2>/dev/null
 done
 cp /src/tests/e2e/ewmh.config "$DIR/i3.config"
 echo "fake-outputs 1280x720+0+0,1024x768+1280+0" >>"$DIR/i3.config"
