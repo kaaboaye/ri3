@@ -285,6 +285,20 @@ pub fn receive(socket: impl AsFd) -> rustix::io::Result<Option<(String, Option<O
     Ok(Some((String::from_utf8_lossy(&bytes[..received.bytes]).into_owned(), fd)))
 }
 
+/// Only the keeper consumes SIGCHLD through signalfd. Undo its block between fork and exec.
+pub fn unblock_sigchld() -> std::io::Result<()> {
+    // Safety: the mask is initialized before use. All three calls are async-signal-safe.
+    unsafe {
+        let mut mask = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGCHLD);
+        if libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};

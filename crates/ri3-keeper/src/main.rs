@@ -7,12 +7,11 @@ mod supervisor;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
-use rustix::process::Signal;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use ri3_keeper::control::{self, FromSeat, ToCompositor, ToKeeper, ToSeat};
 use ri3_keeper::relay::{Client, Closed};
 use ri3_keeper::x11::{self, X11, Xwayland};
@@ -29,15 +28,24 @@ const ABANDONED: Duration = Duration::from_secs(1);
 /// pidfd signals exit, but a stopped process keeps every socket open and its watchdog stops too.
 /// Install before spawning the first compositor so even a stop during startup is observed.
 fn child_events() -> std::io::Result<OwnedFd> {
-    let events = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
-    let writer = events.try_clone()?;
-    // Safety: the handler only calls write(2) on a nonblocking fd it owns for the life of the process.
+    // A handler would interrupt x11rb's poll when the child we just killed exits, making
+    // a healthy Xwayland look hung. Consume SIGCHLD synchronously on the keeper's only thread.
+    // Safety: the mask is initialized before use and signalfd returns a new descriptor.
     unsafe {
-        signal_hook_registry::register(Signal::CHILD.as_raw(), move || {
-            let _ = rustix::io::write(&writer, &1u64.to_ne_bytes());
-        })?;
+        let mut mask = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGCHLD);
+        let fd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let events = OwnedFd::from_raw_fd(fd);
+        let err = libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
+        if err != 0 {
+            return Err(std::io::Error::from_raw_os_error(err));
+        }
+        Ok(events)
     }
-    Ok(events)
 }
 
 struct Session {
@@ -274,7 +282,7 @@ impl Session {
             self.supervisor.next_ended()?;
         }
         if happened.contains(&Source::Child) && let Some(fd) = &self.child_events {
-            let _ = rustix::io::read(fd, &mut [0; 8]);
+            let _ = rustix::io::read(fd, &mut [0; size_of::<libc::signalfd_siginfo>()]);
             if let Some(running) = &mut self.supervisor.running {
                 running.check_stop();
             }

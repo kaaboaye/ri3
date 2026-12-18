@@ -179,6 +179,7 @@ impl X11 {
         // Safety: only system calls that are allowed between fork and exec, on descriptors that stay open.
         unsafe {
             command.pre_exec(move || {
+                crate::control::unblock_sigchld()?;
                 for fd in &inherited {
                     fcntl_setfd(BorrowedFd::borrow_raw(*fd), FdFlags::empty())?;
                 }

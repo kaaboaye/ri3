@@ -2011,9 +2011,9 @@ name = "ri3-keeper"
 version = "0.1.0"
 dependencies = [
  "drm",
+ "libc",
  "libseat",
  "rustix 1.1.6",
- "signal-hook-registry",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",

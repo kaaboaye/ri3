@@ -1040,6 +1040,24 @@ def hung(run):
     run.stop()
 
 
+def hung_x11(run):
+    """The compositor dies while a healthy Xwayland takes a moment to answer the keeper."""
+    run.start(program="ri3-session")
+    run.msg("'exec xterm -T kept -e sleep infinity'")
+    run.eventually("X11 window", lambda: "kept" in run.windows(), timeout=10)
+    old = run.sh("pgrep -x ri3")
+    x11 = run.sh("pgrep -x -P $(pgrep -x ri3-session) Xwayland")
+    term = run.sh("pgrep -x xterm")
+    # Keep the X11 probe in poll when SIGCHLD announces ri3's death, well within its 2 s timeout.
+    run.sh(f"kill -STOP {old}; sleep 9.7; kill -STOP {x11}; sleep 0.6; kill -CONT {x11}", timeout=15)
+    run.eventually("a new ri3", lambda: run.sh("pgrep -x ri3") not in ("", old), timeout=10)
+    run.eventually("the X11 window survives", lambda: "kept" in run.windows(), timeout=10)
+    run.check("same xterm", term and run.sh("pgrep -x xterm") == term)
+    run.check("same Xwayland", run.sh("pgrep -x -P $(pgrep -x ri3-session) Xwayland") == x11)
+    run.check("the probe succeeded", "Xwayland does not answer either" not in run.log())
+    run.stop()
+
+
 def wait_restart(run, end):
     """Does something that ends ri3 and waits for the next one's desktop."""
     old, desktops = run.sh("pgrep -x ri3"), run.log().count("desktop is back")
@@ -1621,8 +1639,7 @@ END""", root=True)
     run.check("without exiting", run.exit_code() == "", run.log())
     vm.key("ctrl-alt-f1")
     run.eventually("and starts when its console is shown", run.primary_plane_owner, "ri3")
-    # The keeper opens input devices after the first modeset. A key sent before libinput
-    # opens the keyboard is lost, even though ri3 already owns the primary plane.
+    # A key sent after the first modeset but before libinput opens the keyboard is lost.
     run.eventually("the keyboard is open", lambda: any("input device" in line and '"keyboard"' in line
                                                        for line in run.log().splitlines()))
     vm.key("mod-ret")
@@ -1682,10 +1699,10 @@ def accessibility_bus(run):
     run.sh("systemctl --user unset-environment WAYLAND_DISPLAY")
 
 
-SCENARIOS = [xwayland_stuck, hung, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch,
-             lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, cursor_motion, gestures, tablet, crash,
-             restart, restart_apps, restart_apps_old, restart_input, restart_plain, restart_away, restart_never,
-             app_shortcuts, screenshots, accessibility_bus, display_manager, start_errors]
+SCENARIOS = [xwayland_stuck, hung, hung_x11, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep,
+             vt_switch, lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, cursor_motion, gestures,
+             tablet, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain, restart_away,
+             restart_never, app_shortcuts, screenshots, accessibility_bus, display_manager, start_errors]
 
 
 def main():

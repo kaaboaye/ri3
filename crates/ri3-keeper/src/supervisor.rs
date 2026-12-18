@@ -284,6 +284,7 @@ impl Supervisor {
         // Safety: only system calls that are allowed between fork and exec.
         unsafe {
             command.pre_exec(move || {
+                ri3_keeper::control::unblock_sigchld()?;
                 for fd in inherited {
                     fcntl_setfd(std::os::fd::BorrowedFd::borrow_raw(fd), FdFlags::empty())?;
                 }
