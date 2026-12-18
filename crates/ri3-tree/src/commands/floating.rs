@@ -209,7 +209,7 @@ impl Tree {
         let Some(targets) = self.targets(ctx, out) else { return };
         for con in targets {
             let Some(fc) = self.exists(con).then(|| self.floating_con_of(con)).flatten() else { continue };
-            let Some(&(px, py)) = self.pointers.get(ctx.owner) else { continue };
+            let Some((px, py)) = self.pointer_position(ctx.owner) else { continue };
             let Some(output) = self.output_containing(px, py, ctx.owner) else { continue };
             let o = self.get(output).rect;
             let r = self.get(fc).rect;

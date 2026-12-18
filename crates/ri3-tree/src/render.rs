@@ -89,14 +89,14 @@ impl Tree {
 
     /// Breadth-first search below `con` for a container in fullscreen `mode` (i3's `con_get_fullscreen_con`).
     pub fn fullscreen_con(&self, con: ConId, mode: FullscreenMode) -> Option<ConId> {
-        let mut queue = std::collections::VecDeque::from([con]);
-        while let Some(current) = queue.pop_front() {
-            if current != con && self.fullscreen_mode(current) == mode {
-                return Some(current);
+        let c = self.get(con);
+        for &child in c.nodes.iter().chain(&c.floating_nodes) {
+            if self.fullscreen_mode(child) == mode {
+                return Some(child);
             }
-            let c = self.get(current);
-            queue.extend(c.nodes.iter().copied());
-            queue.extend(c.floating_nodes.iter().copied());
+            if let Some(found) = self.fullscreen_con(child, mode) {
+                return Some(found);
+            }
         }
         None
     }

@@ -13,16 +13,36 @@ impl Tree {
     /// what it remembers without calling it (i3 ignores the EnterNotify events its own changes and ungrabs
     /// cause).
     pub fn hover_target(&self, x: i32, y: i32) -> Option<ConId> {
-        let output = self.output_containing(x, y, &Owner::User)?;
-        let ws = self.visible_workspace(output)?;
-        let Some(Click { con, dest }) = self.click_at(x, y) else { return Some(ws) };
+        self.hover_target_with_bounds(x, y).0
+    }
+
+    /// Like [`Tree::hover_target`], also returning a rectangle inside which the hover target is
+    /// guaranteed to stay the same until the layout changes (so callers can skip tree walks while
+    /// the pointer moves inside a window).
+    pub fn hover_target_with_bounds(&self, x: i32, y: i32) -> (Option<ConId>, Option<Rect>) {
+        let Some(output) = self.output_containing(x, y, &Owner::User) else { return (None, None) };
+        let Some(ws) = self.visible_workspace(output) else { return (None, None) };
+        let Some(Click { con, dest }) = self.click_at(x, y) else { return (Some(ws), None) };
         let parent = self.get(con).parent.unwrap();
         let p = self.get(parent);
-        Some(match p.kind {
+        let target = match p.kind {
             ConKind::Dockarea => ws,
             _ if dest == ClickDest::Decoration && matches!(p.layout, Layout::Tabbed | Layout::Stacked) => parent,
             _ => con,
-        })
+        };
+        let bounds = if dest == ClickDest::Inside && target == con {
+            let c = self.get(con);
+            let inner = Rect::new(c.rect.x + c.window_rect.x, c.rect.y + c.window_rect.y, c.window_rect.width, c.window_rect.height);
+            let floating_con = self.floating_con_of(con);
+            let overlapped = self.get(ws).floating_nodes.iter().rev().take_while(|&&f| Some(f) != floating_con).any(|&f| {
+                let fc = self.get(f);
+                fc.mapped && fc.rect.intersects(&inner)
+            });
+            (!overlapped && inner.contains(x, y)).then_some(inner)
+        } else {
+            None
+        };
+        (Some(target), bounds)
     }
 
     /// Focus follows the pointer onto (x, y), see [`Tree::hover_target`]: entering a window focuses it

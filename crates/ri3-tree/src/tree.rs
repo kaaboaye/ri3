@@ -27,7 +27,8 @@ pub struct Tree {
     pub(crate) pending_effects: Vec<Effect>,
     /// The user's focused window as last announced with a `window::focus` event.
     announced_focus: Option<ConId>,
-    /// Pointer position per owner (each agent has its own seat), for `move position mouse`.
+    /// Pointer position for the user (fast path without hashing) and per agent owner, for `move position mouse`.
+    pub(crate) user_pointer: Option<(i32, i32)>,
     pub(crate) pointers: HashMap<Owner, (i32, i32)>,
     /// Sequence number handed out when a window becomes urgent.
     pub(crate) urgency_clock: u64,
@@ -46,6 +47,7 @@ impl Tree {
             events: Vec::new(),
             pending_effects: Vec::new(),
             announced_focus: None,
+            user_pointer: None,
             pointers: HashMap::new(),
             urgency_clock: 0,
             scratch_workspace: ConId(0),
@@ -830,7 +832,7 @@ impl Tree {
         };
         let rect = self.get(focused).rect;
         let rect = if rect.width > 0 && rect.height > 0 { rect } else { self.get(after).rect };
-        if self.pointers.get(&Owner::User).is_some_and(|&(x, y)| rect.contains(x, y)) {
+        if self.pointer_position(&Owner::User).is_some_and(|(x, y)| rect.contains(x, y)) {
             return;
         }
         let (x, y) = rect.center();
@@ -1010,7 +1012,15 @@ impl Tree {
 
     /// Records where `owner`'s pointer is, in absolute logical coordinates (for `move position mouse`).
     pub fn set_pointer_position(&mut self, owner: &Owner, x: i32, y: i32) {
-        self.pointers.insert(owner.clone(), (x, y));
+        if matches!(owner, Owner::User) {
+            self.user_pointer = Some((x, y));
+        } else {
+            self.pointers.insert(owner.clone(), (x, y));
+        }
+    }
+
+    pub(crate) fn pointer_position(&self, owner: &Owner) -> Option<(i32, i32)> {
+        if matches!(owner, Owner::User) { self.user_pointer } else { self.pointers.get(owner).copied() }
     }
 
     /// Containers with a window, in tree order.
