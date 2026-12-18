@@ -28,6 +28,30 @@ The virtual machine of `tests/vm` has real display hardware as far as ri3 can te
 kernel's vkms (see `second_gpu` in `scenarios.py`): that one is good for measuring how long changes wait for the
 monitor. Its guest caches `/src`: copy a rebuilt program to a new path before starting it there.
 
+From a key press to the picture on a monitor with a vblank, ri3 on KMS against i3 on a real X server without a
+compositor, in that virtual machine (about 15 minutes with the defaults):
+
+    tests/perf/monitor.sh                                             ri3 (target/release) and i3
+    tests/perf/monitor.sh --ri3 before=target/old --ri3 after=target/release --repeat 2
+    tests/perf/monitor.sh --clients fast --desktops ri3,i3,i3+picom --size 1280x720 --json target/vm/monitor.json
+
+- A keyboard of the test's own (uinput) presses the keys of the same bindings on both, with the windows of
+  `latency.py`'s `fast` and `xfce4`, at a random moment within the monitor's refresh. The monitor is vkms at 60 Hz,
+  whose driver tells the checksum of every frame it showed.
+- The times are until the top, the middle and the bottom row of the monitor show the first change and the finished
+  picture. X without a compositor draws into the picture the monitor shows, as on real hardware: a row shows a change
+  when scanning reaches it next, with tearing; the test watches that picture to see when X drew. ri3 shows whole
+  frames from a vblank on, row after row: a row lower down shows it later, by up to one refresh (16.7 ms) at the
+  bottom. That half a refresh on average is what a picture without tearing costs.
+- Everybody draws with the processor: ri3 with llvmpipe straight into the monitor's buffers (`RI3_DRM_DEVICE` names
+  vkms), Xorg (modesetting, no glamor) into the picture on the monitor, picom with XRender. A real GPU draws faster:
+  the smaller the monitor (`--size`), the closer ri3's drawing times are to a GPU's. `ri3-msg -t timings` shows them
+  on real hardware (`rendered`).
+- The pointer is drawn into the picture on both: vkms needs 60 times longer for a frame with a cursor plane, and as
+  long with a gamma table, which `monitor.py` keeps Xorg from setting.
+- vkms and virtio-gpu take no asynchronous page flips (`DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP`), so tearing on purpose cannot
+  be tried in this machine.
+
 Resource benchmark: CPU, memory and wakeups of ri3 (release build) in typical situations.
 
     ./dev cargo build --release --workspace

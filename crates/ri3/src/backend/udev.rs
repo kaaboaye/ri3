@@ -919,7 +919,8 @@ impl Ri3 {
         let renderer = (|| -> Result<DrmNode, String> {
             let display = unsafe { EGLDisplay::new(gbm.clone()) }.map_err(|err| format!("EGL: {err}"))?;
             let egl_device = EGLDevice::device_for_display(&display).map_err(|err| format!("EGL device: {err}"))?;
-            if egl_device.is_software() {
+            // Unless it was asked for: the virtual monitor (vkms) that tests/perf/monitor.py watches.
+            if egl_device.is_software() && !(node == udev.gpus.primary && std::env::var_os("RI3_DRM_DEVICE").is_some()) {
                 return Err("it has no driver for 3D acceleration, only software rendering".into());
             }
             let render_node = egl_device.try_get_render_node().ok().flatten().unwrap_or(node);

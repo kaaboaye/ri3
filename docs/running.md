@@ -109,7 +109,7 @@ ri3 also exports:
 | --- | --- |
 | `XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_VARIANT`, `XKB_DEFAULT_OPTIONS` | Fallback keyboard layout when no `input` directive sets one |
 | `XCURSOR_THEME`, `XCURSOR_SIZE` | Cursor theme and size (default `default`, `24`) |
-| `RI3_DRM_DEVICE` | Override the rendering GPU, e.g. `/dev/dri/card1`, instead of the boot GPU |
+| `RI3_DRM_DEVICE` | Override the rendering GPU, e.g. `/dev/dri/card1`, instead of the boot GPU (used even if it can only render in software) |
 | `RI3_PLANES` | Hardware display planes: `default` (cursor and fullscreen scanout), `none` (disable hardware planes; try this if the screen flickers or the cursor misbehaves), `overlays` (use overlay planes for other windows too; saves power, may drop frames) |
 | `RI3_LATE_FRAMES` | Set to `0` to render immediately after the previous scanout instead of delaying until just before vblank (try if video or animations stutter; slightly increases input latency) |
 | `RUST_LOG` | Log verbosity (e.g. `info`, `debug`, `info,ri3=debug,smithay::backend::drm=debug`) |
