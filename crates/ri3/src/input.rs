@@ -22,6 +22,59 @@ use crate::prompt::Key;
 use crate::app_shortcuts::trigger::modifier_of;
 use crate::state::Ri3;
 
+/// Modifiers held on local input devices (excluding RemoteDesktop portal injection), so a remote
+/// session cannot mask `Super+Escape` by holding Shift/Ctrl/Alt in the shared XKB state.
+#[derive(Default)]
+pub struct LocalModifiers {
+    super_keys: Vec<u32>,
+    other_mods: Vec<u32>,
+    /// Modifiers set directly by a local virtual keyboard (`zwp_virtual_keyboard_v1.modifiers`): `(logo, other)`.
+    virtual_mods: Option<(bool, bool)>,
+}
+
+impl LocalModifiers {
+    pub fn update(&mut self, code: u32, raw_syms: &[Keysym], release: bool) {
+        if release {
+            self.release(code);
+            return;
+        }
+        if raw_syms.iter().any(|s| matches!(*s, Keysym::Super_L | Keysym::Super_R)) && !self.super_keys.contains(&code) {
+            self.super_keys.push(code);
+        }
+        if raw_syms.iter().any(|s| {
+            matches!(
+                *s,
+                Keysym::Shift_L | Keysym::Shift_R | Keysym::Control_L | Keysym::Control_R | Keysym::Alt_L | Keysym::Alt_R
+            )
+        }) && !self.other_mods.contains(&code)
+        {
+            self.other_mods.push(code);
+        }
+    }
+
+    pub fn release(&mut self, code: u32) {
+        self.super_keys.retain(|&c| c != code);
+        self.other_mods.retain(|&c| c != code);
+    }
+
+    pub fn set_virtual_mods(&mut self, mods_depressed: u32) {
+        // Standard XKB depressed modifier mask bits: Shift=0x01, Control=0x04, Mod1(Alt)=0x08, Mod4(Super)=0x40.
+        let logo = (mods_depressed & 0x40) != 0;
+        let other = (mods_depressed & (0x01 | 0x04 | 0x08)) != 0;
+        self.virtual_mods = Some((logo, other));
+    }
+
+    pub fn clear_virtual_mods(&mut self) {
+        self.virtual_mods = None;
+    }
+
+    pub fn only_super(&self) -> bool {
+        let super_on = !self.super_keys.is_empty() || self.virtual_mods.is_some_and(|(logo, _)| logo);
+        let other_on = !self.other_mods.is_empty() || self.virtual_mods.is_some_and(|(_, other)| other);
+        super_on && !other_on
+    }
+}
+
 /// What a key press does besides reaching the focused client.
 enum KeyAction {
     Binding(Binding),
@@ -31,10 +84,11 @@ enum KeyAction {
     Quit,
     /// A key pressed during a mouse drag cancels it (like i3) and goes nowhere else.
     CancelDrag,
-    /// Super+Escape: takes keys back from a shortcut-inhibiting window, stops active RemoteDesktop control, or
-    /// releases active InputCapture.
+    /// Super+Escape: takes keys back from a shortcut-inhibiting window.
     WayOut,
-    /// Super+Escape pressed while InputCapture is actively capturing.
+    /// Super+Escape pressed on a local keyboard while RemoteDesktop is active.
+    StopRemoteDesktop,
+    /// Super+Escape pressed on a local keyboard while InputCapture is actively capturing.
     ReleaseCapture,
     /// A key intercepted by an active InputCapture session (evdev keycode).
     CapturedKey(u32),
@@ -148,7 +202,15 @@ impl Ri3 {
         let from_remote = self.remote_desktop.injecting;
         let capturing = !from_remote && !self.lock.locked && self.input_capture.is_capturing();
         self.user_activity(!release);
-        if !capturing && self.shortcut_key(keycode, key_state, time) {
+        if !from_remote && release {
+            self.local_mods.release(keycode.raw());
+        }
+        let way_out_possible = !from_remote
+            && !release
+            && !self.lock.locked
+            && self.local_mods.only_super()
+            && (self.input_capture.is_capturing() || self.remote_desktop.is_active());
+        if !capturing && !way_out_possible && self.shortcut_key(keycode, key_state, time) {
             return;
         }
         let keyboard = self.seat.get_keyboard().unwrap();
@@ -161,6 +223,9 @@ impl Ri3 {
         let inhibited = shortcuts.is_some_and(|(_, has_them)| has_them);
         let handled = keyboard.input_intercept(KeyboardSource::MAIN, self, keycode, key_state, |state, mods, handle| {
             let raw_syms = handle.raw_syms();
+            if !from_remote {
+                state.local_mods.update(handle.raw_code().raw(), &raw_syms, release);
+            }
             if owns_seat && !release {
                 let sym = handle.modified_sym().raw();
                 if (xkb::keysyms::KEY_XF86Switch_VT_1..=xkb::keysyms::KEY_XF86Switch_VT_12).contains(&sym) {
@@ -174,10 +239,17 @@ impl Ri3 {
             if locked {
                 return FilterResult::Forward;
             }
-            if capturing {
-                if !release && is_way_out(&raw_syms, mods) {
+            // Local Super+Escape is the emergency exit out of InputCapture and RemoteDesktop: evaluated
+            // using only local modifiers, before prompts, drags, bindings, and shortcut inhibitors.
+            if !from_remote && !release && raw_syms.contains(&Keysym::Escape) && state.local_mods.only_super() {
+                if state.input_capture.is_capturing() {
                     return FilterResult::Intercept(Some(KeyAction::ReleaseCapture));
                 }
+                if state.remote_desktop.is_active() {
+                    return FilterResult::Intercept(Some(KeyAction::StopRemoteDesktop));
+                }
+            }
+            if capturing {
                 let evdev = handle.raw_code().raw().saturating_sub(8);
                 return FilterResult::Intercept(Some(KeyAction::CapturedKey(evdev)));
             }
@@ -214,11 +286,7 @@ impl Ri3 {
             }
             if let Some(binding) = state.match_binding(&key, mods, inhibited) {
                 FilterResult::Intercept(Some(KeyAction::Binding(binding)))
-            } else if !from_remote
-                && !release
-                && is_way_out(&raw_syms, mods)
-                && (shortcuts.is_some() || state.remote_desktop.is_active())
-            {
+            } else if !from_remote && !release && is_way_out(&raw_syms, mods) && shortcuts.is_some() {
                 FilterResult::Intercept(Some(KeyAction::WayOut))
             } else if !release && state.has_release_binding(&key, mods, inhibited) {
                 FilterResult::Intercept(None)
@@ -255,19 +323,15 @@ impl Ri3 {
                 tracing::info!("Super+Escape: releasing active input capture");
                 self.deactivate_input_capture(true);
             }
+            Some(KeyAction::StopRemoteDesktop) => {
+                tracing::info!("Super+Escape: stopping active remote desktop control");
+                self.cancel_mouse_drag();
+                self.end_all_remote_desktop("stopped with Super+Escape");
+            }
             Some(KeyAction::CapturedKey(evdev)) => {
                 self.input_capture_forward_key(evdev, !release);
             }
-            Some(KeyAction::WayOut) => {
-                if self.shortcuts_wanted().is_some_and(|(_, has_them)| has_them) {
-                    self.toggle_shortcuts();
-                } else if self.remote_desktop.is_active() {
-                    tracing::info!("Super+Escape: stopping active remote desktop control");
-                    self.end_all_remote_desktop("stopped with Super+Escape");
-                } else {
-                    self.toggle_shortcuts();
-                }
-            }
+            Some(KeyAction::WayOut) => self.toggle_shortcuts(),
             Some(KeyAction::Prompt(key)) => {
                 if modifier_of(key.plain) == 0 {
                     // Its release must not reach the window that has the focus afterwards.
@@ -286,6 +350,23 @@ impl Ri3 {
                 self.set_key_locks(Some(locks.num_lock), Some(locks.caps_lock));
             }
         }
+    }
+
+    /// Releases a key held by a RemoteDesktop session: updates XKB state without firing bindings,
+    /// global shortcuts, or prompt actions, and forwards the release only when unlocked.
+    pub fn release_remote_key(&mut self, keycode: Keycode, time: InputTime) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let locked = self.lock.locked;
+        let keyboard = self.seat.get_keyboard().unwrap();
+        let handled = keyboard.input_intercept(KeyboardSource::MAIN, self, keycode, KeyState::Released, |_, _, _| {
+            if locked { FilterResult::Intercept(()) } else { FilterResult::Forward }
+        });
+        if let Some((FilterResult::Forward, mods_changed)) = handled
+            && !self.input_method_takes_key(keycode, KeyState::Released, time, mods_changed)
+        {
+            keyboard.input_forward(self, keycode, KeyState::Released, serial, time, mods_changed);
+        }
+        self.update_bar_modifiers();
     }
 
     /// `to` if it is on an output, else `to` moved back onto the output `from` is on, so the pointer stops at

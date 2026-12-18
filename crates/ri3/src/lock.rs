@@ -104,6 +104,9 @@ impl SessionLockHandler for Ri3 {
             return;
         }
         tracing::info!("locking the session");
+        // Release remote-held keys/buttons/touches while still unlocked so modifiers and grabs clear cleanly
+        // without forwarding anything to the lock screen or firing `--release` bindings.
+        self.remote_desktop_release_all();
         self.lock.locked = true;
         self.lock.pending = Some((confirmation, Vec::new()));
         // Should ri3 crash, the next one must not show the desktop.
@@ -111,7 +114,6 @@ impl SessionLockHandler for Ri3 {
         self.cancel_mouse_drag();
         self.release_shortcuts();
         self.deactivate_input_capture(true);
-        self.remote_desktop_on_lock();
         self.suspend_questions();
         self.lock_input();
         self.arm_hidden_frames();

@@ -303,16 +303,21 @@ impl Ri3 {
                 }
             }
             EisRequest::ScrollDelta(ev) => {
-                if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
-                    client.scroll.dx += f64::from(ev.dx);
-                    client.scroll.dy += f64::from(ev.dy);
+                if ev.dx.is_finite()
+                    && ev.dy.is_finite()
+                    && let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id)
+                {
+                    let max = crate::mouse::MAX_SCROLL_DELTA;
+                    client.scroll.dx = (client.scroll.dx + f64::from(ev.dx)).clamp(-max, max);
+                    client.scroll.dy = (client.scroll.dy + f64::from(ev.dy)).clamp(-max, max);
                     client.scroll.has_data = true;
                 }
             }
             EisRequest::ScrollDiscrete(ev) => {
                 if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
-                    client.scroll.v120_x = client.scroll.v120_x.saturating_add(ev.discrete_dx);
-                    client.scroll.v120_y = client.scroll.v120_y.saturating_add(ev.discrete_dy);
+                    let max = crate::mouse::MAX_SCROLL_V120;
+                    client.scroll.v120_x = client.scroll.v120_x.saturating_add(ev.discrete_dx).clamp(-max, max);
+                    client.scroll.v120_y = client.scroll.v120_y.saturating_add(ev.discrete_dy).clamp(-max, max);
                     client.scroll.has_data = true;
                 }
             }
@@ -398,22 +403,26 @@ impl Ri3 {
             return;
         };
         if scroll.has_data {
+            let max_delta = crate::mouse::MAX_SCROLL_DELTA;
+            let max_v120 = crate::mouse::MAX_SCROLL_V120;
             let mut frame = AxisFrame::new(InputTime::now());
             if scroll.v120_x != 0 || scroll.v120_y != 0 {
+                let vx = scroll.v120_x.clamp(-max_v120, max_v120);
+                let vy = scroll.v120_y.clamp(-max_v120, max_v120);
                 frame = frame.source(AxisSource::Wheel);
-                if scroll.v120_x != 0 {
-                    frame = frame.v120(Axis::Horizontal, scroll.v120_x).value(Axis::Horizontal, f64::from(scroll.v120_x) * 15.0 / 120.0);
+                if vx != 0 {
+                    frame = frame.v120(Axis::Horizontal, vx).value(Axis::Horizontal, f64::from(vx) * 15.0 / 120.0);
                 }
-                if scroll.v120_y != 0 {
-                    frame = frame.v120(Axis::Vertical, scroll.v120_y).value(Axis::Vertical, f64::from(scroll.v120_y) * 15.0 / 120.0);
+                if vy != 0 {
+                    frame = frame.v120(Axis::Vertical, vy).value(Axis::Vertical, f64::from(vy) * 15.0 / 120.0);
                 }
             } else {
                 frame = frame.source(AxisSource::Finger);
-                if scroll.dx != 0.0 {
-                    frame = frame.value(Axis::Horizontal, scroll.dx);
+                if scroll.dx.is_finite() && scroll.dx != 0.0 {
+                    frame = frame.value(Axis::Horizontal, scroll.dx.clamp(-max_delta, max_delta));
                 }
-                if scroll.dy != 0.0 {
-                    frame = frame.value(Axis::Vertical, scroll.dy);
+                if scroll.dy.is_finite() && scroll.dy != 0.0 {
+                    frame = frame.value(Axis::Vertical, scroll.dy.clamp(-max_delta, max_delta));
                 }
                 if scroll.stop_x {
                     frame = frame.stop(Axis::Horizontal);

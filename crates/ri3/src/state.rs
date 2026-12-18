@@ -162,6 +162,8 @@ pub struct Ri3 {
     pub output_power: crate::output_power::OutputPower,
     /// Keyboard layouts and device settings from the config's `input` lines.
     pub input: crate::input_config::InputState,
+    /// Modifiers physically held on local input devices (excluding RemoteDesktop portal injection).
+    pub local_mods: crate::input::LocalModifiers,
     /// Mouse bindings, drags and focus-follows-mouse.
     pub mouse: crate::mouse::Mouse,
     /// Drawing tablet stylus routing, pointer emulation and tool cursor state.
@@ -372,6 +374,7 @@ impl Ri3 {
             screencopy,
             output_power,
             input: Default::default(),
+            local_mods: Default::default(),
             mouse: Default::default(),
             tablet: Default::default(),
             shortcuts,

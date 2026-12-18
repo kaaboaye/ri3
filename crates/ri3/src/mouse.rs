@@ -27,6 +27,12 @@ use crate::state::Ri3;
 const DRAG_THRESHOLD: f64 = 15.0;
 /// Scroll distance that counts as one wheel click for touchpads and other continuous sources.
 const SCROLL_STEP: f64 = 15.0;
+/// Maximum smooth scroll distance accepted per axis in a single frame.
+pub const MAX_SCROLL_DELTA: f64 = 500.0;
+/// Maximum discrete wheel clicks processed per axis in a single frame.
+pub const MAX_WHEEL_CLICKS_PER_FRAME: i32 = 20;
+/// Maximum v120 scroll units accepted per axis in a single frame.
+pub const MAX_SCROLL_V120: i32 = MAX_WHEEL_CLICKS_PER_FRAME * 120;
 
 pub struct Mouse {
     drag: Option<Drag>,
@@ -311,13 +317,31 @@ impl Ri3 {
         if !pressed {
             self.release_shortcut_input(&Input::Button(i3_button(button)), time);
         }
+        let location = self.seat.get_pointer().unwrap().current_location();
+        // Clicking the `[Stop]` pill from a local device works even during a remote-started mouse drag or open prompt.
+        if pressed
+            && !self.lock.locked
+            && !self.remote_desktop.injecting
+            && let Some(target) = self.prompts.indicator.hit_stop(location)
+        {
+            self.cancel_mouse_drag();
+            match target {
+                crate::prompt::indicator::StopTarget::RemoteDesktop(id) => {
+                    self.end_remote_desktop_by_id(id, Some("stopped by the user"));
+                }
+                crate::prompt::indicator::StopTarget::InputCapture(id) => {
+                    self.end_input_capture_by_id(id, Some("stopped by the user"));
+                }
+            }
+            self.mouse.consumed.push(button);
+            return;
+        }
         if let Some(drag) = &self.mouse.drag {
             if !pressed && drag.button == button {
                 self.finish_mouse_drag();
             }
             return;
         }
-        let location = self.seat.get_pointer().unwrap().current_location();
         if self.lock.locked {
             return self.forward_button(button, state, time);
         }
@@ -340,21 +364,6 @@ impl Ri3 {
         if self.prompts.is_open() {
             self.mouse.consumed.push(button);
             return self.prompt_click(location);
-        }
-        if pressed
-            && !self.remote_desktop.injecting
-            && let Some(target) = self.prompts.indicator.hit_stop(location)
-        {
-            match target {
-                crate::prompt::indicator::StopTarget::RemoteDesktop(id) => {
-                    self.end_remote_desktop_by_id(id, Some("stopped by the user"));
-                }
-                crate::prompt::indicator::StopTarget::InputCapture(id) => {
-                    self.end_input_capture_by_id(id, Some("stopped by the user"));
-                }
-            }
-            self.mouse.consumed.push(button);
-            return;
         }
         if pressed && self.outside_popup_grab(location) == Some(true) {
             self.mouse.consumed.push(button);
@@ -497,8 +506,26 @@ impl Ri3 {
                 return;
             }
         }
+        if !frame.axis.0.is_finite() || !frame.axis.1.is_finite() {
+            return;
+        }
         pointer.axis(self, frame);
         pointer.frame(self);
+    }
+
+    /// Releases a pointer button held by a RemoteDesktop session without running `--release` bindings.
+    pub fn release_remote_button(&mut self, button: u32, time: InputTime) {
+        if self.mouse.drag.as_ref().is_some_and(|d| d.button == button) {
+            self.cancel_mouse_drag();
+        }
+        self.mouse.armed.retain(|(b, ..)| *b != button);
+        let consumed = self.mouse.consumed.iter().position(|&b| b == button).map(|i| self.mouse.consumed.remove(i));
+        if consumed.is_some() || self.lock.locked {
+            return;
+        }
+        let location = self.seat.get_pointer().unwrap().current_location();
+        self.forward_button(button, ButtonState::Released, time);
+        self.pointer_let_go(location);
     }
 
     /// Wheel clicks in a frame on one axis: discrete steps from wheels, accumulated distance from touchpads.
@@ -507,17 +534,8 @@ impl Ri3 {
             Axis::Horizontal => (frame.axis.0, frame.v120.map(|v| v.0)),
             Axis::Vertical => (frame.axis.1, frame.v120.map(|v| v.1)),
         };
-        if let Some(v120) = v120.filter(|v| *v != 0) {
-            self.mouse.scroll[index] = 0.0;
-            return v120 / 120 + if v120 % 120 != 0 { v120.signum() } else { 0 };
-        }
-        if frame.source.is_some_and(|s| matches!(s, AxisSource::Wheel | AxisSource::WheelTilt)) || value == 0.0 {
-            return 0;
-        }
-        self.mouse.scroll[index] += value;
-        let clicks = (self.mouse.scroll[index] / SCROLL_STEP).trunc();
-        self.mouse.scroll[index] -= clicks * SCROLL_STEP;
-        clicks as i32
+        let wheel_source = frame.source.is_some_and(|s| matches!(s, AxisSource::Wheel | AxisSource::WheelTilt));
+        compute_wheel_clicks(&mut self.mouse.scroll[index], value, v120, wheel_source)
     }
 
     /// One wheel click (button 4-7) where i3 would see it. Returns whether ri3 took it from the client.
@@ -699,6 +717,26 @@ impl Ri3 {
     }
 }
 
+/// Bounded wheel-click calculation for one axis: rejects NaN/Inf and caps clicks per frame.
+fn compute_wheel_clicks(acc: &mut f64, value: f64, v120: Option<i32>, wheel_source: bool) -> i32 {
+    if !acc.is_finite() {
+        *acc = 0.0;
+    }
+    if let Some(v120) = v120.filter(|v| *v != 0) {
+        *acc = 0.0;
+        let raw = v120 / 120 + if v120 % 120 != 0 { v120.signum() } else { 0 };
+        return raw.clamp(-MAX_WHEEL_CLICKS_PER_FRAME, MAX_WHEEL_CLICKS_PER_FRAME);
+    }
+    if wheel_source || !value.is_finite() || value == 0.0 {
+        return 0;
+    }
+    let clamped = value.clamp(-MAX_SCROLL_DELTA, MAX_SCROLL_DELTA);
+    *acc = (*acc + clamped).clamp(-MAX_SCROLL_DELTA, MAX_SCROLL_DELTA);
+    let clicks = (*acc / SCROLL_STEP).trunc();
+    *acc -= clicks * SCROLL_STEP;
+    (clicks as i32).clamp(-MAX_WHEEL_CLICKS_PER_FRAME, MAX_WHEEL_CLICKS_PER_FRAME)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,5 +748,32 @@ mod tests {
         assert_eq!(i3_button(0x111), 3);
         assert_eq!(i3_button(0x113), 8);
         assert_eq!(i3_button(0x114), 9);
+    }
+
+    #[test]
+    fn wheel_clicks_rejects_non_finite_and_bounds_extremes() {
+        let mut acc = 0.0;
+        assert_eq!(compute_wheel_clicks(&mut acc, f64::NAN, None, false), 0);
+        assert_eq!(acc, 0.0);
+        assert_eq!(compute_wheel_clicks(&mut acc, f64::INFINITY, None, false), 0);
+        assert_eq!(acc, 0.0);
+        assert_eq!(compute_wheel_clicks(&mut acc, f64::NEG_INFINITY, None, false), 0);
+        assert_eq!(acc, 0.0);
+
+        let huge = compute_wheel_clicks(&mut acc, 1e300, None, false);
+        assert_eq!(huge, MAX_WHEEL_CLICKS_PER_FRAME);
+        assert!(acc.is_finite());
+
+        let neg_huge = compute_wheel_clicks(&mut acc, -1e300, None, false);
+        assert_eq!(neg_huge, -MAX_WHEEL_CLICKS_PER_FRAME);
+        assert!(acc.is_finite());
+
+        assert_eq!(compute_wheel_clicks(&mut acc, 0.0, Some(i32::MAX), true), MAX_WHEEL_CLICKS_PER_FRAME);
+        assert_eq!(compute_wheel_clicks(&mut acc, 0.0, Some(i32::MIN), true), -MAX_WHEEL_CLICKS_PER_FRAME);
+
+        // Subsequent normal scrolling still works after extreme/NaN inputs.
+        acc = 0.0;
+        assert_eq!(compute_wheel_clicks(&mut acc, 10.0, None, false), 0);
+        assert_eq!(compute_wheel_clicks(&mut acc, 10.0, None, false), 1);
     }
 }

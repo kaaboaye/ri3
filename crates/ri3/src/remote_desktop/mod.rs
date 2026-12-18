@@ -291,13 +291,24 @@ impl Ri3 {
         self.release_remote_session_inputs(keys, keysyms, buttons, touches);
     }
 
-    /// Called when the screen locks: clears held remote input state without injecting anything into the lock screen.
-    pub fn remote_desktop_on_lock(&mut self) {
-        for s in &mut self.remote_desktop.sessions {
-            s.held_keys.clear();
-            s.held_keysyms.clear();
-            s.held_buttons.clear();
-            s.held_touches.clear();
+    /// Releases all held keys/buttons/touches across every RemoteDesktop session (called before locking
+    /// the session so modifiers and grabs clear cleanly without forwarding anything to the lock surface).
+    pub fn remote_desktop_release_all(&mut self) {
+        let held: Vec<_> = self
+            .remote_desktop
+            .sessions
+            .iter_mut()
+            .map(|s| {
+                (
+                    std::mem::take(&mut s.held_keys),
+                    std::mem::take(&mut s.held_keysyms),
+                    std::mem::take(&mut s.held_buttons),
+                    std::mem::take(&mut s.held_touches),
+                )
+            })
+            .collect();
+        for (keys, keysyms, buttons, touches) in held {
+            self.release_remote_session_inputs(keys, keysyms, buttons, touches);
         }
     }
 
@@ -308,24 +319,24 @@ impl Ri3 {
         buttons: Vec<u32>,
         touches: Vec<u32>,
     ) {
-        if self.lock.locked {
+        if keys.is_empty() && keysyms.is_empty() && buttons.is_empty() && touches.is_empty() {
             return;
         }
         let now = InputTime::now();
         self.remote_desktop.injecting = true;
         for code in keys {
-            self.handle_key(Keycode::new(code), KeyState::Released, now);
+            self.release_remote_key(Keycode::new(code), now);
         }
         for (_, code, shift) in keysyms {
-            self.handle_key(Keycode::new(code), KeyState::Released, now);
+            self.release_remote_key(Keycode::new(code), now);
             if shift {
-                self.handle_key(Keycode::new(XKB_SHIFT_L), KeyState::Released, now);
+                self.release_remote_key(Keycode::new(XKB_SHIFT_L), now);
             }
         }
         for button in buttons {
-            self.pointer_button(button, ButtonState::Released, now);
+            self.release_remote_button(button, now);
         }
-        if !touches.is_empty() {
+        if !touches.is_empty() && !self.lock.locked {
             for slot in touches {
                 self.touch_up(slot, now);
             }
@@ -352,6 +363,18 @@ impl Ri3 {
             .any(|s| s.session == session && (s.devices & device_bit) != 0)
     }
 
+    /// Releasing a key/button/touch previously pressed by `session` is still allowed while a prompt is open
+    /// so modifiers and grabs do not get stuck, though never while the session is locked.
+    fn may_release_held(&self, session: &str, device_bit: u32) -> bool {
+        if self.lock.locked {
+            return false;
+        }
+        self.remote_desktop
+            .sessions
+            .iter()
+            .any(|s| s.session == session && (s.devices & device_bit) != 0)
+    }
+
     fn remote_desktop_input(&mut self, session: &str, action: InputAction) {
         match action {
             InputAction::PointerMotion { dx, dy } => self.remote_desktop_pointer_motion(session, dx, dy),
@@ -366,9 +389,11 @@ impl Ri3 {
                 }
             }
             InputAction::PointerAxis { dx, dy, finish } => {
-                if !self.may_inject(session, DEV_POINTER) {
+                if !self.may_inject(session, DEV_POINTER) || !dx.is_finite() || !dy.is_finite() {
                     return;
                 }
+                let dx = dx.clamp(-crate::mouse::MAX_SCROLL_DELTA, crate::mouse::MAX_SCROLL_DELTA);
+                let dy = dy.clamp(-crate::mouse::MAX_SCROLL_DELTA, crate::mouse::MAX_SCROLL_DELTA);
                 let mut frame = AxisFrame::new(InputTime::now()).source(AxisSource::Finger);
                 if dx != 0.0 {
                     frame = frame.value(Axis::Horizontal, dx);
@@ -390,6 +415,7 @@ impl Ri3 {
                     1 => Axis::Horizontal,
                     _ => return,
                 };
+                let steps = steps.clamp(-crate::mouse::MAX_WHEEL_CLICKS_PER_FRAME, crate::mouse::MAX_WHEEL_CLICKS_PER_FRAME);
                 let frame = AxisFrame::new(InputTime::now())
                     .source(AxisSource::Wheel)
                     .value(axis, f64::from(steps) * 15.0)
@@ -457,21 +483,41 @@ impl Ri3 {
     }
 
     pub fn remote_desktop_pointer_button(&mut self, session: &str, button: u32, pressed: bool) {
-        if !self.may_inject(session, DEV_POINTER) {
+        if pressed {
+            if !self.may_inject(session, DEV_POINTER) {
+                return;
+            }
+            if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session)
+                && !s.held_buttons.contains(&button)
+            {
+                s.held_buttons.push(button);
+            }
+            self.remote_desktop.injecting = true;
+            self.pointer_button(button, ButtonState::Pressed, InputTime::now());
+            self.remote_desktop.injecting = false;
             return;
         }
-        if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session) {
-            if pressed {
-                if !s.held_buttons.contains(&button) {
-                    s.held_buttons.push(button);
-                }
-            } else {
-                s.held_buttons.retain(|&b| b != button);
-            }
+        if !self.may_release_held(session, DEV_POINTER) {
+            return;
         }
-        let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
+        let was_held = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session).is_some_and(|s| {
+            if let Some(pos) = s.held_buttons.iter().position(|&b| b == button) {
+                s.held_buttons.remove(pos);
+                true
+            } else {
+                false
+            }
+        });
+        if self.prompts.is_open() {
+            if was_held {
+                self.remote_desktop.injecting = true;
+                self.release_remote_button(button, InputTime::now());
+                self.remote_desktop.injecting = false;
+            }
+            return;
+        }
         self.remote_desktop.injecting = true;
-        self.pointer_button(button, state, InputTime::now());
+        self.pointer_button(button, ButtonState::Released, InputTime::now());
         self.remote_desktop.injecting = false;
     }
 
@@ -485,45 +531,76 @@ impl Ri3 {
     }
 
     pub fn remote_desktop_keyboard_keycode(&mut self, session: &str, evdev_keycode: u32, pressed: bool) {
-        if !self.may_inject(session, DEV_KEYBOARD) {
+        let Some(xkb_code) = evdev_keycode.checked_add(8) else { return };
+        if pressed {
+            if !self.may_inject(session, DEV_KEYBOARD) {
+                return;
+            }
+            if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session)
+                && !s.held_keys.contains(&xkb_code)
+            {
+                s.held_keys.push(xkb_code);
+            }
+            self.remote_desktop.injecting = true;
+            self.use_real_keyboard();
+            self.handle_key(Keycode::new(xkb_code), KeyState::Pressed, InputTime::now());
+            self.remote_desktop.injecting = false;
             return;
         }
-        let Some(xkb_code) = evdev_keycode.checked_add(8) else { return };
-        if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session) {
-            if pressed {
-                if !s.held_keys.contains(&xkb_code) {
-                    s.held_keys.push(xkb_code);
-                }
-            } else {
-                s.held_keys.retain(|&k| k != xkb_code);
-            }
+        if !self.may_release_held(session, DEV_KEYBOARD) {
+            return;
         }
-        let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+        let was_held = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session).is_some_and(|s| {
+            if let Some(pos) = s.held_keys.iter().position(|&k| k == xkb_code) {
+                s.held_keys.remove(pos);
+                true
+            } else {
+                false
+            }
+        });
+        if self.prompts.is_open() {
+            if was_held {
+                self.remote_desktop.injecting = true;
+                self.release_remote_key(Keycode::new(xkb_code), InputTime::now());
+                self.remote_desktop.injecting = false;
+            }
+            return;
+        }
         self.remote_desktop.injecting = true;
         self.use_real_keyboard();
-        self.handle_key(Keycode::new(xkb_code), state, InputTime::now());
+        self.handle_key(Keycode::new(xkb_code), KeyState::Released, InputTime::now());
         self.remote_desktop.injecting = false;
     }
 
     pub fn remote_desktop_keyboard_keysym(&mut self, session: &str, keysym: u32, pressed: bool) {
-        if !self.may_inject(session, DEV_KEYBOARD) {
-            return;
-        }
         let sym = Keysym::new(keysym);
         let now = InputTime::now();
         if !pressed {
+            if !self.may_release_held(session, DEV_KEYBOARD) {
+                return;
+            }
             let released = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session).and_then(|s| {
                 let pos = s.held_keysyms.iter().position(|(k, ..)| *k == keysym)?;
                 Some(s.held_keysyms.remove(pos))
             });
             if let Some((_, code, pressed_shift)) = released {
                 self.remote_desktop.injecting = true;
-                self.handle_key(Keycode::new(code), KeyState::Released, now);
-                if pressed_shift {
-                    self.handle_key(Keycode::new(XKB_SHIFT_L), KeyState::Released, now);
+                if self.prompts.is_open() {
+                    self.release_remote_key(Keycode::new(code), now);
+                    if pressed_shift {
+                        self.release_remote_key(Keycode::new(XKB_SHIFT_L), now);
+                    }
+                } else {
+                    self.handle_key(Keycode::new(code), KeyState::Released, now);
+                    if pressed_shift {
+                        self.handle_key(Keycode::new(XKB_SHIFT_L), KeyState::Released, now);
+                    }
                 }
                 self.remote_desktop.injecting = false;
             }
+            return;
+        }
+        if !self.may_inject(session, DEV_KEYBOARD) {
             return;
         }
         self.use_real_keyboard();
@@ -590,11 +667,19 @@ impl Ri3 {
     }
 
     pub fn remote_desktop_touch_up(&mut self, session: &str, slot: u32) {
-        if !self.may_inject(session, DEV_TOUCHSCREEN) {
+        if !self.may_release_held(session, DEV_TOUCHSCREEN) {
             return;
         }
-        if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session) {
-            s.held_touches.retain(|&id| id != slot);
+        let was_held = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session).is_some_and(|s| {
+            if let Some(pos) = s.held_touches.iter().position(|&id| id == slot) {
+                s.held_touches.remove(pos);
+                true
+            } else {
+                false
+            }
+        });
+        if self.prompts.is_open() && !was_held {
+            return;
         }
         self.remote_desktop.injecting = true;
         self.touch_up(slot, InputTime::now());

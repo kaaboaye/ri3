@@ -254,13 +254,14 @@ impl Scene<'_> {
         let Some(shown) = layout.output(&output.name()) else { return Vec::new() };
         let origin = Origin { x: shown.rect.x, y: shown.rect.y, scale: output.current_scale().fractional_scale() };
         let mut elements: Vec<OutputElements<R>> = Vec::new();
-        for (surface, at) in &self.above {
-            let at = (*at - Point::from((f64::from(origin.x), f64::from(origin.y)))).to_physical(origin.scale).to_i32_round();
-            elements.extend(render_elements_from_surface_tree(renderer, surface, at, origin.scale, 1.0, Kind::Unspecified));
-        }
+        // Prompts and active-session banners stay in front of drag icons and IM popups so clients cannot cover them.
         if let Some(prompts) = self.prompts.as_deref_mut() {
             let font = self.config.font.as_deref();
             elements.extend(prompts.elements(renderer, output.name(), shown.rect, origin, self.text, font));
+        }
+        for (surface, at) in &self.above {
+            let at = (*at - Point::from((f64::from(origin.x), f64::from(origin.y)))).to_physical(origin.scale).to_i32_round();
+            elements.extend(render_elements_from_surface_tree(renderer, surface, at, origin.scale, 1.0, Kind::Unspecified));
         }
 
         // Drag indicators in front of everything, like i3's override-redirect indicator windows.

@@ -58,6 +58,7 @@ impl VirtualKeyboardHandler for Ri3 {
                     });
                 }
                 self.use_virtual_keyboard(&device);
+                self.local_mods.set_virtual_mods(mods_depressed);
                 let keyboard = self.seat.get_keyboard().unwrap();
                 keyboard.with_xkb_state(self, |mut xkb| {
                     xkb.set_modifier_mask(mods_depressed, mods_latched, mods_locked, group);
@@ -104,6 +105,7 @@ impl Ri3 {
 
     /// Goes back to the seat's own keymap, with no modifiers left over from a virtual keyboard.
     pub fn use_real_keyboard(&mut self) {
+        self.local_mods.clear_virtual_mods();
         let Some(real) = self.input.real_keymap.take() else { return };
         let keyboard = self.seat.get_keyboard().unwrap();
         if let Err(err) = keyboard.set_keymap_from_keymap_file(self, real.keymap) {
