@@ -13,8 +13,8 @@ the findings below point at places, they do not judge them.
 ## What happens
 
 For each scenario a fresh ri3 runs headless under `ri3-session`, drawing with the CPU at 1920x1080, with a foot terminal
-next to the window under test: a second foot, xfce4-terminal and gtk3-demo (GTK 3), Chromium, xterm (X11, through
-Xwayland), or one that takes 150 ms to draw a new size (`slow`, so ri3 shows the layout without waiting for it). The same
+next to the window under test: a second foot, xfce4-terminal and gtk3-demo (GTK 3), Chromium, xterm and gtk3-demo on
+X11 (through Xwayland; GTK says when it has drawn a new size), or one that takes 150 ms to draw a new size (`slow`, so ri3 shows the layout without waiting for it). The same
 operations as in the latency benchmark are done one after another, and ri3 writes down every frame that differs from
 the one before (`RI3_HEADLESS_RECORD=DIR` makes any headless, CPU-drawn ri3 do that, see
 `crates/ri3/src/backend/record.rs`). No terminal has a black background: black on the screen is where ri3 drew nothing.

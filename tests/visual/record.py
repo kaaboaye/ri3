@@ -29,6 +29,8 @@ CHROMIUM = ("", "chromium {chromium}")
 # Draws a new size 150 ms late: ri3 shows the layout without it, its old contents cut off or stretched at the edge.
 SLOW = ("", f"{HERE}/../perf/slow_client.py")
 XTERM = ("", "xterm -bg rgb:3a/2a/1d -fg rgb:dd/dd/dd -cr rgb:dd/dd/dd -e {text}")
+# GTK on X11 says when it has drawn a new size (_NET_WM_SYNC_REQUEST), and its windows have no background of their own.
+GTK_X11 = ("", "env GDK_BACKEND=x11 dbus-run-session -- gtk3-demo")
 
 # Like latency.CLIENTS: a foot terminal next to the window that is moved around, one more of which is opened and closed.
 # The last number is how long the picture has to stand still to count as finished.
@@ -38,6 +40,7 @@ SCENARIOS = {
     "gtk": ("foot and gtk3-demo (GTK 3)", [FOOT, GTK], GTK, 0.6),
     "chromium": ("foot and Chromium", [FOOT, CHROMIUM], CHROMIUM, 0.6),
     "x11": ("foot and xterm (X11, through Xwayland)", [FOOT, XTERM], XTERM, 0.4),
+    "gtk-x11": ("foot and gtk3-demo on X11 (through Xwayland)", [FOOT, GTK_X11], GTK_X11, 0.6),
     "slow": ("a window that needs 150 ms to draw next to foot", [SLOW, FOOT], FOOT, 0.6),
 }
 

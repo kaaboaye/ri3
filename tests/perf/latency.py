@@ -37,10 +37,12 @@ RUN_COMMAND, GET_TREE, TIMINGS = 0, 4, 0x7269_0020
 FOOT = ("xterm -e {text}", "foot {text}")
 XFCE4 = ("xfce4-terminal -x {text}",) * 2
 SLOW = (f"{HERE}/slow_client.py",) * 2
+XTERM = ("xterm -e {text}",) * 2
 CLIENTS = {
     "fast": ("terminals that draw at once (foot on ri3, xterm on i3)", [FOOT, FOOT], FOOT, 0.12),
     "xfce4": ("xfce4-terminal", [XFCE4, XFCE4], XFCE4, 0.15),
     "slow": ("a terminal next to a window that needs 150 ms to draw", [SLOW, FOOT], FOOT, 0.35),
+    "x11": ("xterm (on ri3 through Xwayland) next to a terminal", [FOOT, XTERM], XTERM, 0.12),
     "chromium": ("a terminal next to Chromium", [("chromium {chromium}",) * 2, FOOT], FOOT, 0.35),
 }
 
