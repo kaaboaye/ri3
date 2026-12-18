@@ -144,9 +144,20 @@ fn main() {
         shot: None,
     };
     // Output names arrive with the first events.
-    event_loop.dispatch(Duration::from_millis(200), &mut app).expect("dispatch");
-    conn.roundtrip().expect("roundtrip");
-    event_loop.dispatch(Duration::from_millis(50), &mut app).expect("dispatch");
+    // ri3 may be on its way out when a scenario starts this at its very end: leave quietly then, like the main loop does.
+    let gone = |what: &str, err: &dyn std::fmt::Debug| -> ! {
+        eprintln!("test_client: ri3 went away during {what}: {err:?}");
+        std::process::exit(0)
+    };
+    if let Err(err) = event_loop.dispatch(Duration::from_millis(200), &mut app) {
+        gone("the first dispatch", &err);
+    }
+    if let Err(err) = conn.roundtrip() {
+        gone("the first roundtrip", &err);
+    }
+    if let Err(err) = event_loop.dispatch(Duration::from_millis(50), &mut app) {
+        gone("the second dispatch", &err);
+    }
 
     match (args.first().map(String::as_str), args.get(1)) {
         (Some("lock"), Some(file)) => app.start_lock(&globals, &qh, file.clone()),
