@@ -253,6 +253,12 @@ fixed once. In the virtual machine of `tests/vm`, on the real `udev` backend, wi
 It prints a table and what broke a limit, writes all numbers to `target/vm/suite.json` and its output to
 `target/vm/suite.log`, and with `--check` exits with 1 if ri3 broke a limit that is not a known one. It waits for any
 other benchmark on this machine to end first (`flock /tmp/claude-1000/ri3-perf.lock`, which `latency.py` users take too).
+`--report target/vm/suite.json` judges a saved run again without measuring, e.g. after limits changed.
+
+The daily run, for the agent that does it: in the main checkout on `main`, `tests/perf/suite.sh --check`. If it fails,
+the `FAIL` lines say which workload and number; the baseline's `commit` is the last good one, `git log` from there and
+`--only WORKLOAD --ri3 DIR` with an older build (a copy of `target/release`) find the change. Report it on the board. A
+`known` line that no longer appears among the problems means something got better: say so, the baseline can be updated.
 
 ### The workloads
 
@@ -311,24 +317,64 @@ because their work is not the window manager's fault, and `system` the whole gue
 
 ### Limits
 
-`--check` judges ri3's medians three ways; the third one also with `--quick`, the first one then against i3's numbers
-in the baseline.
+`--check` judges ri3's medians three ways:
 
-1. Against i3 and Xorg: `wm.own_cpu_ms` at most 1.25 times i3's and Xorg's whole `wm.cpu_ms`, plus 5 ms a second.
-   ri3's own work against all of theirs, their drawing included: generous to ri3, so what fails is clearly worse.
-2. Against what the work needs (budgets in `workloads()` in `suite.py`): i3 is the floor, not the target. Each workload
-   has limits of what it has to cost, whatever i3 does; see below.
-3. Against the baseline, the last good run of ri3: `wm.own_cpu_ms` 1.35 times plus 3 ms/s, `wm.render_cpu_ms` 1.5 times
-   plus 10, `wm.wakeups` 1.3 times plus 30, `frames` 1.15 times plus 3, `primary_redraws` 1.2 times plus 2,
-   `redrawn_mpx` 1.25 times plus 1, memory growth 4 MB more, the bar's CPU and wakeups 1.5 times plus a little. CPU times
-   count only if they are also over the limit scaled by how much busier i3 was than in its baseline, when i3 ran too (as
-   `baseline.py` does): a busy host slows both down, a change in ri3 only ri3.
+1. Against i3 and Xorg, when they ran in the same run (not with `--quick`): `wm.own_cpu_ms` at most 1.5 times i3's and
+   Xorg's whole `wm.cpu_ms`, plus 5 ms a second. ri3's own work against all of theirs, their drawing included: generous
+   to ri3, so what fails is clearly worse.
+2. Against what the work needs, whatever i3 does: i3 is the floor, not the target. See "Budgets".
+3. Against the baseline, the last good run of ri3: `wm.own_cpu_ms` and `wm.render_cpu_ms` may grow 1.6 times plus 5 or
+   10 ms a second, what is counted much less: `frames` 1.15 times plus 3, `primary_redraws` 1.2 times plus 2,
+   `redrawn_mpx` 1.25 times plus 1, `wm.own_wakeups` 1.3 times plus 30, memory growth by 4 MB, `wm.instructions` (with a
+   PMU) 1.15 times. CPU times count only if they are also over the limit scaled by how much busier i3 was than in its
+   baseline, when i3 ran too (as `baseline.py` does): a busy host slows both down, a change in ri3 only ri3.
 
 Limits 1 and 2 that today's ri3 breaks are listed in the baseline's `known`, with the reason: `--check` reports them as
-`known` and does not fail on them, but still on anything against the baseline, so they cannot get worse unnoticed. Whoever
-fixes one takes it out of `known` and writes a new baseline.
+`known` and does not fail on them, but still on anything against the baseline, so they cannot get worse unnoticed.
+Whoever fixes one takes its line out of `known` and writes a new baseline (`--update-baseline`, after a full run).
 
-How noisy it is, and why the factors are what they are: see "Noise" below.
+### Budgets
+
+What a workload has to cost ri3's side (`wm.own_cpu_ms`, without the software renderer), built from what a unit of work
+may cost (`EVENT_MS` and the others at the top of `suite.py`):
+
+- A pointer event, read and handed to the window under the pointer: 0.05 ms. Xorg needs that much for the same events
+  over a terminal (its input thread and main thread: 57 ms a second at 1000 Hz), ri3 over an empty workspace 0.048.
+- A frame that only moves the cursor plane: 0.2 ms (an atomic commit with one plane's position; `render_ms` shows ri3
+  puts one together in 0.04–0.08 ms).
+- A frame with new contents of a window (its buffer taken in, damage, the commit): 1 ms.
+- A change of focus, workspace or layout (titlebars, configures, focus events, the bar told): 2 ms.
+
+So the mouse at 1000 Hz may cost 1000 × 0.05 + 60 × 0.2 = 62 ms a second (18 at 125 Hz), crossing windows 12 times a
+second 24 more; typing, a key 3 ms; a video 1 ms a frame; dragging a window 2 ms a frame, resizing it 3. Besides CPU:
+
+| what | budget |
+| --- | --- |
+| doing nothing (`idle`, `many-idle`, `dual-idle`) | 0.5 ms and 2 wakeups a second; 0.5 frames and 0.05 Mpx a second (the bar's clock changes every 5 s) |
+| the mouse within one window or over nothing | no redraw of the primary plane (0.5 a second for the clock); a frame per refresh at most |
+| the mouse over Chromium | 2 Mpx a second (what the page changes under the pointer, links) |
+| typing | a frame per key (21 a second) with the line that changed: 1 Mpx a second |
+| switching workspaces, focus | a frame per key (21 a second); the screen, or the two windows, once per key |
+| a video | a frame per video frame (31.5 a second), its area once per frame; with a GPU and its own buffers fullscreen nothing at all (scanout, not possible here) |
+| everything else | a frame per refresh and monitor |
+
+i3 with Xorg breaks some of these too: see "Where i3 does more than it needs".
+
+### Noise
+
+The guest's CPU times depend on how busy the host is: its processors' clocks, threads that share a core with the
+guest's, caches. In the first full runs the same 4 s of the same workload took 42 to 156 ms a second of ri3's CPU time
+(`pointer-terminal-1000`, six windows), 1.5 to 1.9 times the median at worst for both desktops; windows in which the host
+took the guest's processors away (`system.steal_ms`) were the slow ones. What is counted barely moves: frames, redraws
+and redrawn pixels within 5 %, wakeups within 10 % (not while idle: a handful a second). Hence:
+
+- A window in which the host took more than 40 ms a second from the guest (`STEAL`) is measured again, up to as many
+  more times as were asked for; the medians are of the quiet ones (`noisy` in the JSON counts the others).
+- CPU times have wide limits against the baseline (1.6 times), what is counted tight ones. A regression in CPU time alone
+  of less than about half is not seen; one that draws more, wakes up more or sends more frames is.
+- The processor's counters (`wm.instructions`) would barely depend on the host: with `kvm.enable_pmu=1` on the host, the
+  suite counts them and checks them within 15 %.
+- Ten `--quick --check` runs on an unchanged `main` passed: see "Where ri3 stands".
 
 ### What it does not see
 

@@ -810,6 +810,9 @@ def main():
     for name, kind, text, is_known in problems:
         print(f"{'known' if is_known else 'FAIL '} {name}: {kind}: {text}" + (f" ({known[name]})" if is_known else ""))
     failed = [p for p in problems if not p[3]]
+    for name in sorted(set(known) & set(results)):
+        if not any(p[0] == name and p[3] for p in problems) and "ri3" in results[name]:
+            print(f"better {name}: known ({known[name]}), but within the limits now: update the baseline")
     if options.update_baseline:
         new = {"date": report["date"], "commit": report["commit"], "size": report["size"], "known": known, "results": {}}
         for name, by_desktop in results.items():
