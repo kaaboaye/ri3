@@ -29,20 +29,33 @@ step in. It looks the same to you whatever they do with that window, also while 
     export RI3_AGENT_SESSION=NAME
     ri3-agent launch chromium https://example.com   # its own browser profile, kept for this NAME. Prints the window it
                                                     # opened, or why it failed
-    ri3-agent screenshot                            # prints the path of a PNG to look at
-    ri3-agent left_click 640 400                    # pixels of that screenshot
+    ri3-agent screenshot                            # prints the path of a PNG to look at (--scale 0.5 for a smaller preview)
+    ri3-agent left_click 640 400                    # pixels of the full 1280x800 screenshot
     ri3-agent type 'some text'                      # any text, emoji included
     ri3-agent type --command op read op://Private/GitHub/password   # a secret, see below
     ri3-agent key ctrl+l
     ri3-agent windows
+    ri3-agent expect_focus --title 'Editor'         # fail with focus_changed if another window has the focus
+    ri3-agent wait_for_window --title 'Save As' --focused --timeout 3
+    ri3-agent wait_for_change 400 200 800 600 --timeout 3
     ri3-agent i3_command '[class="foot"] focus'     # i3 commands for the windows in your session, not for the user's
-    echo '{"actions": [{"action": "key", "text": "ctrl+l"}, {"action": "type", "text": "example.com\n"}],
-           "screenshot": true}' | ri3-agent batch  # several steps in one go, then a screenshot once the screen is still
+    echo '{"actions": [{"action": "key", "text": "ctrl+s"},
+                       {"action": "wait_for_window", "title": "Save As", "focused": true, "timeout": 3},
+                       {"action": "expect_focus", "title": "Save As"},
+                       {"action": "type", "text": "out.txt\n"}],
+           "screenshot": true}' | ri3-agent batch  # multi-step flow in one call, ending with a settled screenshot
     ri3-agent session stop NAME                     # when you are done; closes everything in it
 
-- `ri3-agent --help` lists all actions, `ri3-agent mcp` is the same as an MCP server. Each call there costs a round trip
-  of yours: `batch` runs a list of actions in one, stops at the first that fails and says which (`failed_at`, `done`),
-  and can end with a screenshot or zoom.
+- **Work fastest with large `batch` calls.** Every separate tool call costs a full model round trip, while a `batch` runs
+  dozens of steps in milliseconds on one connection and ends with a single settled `screenshot` or `zoom`. Use
+  `wait_for_window` (`title` and/or `app_id`, exact or with `"regex": true`, optional `"focused": true` and `"timeout"`),
+  `expect_focus` (stops the batch with `focus_changed` if focus is elsewhere), and `wait_for_change` (waits until pixels
+  in a `region` or the whole screen change) inside the batch instead of splitting into extra turns. A batch stops at the
+  first failure (`failed_at`, `done`, `code`) and still takes the final picture if requested so you see where it stopped.
+- Screenshots wait for the screen to settle after the last action (at least one frame after it, or confirmation that
+  nothing changed, then a short quiet moment) and return immediately when the screen is already still. They default to
+  1280x800; pass `scale` (`--scale`, 0.25–1.0) for a smaller preview — action coordinates always stay in 1280x800 pixels.
+- `ri3-agent --help` lists all actions, `ri3-agent mcp` is the same as an MCP server.
 - `user_in_control`: the user clicked or typed in your session and is working in it, for example to log in for you.
   Nothing was done. `ri3-agent wait_for_control [SECONDS]` waits until they leave its window, or until two minutes
   without input; take a new screenshot then, as they changed things. Screenshots work meanwhile. `session_status` and
@@ -56,8 +69,8 @@ step in. It looks the same to you whatever they do with that window, also while 
 - Everything you start with `launch` ends with the session.
 - Failures say `"success": false` with an `error` for you to read and a `code`: `user_in_control`; `no_session` (start
   it); `out_of_screen` (a coordinate beside the screenshot); `invalid_params`; `not_found`; `unknown_action`;
-  `command_failed` (`launch` or `--command`); `focus_changed` (a secret was not typed); `timeout`; `session_stopping`;
-  `no_ri3`; `failed` for anything else.
+  `command_failed` (`launch` or `--command`); `focus_changed` (`expect_focus` failed or a secret was not typed);
+  `timeout`; `session_stopping`; `no_ri3`; `failed` for anything else.
 
 ## Which tools work
 

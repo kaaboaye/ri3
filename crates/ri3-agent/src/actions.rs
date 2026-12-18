@@ -63,7 +63,7 @@ fn at() -> Value {
 pub const ACTIONS: &[Action] = &[
     Action {
         name: "screenshot",
-        description: "Take a screenshot of the session (default full 1280x800). Coordinates of all other actions are always in full 1280x800 pixels.",
+        description: "Take a settled screenshot of the session (default full 1280x800). Coordinates of all other actions are always in full 1280x800 pixels. Prefer ending a batch with screenshot: true instead of calling this separately after actions.",
         params: || json!({
             "scale": { "type": "number", "description": "optional scale factor 0.25-1.0 for a smaller preview image (default 1.0); action coordinates stay in 1280x800 pixels" },
         }),
@@ -71,7 +71,7 @@ pub const ACTIONS: &[Action] = &[
     },
     Action {
         name: "zoom",
-        description: "Screenshot of a region at full resolution, for reading small text.",
+        description: "Settled screenshot of a region at full resolution, for reading small text. Can also be requested at the end of a batch.",
         params: || json!({ "region": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "[x0, y0, x1, y1] in screenshot pixels" } }),
         required: &["region"],
     },

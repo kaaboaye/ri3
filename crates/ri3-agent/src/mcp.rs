@@ -131,8 +131,11 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                 "serverInfo": { "name": "ri3-agent", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": format!(
                     "Computer use in a ri3 agent session, a desktop of your own (1280x800) that the user sees as a window. \
-                     Start with session_start, then take a screenshot; coordinates are pixels of the screenshot. Several \
-                     steps in a row go faster in one batch, which can end with a screenshot. Errors have a code in \
+                     Start with session_start, then take a screenshot; action coordinates are always in full 1280x800 pixels \
+                     (even if screenshot scale < 1). For speed, group multi-step sequences into one batch call with \
+                     screenshot: true (or zoom) at the end instead of making separate calls: use wait_for_window, \
+                     expect_focus and wait_for_change inside the batch to wait for dialogs or UI updates and stop safely if \
+                     focus moves. Screenshots settle automatically after the last action. Errors have a code in \
                      structuredContent: user_in_control means the user is working in the session and nothing was done, so \
                      call wait_for_control and take a new screenshot. To type a secret, give type a from_command (e.g. op \
                      read): you never see it.{}",
