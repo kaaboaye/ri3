@@ -66,6 +66,12 @@ tell the developer what to try, remove the worktree.
 - `surface missing from known popups` in the log, now and then in everyday work (Thunderbird, Chromium): most likely
   an app asks for a grab for a menu and destroys it before its next commit; smithay keeps the asked grab and only logs.
   Harmless; smithay could forget the grab when the popup goes (`wayland/shell/xdg/mod.rs`). Found by `./health`.
+- `zbus::connection: Failed to parse NameLost signal … failed to receive message` (span `monitor_name_lost`, name
+  `org.freedesktop.impl.portal.desktop.ri3session`) after agent sessions end: the session's dbus-daemon goes before the
+  nested ri3's portal settings bridge (`agent/settings.rs`). Harmless. Found by `./health` 2026-12-18.
+- `calloop::loop_logic: Received an event for non-existent source` twice an hour in everyday work: a timer removed and
+  inserted again (about 3 times a second) while its event was waiting; the event is dropped, which is right. Moving the
+  deadline of the existing timer instead would avoid it. Found by `./health` 2026-12-18.
 - `Failed to render texture …, import for wrong devices` in the log now and then: a window's contents were not drawn for a
   frame. Found by `./health` on 2026-12-17.
 - `vt_switch` failed once at its first step (Mod+Return opened no terminal), not seen again in 40 runs.
