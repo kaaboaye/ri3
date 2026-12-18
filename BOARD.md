@@ -16,13 +16,12 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | The rest of Next 1, put together from two agents: frames that answer a key tear at once for 100 ms (finished picture xfce4 resize 24 → 11 ms, foot open 33 → 19), hidden windows configured after the layout is shown (xfce4 tabs 18.6 → 9 ms), the window's background color where it has not drawn yet instead of stretched edges, one option to show layouts at once like X | subagent "dogonić i3" (Opus) | Neon's and Opus's branches; recorded before it goes live |
 | The benchmark counts CPU work too (perf counters: instructions, cycles, CPU time over all threads, context switches, how many cores at once; cache and TLB misses, page faults, allocations, memory growth), for i3 with its X server and ri3 with Xwayland and ri3-session, per operation and idle: ri3 must not be quicker only by using more cores or doing more. Then Astra, Neon and Opus each analyse and optimise with it | subagent "liczniki CPU" (Opus), then three | asked by the developer 2026-12-18 |
-| xdg-toplevel-drag (browser tabs dragged out as windows, tried with Chromium), tablets (tablet-v2), xdg-session-management (GTK 4, Qt 6 and Firefox use it): done, in review (does the new ri3 work under the ri3-session of the current login?) and tests | subagent "protokoły 3" (Neon) | branch toplevel-drag-tablet-session-management |
-| Portals RemoteDesktop and InputCapture (libei): done, a security review found what has to be fixed first (Super+Escape can be blocked; unbounded scrolling freezes ri3; held keys at the lock; signed `restore_data` and revoking; and more) | subagent "portale" (Neon) | the session bus check for all portals is on `main` |
+| Portals RemoteDesktop and InputCapture (libei): done, two rounds of security review fixed (Super+Escape and `[Stop]` reachable while capturing, no capture while a key is held, signed `restore_data`, durable revoking, and more). The third round found one thing left: an app with a granted EIS session can pass file descriptors that ri3 keeps, until ri3 runs out of them | subagent "portale" (Opus, after Neon) | the session bus check for all portals is on `main` |
 | Restarts and saving: the layout saved half a second late (a crash forgets the last change), a restart that sometimes holds the old picture for a second, a window hidden by an empty buffer that comes back empty, the accessibility bus after the first login, `surface missing from known popups` | subagent "restart i drobne" (Neon) | from Later |
-| Moving the mouse costs ri3 a fifth of a core (main thread 21–23 % in htop, another thread 5–8 %, idle 0.7 %; 4K, xfce4-terminal and Chromium): on i3 the X server moves the cursor for almost nothing. Most of it when the pointer crosses windows (focus follows the mouse: a focus change each time), less but still a lot inside one window. Find where it goes (per motion event or per frame), compare with i3 on Xorg moving the same mouse, bring it down | subagent "kursor CPU" (Neon): done, in review. In the VM at 1000 Hz: inside a terminal 10.3 → 4.6 % (i3 + Xorg 5.1), crossing windows 23.5 → 8.4 % (6.6), over Chromium 14.4 → 6.4 % (3.8); a cursor move no longer redraws the picture, only the cursor plane (Xorg makes a DRM commit for each of 1000 events a second, ri3 one a refresh) | reported by the developer with a video 2026-12-18 |
+| Moving the mouse costs ri3 a fifth of a core (main thread 21–23 % in htop, another thread 5–8 %, idle 0.7 %; 4K, xfce4-terminal and Chromium): on i3 the X server moves the cursor for almost nothing. Most of it when the pointer crosses windows (focus follows the mouse: a focus change each time), less but still a lot inside one window. Find where it goes (per motion event or per frame), compare with i3 on Xorg moving the same mouse, bring it down | subagent "kursor CPU" (Neon, then Opus): the review found three things next to the fast path (focus can stick on an old window rectangle, a window opened on a hidden workspace gets no frames, titlebar texts pile up while only the cursor moves on a second monitor), being fixed. In the VM at 1000 Hz: inside a terminal 10.3 → 4.6 % (i3 + Xorg 5.1), crossing windows 23.5 → 8.4 % (6.6), over Chromium 14.4 → 6.4 % (3.8); a cursor move no longer redraws the picture, only the cursor plane (Xorg makes a DRM commit for each of 1000 events a second, ri3 one a refresh) | reported by the developer with a video 2026-12-18 |
 | A standing efficiency suite, so that ri3 stays optimised everywhere, not fixed once: everyday workloads in the VM on the real `udev` backend (idle, moving the mouse at 1000 Hz over a terminal and Chromium, typing, scrolling, a video windowed and fullscreen, dragging and resizing a floating window, switching workspaces, 50 windows, sharing the screen) for ri3 and for i3 on Xorg, counting CPU, instructions, cache misses, wakeups, frames drawn, memory growth; limits against i3 and against the last baseline, a `--check` that fails on a regression, run after changes to rendering or input and every day on `main` | subagent "benchmarki wydajności" (Opus), with the CPU counters | asked by the developer 2026-12-18 |
 | MCP and `ri3-agent` quicker (the developer: "should work much faster"): time each tool call inside ri3-agent (action, settling, screenshot encoding, transport) and bring it down; `settled: true` came with a picture from before the action (settling counted idle time from before it); conditions inside `batch` (wait for a window by title, check that a window still has the focus) so batches can be longer | subagent "MCP szybciej" (Neon): done (screenshot 272 → 13 ms, zoom 259 → 2, a batch of 500 actions 373 → 11, settling waits for a frame after the action, `wait_for_window`, `expect_focus`, `wait_for_change`), in review | feedback of an agent using it, 2026-12-18: 9/10. Once in, that agent tests again, and so on until the MCP is the best there is |
-| MCP: the accessibility tree (AT-SPI): list, click and fill elements by name (GTK 3, Chromium, Qt 6); `type` with `from_command` checks the page's domain over HTTPS three times (before, right before typing, after), also through iframes and redirects; each agent session has its own accessibility bus | subagent "AT-SPI" (Neon): the security review found it not safe for real passwords yet (the target can change between the check and the typing, an unreadable parent frame passes, any subdomain passes, a screenshot after typing can show the password); being fixed | |
+| MCP: the accessibility tree (AT-SPI): list, click and fill elements by name (GTK 3, Chromium, Qt 6); `type` with `from_command` checks the page's domain over HTTPS three times (before, right before typing, after), also through iframes and redirects; each agent session has its own accessibility bus | subagent "AT-SPI" (Neon, then Opus): the second security review found it still not safe for real passwords (typing without a domain to check, a page moving the focus between two characters, error messages that echo what was typed, a screenshot in a later call, two windows with the same title); being fixed | |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | proofs in tests/security, to become regression tests |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
@@ -44,8 +43,7 @@ tell the developer what to try, remove the worktree.
    showing a layout at once). GTK on X11 draws a new focus in 4–15 ms, which is GTK and XRender, not ri3 (measured);
    with tearing it often misses half a refresh. XDamage instead of the fixed hold of at most 5 ms was measured: no gain.
 2. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
-3. xdg-toplevel-drag (browser tabs dragged out as windows), portals RemoteDesktop and InputCapture, tablets,
-   xdg-session-management.
+3. Portals RemoteDesktop and InputCapture (see Now).
 
 ## Waiting for the developer
 
@@ -66,8 +64,6 @@ tell the developer what to try, remove the worktree.
 - `surface missing from known popups` in the log, now and then in everyday work (Thunderbird, Chromium): most likely
   an app asks for a grab for a menu and destroys it before its next commit; smithay keeps the asked grab and only logs.
   Harmless; smithay could forget the grab when the popup goes (`wayland/shell/xdg/mod.rs`). Found by `./health`.
-- ri3 panicked once in e2e `screencast` during a full run on a busy machine (2026-12-18, with the portal sender
-  check); the log was overwritten before it was read, and four runs since showed no panic. Watch for it.
 - `zbus::connection: Failed to parse NameLost signal … failed to receive message` (span `monitor_name_lost`, name
   `org.freedesktop.impl.portal.desktop.ri3session`) after agent sessions end: the session's dbus-daemon goes before the
   nested ri3's portal settings bridge (`agent/settings.rs`). Harmless. Found by `./health` 2026-12-18.
@@ -129,6 +125,9 @@ tell the developer what to try, remove the worktree.
 
 ## Decided
 
+- 2026-12-18 Portals guard against sandboxed apps (Flatpak, snap) and ask the user; they are no barrier against the
+  user's own unsandboxed programs, which can already do anything through ri3's IPC socket (`exec`, as on i3). Grants
+  remembered in files of the user are therefore fine.
 - 2026-12-18 Agent sessions are not a security boundary: agents have the user's command line and files anyway, and no
   agent is assumed malicious. What keeps them in their session guards against accidents only; no sandbox for them.
 - 2026-12-18 Subagents: whichever model fits the task, freely. So far Gemini 4 Neon finds the most (its changes need a
@@ -146,6 +145,10 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 Browser tabs dragged out of Chromium become windows of their own and tile where they are dropped
+  (xdg-toplevel-drag), drawing tablets with pressure and tilt (tablet-v2; a tablet clicks like a mouse in apps without
+  tablet support), and GTK 4, Qt 6 and Firefox put their windows back where they were after a restart
+  (xdg-session-management).
 - 2026-12-18 X11 as on i3: dock windows (polybar, tint2, xfce4-panel) go to the dock area of their monitor and come
   back after it sleeps, `_NET_WM_VISIBLE_NAME`, X11 window icons from `_NET_WM_ICON` in titlebars (fetched off the main
   thread, only when shown), no defunct `Xwayland` child under ri3-session (smithay fork). tests/e2e/ewmh finds no
