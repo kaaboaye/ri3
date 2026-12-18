@@ -8,7 +8,7 @@ Starts a headless parent `ri3` in a private runtime directory, spawns `ri3-agent
 starts an agent session (a nested CPU-rendered `ri3` at 1280x800), opens a GTK 3 text window
 with dense colored content, and measures each tool call N times (p50 and p95).
 
-When `ri3` and `ri3-agent` support `RI3_AGENT_TIMINGS`, also records and prints the per-phase
+When `ri3` and `ri3-agent` support `RI3_AGENT_TIMINGS_FILE`, also records and prints the per-phase
 breakdown: request receive, session connect, action, settle, capture, encode, base64, IPC
 transfer, and response send.
 """
@@ -237,7 +237,7 @@ def run_benchmark(args):
     for var in ("WAYLAND_DISPLAY", "DISPLAY", "RI3_AGENT_SESSION"):
         env.pop(var, None)
     if timings_path:
-        env["RI3_AGENT_TIMINGS"] = timings_path
+        env["RI3_AGENT_TIMINGS_FILE"] = timings_path
 
     ri3_proc = subprocess.Popen(
         [

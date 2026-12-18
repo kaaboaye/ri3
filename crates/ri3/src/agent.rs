@@ -26,7 +26,7 @@ use smithay::input::keyboard::{KeymapFileId, Keysym, xkb};
 use smithay::input::pointer::AxisFrame;
 use smithay::reexports::rustix::process::{Pid, Signal, getppid, kill_process};
 use smithay::reexports::wayland_server::Resource;
-use smithay::utils::{Logical, Point};
+use smithay::utils::{Logical, Physical, Point, Rectangle};
 
 use crate::backend::{Backend, RgbImage};
 use ri3_config::command::KillMode;
@@ -59,8 +59,8 @@ pub struct AgentState {
     changed: Instant,
     /// Incremented every time a rendered frame actually changed the picture.
     frame_seq: u64,
-    /// When the last mutating agent action ran, and `frame_seq` at that moment.
-    last_action: Option<(Instant, u64)>,
+    /// When the last mutating agent action ran.
+    last_action: Option<Instant>,
     /// Asynchronous agent waits (settle, window/change conditions).
     waits: wait::Waits,
     /// Cached keymap lookup table, invalidated whenever the seat's keymap changes.
@@ -73,7 +73,7 @@ impl AgentState {
     }
 
     pub fn record_action(&mut self) {
-        self.last_action = Some((Instant::now(), self.frame_seq));
+        self.last_action = Some(Instant::now());
     }
 }
 
@@ -326,21 +326,42 @@ impl Ri3 {
     }
 
     /// Called right after `render()` finishes on a session output.
-    pub fn agent_frame_rendered(&mut self, changed: bool) {
+    pub fn agent_frame_rendered(&mut self, changed: bool, damage: &[Rectangle<i32, Physical>]) {
         if changed {
             self.agent.frame_seq += 1;
             self.agent.changed = Instant::now();
+            if !self.agent.waits.is_empty() {
+                self.mark_change_waits_for_damage(damage);
+            }
         }
         if !self.agent.waits.is_empty() {
             self.poll_agent_waits();
         }
     }
 
+    pub(super) fn primary_output_physical_size(&self) -> (i32, i32) {
+        self.space
+            .outputs()
+            .next()
+            .and_then(|o| o.current_mode())
+            .map_or(DESKTOP, |m| (m.size.w, m.size.h))
+    }
+
+    pub(super) fn region_physical_rect(&self, region: [f64; 4]) -> (Rectangle<i32, Physical>, (i32, i32)) {
+        let size = self.primary_output_physical_size();
+        let scale = self.scale_to_screenshot_width(size.0.max(1) as u32);
+        (region_to_physical_rect(region, size, scale), size)
+    }
+
     /// Reads the current output pixels into an [`RgbImage`], directly from the backend's CPU framebuffer when
     /// available (avoiding an offscreen re-render) and falling back to offscreen rendering otherwise.
     fn capture_rgb(&mut self, region: Option<[f64; 4]>, scale_factor: f64) -> Result<RgbImage, Failure> {
         let output = self.space.outputs().next().cloned().ok_or(Failure::new("failed", "no output"))?;
-        if self.backend.has_cpu_framebuffer(&output) {
+        // Never bypass layout frame holds or scheduled frame pacing by forcing a direct `render()`.
+        if self.backend.has_cpu_framebuffer(&output)
+            && !self.layouts.holds_frames()
+            && !self.frame_clock.is_scheduled()
+        {
             if self.needs_redraw || !self.damaged_outputs.is_empty() || self.backend.cpu_framebuffer(&output).is_none() {
                 self.render();
             }
@@ -391,14 +412,16 @@ impl Ri3 {
         }
     }
 
-    /// Computes a fast 64-bit FNV-1a hash of the pixels in `region` (screenshot coordinates).
+    /// Computes a fast 64-bit word hash of the pixels in `region` (screenshot coordinates).
     /// When `render_if_dirty` is false, reads the current CPU framebuffer without flushing pending redraws
     /// so a change already in flight is still detected when it renders.
     pub(super) fn region_hash(&mut self, region: [f64; 4], render_if_dirty: bool) -> Result<u64, Failure> {
         let output = self.space.outputs().next().cloned().ok_or(Failure::new("failed", "no output"))?;
         if self.backend.has_cpu_framebuffer(&output) {
-            if self.backend.cpu_framebuffer(&output).is_none()
-                || (render_if_dirty && (self.needs_redraw || !self.damaged_outputs.is_empty()))
+            let can_render = !self.layouts.holds_frames() && !self.frame_clock.is_scheduled();
+            if can_render
+                && (self.backend.cpu_framebuffer(&output).is_none()
+                    || (render_if_dirty && (self.needs_redraw || !self.damaged_outputs.is_empty())))
             {
                 self.render();
             }
@@ -408,11 +431,11 @@ impl Ri3 {
                 let pixels = unsafe { std::slice::from_raw_parts(img.data().cast::<u8>(), stride * h) };
                 let s = self.scale_to_screenshot_width(w as u32);
                 let [x0, y0, x1, y1] = region;
-                return Ok(fnv1a_region(pixels, w, h, stride, x0 / s, y0 / s, x1 / s, y1 / s));
+                return Ok(hash_region_u64(pixels, w, h, stride, x0 / s, y0 / s, x1 / s, y1 / s));
             }
         }
         let img = self.capture_rgb(Some(region), 1.0)?;
-        Ok(fnv1a_bytes(&img.rgb))
+        Ok(hash_bytes_u64(&img.rgb))
     }
 
     pub(super) fn parse_region(&self, v: &Value, name: &str) -> Result<[f64; 4], Failure> {
@@ -463,13 +486,13 @@ impl Ri3 {
                 control::idle_limit().as_secs()
             )));
         }
-        if action == "screenshot" && r["settle"] == true {
+        if action == "screenshot" && r["settle"] == true && self.agent_name.is_some() {
             return match Self::parse_scale(&r["scale"]) {
                 Ok(scale) => self.start_settled_shot(client_id, message_type, wait::ShotKind::Screenshot { scale }),
                 Err(failure) => Some(failure.reply()),
             };
         }
-        if action == "zoom" && r["settle"] == true {
+        if action == "zoom" && r["settle"] == true && self.agent_name.is_some() {
             return match self.parse_region(&r["region"], "zoom") {
                 Ok(region) => self.start_settled_shot(client_id, message_type, wait::ShotKind::Zoom(region)),
                 Err(failure) => Some(failure.reply()),
@@ -770,7 +793,7 @@ impl Ri3 {
 
 fn timings_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("RI3_AGENT_TIMINGS").is_some_and(|v| !v.is_empty()))
+    *ENABLED.get_or_init(|| std::env::var_os("RI3_AGENT_TIMINGS_FILE").is_some_and(|v| !v.is_empty()))
 }
 
 fn image_reply(shot: &RgbImage, capture_us: Option<u64>) -> Value {
@@ -901,17 +924,66 @@ fn crop_to_rgb(
     RgbImage { width: w as u32, height: h as u32, rgb }
 }
 
-fn fnv1a_bytes(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
+pub(super) fn region_to_physical_rect([x0, y0, x1, y1]: [f64; 4], (pw, ph): (i32, i32), scale: f64) -> Rectangle<i32, Physical> {
+    let lo_x = (x0.min(x1) / scale).floor().max(0.0) as i32;
+    let hi_x = (x0.max(x1) / scale).ceil().min(pw as f64) as i32;
+    let lo_y = (y0.min(y1) / scale).floor().max(0.0) as i32;
+    let hi_y = (y0.max(y1) / scale).ceil().min(ph as f64) as i32;
+    Rectangle::new((lo_x, lo_y).into(), ((hi_x - lo_x).max(1), (hi_y - lo_y).max(1)).into())
+}
+
+/// Fast 4-lane 64-bit word hash for pixel rows (breaks serial multiply chains for ILP speed).
+fn hash_slice_u64(state: &mut [u64; 4], bytes: &[u8]) {
+    const K0: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K1: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K2: u64 = 0x94d0_49bb_1331_11eb;
+    const K3: u64 = 0xd6e8_feb8_6659_fd93;
+
+    let (blocks, rest) = bytes.as_chunks::<32>();
+    for block in blocks {
+        let w0 = u64::from_ne_bytes(block[0..8].try_into().unwrap());
+        let w1 = u64::from_ne_bytes(block[8..16].try_into().unwrap());
+        let w2 = u64::from_ne_bytes(block[16..24].try_into().unwrap());
+        let w3 = u64::from_ne_bytes(block[24..32].try_into().unwrap());
+        state[0] = (state[0] ^ w0).wrapping_mul(K0);
+        state[1] = (state[1] ^ w1).wrapping_mul(K1);
+        state[2] = (state[2] ^ w2).wrapping_mul(K2);
+        state[3] = (state[3] ^ w3).wrapping_mul(K3);
     }
-    hash
+    let (words, tail) = rest.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        let w = u64::from_ne_bytes(*word);
+        state[i & 3] = (state[i & 3] ^ w).wrapping_mul(K0);
+    }
+    if !tail.is_empty() {
+        let mut last = 0u64;
+        for (i, &b) in tail.iter().enumerate() {
+            last |= u64::from(b) << (i * 8);
+        }
+        state[0] = (state[0] ^ last ^ (tail.len() as u64)).wrapping_mul(K1);
+    }
+}
+
+fn finish_hash_u64(state: [u64; 4]) -> u64 {
+    let mut h = state[0]
+        ^ state[1].rotate_left(17)
+        ^ state[2].rotate_left(31)
+        ^ state[3].rotate_left(47);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+fn hash_bytes_u64(bytes: &[u8]) -> u64 {
+    let mut state = [0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7344, 0xa409_3822_299f_31d0, 0x082e_fa98_ec4e_6c89];
+    hash_slice_u64(&mut state, bytes);
+    finish_hash_u64(state)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fnv1a_region(
+fn hash_region_u64(
     pixels: &[u8],
     src_w: usize,
     src_h: usize,
@@ -928,15 +1000,12 @@ fn fnv1a_region(
     let x1 = clamp(hi_x, src_w).max((x0 + 1).min(src_w));
     let y0 = clamp(lo_y, src_h.saturating_sub(1));
     let y1 = clamp(hi_y, src_h).max((y0 + 1).min(src_h));
-    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut state = [0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7344, 0xa409_3822_299f_31d0, 0x082e_fa98_ec4e_6c89];
     for y in y0..y1 {
         let row = &pixels[y * stride + x0 * 4..y * stride + x1 * 4];
-        for &b in row {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
+        hash_slice_u64(&mut state, row);
     }
-    hash
+    finish_hash_u64(state)
 }
 
 #[cfg(test)]
@@ -955,12 +1024,23 @@ mod tests {
     #[test]
     fn region_hash_only_tracks_pixels_inside_the_region() {
         let mut pixels = vec![10u8; 4 * 4 * 4];
-        let h0 = fnv1a_region(&pixels, 4, 4, 16, 1.0, 1.0, 3.0, 3.0);
+        let h0 = hash_region_u64(&pixels, 4, 4, 16, 1.0, 1.0, 3.0, 3.0);
         // Outside (0, 0)
         pixels[0] = 99;
-        assert_eq!(fnv1a_region(&pixels, 4, 4, 16, 1.0, 1.0, 3.0, 3.0), h0);
+        assert_eq!(hash_region_u64(&pixels, 4, 4, 16, 1.0, 1.0, 3.0, 3.0), h0);
         // Inside (2, 2)
         pixels[(2 * 4 + 2) * 4] = 99;
-        assert_ne!(fnv1a_region(&pixels, 4, 4, 16, 1.0, 1.0, 3.0, 3.0), h0);
+        assert_ne!(hash_region_u64(&pixels, 4, 4, 16, 1.0, 1.0, 3.0, 3.0), h0);
+    }
+
+    #[test]
+    fn word_hash_detects_tail_and_unaligned_changes() {
+        let mut buf = vec![0x55u8; 37];
+        let base = hash_bytes_u64(&buf);
+        for i in 0..buf.len() {
+            buf[i] ^= 1;
+            assert_ne!(hash_bytes_u64(&buf), base, "byte {i}");
+            buf[i] ^= 1;
+        }
     }
 }

@@ -177,6 +177,10 @@ def screenshots():
     time.sleep(0.5)
     answers = [json.loads(client.receive(piece=5000)[1]) for _ in range(20)]
     check("20 screenshots arrive at a client that reads them slowly", all(a.get("success") for a in answers), str(answers[0])[:200])
+    # Outside an agent session, settle is synchronous and waits are rejected so a client cannot queue waits on main ri3.
+    settled = json.loads(client.ask(RI3_AGENT, b'{"action": "screenshot", "settle": true}'))
+    rejected = json.loads(client.ask(RI3_AGENT, b'{"action": "wait_for_window", "title": "x", "timeout": 1}'))
+    check("main ri3 answers settle screenshots synchronously and rejects waits", settled.get("success") and "settled" not in settled and rejected.get("code") == "not_here", (settled.get("success"), "settled" in settled, rejected.get("code")))
 
 
 def large():

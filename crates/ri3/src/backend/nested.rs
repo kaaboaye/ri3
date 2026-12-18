@@ -18,7 +18,7 @@ use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode as LoopMode, PostAction};
 use smithay::reexports::pixman;
 use smithay::reexports::wayland_server::DisplayHandle;
-use smithay::utils::Transform;
+use smithay::utils::{Physical, Rectangle, Transform};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -349,26 +349,26 @@ impl Nested {
         true
     }
 
-    /// Returns whether the picture changed.
-    pub fn render(&mut self, scene: &mut Scene) -> bool {
+    /// Draws the output. Returns the damaged physical rectangles (empty if nothing changed).
+    pub fn render(&mut self, scene: &mut Scene) -> Vec<Rectangle<i32, Physical>> {
         let elements = scene.output_elements(&mut self.renderer, &self.output);
-        let Ok(mut framebuffer) = self.renderer.bind(&mut self.buffer) else { return false };
-        let mut changed = false;
+        let Ok(mut framebuffer) = self.renderer.bind(&mut self.buffer) else { return Vec::new() };
+        let mut damaged = Vec::new();
         // The buffer keeps the previous frame (until a resize replaces it).
         let age = if self.rendered_once { 1 } else { 0 };
         match self.damage_tracker.render_output(&mut self.renderer, &mut framebuffer, age, &elements, CLEAR_COLOR) {
             Ok(result) => {
                 self.rendered_once = true;
                 if let Some(damage) = result.damage {
-                    changed = true;
                     self.frames.damage(damage);
+                    damaged = damage.to_vec();
                 }
             }
             Err(err) => tracing::warn!(?err, "render failed"),
         }
         drop(framebuffer);
         self.present();
-        changed
+        damaged
     }
 
     /// Shows what has been drawn in the parent's window, if it is ready for a frame.

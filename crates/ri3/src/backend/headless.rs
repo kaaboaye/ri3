@@ -15,7 +15,7 @@ use smithay::desktop::{Space, Window};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::pixman;
 use smithay::reexports::wayland_server::DisplayHandle;
-use smithay::utils::{DeviceFd, Transform};
+use smithay::utils::{DeviceFd, Physical, Rectangle, Transform};
 
 use super::gpu::Gpus;
 use super::record::{self, Recording};
@@ -61,24 +61,24 @@ impl<B> Screen<B> {
         Screen { buffer, damage_tracker: OutputDamageTracker::from_output(output), rendered_once: false }
     }
 
-    /// Returns whether the picture changed.
-    fn render<R>(&mut self, renderer: &mut R, scene: &mut Scene, output: &Output) -> bool
+    /// Draws the output. Returns the damaged physical rectangles, or `None` if nothing changed.
+    fn render<R>(&mut self, renderer: &mut R, scene: &mut Scene, output: &Output) -> Option<Vec<Rectangle<i32, Physical>>>
     where
         R: Renderer + ImportAll + ImportMem + Bind<B>,
         R::TextureId: Send + Clone + Texture + 'static,
     {
         let elements = scene.output_elements(renderer, output);
-        let Ok(mut framebuffer) = renderer.bind(&mut self.buffer) else { return false };
+        let Ok(mut framebuffer) = renderer.bind(&mut self.buffer) else { return None };
         // The buffer keeps the previous frame, so only damaged regions need repainting.
         let age = if self.rendered_once { 1 } else { 0 };
         match self.damage_tracker.render_output(renderer, &mut framebuffer, age, &elements, CLEAR_COLOR) {
             Ok(result) => {
                 self.rendered_once = true;
-                result.damage.is_some()
+                result.damage.cloned()
             }
             Err(err) => {
                 tracing::warn!(?err, output = output.name(), "render failed");
-                false
+                None
             }
         }
     }
@@ -148,26 +148,37 @@ impl Headless {
         screen.rendered_once.then_some(&screen.buffer)
     }
 
-    /// Returns whether any picture changed.
-    pub fn render(&mut self, scene: &mut Scene) -> bool {
+    /// Draws all outputs. Returns whether any picture changed and the primary output's physical damage rects.
+    pub fn render(&mut self, scene: &mut Scene) -> (bool, Vec<Rectangle<i32, Physical>>) {
         let mut changed = false;
+        let mut primary_damage = Vec::new();
         match &mut self.painter {
             Painter::Cpu { renderer, screens, recordings } => {
-                for ((screen, output), recording) in screens.iter_mut().zip(&self.outputs).zip(recordings) {
-                    if screen.render(renderer, scene, output) {
+                for (index, ((screen, output), recording)) in
+                    screens.iter_mut().zip(&self.outputs).zip(recordings).enumerate()
+                {
+                    if let Some(damage) = screen.render(renderer, scene, output) {
                         changed = true;
+                        if index == 0 {
+                            primary_damage = damage;
+                        }
                         record(recording, &screen.buffer);
                     }
                 }
             }
             Painter::Gpu { gpus, screens, .. } => {
-                let Ok(mut renderer) = gpus.renderer(gpus.primary) else { return false };
-                for (screen, output) in screens.iter_mut().zip(&self.outputs) {
-                    changed |= screen.render(&mut renderer, scene, output);
+                let Ok(mut renderer) = gpus.renderer(gpus.primary) else { return (false, Vec::new()) };
+                for (index, (screen, output)) in screens.iter_mut().zip(&self.outputs).enumerate() {
+                    if let Some(damage) = screen.render(&mut renderer, scene, output) {
+                        changed = true;
+                        if index == 0 {
+                            primary_damage = damage;
+                        }
+                    }
                 }
             }
         }
-        changed
+        (changed, primary_damage)
     }
 
     pub fn with_renderer<J: RendererJob>(&mut self, job: J) -> Result<J::Output, String> {

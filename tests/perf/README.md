@@ -104,6 +104,6 @@ on the CPU (pixman), so "animating" numbers measure pixman, not what the GPU doe
     ./dev tests/perf/agent.py --json target/agent.json
 
 It opens a GTK 3 text window inside a 1280×800 nested session so screenshots have realistic content and actions cause
-real redraws. With `RI3_AGENT_TIMINGS` (enabled by default in the script, off in normal runs), `ri3` and `ri3-agent`
+real redraws. With `RI3_AGENT_TIMINGS_FILE` (a path set by the script, unset in normal runs), `ri3` and `ri3-agent`
 record each phase: request receive (`recv`), session connect (`conn`), action execution (`act`), settling (`settl`),
 capture (`capt`), image encoding (`enc`), base64 (`b64`), IPC transfer (`ipc`) and MCP response send (`send`).

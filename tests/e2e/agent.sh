@@ -128,15 +128,16 @@ def set_color(hex_color):
 def on_key(_, ev):
     name = Gdk.keyval_name(ev.keyval)
     if name == "Return":
-        # Delayed redraw after a key press (like Mousepad searching and highlighting).
-        GLib.timeout_add(60, set_color, "#1edc1e")  # green
+        # Delayed redraw after a key press (200 ms, e.g. slow search or SPA update).
+        GLib.timeout_add(200, set_color, "#1edc1e")  # green
     elif name == "space":
-        # Two consecutive frames: intermediate blue, then final yellow.
-        GLib.timeout_add(25, set_color, "#1e1edc")  # blue
-        GLib.timeout_add(50, set_color, "#dcdc1e")  # yellow
+        # Two-stage redraw: fast minor feedback (15 ms, e.g. :active/hover/menu close),
+        # followed by the real reaction 185 ms later (200 ms total).
+        GLib.timeout_add(15, set_color, "#1e1edc")   # blue (minor)
+        GLib.timeout_add(200, set_color, "#dcdc1e")  # yellow (real)
     elif name == "a":
-        # Standalone key followed by standalone screenshot.
-        GLib.timeout_add(60, set_color, "#1e1edc")  # blue
+        # Standalone key followed by standalone screenshot (180 ms delay).
+        GLib.timeout_add(180, set_color, "#1e1edc")  # blue
     return False
 
 set_color("#dc1e1e")  # red
@@ -158,14 +159,14 @@ else: print(f'other({r},{g},{b})')
 "; }
 # Wait until idle >300ms so the old settle bug (counting idle time from before the action) triggers.
 sleep 0.4
-check "delayed redraw after key is captured" "$(echo '{"actions": [{"action": "key", "text": "Return"}], "screenshot": true}' \
+check "delayed redraw (200 ms) after key is captured" "$(echo '{"actions": [{"action": "key", "text": "Return"}], "screenshot": true}' \
     | $A batch -o "$E/agent-settle-1.png" | field "r['success'], r.get('settled')") $(pixel_name "$E/agent-settle-1.png")" "True True green"
 sleep 0.4
-check "multi-frame redraw settles on final frame" "$(echo '{"actions": [{"action": "key", "text": "space"}], "screenshot": true}' \
+check "two-stage redraw (15 ms minor + 200 ms real) settles on final frame" "$(echo '{"actions": [{"action": "key", "text": "space"}], "screenshot": true}' \
     | $A batch -o "$E/agent-settle-2.png" | field "r['success'], r.get('settled')") $(pixel_name "$E/agent-settle-2.png")" "True True yellow"
 sleep 0.4
 $A key a >/dev/null
-check "standalone screenshot waits for delayed redraw" "$($A screenshot -o "$E/agent-settle-3.png" | field "r['success'], r.get('settled')") $(pixel_name "$E/agent-settle-3.png")" "True True blue"
+check "standalone screenshot waits for 180 ms delayed redraw" "$($A screenshot -o "$E/agent-settle-3.png" | field "r['success'], r.get('settled')") $(pixel_name "$E/agent-settle-3.png")" "True True blue"
 check "scaled screenshot on request" "$($A screenshot --scale 0.5 -o "$E/agent-half.png" | field "r['width'], r['height']")" "640 400"
 
 echo "== conditions"
@@ -193,6 +194,30 @@ check "batch wait_for_change catches delayed color change" "$(echo '{"actions": 
     {"action": "wait_for_change", "region": [400, 200, 800, 600], "timeout": 2}
 ], "screenshot": true}' | $A batch -o "$E/agent-cond-3.png" | field "r['success'], r['done'], r['results'][1]['changed']") $(pixel_name "$E/agent-cond-3.png")" "True 2 True green"
 check "wait_for_change times out when screen is still" "$($A wait_for_change 400 200 800 600 --timeout 0.15 | field "r['success'], r.get('code')")" "False timeout"
+
+# Pipelined IPC requests keep strict FIFO order even with a deferred wait, and survive shutdown(SHUT_WR).
+check "pipelined deferred IPC keeps order after shutdown(WR)" "$(python3 - "$XDG_RUNTIME_DIR/ri3/agent-demo.sock" <<'PY'
+import json, os, socket, struct, sys
+def enc(obj):
+    p = json.dumps(obj).encode()
+    return b"i3-ipc" + struct.pack("=II", len(p), 0x7269_0001) + p
+def recv(s):
+    h = b""
+    while len(h) < 14: h += s.recv(14 - len(h))
+    n, _ = struct.unpack("=II", h[6:])
+    d = b""
+    while len(d) < n: d += s.recv(n - len(d))
+    return json.loads(d)
+s = socket.socket(socket.AF_UNIX)
+s.connect(os.path.realpath(sys.argv[1]))
+# Send a deferred wait (120 ms timeout) followed immediately by a fast windows query, then half-close write end.
+s.sendall(enc({"action": "wait_for_window", "title": "no-such-window", "timeout": 0.12}) + enc({"action": "windows"}))
+s.shutdown(socket.SHUT_WR)
+r1, r2 = recv(s), recv(s)
+s.close()
+print(r1.get("code"), r2.get("success"), "windows" in r2)
+PY
+)" "timeout True True"
 
 $A i3_command '[title="delayed-redraw"] kill' >/dev/null
 $A i3_command '[title="inside"] focus' >/dev/null

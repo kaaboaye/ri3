@@ -52,9 +52,12 @@ step in. It looks the same to you whatever they do with that window, also while 
   `expect_focus` (stops the batch with `focus_changed` if focus is elsewhere), and `wait_for_change` (waits until pixels
   in a `region` or the whole screen change) inside the batch instead of splitting into extra turns. A batch stops at the
   first failure (`failed_at`, `done`, `code`) and still takes the final picture if requested so you see where it stopped.
-- Screenshots wait for the screen to settle after the last action (at least one frame after it, or confirmation that
-  nothing changed, then a short quiet moment) and return immediately when the screen is already still. They default to
-  1280x800; pass `scale` (`--scale`, 0.25–1.0) for a smaller preview — action coordinates always stay in 1280x800 pixels.
+- Screenshots wait for the screen to settle after the last action (keeping a ~260 ms reaction window open even after a
+  brief hover or menu-close frame, plus ~80 ms of stillness after the last frame) and return immediately when the screen
+  is already still. For slower reactions (page loads, network requests, heavy file dialogs that take more than ~300 ms
+  to appear), put `wait_for_window` or `wait_for_change` in the batch before continuing instead of relying on automatic
+  settling alone. Screenshots default to 1280x800; pass `scale` (`--scale`, 0.25–1.0) for a smaller preview — action
+  coordinates always stay in 1280x800 pixels.
 - `ri3-agent --help` lists all actions, `ri3-agent mcp` is the same as an MCP server.
 - `user_in_control`: the user clicked or typed in your session and is working in it, for example to log in for you.
   Nothing was done. `ri3-agent wait_for_control [SECONDS]` waits until they leave its window, or until two minutes

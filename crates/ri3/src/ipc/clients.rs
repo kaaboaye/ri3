@@ -55,8 +55,17 @@ struct IpcClient {
     postponed: bool,
     /// Its requests wait until it has read enough.
     paused: bool,
+    /// Waiting for an asynchronous reply (e.g. settled screenshot or wait_for_window); no further requests are
+    /// decoded until it is sent, keeping replies in strict request order like i3.
+    pending_reply: bool,
     /// It sends no more requests, only what waits for it is left.
     finished: bool,
+}
+
+impl IpcClient {
+    fn reader_disabled(&self) -> bool {
+        self.paused || self.finished || self.pending_reply
+    }
 }
 
 /// Messages a client has not taken yet.
@@ -170,6 +179,7 @@ impl Ri3 {
             waiting: None,
             postponed: false,
             paused: false,
+            pending_reply: false,
             finished: false,
         };
         self.ipc_clients.clients.insert(id, client);
@@ -183,7 +193,7 @@ impl Ri3 {
         // be more for them.
         let _ = client.stream.shutdown(Shutdown::Both);
         self.loop_handle.insert_idle(move |state| {
-            if client.paused || client.finished {
+            if client.reader_disabled() {
                 // Only what is watched for can be taken out without a complaint in the log.
                 let _ = state.loop_handle.enable(&client.reader);
             }
@@ -211,8 +221,8 @@ impl Ri3 {
         }
         let mut buffer = [0; 16 * 1024];
         match (&*client.stream).read(&mut buffer) {
-            // It may still be reading.
-            Ok(0) if client.waiting.is_some() => {
+            // It may still be reading, or waiting on an asynchronous reply.
+            Ok(0) if client.waiting.is_some() || client.pending_reply => {
                 client.finished = true;
                 return PostAction::Disable;
             }
@@ -225,7 +235,7 @@ impl Ri3 {
         }
         self.serve_ipc_client(id);
         match self.ipc_clients.clients.get(&id) {
-            Some(client) if client.paused => PostAction::Disable,
+            Some(client) if client.reader_disabled() => PostAction::Disable,
             Some(_) => PostAction::Continue,
             None => PostAction::Remove,
         }
@@ -236,6 +246,9 @@ impl Ri3 {
         loop {
             let over = self.ipc_clients.turn_is_over();
             let Some(client) = self.ipc_clients.clients.get_mut(&id) else { return };
+            if client.pending_reply {
+                return;
+            }
             client.paused = client.outbox.bytes > ENOUGH;
             if client.paused {
                 return;
@@ -250,8 +263,14 @@ impl Ri3 {
                 Err(err) => return self.disconnect_ipc_client(id, &err.to_string()),
             };
             self.ipc_clients.turn.get_or_insert_with(Instant::now);
-            if let Some(reply) = self.handle_ipc(id, message_type, &payload) {
-                self.send_to_ipc_client(id, encode(message_type, &reply).into());
+            match self.handle_ipc(id, message_type, &payload) {
+                Some(reply) => self.send_to_ipc_client(id, encode(message_type, &reply).into()),
+                None => {
+                    if let Some(client) = self.ipc_clients.clients.get_mut(&id) {
+                        client.pending_reply = true;
+                    }
+                    return;
+                }
             }
             // i3 sends the first tick event right after a successful tick subscription.
             if message_type == MessageType::Subscribe as u32 && self.ipc_clients.is_subscribed(id, EventType::Tick) {
@@ -269,6 +288,7 @@ impl Ri3 {
             let go_on = self.loop_handle.insert_source(Timer::immediate(), move |_, _, state| {
                 state.serve_ipc_client(id);
                 state.pause_ipc_client(id);
+                state.maybe_remove_finished_ipc_client(id);
                 TimeoutAction::Drop
             });
             if go_on.is_err() {
@@ -277,10 +297,38 @@ impl Ri3 {
         }
     }
 
-    /// Stops watching for requests of a client that has to read first.
+    /// Stops watching for requests of a client that has to read or wait for a deferred reply first.
     fn pause_ipc_client(&self, id: u64) {
-        if let Some(client) = self.ipc_clients.clients.get(&id).filter(|c| c.paused) {
+        if let Some(client) = self.ipc_clients.clients.get(&id).filter(|c| c.reader_disabled()) {
             let _ = self.loop_handle.disable(&client.reader);
+        }
+    }
+
+    fn maybe_remove_finished_ipc_client(&mut self, id: u64) {
+        if let Some(client) = self.ipc_clients.clients.get(&id)
+            && client.finished
+            && !client.pending_reply
+            && !client.postponed
+            && client.outbox.messages.is_empty()
+        {
+            self.remove_ipc_client(id);
+        }
+    }
+
+    /// Completes a deferred reply, then resumes serving any pipelined requests from the same client in order.
+    pub(super) fn finish_deferred_ipc_reply(&mut self, id: u64, message: Rc<[u8]>) {
+        let Some(client) = self.ipc_clients.clients.get_mut(&id) else { return };
+        let was_disabled = client.reader_disabled();
+        client.pending_reply = false;
+        let reader = client.reader;
+        self.send_to_ipc_client(id, message);
+        let Some(client) = self.ipc_clients.clients.get(&id) else { return };
+        if !client.paused {
+            self.serve_ipc_client(id);
+        }
+        self.maybe_remove_finished_ipc_client(id);
+        if was_disabled && self.ipc_clients.clients.get(&id).is_some_and(|c| !c.reader_disabled()) {
+            let _ = self.loop_handle.enable(&reader);
         }
     }
 
@@ -332,14 +380,14 @@ impl Ri3 {
             for source in client.waiting.take().into_iter().flatten() {
                 self.loop_handle.remove(source);
             }
-            if client.finished {
+            if client.finished && !client.pending_reply {
                 return self.remove_ipc_client(id);
             }
         }
-        if client.paused && client.outbox.bytes < ENOUGH / 2 {
+        if client.paused && !client.pending_reply && client.outbox.bytes < ENOUGH / 2 {
             let reader = client.reader;
             self.serve_ipc_client(id);
-            if self.ipc_clients.clients.get(&id).is_some_and(|c| !c.paused) {
+            if self.ipc_clients.clients.get(&id).is_some_and(|c| !c.reader_disabled()) {
                 let _ = self.loop_handle.enable(&reader);
             }
         }

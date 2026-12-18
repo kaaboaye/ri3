@@ -154,6 +154,6 @@ impl Ri3 {
 
     /// Sends an asynchronous JSON reply to an IPC client if it is still connected.
     pub fn reply_ipc(&mut self, client: u64, message_type: u32, reply: &serde_json::Value) {
-        self.send_to_ipc_client(client, ri3_ipc::encode(message_type, &json(reply)).into());
+        self.finish_deferred_ipc_reply(client, ri3_ipc::encode(message_type, &json(reply)).into());
     }
 }

@@ -1,4 +1,4 @@
-//! Opt-in per-phase timing instrumentation for benchmarks (`RI3_AGENT_TIMINGS=/path/to/file.jsonl`).
+//! Opt-in per-phase timing instrumentation for benchmarks (`RI3_AGENT_TIMINGS_FILE=/path/to/file.jsonl`).
 //! When the environment variable is unset or empty, every hook is an immediate no-op.
 
 use std::cell::RefCell;
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 fn path() -> Option<&'static PathBuf> {
-    PATH.get_or_init(|| std::env::var_os("RI3_AGENT_TIMINGS").filter(|v| !v.is_empty()).map(PathBuf::from)).as_ref()
+    PATH.get_or_init(|| std::env::var_os("RI3_AGENT_TIMINGS_FILE").filter(|v| !v.is_empty()).map(PathBuf::from)).as_ref()
 }
 
 pub fn enabled() -> bool {

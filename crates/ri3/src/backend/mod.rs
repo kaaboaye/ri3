@@ -47,20 +47,24 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// Draws all outputs. Returns whether the picture changed.
-    pub fn render(&mut self, scene: &mut Scene) -> bool {
-        let changed = match self {
+    /// Draws all outputs. Returns whether the picture changed and the primary output's physical damage rects
+    /// (empty when unknown, e.g. Winit, or when nothing changed).
+    pub fn render(&mut self, scene: &mut Scene) -> (bool, Vec<Rectangle<i32, Physical>>) {
+        let (changed, damage) = match self {
             Backend::Headless(b) => b.render(scene),
-            Backend::Nested(b) => b.render(scene),
+            Backend::Nested(b) => {
+                let damage = b.render(scene);
+                (!damage.is_empty(), damage)
+            }
             Backend::Winit(b) => {
                 b.render(scene);
-                true
+                (true, Vec::new())
             }
             // Monitors render on their own schedule, see `Ri3::udev_render_pending`.
-            Backend::Udev(_) => return false,
+            Backend::Udev(_) => return (false, Vec::new()),
         };
         scene.finish_frame();
-        changed
+        (changed, damage)
     }
 
     /// Renders `output` offscreen and returns its pixels: the picture as the user sees it, whatever the output's

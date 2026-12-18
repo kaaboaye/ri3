@@ -115,13 +115,13 @@ impl Ri3 {
             tracing::debug!(target: "ri3::frames", torn = self.layout_is_torn(), "frame");
         }
         let (mut scene, backend) = self.scene();
-        let changed = backend.render(&mut scene);
+        let (changed, damage) = backend.render(&mut scene);
         self.needs_redraw = false;
         if changed {
             self.frame_clock.last_change = self.frame_clock.last_render;
         }
         if self.agent_name.is_some() {
-            self.agent_frame_rendered(changed);
+            self.agent_frame_rendered(changed, &damage);
         }
         self.timings.rendered(changed);
         self.timings.presented(Duration::ZERO);

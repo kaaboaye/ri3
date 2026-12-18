@@ -11,16 +11,17 @@ use ri3_tree::Owner;
 use serde_json::{Value, json};
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay::utils::SERIAL_COUNTER;
+use smithay::utils::{Physical, Rectangle, SERIAL_COUNTER};
 use smithay::wayland::shell::xdg::ShellClient;
 
 use super::Failure;
 use crate::state::Ri3;
 
-/// How long settling waits for at least one frame after a mutating action when the client draws nothing.
-pub const REACT_WAIT: Duration = Duration::from_millis(150);
-/// How long the picture must stay still after the last rendered frame before settling finishes.
-pub const QUIET_AFTER_FRAME: Duration = Duration::from_millis(50);
+/// Minimum window after a mutating action during which settling stays open for delayed reactions
+/// (e.g. a fast `:active`/menu-close frame followed by a SPA re-render or GTK dialog).
+pub const ACTION_WINDOW: Duration = Duration::from_millis(260);
+/// How long the picture must stay still after the last rendered frame (and after a client pong).
+pub const QUIET_AFTER_FRAME: Duration = Duration::from_millis(80);
 /// Maximum time settling waits (e.g. during continuous animations or an unresponsive client).
 pub const STILL_AT_MOST: Duration = Duration::from_secs(2);
 /// Default timeout for `wait_for_window` and `wait_for_change`.
@@ -58,10 +59,12 @@ enum WaitKind {
 struct SettleWait {
     started: Instant,
     deadline: Instant,
-    /// `(action_at, frame_seq_at_action)` if we still need to see a frame after a recent action.
-    action: Option<(Instant, u64)>,
-    /// Wayland shell client pinged to ensure it has processed the action before declaring "nothing new".
+    /// When the last mutating action ran, if still within [`ACTION_WINDOW`].
+    action_at: Option<Instant>,
+    /// Wayland shell client pinged to ensure it has processed the action before settling finishes.
     ping: Option<ShellClient>,
+    /// When the ping was answered (or the client disconnected), so we still wait [`QUIET_AFTER_FRAME`] after it.
+    pong_at: Option<Instant>,
     shot: ShotKind,
 }
 
@@ -77,8 +80,11 @@ struct ChangeWait {
     deadline: Instant,
     timeout_s: f64,
     region: [f64; 4],
+    /// Physical rectangle on the primary output when `initial_hash` was computed.
+    phys_region: Rectangle<i32, Physical>,
+    output_size: (i32, i32),
     initial_hash: u64,
-    last_checked_frame: u64,
+    needs_check: bool,
 }
 
 enum Pattern {
@@ -291,7 +297,7 @@ impl Ri3 {
         if timeout.is_zero() {
             return Some(change_timeout_reply(region, timeout_s));
         }
-        let last_checked_frame = self.agent.frame_seq;
+        let (phys_region, output_size) = self.region_physical_rect(region);
         self.agent.waits.pending.push(PendingWait {
             client_id,
             message_type,
@@ -300,12 +306,32 @@ impl Ri3 {
                 deadline: now + timeout,
                 timeout_s,
                 region,
+                phys_region,
+                output_size,
                 initial_hash,
-                last_checked_frame,
+                needs_check: false,
             }),
         });
         self.arm_agent_wait_timer();
         None
+    }
+
+    /// Marks `wait_for_change` waiters whose watched region overlaps `damage` (or all if `damage` is empty
+    /// or the primary output's physical size changed).
+    pub(super) fn mark_change_waits_for_damage(&mut self, damage: &[Rectangle<i32, Physical>]) {
+        let cur_size = self.primary_output_physical_size();
+        let scale = self.scale_to_screenshot_width(cur_size.0.max(1) as u32);
+        for wait in &mut self.agent.waits.pending {
+            if let WaitKind::Change(chg) = &mut wait.kind {
+                if chg.output_size != cur_size {
+                    chg.phys_region = super::region_to_physical_rect(chg.region, cur_size, scale);
+                    chg.output_size = cur_size;
+                    chg.needs_check = true;
+                } else if damage.is_empty() || damage.iter().any(|d| d.overlaps(chg.phys_region)) {
+                    chg.needs_check = true;
+                }
+            }
+        }
     }
 
     fn find_matching_window(&self, matcher: &WindowMatcher) -> Option<Value> {
@@ -331,21 +357,20 @@ impl Ri3 {
         shot: ShotKind,
     ) -> Option<Value> {
         let now = Instant::now();
-        let action = self.agent.last_action.filter(|&(at, seq)| {
-            self.agent.frame_seq <= seq && now.saturating_duration_since(at) < REACT_WAIT
-        });
+        let action_at = self.agent.last_action.filter(|&at| now.saturating_duration_since(at) < ACTION_WINDOW);
         let mut wait = SettleWait {
             started: now,
             deadline: now + STILL_AT_MOST,
-            action,
+            action_at,
             ping: None,
+            pong_at: None,
             shot,
         };
         if let Decision::Done(settled) = self.evaluate_settle(&wait, now) {
             return Some(self.finish_settled_shot(&wait, settled, 0));
         }
-        // Ask the focused Wayland client to acknowledge events already sent before we decide nothing changed.
-        if wait.action.is_some()
+        // Ask the focused Wayland client to acknowledge events already sent before settling finishes.
+        if wait.action_at.is_some()
             && let Some(shell_client) = self.focused_shell_client()
             && shell_client.send_ping(SERIAL_COUNTER.next_serial()).is_ok()
         {
@@ -364,34 +389,12 @@ impl Ri3 {
     }
 
     fn evaluate_settle(&self, wait: &SettleWait, now: Instant) -> Decision {
-        if now >= wait.deadline {
-            return Decision::Done(false);
-        }
-        if self.agent.typing.pending() > 0
+        let busy = self.agent.typing.pending() > 0
             || self.layouts.holds_frames()
             || self.needs_redraw
             || !self.damaged_outputs.is_empty()
-            || self.frame_clock.is_scheduled()
-        {
-            return Decision::Until(wait.deadline);
-        }
-        if let Some((action_at, base_frame)) = wait.action
-            && self.agent.frame_seq <= base_frame
-        {
-            if wait.ping.is_some() {
-                return Decision::Until(wait.deadline);
-            }
-            let react_until = (action_at + REACT_WAIT).min(wait.deadline);
-            if now < react_until {
-                return Decision::Until(react_until);
-            }
-            return Decision::Done(true);
-        }
-        let quiet_until = (self.agent.changed + QUIET_AFTER_FRAME).min(wait.deadline);
-        if now < quiet_until {
-            return Decision::Until(quiet_until);
-        }
-        Decision::Done(true)
+            || self.frame_clock.is_scheduled();
+        settle_decision(now, wait.deadline, busy, wait.ping.is_some(), self.agent.changed, wait.action_at, wait.pong_at)
     }
 
     fn finish_settled_shot(&mut self, wait: &SettleWait, settled: bool, settle_us: u64) -> Value {
@@ -412,11 +415,13 @@ impl Ri3 {
     /// Called when a Wayland shell client answered a ping (or disconnected).
     pub fn agent_client_pong(&mut self, client: &ShellClient) {
         let mut woke = false;
+        let now = Instant::now();
         for wait in &mut self.agent.waits.pending {
             if let WaitKind::Settle(settle) = &mut wait.kind
                 && settle.ping.as_ref() == Some(client)
             {
                 settle.ping = None;
+                settle.pong_at = Some(now);
                 woke = true;
             }
         }
@@ -473,10 +478,8 @@ impl Ri3 {
                     }
                 }
                 WaitKind::Change(chg) => {
-                    let frame = self.agent.frame_seq;
                     let mut done_reply = None;
-                    if frame != chg.last_checked_frame {
-                        chg.last_checked_frame = frame;
+                    if std::mem::take(&mut chg.needs_check) {
                         match self.region_hash(chg.region, true) {
                             Ok(hash) if hash != chg.initial_hash => {
                                 let waited_ms = now.saturating_duration_since(chg.started).as_millis() as u64;
@@ -547,6 +550,32 @@ impl Ri3 {
     }
 }
 
+fn settle_decision(
+    now: Instant,
+    deadline: Instant,
+    busy: bool,
+    ping_pending: bool,
+    changed: Instant,
+    action_at: Option<Instant>,
+    pong_at: Option<Instant>,
+) -> Decision {
+    if now >= deadline {
+        return Decision::Done(false);
+    }
+    if busy || ping_pending {
+        return Decision::Until(deadline);
+    }
+    let mut until = changed + QUIET_AFTER_FRAME;
+    if let Some(at) = action_at {
+        until = until.max(at + ACTION_WINDOW);
+    }
+    if let Some(at) = pong_at {
+        until = until.max(at + QUIET_AFTER_FRAME);
+    }
+    let until = until.min(deadline);
+    if now < until { Decision::Until(until) } else { Decision::Done(true) }
+}
+
 fn window_timeout_reply(matcher: &WindowMatcher, timeout_s: f64) -> Value {
     Failure::new("timeout", format!("no window matching {} appeared within {timeout_s} s", matcher.describe())).reply()
 }
@@ -579,5 +608,44 @@ mod tests {
             WindowMatcher::parse(&json!({ "title": "[unclosed", "regex": true }), "wait_for_window", true).err().unwrap().code,
             "invalid_params"
         );
+    }
+
+    #[test]
+    fn settle_keeps_action_window_after_minor_frame_and_waits_after_late_pong() {
+        let t0 = Instant::now();
+        let deadline = t0 + STILL_AT_MOST;
+        let ms = |n| t0 + Duration::from_millis(n);
+
+        // Idle screen: already past QUIET_AFTER_FRAME and no recent action -> immediate Done(true).
+        assert!(matches!(settle_decision(ms(500), deadline, false, false, t0, None, None), Decision::Done(true)));
+
+        // Fast minor frame at +15ms after action at t0 does NOT end ACTION_WINDOW early.
+        match settle_decision(ms(100), deadline, false, false, ms(15), Some(t0), Some(ms(2))) {
+            Decision::Until(at) => assert_eq!(at, t0 + ACTION_WINDOW),
+            Decision::Done(_) => panic!("settled too early after minor frame"),
+        }
+
+        // Real reaction frame at +210ms extends quiet until +210 + QUIET_AFTER_FRAME.
+        match settle_decision(ms(260), deadline, false, false, ms(210), Some(t0), Some(ms(2))) {
+            Decision::Until(at) => assert_eq!(at, ms(210) + QUIET_AFTER_FRAME),
+            Decision::Done(_) => panic!("did not wait QUIET_AFTER_FRAME after late frame"),
+        }
+        assert!(matches!(
+            settle_decision(ms(210) + QUIET_AFTER_FRAME, deadline, false, false, ms(210), Some(t0), Some(ms(2))),
+            Decision::Done(true)
+        ));
+
+        // Busy client answers pong late at +300ms (past ACTION_WINDOW): still waits QUIET_AFTER_FRAME after pong.
+        match settle_decision(ms(300), deadline, false, false, t0, Some(t0), Some(ms(300))) {
+            Decision::Until(at) => assert_eq!(at, ms(300) + QUIET_AFTER_FRAME),
+            Decision::Done(_) => panic!("returned immediately on late pong"),
+        }
+        assert!(matches!(
+            settle_decision(ms(300) + QUIET_AFTER_FRAME, deadline, false, false, t0, Some(t0), Some(ms(300))),
+            Decision::Done(true)
+        ));
+
+        // Timeout returns Done(false).
+        assert!(matches!(settle_decision(deadline, deadline, true, false, deadline, Some(t0), None), Decision::Done(false)));
     }
 }
