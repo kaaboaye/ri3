@@ -282,7 +282,7 @@ ri3-msg -t remote-desktop '{"action":"pick","hint":"a"}'  # pick source for comb
 ri3-msg -t remote-desktop '{"action":"stop","all":true}'  # stop all sessions and revoke their grants (or "id":1 / "session":"...")
 ri3-msg -t remote-desktop '{"action":"revoke","all":true}' # revoke remembered grants (or "id":"..." / "app_id":"...")
 
-ri3-msg -t input-capture                                  # list active sessions, zones, remembered grants, and open prompt
+ri3-msg -t input-capture                                  # list active sessions ("eis": an EIS client is connected), zones, remembered grants, and open prompt
 ri3-msg -t input-capture '{"action":"allow"}'             # allow open consent prompt once
 ri3-msg -t input-capture '{"action":"release"}'           # release ongoing capture
 ri3-msg -t input-capture '{"action":"stop","all":true}'   # stop all sessions and revoke their grants (or "id":1 / "session":"...")

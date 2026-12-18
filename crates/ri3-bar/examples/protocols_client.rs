@@ -28,7 +28,8 @@
 //!     protocols_client fixes                       makes a registry and destroys it through `wl_fixes`, prints `fixed`
 //!     protocols_client vpointer ACTION…            a virtual pointer (`wlr-virtual-pointer`) does each of: `abs X Y`
 //!                                                  (on the whole layout), `abs-on OUTPUT X Y`, `rel DX DY`, `click`,
-//!                                                  `scroll DY`; prints `done` or `refused`
+//!                                                  `hold MS` (the left button, for MS milliseconds), `scroll DY`;
+//!                                                  prints `done` or `refused`
 
 use std::time::Duration;
 
@@ -467,6 +468,14 @@ impl App {
                     pointer.button(time, 0x110, wl_pointer::ButtonState::Pressed);
                     pointer.frame();
                     pointer.button(time + 5, 0x110, wl_pointer::ButtonState::Released);
+                }
+                "hold" => {
+                    let ms = number(actions.next());
+                    pointer.button(time, 0x110, wl_pointer::ButtonState::Pressed);
+                    pointer.frame();
+                    conn.roundtrip().expect("roundtrip");
+                    std::thread::sleep(Duration::from_millis(ms as u64));
+                    pointer.button(time + ms as u32, 0x110, wl_pointer::ButtonState::Released);
                 }
                 "drag" => {
                     let (dx, dy) = (number(actions.next()), number(actions.next()));

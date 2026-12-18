@@ -24,6 +24,7 @@
 //!   eis_fds N                  N times, 5 ms apart: a frame, then at once a frame carrying 16 file descriptors
 //!                              (SCM_RIGHTS) of a memfd named `ri3-e2e-eis-fd`; prints `eis_fds_sent K` (those sent
 //!                              before ri3 hung up)
+//!   eis_noframe N              send N relative motions over EIS and never a frame
 //!   eis_flood MS               for MS milliseconds write motion and frame requests as fast as the socket takes them;
 //!                              prints `eis_flood_done N` (requests written)
 //!   quit                       close session and exit
@@ -497,6 +498,26 @@ async fn run(o: Options) -> zbus::Result<u32> {
                     Some(st) => drop(std::thread::spawn(move || send_fd_frames(st, n))),
                     None => say("eis_fds_sent 0"),
                 }
+            }
+            ["eis_noframe", n] => {
+                let n: usize = n.parse().unwrap();
+                if let Some(st) = &eis {
+                    let st = st.lock().unwrap();
+                    if let (Some(conn), Some(dev)) = (&st.connection, &st.pointer)
+                        && let Some(ptr) = dev.interface::<ei::Pointer>()
+                    {
+                        for _ in 0..n {
+                            ptr.motion_relative(1.0, 0.0);
+                        }
+                        for _ in 0..1000 {
+                            match conn.flush() {
+                                Err(rustix::io::Errno::AGAIN) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                say("ok");
             }
             ["eis_flood", ms] => {
                 let until = std::time::Instant::now() + std::time::Duration::from_millis(ms.parse().unwrap());

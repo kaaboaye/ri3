@@ -461,4 +461,32 @@ exec 3>&-
 wait "$pid7" 2>/dev/null
 rm -f "$work/cmd7"
 
+
+# ----- 7. An EIS client that sends events without ever a frame is disconnected -----
+mkfifo "$work/cmd8"
+"$RD" --app org.ri3.RemoteTest --devices 3 <"$work/cmd8" >"$work/rd8.out" 2>"$OUT/remote-desktop-8.log" &
+pid8=$!
+exec 3>"$work/cmd8"
+wait_for "rd_status | jq -e '.prompt.kind == \"consent\"'" || { fail "consent prompt for the frame check did not open"; finish; }
+$M -t remote-desktop '{"action":"allow"}' | jq -e '.success' >/dev/null || fail "allow once failed"
+wait_for "grep -q '^started ' $work/rd8.out" || { fail "session for the frame check did not start: $(cat "$work/rd8.out")"; finish; }
+echo "eis_connect" >&3
+wait_for "grep -q '^eis_ready' $work/rd8.out" || { fail "EIS connect failed: $(cat "$work/rd8.out")"; finish; }
+echo "eis_noframe 2000" >&3
+wait_for "grep -q '^eis_disconnected' $work/rd8.out" \
+    && pass "EIS client that sends 2000 motions without a frame is disconnected" \
+    || fail "EIS client that never sends a frame stays connected"
+grep -q 'Too many requests without a frame' "$OUT/remote-desktop-ri3.log" \
+    && pass "ri3 logs why it disconnected the EIS client without frames" \
+    || fail "no log line about the EIS client without frames"
+wait_for "rd_status | jq -e '.sessions[0].eis == false'" \
+    && pass "ri3 forgets the EIS client without frames (the session stays)" \
+    || fail "ri3 still lists the EIS client without frames: $(rd_status)"
+$M -t remote-desktop '{"action":"stop","all":true}' | jq -e '.success' >/dev/null || fail "IPC stop failed"
+wait_for "grep -q '^closed' $work/rd8.out"
+echo quit >&3
+exec 3>&-
+wait "$pid8" 2>/dev/null
+rm -f "$work/cmd8"
+
 finish

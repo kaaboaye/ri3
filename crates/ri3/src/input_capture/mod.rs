@@ -683,6 +683,7 @@ impl Ri3 {
                     "capturing": active_session == Some(s.session.as_str()),
                     "barriers": s.barriers.iter().map(|b| b.id).collect::<Vec<_>>(),
                     "grant_id": s.grant_id,
+                    "eis": self.eis.has_session(&s.session),
                 })
             })
             .collect();

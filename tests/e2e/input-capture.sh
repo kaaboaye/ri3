@@ -317,4 +317,80 @@ if [ -n "$tok" ]; then
     wait "$pid5" 2>/dev/null
 fi
 
+
+# ----- 8. A receiver that stops reading is disconnected, and the capture ends cleanly -----
+# A second local window, on the right half, that logs pointer buttons.
+"$PC" pointer ptr-win >"$work/ptr" 2>/dev/null &
+ptr_win=$!
+wait_for "$M -t get_tree | grep -q '\"name\":\"ptr-win\"'" || { fail "ptr-win did not open"; finish; }
+mkfifo "$work/cmd_stall"
+"$IC" --app org.ri3.CaptureTest --capabilities 3 <"$work/cmd_stall" >"$work/ic_stall.out" 2>"$OUT/input-capture-stall.log" &
+pid_stall=$!
+exec 3>"$work/cmd_stall"
+wait_for "ic_status | jq -e '.prompt.kind == \"consent\"'" || { fail "consent for the stalled receiver did not open"; finish; }
+$M -t input-capture '{"action":"allow"}' | jq -e '.success' >/dev/null
+wait_for "grep -q '^started capabilities=3' $work/ic_stall.out" || { fail "stalled receiver session did not start"; finish; }
+echo "zones" >&3
+wait_for "grep -q '^zones set=' $work/ic_stall.out"
+zs_stall=$(grep '^zones ' "$work/ic_stall.out" | tail -n1 | sed -n 's/zones set=\([0-9]*\) .*/\1/p')
+echo "barriers $zs_stall 1:1280,0,1280,719" >&3
+wait_for "grep -q '^barriers failed=' $work/ic_stall.out"
+echo "eis_connect" >&3
+wait_for "grep -q '^eis_ready' $work/ic_stall.out" || { fail "EIS connect failed: $(cat "$work/ic_stall.out")"; finish; }
+echo "enable" >&3
+wait_for "grep -q '^enabled' $work/ic_stall.out"
+ic_status | jq -e '.sessions[0].eis == true' >/dev/null \
+    && pass "ri3-msg -t input-capture shows the session's EIS client" \
+    || fail "status does not show the EIS client: $(ic_status)"
+"$PC" vpointer abs 980 500 rel 50 0 >/dev/null
+wait_for "grep -q '^activated id=' $work/ic_stall.out" || { fail "capture for the stalled receiver did not activate"; finish; }
+# The client stops reading; a key and a button are held (captured) while ri3's answers to its syncs pile up past the
+# limit.
+echo "eis_stall" >&3
+wait_for "grep -q '^stalled' $work/ic_stall.out"
+clear_keys
+: >"$work/ptr"
+wtype -P a -s 3000 -p a &
+held_pid=$!
+"$PC" vpointer hold 3000 >/dev/null &
+held_button=$!
+sleep 0.3
+echo "eis_sync 400000" >&3
+wait_for "grep -q '^deactivated id=' $work/ic_stall.out && ic_status | jq -e '.capturing == false'" 100 \
+    && pass "a receiver that does not read is disconnected: the capture ends with Deactivated ($(grep '^eis_sync_sent' "$work/ic_stall.out"))" \
+    || fail "a receiver that does not read keeps the capture: $(cat "$work/ic_stall.out")"
+wait_for "ic_status | jq -e '.sessions[0].eis == false'" \
+    && pass "ri3 forgets the receiver that does not read (the session stays)" \
+    || fail "ri3 still lists the receiver that does not read: $(ic_status)"
+grep -q 'ei client does not read what it is sent' "$OUT/input-capture-ri3.log" \
+    && pass "ri3 logs why it disconnected the receiver" \
+    || fail "no log line about the receiver that does not read"
+wait "$held_pid" "$held_button" 2>/dev/null
+if grep -q '^key a' "$work/keys" || grep -q '^button 272 pressed' "$work/ptr"; then
+    fail "what was held during the capture reached a local window: keys='$(keys_seen)' ptr='$(cat "$work/ptr")'"
+else
+    pass "the key and the button held during the capture do not reach a local window"
+fi
+$M -q '[title="^local-win$"] focus'
+clear_keys
+wtype -k c
+wait_for "grep -q '^key c' $work/keys" \
+    && pass "local keyboard works after the receiver was disconnected" \
+    || fail "local keyboard stuck after the receiver was disconnected: $(keys_seen)"
+: >"$work/ptr"
+"$PC" vpointer abs 750 500 click >/dev/null
+wait_for "grep -q '^button 272 pressed' $work/ptr && grep -q '^button 272 released' $work/ptr" \
+    && pass "local clicks work after the receiver was disconnected" \
+    || fail "local pointer stuck after the receiver was disconnected: $(cat "$work/ptr")"
+echo "eis_resume" >&3
+wait_for "grep -q '^ei_disconnected' $work/ic_stall.out" \
+    && pass "the receiver learns it was disconnected once it reads again" \
+    || fail "the receiver does not see that it was disconnected"
+$M -t input-capture '{"action":"stop","all":true}' | jq -e '.success' >/dev/null || fail "IPC stop failed"
+echo quit >&3
+exec 3>&-
+wait "$pid_stall" 2>/dev/null
+rm -f "$work/cmd_stall"
+kill "$ptr_win" 2>/dev/null
+
 finish

@@ -8,6 +8,10 @@
 //! Background threads print portal signals (`activated`, `deactivated`, `disabled`, `zones_changed`, `closed`) and
 //! received EIS events (`ei_keymap`, `ei_start_emulating`, `ei_stop_emulating`, `ei_key`, `ei_motion`, `ei_button`,
 //! `ei_scroll`, `ei_disconnected`).
+//!
+//! Besides the portal calls, stdin takes `eis_stall` (stop reading the EIS socket, prints `stalled`), `eis_resume`
+//! (read it again) and `eis_sync N` (send N `ei_connection.sync` requests as fast as the socket takes them, prints
+//! `eis_sync_sent K`, those that went out before ri3 hung up).
 
 #[path = "common/portal.rs"]
 mod portal;
@@ -17,6 +21,8 @@ use std::io::{BufRead, Write};
 use std::os::unix::net::UnixStream;
 use std::pin::Pin;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use futures_channel::mpsc;
@@ -27,7 +33,8 @@ use reis::ei::button::ButtonState;
 use reis::ei::handshake::ContextType;
 use reis::ei::keyboard::KeyState;
 use reis::enumflags2::BitFlags;
-use reis::event::{DeviceCapability, EiEvent};
+use reis::PendingRequestResult;
+use reis::event::{Connection as EiConnection, DeviceCapability, EiEvent, EiEventConverter};
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
 const IC: &str = "org.freedesktop.portal.InputCapture";
@@ -65,72 +72,130 @@ fn parse_args() -> Options {
     o
 }
 
-fn connect_eis_receiver(fd: std::os::fd::OwnedFd, bind_caps: BitFlags<DeviceCapability>, expected_devices: u32) -> UnixStream {
+/// The client end of an EIS receiver connection, read by a thread of its own.
+struct EisReceiver {
+    stream: UnixStream,
+    /// While set, the thread reads nothing from the socket: what ri3 sends piles up.
+    stall: Arc<AtomicBool>,
+    connection: Arc<Mutex<Option<EiConnection>>>,
+}
+
+fn connect_eis_receiver(fd: std::os::fd::OwnedFd, bind_caps: BitFlags<DeviceCapability>, expected_devices: u32) -> EisReceiver {
     let stream = UnixStream::from(fd);
     let handle = stream.try_clone().expect("clone EIS stream");
+    let stall = Arc::new(AtomicBool::new(false));
+    let connection = Arc::new(Mutex::new(None));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stall_bg, connection_bg) = (Arc::clone(&stall), Arc::clone(&connection));
     std::thread::spawn(move || {
         let context = ei::Context::new(stream).expect("ei context");
-        let (conn, events) = context.handshake_blocking("ri3-ic-test", ContextType::Receiver).expect("ei handshake");
+        let resp = reis::handshake::ei_handshake_blocking(&context, "ri3-ic-test", ContextType::Receiver).expect("ei handshake");
+        // reis' blocking event iterator reads on its own (also to answer syncs), so it cannot be paused: this loop can.
+        let mut converter = EiEventConverter::new(&context, resp);
+        let conn = converter.connection().clone();
+        *connection_bg.lock().unwrap() = Some(conn.clone());
         let mut ready_tx = Some(ready_tx);
         let mut resumed = 0u32;
-        for event in events {
-            let Ok(event) = event else {
-                say("ei_disconnected");
-                break;
-            };
-            match event {
-                EiEvent::SeatAdded(ev) => {
-                    ev.seat.bind_capabilities(bind_caps);
-                    let _ = conn.flush();
-                }
-                EiEvent::DeviceAdded(ev) => {
-                    if let Some(km) = ev.device.keymap() {
-                        say(&format!("ei_keymap size={}", km.size));
-                    }
-                }
-                EiEvent::DeviceResumed(_) => {
-                    resumed += 1;
-                    if resumed >= expected_devices
-                        && let Some(tx) = ready_tx.take()
-                    {
-                        let _ = tx.send(());
-                    }
-                }
-                EiEvent::DeviceStartEmulating(ev) => {
-                    say(&format!("ei_start_emulating seq={}", ev.sequence));
-                }
-                EiEvent::DeviceStopEmulating(_) => {
-                    say("ei_stop_emulating");
-                }
-                EiEvent::KeyboardKey(ev) => {
-                    let state = u32::from(ev.state == KeyState::Press);
-                    say(&format!("ei_key {} {state}", ev.key));
-                }
-                EiEvent::PointerMotion(ev) => {
-                    say(&format!("ei_motion {:.1} {:.1}", ev.dx, ev.dy));
-                }
-                EiEvent::Button(ev) => {
-                    let state = u32::from(ev.state == ButtonState::Press);
-                    say(&format!("ei_button {} {state}", ev.button));
-                }
-                EiEvent::ScrollDiscrete(ev) => {
-                    say(&format!("ei_scroll_discrete {} {}", ev.discrete_dx, ev.discrete_dy));
-                }
-                EiEvent::ScrollDelta(ev) => {
-                    say(&format!("ei_scroll {:.1} {:.1}", ev.dx, ev.dy));
-                }
-                EiEvent::Disconnected(_) => {
-                    say("ei_disconnected");
-                    break;
-                }
-                _ => {}
+        loop {
+            if stall_bg.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
             }
+            let failed = context.read().is_err();
+            while let Some(result) = context.pending_event() {
+                match result {
+                    PendingRequestResult::Request(event) => {
+                        if converter.handle_event(event).is_err() {
+                            say("ei_disconnected");
+                            return;
+                        }
+                    }
+                    PendingRequestResult::ParseError(_) => {
+                        say("ei_disconnected");
+                        return;
+                    }
+                    PendingRequestResult::InvalidObject(_) => {}
+                }
+            }
+            while let Some(event) = converter.next_event() {
+                match event {
+                    EiEvent::SeatAdded(ev) => {
+                        ev.seat.bind_capabilities(bind_caps);
+                        let _ = conn.flush();
+                    }
+                    EiEvent::DeviceAdded(ev) => {
+                        if let Some(km) = ev.device.keymap() {
+                            say(&format!("ei_keymap size={}", km.size));
+                        }
+                    }
+                    EiEvent::DeviceResumed(_) => {
+                        resumed += 1;
+                        if resumed >= expected_devices
+                            && let Some(tx) = ready_tx.take()
+                        {
+                            let _ = tx.send(());
+                        }
+                    }
+                    EiEvent::DeviceStartEmulating(ev) => {
+                        say(&format!("ei_start_emulating seq={}", ev.sequence));
+                    }
+                    EiEvent::DeviceStopEmulating(_) => {
+                        say("ei_stop_emulating");
+                    }
+                    EiEvent::KeyboardKey(ev) => {
+                        let state = u32::from(ev.state == KeyState::Press);
+                        say(&format!("ei_key {} {state}", ev.key));
+                    }
+                    EiEvent::PointerMotion(ev) => {
+                        say(&format!("ei_motion {:.1} {:.1}", ev.dx, ev.dy));
+                    }
+                    EiEvent::Button(ev) => {
+                        let state = u32::from(ev.state == ButtonState::Press);
+                        say(&format!("ei_button {} {state}", ev.button));
+                    }
+                    EiEvent::ScrollDiscrete(ev) => {
+                        say(&format!("ei_scroll_discrete {} {}", ev.discrete_dx, ev.discrete_dy));
+                    }
+                    EiEvent::ScrollDelta(ev) => {
+                        say(&format!("ei_scroll {:.1} {:.1}", ev.dx, ev.dy));
+                    }
+                    EiEvent::Disconnected(_) => {
+                        say("ei_disconnected");
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if failed {
+                say("ei_disconnected");
+                return;
+            }
+            // The socket is non-blocking: look again shortly.
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     });
     let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(5));
     say("eis_ready");
-    handle
+    EisReceiver { stream: handle, stall, connection }
+}
+
+/// Sends `n` `ei_connection.sync` requests, each of which ri3 answers, as fast as the socket takes them.
+fn send_syncs(connection: &EiConnection, n: usize) -> usize {
+    let mut sent = 0;
+    while sent < n {
+        for _ in 0..1000 {
+            connection.connection().sync(1);
+        }
+        loop {
+            match connection.flush() {
+                Ok(()) => break,
+                Err(rustix::io::Errno::AGAIN) => std::thread::sleep(std::time::Duration::from_micros(200)),
+                Err(_) => return sent,
+            }
+        }
+        sent += 1000;
+    }
+    sent
 }
 
 async fn run(o: Options) -> zbus::Result<u32> {
@@ -195,7 +260,7 @@ async fn run(o: Options) -> zbus::Result<u32> {
 
     let mut seq = 0u32;
     let mut session_closed = false;
-    let mut eis_handle: Option<UnixStream> = None;
+    let mut eis_handle: Option<EisReceiver> = None;
     let expected_devices = u32::from((caps & 1) != 0) + u32::from((caps & 2) != 0);
     loop {
         enum Next {
@@ -329,10 +394,31 @@ async fn run(o: Options) -> zbus::Result<u32> {
                 }
             }
             ["eis_disconnect"] => {
-                if let Some(stream) = eis_handle.take() {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                if let Some(receiver) = eis_handle.take() {
+                    let _ = receiver.stream.shutdown(std::net::Shutdown::Both);
                 }
                 say("eis_closed");
+            }
+            ["eis_stall"] => {
+                if let Some(receiver) = &eis_handle {
+                    receiver.stall.store(true, Ordering::Relaxed);
+                }
+                say("stalled");
+            }
+            ["eis_resume"] => {
+                if let Some(receiver) = &eis_handle {
+                    receiver.stall.store(false, Ordering::Relaxed);
+                }
+                say("resumed");
+            }
+            ["eis_sync", n] => {
+                let n: usize = n.parse().unwrap();
+                let connection = eis_handle.as_ref().and_then(|r| r.connection.lock().unwrap().clone());
+                // In a thread of its own, so that portal signals keep coming meanwhile.
+                std::thread::spawn(move || {
+                    let sent = connection.map_or(0, |c| send_syncs(&c, n));
+                    say(&format!("eis_sync_sent {sent}"));
+                });
             }
             ["enable"] => {
                 conn.call_method(Some(DEST), PATH, Some(IC), "Enable", &(&session, Vardict::new())).await?;
