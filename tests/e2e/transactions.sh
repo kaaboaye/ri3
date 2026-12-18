@@ -77,5 +77,23 @@ kill -KILL $LEFT
 sleep 0.7
 check "a window that is gone is not waited for" "$(split)" 1
 
+# A new window's first picture waits for a hung window, but not its turn to draw the next one (its frame callback), so
+# what it draws meanwhile is shown with the layout.
+foot -T hung sh -c 'exec sleep 60' &
+HUNG=$!
+sleep 1
+kill -STOP $HUNG
+AHEAD_LOG=/src/target/e2e/transactions-ahead.log
+WAYLAND_DEBUG=client foot -T ahead sh -c 'exec sleep 60' 2>$AHEAD_LOG &
+sleep 0.7
+check "a new window waits for a hung one" "$(split)" 641
+# Whether a frame callback the window asked for was answered, by the ids in its protocol log.
+answered=$(awk '/wl_surface#[0-9]+\.frame\(new id wl_callback#/ { match($0, /wl_callback#[0-9]+/); asked[substr($0, RSTART, RLENGTH)] = 1 }
+    /wl_callback#[0-9]+\.done/ { match($0, /wl_callback#[0-9]+/); if (substr($0, RSTART, RLENGTH) in asked) { print "yes"; exit } }' $AHEAD_LOG)
+check "but may draw ahead meanwhile" "${answered:-no}" yes
+kill -CONT $HUNG
+sleep 0.5
+check "then it is shown" "$(split)" 854
+
 echo "== $fails failures"
 $M exit >/dev/null

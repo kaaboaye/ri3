@@ -207,10 +207,14 @@ impl Ri3 {
             return false;
         }
         let Some(client) = surface.client() else { return false };
+        let first_picture = !self.windows.has_content(window) && !self.layouts.held.iter().any(|c| c.window == window);
         let barrier = Barrier::new(false);
         add_blocker(surface, barrier.clone());
         let fences = self.fences.pending_for(surface);
         self.layouts.held.push(HeldCommit { window, serial, fences, barrier, client });
+        if first_picture {
+            draw_ahead(surface);
+        }
         self.window_ready(window);
         true
     }
@@ -372,6 +376,20 @@ impl Ri3 {
         if asked == latest && !superseded && self.tree.window_drew(con, size.w, size.h) {
             self.apply_layout();
         }
+    }
+}
+
+/// A new window's first picture waits for the other windows of its layout, and with it the window's turn to draw the
+/// next one (its frame callback). It gets that turn at once instead: what it draws meanwhile, often its contents, such
+/// as a terminal's text, is shown with the layout in place of the first picture, not a frame later. Only once, so a
+/// window that draws all the time does not spin while it waits.
+fn draw_ahead(surface: &WlSurface) {
+    let callbacks = with_states(surface, |states| {
+        std::mem::take(&mut states.cached_state.get::<SurfaceAttributes>().pending().frame_callbacks)
+    });
+    let time = crate::frames::frame_time().as_millis() as u32;
+    for callback in callbacks {
+        callback.done(time);
     }
 }
 
