@@ -81,8 +81,10 @@ pub struct Ri3 {
     pub fences: crate::fences::Fences,
     /// What closed windows showed last, while the layout on screen still has them.
     pub closing: crate::closing::ClosingWindows,
-    /// Something changed since the last frame.
+    /// Something changed since the last frame on every output.
     pub needs_redraw: bool,
+    /// Outputs that specifically changed since the last frame (avoids waking unrelated monitors).
+    pub damaged_outputs: Vec<smithay::output::Output>,
     /// A new layout is to be drawn: this does not wait for the pace of clients that draw nothing new.
     pub layout_changed: bool,
     /// Rectangles drawn above everything (drop target and resize indicators while dragging), absolute logical.
@@ -296,6 +298,7 @@ impl Ri3 {
             fences: Default::default(),
             closing: Default::default(),
             needs_redraw: true,
+            damaged_outputs: Vec::new(),
             layout_changed: false,
             overlays: Vec::new(),
             frame_clock: FrameClock::default(),
@@ -408,13 +411,19 @@ impl Ri3 {
         }
         self.update_shortcuts();
         self.update_surfaces_above();
-        if self.needs_redraw {
+        if self.needs_redraw || !self.damaged_outputs.is_empty() {
             self.update_glass();
             self.damage_casts();
             match &mut self.backend {
                 Backend::Udev(_) => {}
-                Backend::Winit(b) => b.request_redraw(),
-                Backend::Headless(_) | Backend::Nested(_) => self.schedule_render(),
+                Backend::Winit(b) => {
+                    self.damaged_outputs.clear();
+                    b.request_redraw();
+                }
+                Backend::Headless(_) | Backend::Nested(_) => {
+                    self.damaged_outputs.clear();
+                    self.schedule_render();
+                }
             }
         }
         self.udev_render_pending();
@@ -508,8 +517,38 @@ impl Ri3 {
         }
     }
 
+    /// Marks one output as needing a redraw without waking unrelated monitors.
+    pub fn damage_output(&mut self, output: smithay::output::Output) {
+        if !self.damaged_outputs.contains(&output) {
+            self.damaged_outputs.push(output);
+        }
+    }
+
+    /// Marks every output within `margin` logical pixels of `pos` (so a cursor image overlapping a monitor edge
+    /// updates on both monitors without waking unrelated ones).
+    pub fn damage_outputs_near(&mut self, pos: Point<f64, Logical>, margin: f64) {
+        let outputs: Vec<_> = self
+            .space
+            .outputs()
+            .filter(|o| {
+                self.space.output_geometry(o).is_some_and(|g| {
+                    let g = g.to_f64();
+                    pos.x >= g.loc.x - margin
+                        && pos.x <= g.loc.x + g.size.w + margin
+                        && pos.y >= g.loc.y - margin
+                        && pos.y <= g.loc.y + g.size.h + margin
+                })
+            })
+            .cloned()
+            .collect();
+        for output in outputs {
+            self.damage_output(output);
+        }
+    }
+
     pub fn warp_pointer(&mut self, x: i32, y: i32) {
         let pointer = self.seat.get_pointer().unwrap();
+        let previous = pointer.current_location();
         let location = Point::from((x as f64, y as f64));
         let under = self.pointer_target_under(location);
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
@@ -517,7 +556,12 @@ impl Ri3 {
         pointer.motion(self, under, &smithay::input::pointer::MotionEvent { location, serial, time });
         pointer.frame(self);
         self.tree.set_pointer_position(&Owner::User, x, y);
-        self.needs_redraw |= self.draws_pointer();
+        if self.drag.has_icon() {
+            self.needs_redraw = true;
+        } else if self.draws_pointer() {
+            self.damage_outputs_near(previous, 64.0);
+            self.damage_outputs_near(location, 64.0);
+        }
         self.prompt_motion(location);
     }
 

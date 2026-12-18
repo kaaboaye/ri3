@@ -82,12 +82,29 @@ impl CompositorHandler for Ri3 {
             }
         }
         handle_xdg_commit(&mut self.popups, surface);
-        self.layer_surface_commit(surface);
+        let is_layer = self.layer_surface_commit(surface);
         self.drag_icon_committed(surface);
-        // A frame for nothing would make what comes next wait for another one. The commit of a synchronized subsurface
-        // is part of its parent's, which follows.
-        let hidden = window.is_some_and(|w| self.space.element_location(&w).is_none());
-        self.needs_redraw |= !synced && (!hidden || self.screencast.is_casting());
+        // Only mark the output(s) that actually show this surface, so activity on one monitor never wakes or stalls
+        // another. The commit of a synchronized subsurface is part of its parent's, which follows.
+        if !synced && !is_layer {
+            if let Some(window) = window {
+                if self.space.element_location(&window).is_some() {
+                    let outputs = self.space.outputs_for_element(&window);
+                    if outputs.is_empty() {
+                        // Newly mapped, before `space.refresh()` has recorded its outputs.
+                        self.needs_redraw = true;
+                    } else {
+                        for output in outputs {
+                            self.damage_output(output);
+                        }
+                    }
+                } else if self.screencast.is_casting() {
+                    self.damage_casts();
+                }
+            } else {
+                self.needs_redraw = true;
+            }
+        }
     }
 }
 

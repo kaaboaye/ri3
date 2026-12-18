@@ -163,20 +163,20 @@ impl Ri3 {
 
     /// Called on every commit: if `surface` is a layer surface, lays out its output, sends the initial
     /// configure, hands the keyboard to launchers as they appear and re-tiles when exclusive zones change.
-    pub fn layer_surface_commit(&mut self, surface: &WlSurface) {
+    pub fn layer_surface_commit(&mut self, surface: &WlSurface) -> bool {
         let Some(output) = self
             .space
             .outputs()
             .find(|o| layer_map_for_output(o).layer_for_surface(surface, WindowSurfaceType::TOPLEVEL).is_some())
             .cloned()
         else {
-            return;
+            return false;
         };
         let (layer, zone_changed) = {
             let mut map = layer_map_for_output(&output);
             let before = map.non_exclusive_zone();
             map.arrange();
-            let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL).cloned() else { return };
+            let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL).cloned() else { return false };
             (layer, map.non_exclusive_zone() != before)
         };
         let initial_configure_sent = with_states(surface, |states| {
@@ -202,7 +202,8 @@ impl Ri3 {
         } else {
             self.update_keyboard_focus();
         }
-        self.needs_redraw = true;
+        self.damage_output(output);
+        true
     }
 
     /// The layer surface that should have the keyboard instead of the tree's focused window, if any.

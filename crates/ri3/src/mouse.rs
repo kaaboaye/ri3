@@ -87,6 +87,7 @@ impl Ri3 {
     pub fn set_cursor_image(&mut self, image: CursorImageStatus) {
         self.screencast.cursor_image = image.clone();
         self.backend.set_cursor(image);
+        // Called from inside smithay's pointer lock, so do not lock `PointerHandle` here.
         self.needs_redraw |= self.draws_pointer();
     }
 
@@ -162,8 +163,14 @@ impl Ri3 {
 
     fn pointer_moved(&mut self, location: Point<f64, Logical>, time: InputTime) {
         let pointer = self.seat.get_pointer().unwrap();
+        let previous = pointer.current_location();
         let serial = SERIAL_COUNTER.next_serial();
-        self.needs_redraw |= self.draws_pointer();
+        if self.drag.has_icon() {
+            self.needs_redraw = true;
+        } else if self.draws_pointer() {
+            self.damage_outputs_near(previous, 64.0);
+            self.damage_outputs_near(location, 64.0);
+        }
         if self.mouse.drag.is_some() {
             // Clients do not see the pointer during a drag (i3 grabs it).
             pointer.motion(self, None, &MotionEvent { location, serial, time });

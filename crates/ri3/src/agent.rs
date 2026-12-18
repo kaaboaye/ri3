@@ -298,7 +298,7 @@ impl Ri3 {
 
     /// Runs after every turn of the event loop in a session.
     pub fn agent_after_dispatch(&mut self) {
-        if self.needs_redraw {
+        if self.needs_redraw || !self.damaged_outputs.is_empty() {
             self.agent.changed = Instant::now();
         }
         self.type_queued(false);

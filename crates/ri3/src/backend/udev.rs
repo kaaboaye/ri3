@@ -153,6 +153,9 @@ struct Connector {
     kept: Option<Mode>,
     hints: Option<BufferHints>,
     frame: FrameState,
+    /// Deferred frame callbacks after a no-damage render, so invisible commits throttle to the refresh rate without
+    /// blocking real redraws on this monitor.
+    no_damage_callbacks: Option<RegistrationToken>,
     pace: Pace,
     changes: super::tearing::Changes,
     asynchronous: bool,
@@ -179,8 +182,8 @@ enum FrameState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wait {
-    /// The last frame had no damage; about one refresh period passes before trying again.
-    NoDamage,
+    /// The last frame failed to render or queue; about one refresh period passes before retrying.
+    Retry,
     /// There is time until the next vblank, in which more may change.
     Pace,
 }
@@ -245,6 +248,7 @@ enum RenderOutcome {
     /// How each surface got on screen: drawn by ri3, or scanned out directly.
     Queued(RenderElementStates),
     NoDamage,
+    Failed,
 }
 
 type BoxError = Box<dyn std::error::Error>;
@@ -344,6 +348,9 @@ impl Udev {
                 remove_global_later(&self.dh, &self.loop_handle, global);
             }
             if let FrameState::Waiting(token, _) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
+                self.loop_handle.remove(token);
+            }
+            if let Some(token) = conn.no_damage_callbacks.take() {
                 self.loop_handle.remove(token);
             }
             conn.kept = None;
@@ -502,7 +509,12 @@ impl Udev {
         } else if let Err(err) = surface.with_compositor(|c| c.clear()) {
             tracing::warn!(output = %output.name(), ?err, "could not turn the monitor off");
         }
-        if let FrameState::Waiting(token, _) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
+        let frame = std::mem::replace(&mut conn.frame, FrameState::Idle);
+        let callbacks = conn.no_damage_callbacks.take();
+        if let FrameState::Waiting(token, _) = frame {
+            self.loop_handle.remove(token);
+        }
+        if let Some(token) = callbacks {
             self.loop_handle.remove(token);
         }
         false
@@ -612,7 +624,7 @@ impl Udev {
             Err(err) => {
                 tracing::error!(output = %conn.output.name(), %err, "no renderer");
                 conn.redraw = true;
-                return RenderOutcome::NoDamage;
+                return RenderOutcome::Failed;
             }
         };
 
@@ -620,7 +632,7 @@ impl Udev {
         let mut elements = pointer_elements(&mut renderer, &output, geometry, pointer, cursor_status, cursor_theme);
         elements.extend(scene.output_elements(&mut renderer, &output).into_iter().map(UdevElements::Scene));
 
-        let (mut reset, mut failed) = (false, false);
+        let mut reset = false;
         let outcome = match surface.render_frame(&mut renderer, &elements, CLEAR_COLOR, planes.frame_flags()) {
             Ok(result) if !result.is_empty => {
                 // Where the kernel cannot wait for the GPU to finish the picture, ri3 has to.
@@ -652,13 +664,13 @@ impl Udev {
                     }
                     Err(err) => {
                         let err = SwapBuffersError::from(err);
-                        (reset, failed) = (test_failed(&err), true);
+                        reset = test_failed(&err);
                         if not_permitted(&err) {
                             tracing::debug!(output = %output.name(), "another VT took over during this frame");
                         } else {
                             tracing::warn!(output = %output.name(), ?err, "could not queue the frame");
                         }
-                        RenderOutcome::NoDamage
+                        RenderOutcome::Failed
                     }
                 }
             }
@@ -669,15 +681,15 @@ impl Udev {
                     RenderFrameError::RenderFrame(DamageError::Rendering(err)) => Some(SwapBuffersError::from(err)),
                     _ => None,
                 };
-                (reset, failed) = (err.as_ref().is_some_and(test_failed), true);
+                reset = err.as_ref().is_some_and(test_failed);
                 tracing::warn!(output = %output.name(), ?err, "rendering failed");
-                RenderOutcome::NoDamage
+                RenderOutcome::Failed
             }
         };
         match &outcome {
             RenderOutcome::Queued(_) => conn.frame = FrameState::Queued,
             // Try again after the throttle period, damage or not.
-            _ if failed => conn.redraw = true,
+            RenderOutcome::Failed => conn.redraw = true,
             _ => {}
         }
         if reset {
@@ -1172,6 +1184,7 @@ impl Ri3 {
             kept: None,
             hints: None,
             frame: FrameState::Idle,
+            no_damage_callbacks: None,
             pace: Pace::default(),
             changes: Default::default(),
             asynchronous: false,
@@ -1198,6 +1211,9 @@ impl Ri3 {
             remove_global_later(&udev.dh, &self.loop_handle, global);
         }
         if let FrameState::Waiting(token, _) = conn.frame {
+            self.loop_handle.remove(token);
+        }
+        if let Some(token) = conn.no_damage_callbacks {
             self.loop_handle.remove(token);
         }
         udev.outputs.retain(|o| o != &conn.output);
@@ -1342,6 +1358,9 @@ impl Ri3 {
                         if let FrameState::Waiting(token, _) = std::mem::replace(&mut conn.frame, FrameState::Idle) {
                             self.loop_handle.remove(token);
                         }
+                        if let Some(token) = conn.no_damage_callbacks.take() {
+                            self.loop_handle.remove(token);
+                        }
                     }
                 }
                 self.release_shortcuts();
@@ -1396,6 +1415,7 @@ impl Ri3 {
     pub fn udev_render_pending(&mut self) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let mark_all = std::mem::take(&mut self.needs_redraw);
+        let damaged = std::mem::take(&mut self.damaged_outputs);
         let at_once = std::mem::take(&mut self.layout_changed);
         if !udev.session.is_active() || udev.interrupted {
             return; // Resuming redraws everything.
@@ -1403,8 +1423,8 @@ impl Ri3 {
         let mut ready = Vec::new();
         for (&node, device) in &mut udev.devices {
             for (&crtc, conn) in &mut device.connectors {
-                conn.redraw |= mark_all;
-                if at_once && let FrameState::Waiting(token, Wait::NoDamage) = conn.frame {
+                conn.redraw |= mark_all || damaged.contains(&conn.output);
+                if at_once && let FrameState::Waiting(token, Wait::Retry) = conn.frame {
                     self.loop_handle.remove(token);
                     conn.frame = FrameState::Idle;
                 }
@@ -1503,6 +1523,9 @@ impl Ri3 {
                 if let Backend::Udev(udev) = &mut self.backend
                     && let Some(conn) = udev.connector(id)
                 {
+                    if let Some(token) = conn.no_damage_callbacks.take() {
+                        self.loop_handle.remove(token);
+                    }
                     conn.feedback = Some(feedback);
                     conn.locked_frame = locked;
                 }
@@ -1511,7 +1534,30 @@ impl Ri3 {
             }
             RenderOutcome::NoDamage => {
                 self.timings.rendered(false);
-                // The monitor already shows this picture.
+                // The monitor already shows this picture. Defer frame callbacks by one refresh so clients committing
+                // invisible frames are throttled without blocking real damage (typing, pointer motion) on this monitor.
+                if self.lock.locked {
+                    self.lock_frame_done(&output);
+                }
+                let armed = matches!(&self.backend, Backend::Udev(udev) if udev.devices.get(&id.node).and_then(|d| d.connectors.get(&id.crtc)).is_some_and(|c| c.no_damage_callbacks.is_some()));
+                if !armed {
+                    let period = refresh_period(&output);
+                    let token = self
+                        .loop_handle
+                        .insert_source(Timer::from_duration(period), move |_, _, state| {
+                            state.on_no_damage_callbacks(id);
+                            TimeoutAction::Drop
+                        })
+                        .ok();
+                    if let (Backend::Udev(udev), Some(token)) = (&mut self.backend, token)
+                        && let Some(conn) = udev.connector(id)
+                    {
+                        conn.no_damage_callbacks = Some(token);
+                    }
+                }
+            }
+            RenderOutcome::Failed => {
+                self.timings.rendered(false);
                 if self.lock.locked {
                     self.lock_frame_done(&output);
                 }
@@ -1526,10 +1572,20 @@ impl Ri3 {
                     .ok();
                 let Backend::Udev(udev) = &mut self.backend else { return };
                 if let (Some(conn), Some(token)) = (udev.connector(id), token) {
-                    conn.frame = FrameState::Waiting(token, Wait::NoDamage);
+                    conn.frame = FrameState::Waiting(token, Wait::Retry);
                 }
             }
         }
+    }
+
+    fn on_no_damage_callbacks(&mut self, id: OutputId) {
+        let output = {
+            let Backend::Udev(udev) = &mut self.backend else { return };
+            let Some(conn) = udev.connector(id) else { return };
+            conn.no_damage_callbacks = None;
+            conn.output.clone()
+        };
+        self.send_frame_callbacks(&output);
     }
 
     /// Tells clients shown on `output` which buffers work best: scanout-capable ones for a window that could
