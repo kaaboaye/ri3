@@ -85,12 +85,16 @@ impl Gpus {
 
     /// Captures a closing window's textures detached from each surface's shared `MultiTexture`, so smithay's
     /// surface destruction hook (`clear_surface_textures`) cannot empty them before the next layout finishes.
+    /// Falls back to cloning `MultiTexture` for formats where `from_native_texture` returns `None` (e.g. SHM
+    /// RGB565 or EGL External textures).
     pub fn contents_of(&mut self, window: &Window) -> Option<ClosingWindow> {
         let renderer = self.renderer(self.primary).ok()?;
         let native_id = renderer.as_ref().context_id();
         ClosingWindow::take_with(&renderer, window, |texture| {
-            let native = texture.get::<Api>(&native_id)?;
-            MultiTexture::from_native_texture::<Api>(&native_id, native)
+            let detached = texture
+                .get::<Api>(&native_id)
+                .and_then(|native| MultiTexture::from_native_texture::<Api>(&native_id, native));
+            Some(detached.unwrap_or_else(|| texture.clone()))
         })
     }
 
