@@ -2013,6 +2013,7 @@ dependencies = [
  "drm",
  "libseat",
  "rustix 1.1.6",
+ "signal-hook-registry",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",

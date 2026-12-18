@@ -116,6 +116,11 @@ RI3_E2E_PROGRAM=ri3-session run fullscreen-video 1280x720,1920x1080 fullscreen.c
 RI3_E2E_PROGRAM=ri3-session run fullscreen-state 1280x720,1920x1080 fullscreen.config
 RI3_E2E_PROGRAM=ri3-session run restart 1280x720 test.config
 RI3_E2E_PROGRAM=ri3-session run hung 1280x720 test.config
+if wanted busy; then
+    rm -f target/e2e/busy.config
+    cp tests/e2e/test.config target/e2e/busy.config
+    RI3_E2E_PROGRAM=ri3-session run busy 1280x720 ../../target/e2e/busy.config
+fi
 RI3_E2E_PROGRAM=ri3-session run bar-crash 1280x720 bar.config
 RI3_E2E_PROGRAM=ri3-session run restart-input 1280x720 input-method.config
 RI3_E2E_PROGRAM=ri3-session run restart-windows 1280x720 test.config

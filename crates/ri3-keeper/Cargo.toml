@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 # Access to GPUs and input devices through logind or seatd.
 libseat = { version = "0.2", default-features = false }
+# A stopped child cannot report a stuck event loop. Wake poll on SIGCHLD.
+signal-hook-registry = "1"
 # Looks after X11 windows while there is no window manager.
 x11rb = "0.14"
 rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process"] }

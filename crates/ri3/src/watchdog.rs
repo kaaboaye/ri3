@@ -1,3 +1,6 @@
+//! A long turn (including a keyboard event, which the keeper cannot see) asks ri3-session to check
+//! whether the main thread answers. SIGSTOP stops this thread too, so the keeper watches SIGCHLD.
+//!
 //! A way out when Xwayland stops answering. ri3 talks to Xwayland through smithay, which waits for Xwayland without a
 //! time limit, and a stopped or hung Xwayland stopped all of ri3 with it: the keyboard, the screen, every Wayland app.
 //!
@@ -11,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
+use ri3_keeper::control::{ToKeeper, send_now};
 use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create, timerfd_settime};
 use smithay::reexports::calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
 use smithay::reexports::x11rb::protocol::xproto::ConnectionExt;
@@ -34,15 +38,17 @@ pub struct Watchdog {
 
 impl Watchdog {
     /// Starts the thread. Without a timer there is no watchdog.
-    pub fn start() -> Option<Arc<Watchdog>> {
+    pub fn start(keeper: Option<&crate::restart::Keeper>) -> Option<Arc<Watchdog>> {
+        let control = keeper.map(crate::restart::Keeper::watchdog_socket).transpose()
+            .inspect_err(|err| tracing::warn!(?err, "no watchdog socket")).ok()?;
         let timer = timerfd_create(TimerfdClockId::Monotonic, TimerfdFlags::CLOEXEC)
-            .inspect_err(|err| tracing::warn!(?err, "no watchdog for Xwayland"))
+            .inspect_err(|err| tracing::warn!(?err, "no event loop watchdog"))
             .ok()?;
         let watchdog =
             Arc::new(Watchdog { timer, turn: AtomicU64::new(0), display: AtomicU32::new(NO_DISPLAY), ended: AtomicBool::new(false) });
         let watching = watchdog.clone();
-        let thread = std::thread::Builder::new().name("ri3-watchdog".into()).spawn(move || watching.watch());
-        thread.inspect_err(|err| tracing::warn!(?err, "no watchdog for Xwayland")).ok()?;
+        let thread = std::thread::Builder::new().name("ri3-watchdog".into()).spawn(move || watching.watch(control));
+        thread.inspect_err(|err| tracing::warn!(?err, "no event loop watchdog")).ok()?;
         Some(watchdog)
     }
 
@@ -69,9 +75,23 @@ impl Watchdog {
         let _ = timerfd_settime(&self.timer, TimerfdTimerFlags::empty(), &spec);
     }
 
-    fn watch(&self) {
+    pub fn start_turn(&self) {
+        self.turn.fetch_add(1, Ordering::Relaxed);
+        self.set_timer(BUSY);
+    }
+
+    fn watch(&self, control: Option<OwnedFd>) {
         let mut buffer = [0; 8];
-        while rustix::io::read(&self.timer, &mut buffer).is_ok() {
+        loop {
+            match rustix::io::read(&self.timer, &mut buffer) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return,
+            }
+            if let Some(socket) = &control {
+                // A full control socket must not stall the Xwayland watchdog. AGAIN retries.
+                let _ = send_now(socket, ToKeeper::Busy.encode(), None);
+            }
             let turn = self.turn.load(Ordering::Relaxed);
             let x11 = self.display.load(Ordering::Relaxed);
             if x11 == NO_DISPLAY {
@@ -170,7 +190,6 @@ impl EventSource for Heartbeat {
     }
 
     fn before_handle_events(&mut self, _: calloop::EventIterator<'_>) {
-        self.0.turn.fetch_add(1, Ordering::Relaxed);
-        self.0.set_timer(BUSY);
+        self.0.start_turn();
     }
 }

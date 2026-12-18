@@ -75,6 +75,10 @@ pub enum ToKeeper {
     /// The answer to [`ToCompositor::Ping`], and, once after `Ready`, that pings are answered. Older versions of ri3 do not
     /// answer and are not asked.
     Alive,
+    /// The watchdog will report long event-loop turns. An older keeper ignores this and keeps pinging.
+    Watching,
+    /// The event loop is still in the same turn after several seconds. Check whether it answers.
+    Busy,
 }
 
 /// What ri3 asks the keeper, which holds the seat: the access to the GPUs and input devices. Answered in order.
@@ -173,6 +177,8 @@ impl ToKeeper {
             ToKeeper::Replace => "replace",
             ToKeeper::Prepared => "prepared",
             ToKeeper::Alive => "alive",
+            ToKeeper::Watching => "watching",
+            ToKeeper::Busy => "busy",
         }
     }
 
@@ -184,6 +190,8 @@ impl ToKeeper {
             "replace" => Some(ToKeeper::Replace),
             "prepared" => Some(ToKeeper::Prepared),
             "alive" => Some(ToKeeper::Alive),
+            "watching" => Some(ToKeeper::Watching),
+            "busy" => Some(ToKeeper::Busy),
             _ => None,
         }
     }

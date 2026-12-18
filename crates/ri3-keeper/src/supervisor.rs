@@ -24,7 +24,7 @@ use rustix::io::Errno;
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
-use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, getrlimit, pidfd_open, setrlimit};
+use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, WaitId, WaitIdOptions, getrlimit, pidfd_open, setrlimit, waitid};
 
 use crate::log;
 
@@ -37,7 +37,7 @@ const PROVEN: Duration = Duration::from_secs(30);
 /// More crashes than this within [`CRASH_WINDOW`] are not going to stop.
 const MAX_CRASHES: usize = 5;
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
-/// A ri3 that answers pings is asked whether it still does after this much silence…
+/// Fallback for an older ri3 or a missing watchdog: ask after this much silence…
 const PING: Duration = Duration::from_secs(5);
 /// … and ended when it does not answer within this time: the apps are kept, and the next one shows them.
 const HUNG: Duration = Duration::from_secs(10);
@@ -90,6 +90,8 @@ pub struct Compositor {
     outbox: VecDeque<(String, Option<OwnedFd>)>,
     /// It said it answers pings.
     answers: bool,
+    /// Its watchdog reports long turns, and we hear about stops through SIGCHLD.
+    watched: bool,
     /// When it was asked whether it is alive and has not answered yet.
     pinged: Option<Instant>,
     /// When it last said something.
@@ -142,11 +144,39 @@ impl Compositor {
         }
     }
 
+    /// A stop can race the initial handshake or an answer already in the socket. Leave it
+    /// pending until we can ask a fresh question. Only pidfd's exit path may reap the child.
+    pub fn check_stop(&mut self) {
+        if !self.watched || self.pinged.is_some() {
+            return;
+        }
+        let flags = WaitIdOptions::STOPPED | WaitIdOptions::NOHANG;
+        match rustix::io::retry_on_intr(|| waitid(WaitId::PidFd(self.ended.as_fd()), flags)) {
+            Ok(Some(status)) if status.stopped() => self.probe(),
+            Err(_) => self.watched = false, // Fall back to periodic pings.
+            _ => {}
+        }
+    }
+
+    pub fn watch(&mut self) {
+        self.watched = true;
+        self.check_stop();
+    }
+
+    /// Repeated reports of the same stall must not extend the deadline.
+    pub fn probe(&mut self) {
+        if self.answers && self.pinged.is_none() {
+            self.pinged = Some(Instant::now());
+            self.tell(&ToCompositor::Ping, None);
+        }
+    }
+
     /// It said that it is alive.
     pub fn alive(&mut self) {
         self.answers = true;
         self.pinged = None;
         self.heard = Instant::now();
+        self.check_stop();
     }
 
     pub fn answer(&self, message: &FromSeat, fd: Option<&OwnedFd>) {
@@ -274,6 +304,7 @@ impl Supervisor {
             prepared: false,
             outbox: VecDeque::new(),
             answers: false,
+            watched: false,
             pinged: None,
             heard: Instant::now(),
         })
@@ -340,6 +371,8 @@ impl Supervisor {
             // Not asked while away: it starts anew.
             running.pinged = None;
             running.heard = Instant::now();
+            // The compositor could have stopped while away.
+            running.probe();
         }
         self.away = away;
     }
@@ -410,7 +443,11 @@ impl Supervisor {
             return None;
         }
         let running = self.running.as_ref().filter(|c| c.ready && c.answers && c.control.is_some())?;
-        Some(running.pinged.map_or(running.heard + PING, |since| since + HUNG))
+        match running.pinged {
+            Some(since) => Some(since + HUNG),
+            None if running.watched => None,
+            None => Some(running.heard + PING),
+        }
     }
 
     /// Whether ri3 was ended because it did not answer, once.
@@ -424,8 +461,7 @@ impl Supervisor {
             && let Some(running) = &mut self.running
         {
             if running.pinged.is_none() {
-                running.pinged = Some(now);
-                running.tell(&ToCompositor::Ping, None);
+                running.probe();
             } else if !self.hung {
                 log(&format!("ri3 has not answered for {} seconds, ending it", HUNG.as_secs()));
                 (self.hung, self.hung_news) = (true, true);

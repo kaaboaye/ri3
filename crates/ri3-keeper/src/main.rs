@@ -7,11 +7,12 @@ mod supervisor;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
+use rustix::process::Signal;
 use ri3_keeper::control::{self, FromSeat, ToCompositor, ToKeeper, ToSeat};
 use ri3_keeper::relay::{Client, Closed};
 use ri3_keeper::x11::{self, X11, Xwayland};
@@ -25,7 +26,22 @@ const SIZES: Duration = Duration::from_secs(1);
 /// How long to wait whether ri3 ends too, after it closed a client's connection.
 const ABANDONED: Duration = Duration::from_secs(1);
 
+/// pidfd signals exit, but a stopped process keeps every socket open and its watchdog stops too.
+/// Install before spawning the first compositor so even a stop during startup is observed.
+fn child_events() -> std::io::Result<OwnedFd> {
+    let events = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
+    let writer = events.try_clone()?;
+    // Safety: the handler only calls write(2) on a nonblocking fd it owns for the life of the process.
+    unsafe {
+        signal_hook_registry::register(Signal::CHILD.as_raw(), move || {
+            let _ = rustix::io::write(&writer, &1u64.to_ne_bytes());
+        })?;
+    }
+    Ok(events)
+}
+
 struct Session {
+    child_events: Option<OwnedFd>,
     listener: Listener,
     x11: Option<X11>,
     supervisor: Supervisor,
@@ -84,9 +100,11 @@ fn run(arguments: Vec<OsString>) -> Result<ExitCode, String> {
         X11::new().inspect_err(|err| log(&format!("no X11 apps: {err}"))).ok()
     };
     let mut supervisor = Supervisor::new(arguments, &listener.name, x11.as_ref().map(|x| x.display))?;
+    let child_events = child_events().inspect_err(|err| log(&format!("using periodic pings: {err}"))).ok();
     supervisor.start()?;
     let clients = HashMap::new();
     let mut session = Session {
+        child_events,
         listener,
         x11,
         supervisor,
@@ -108,6 +126,7 @@ fn run(arguments: Vec<OsString>) -> Result<ExitCode, String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Listener,
+    Child,
     /// The running ri3: its messages, what it asks of the seat, its end.
     Control,
     /// Room for messages that wait for the running or the next ri3.
@@ -144,6 +163,9 @@ impl Session {
             fds.push(fd);
         };
         watch(Source::Listener, self.listener.socket.as_fd());
+        if let Some(fd) = &self.child_events {
+            watch(Source::Child, fd.as_fd());
+        }
         for (i, sandboxed) in self.sandboxes.iter().enumerate() {
             watch(Source::Sandbox(i), sandboxed.socket.as_fd());
             watch(Source::SandboxClosed(i), sandboxed.close.as_fd());
@@ -251,6 +273,12 @@ impl Session {
         if happened.contains(&Source::NextEnded) {
             self.supervisor.next_ended()?;
         }
+        if happened.contains(&Source::Child) && let Some(fd) = &self.child_events {
+            let _ = rustix::io::read(fd, &mut [0; 8]);
+            if let Some(running) = &mut self.supervisor.running {
+                running.check_stop();
+            }
+        }
         self.check_deadlines();
         self.connect_window_manager();
         if self.restoring && self.ready && self.clients.values().all(|c| c.restoring.is_none()) {
@@ -342,6 +370,12 @@ impl Session {
             Some(ToKeeper::ManagesX11) => self.with_xwayland(|display, server| server.present_windows(display)),
             Some(ToKeeper::Replace) => self.supervisor.start_next(),
             Some(ToKeeper::Alive) => running.alive(),
+            Some(ToKeeper::Watching) => {
+                if self.child_events.is_some() {
+                    running.watch();
+                }
+            }
+            Some(ToKeeper::Busy) => running.probe(),
             Some(ToKeeper::Prepared) | None => {}
         }
     }

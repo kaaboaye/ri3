@@ -252,6 +252,10 @@ impl Keeper {
         }
     }
 
+    pub fn watchdog_socket(&self) -> std::io::Result<OwnedFd> {
+        self.control.try_clone()
+    }
+
     fn tell(&self, message: ToKeeper) {
         if let Err(err) = control::send(&self.control, message.encode(), None) {
             tracing::warn!(%err, "cannot reach ri3-session");
@@ -279,6 +283,11 @@ impl Ri3 {
         keeper.tell(ToKeeper::Ready);
         // This version answers pings.
         keeper.tell(ToKeeper::Alive);
+        if let Some(watchdog) = &self.watchdog {
+            // Cover the rest of startup too, until the first before_sleep.
+            watchdog.start_turn();
+            keeper.tell(ToKeeper::Watching);
+        }
         Ok(())
     }
 

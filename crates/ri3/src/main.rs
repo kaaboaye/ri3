@@ -284,11 +284,13 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     if state.handover.is_none() {
         state.reset_unclaimed_gamma();
     }
-    if xwayland {
-        state.watchdog = watchdog::Watchdog::start();
+    if xwayland || state.keeper.is_some() {
+        state.watchdog = watchdog::Watchdog::start(state.keeper.as_ref());
         if let Some(watchdog) = &state.watchdog {
             event_loop.handle().insert_source(watchdog.heartbeat(), |_, _, _| ())?;
         }
+    }
+    if xwayland {
         state.start_xwayland();
     }
     state.export_session_env();
