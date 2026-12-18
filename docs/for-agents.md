@@ -130,9 +130,11 @@ step in. It looks the same to you whatever they do with that window, also while 
   - That ends by itself once the browser shows another page: a new document that finished loading, with that field and
     its page gone (a single-page app that only changes its address or content does not count). The next screenshot
     shows the window then, without waiting; if the browser does not answer within a few hundredths of a second, that
-    picture covers it and a later one shows it. It also ends when the window closes. Else `ri3-agent
-    unlock_screenshots` ends it, which you do only when you know the secret is not shown, e.g. in a terminal that does
-    not echo it. Going back to the page covers it again, and as long as the browser runs and may still bring it back,
+    picture covers it and a later one shows it. Closing the window does not end it: the page can go on in another
+    window of the browser (a tab dragged out), so its windows stay covered until the browser shows another page or ends.
+    After a secret typed into an app that is no browser (`expect_window`) its window is covered until it closes. Else
+    `ri3-agent unlock_screenshots` ends it, which you do only when you know the secret is not shown, e.g. in a terminal
+    that does not echo it. Going back to the page covers it again, and as long as the browser runs and may still bring it back,
     in any of its windows, pictures that programs inside the session take (`grim`) keep its windows covered and
     `ri3-msg -t get_tree` keeps their titles hidden; `ri3-agent` looks first, and its screenshots, `windows` and
     `session_status` show them. `unlock_screenshots` ends that too.
