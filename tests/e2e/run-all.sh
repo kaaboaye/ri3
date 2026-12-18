@@ -95,6 +95,7 @@ PAGER=/src/tests/e2e/nagbar-editor.sh VISUAL=/src/tests/e2e/nagbar-editor.sh run
 run menus 1280x720 test.config $(agent menus)
 run browser 1280x720 test.config $(agent browser)
 run agent-typing 1280x720 test.config $(agent agent-typing)
+run agent-input 1280x800 test.config $(agent agent-input)
 # Services a session must not start, on a bus like the user's.
 wrapper="env XDG_DATA_HOME=/tmp/ri3-e2e/session-data dbus-run-session --"
 run session 1280x720 test.config
