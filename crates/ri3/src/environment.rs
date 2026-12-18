@@ -1,8 +1,9 @@
 //! What programs need to find this ri3: the environment of those it starts, and of those D-Bus and systemd start for
 //! the user.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
@@ -42,7 +43,7 @@ fn shared_env(names: impl Iterator<Item = &'static str>) -> SharedEnv {
 
 /// Puts back what [`Ri3::export_session_env`] replaced, so services started after ri3 is gone find the session that
 /// is still there.
-pub fn restore_session_env(before: SharedEnv) {
+pub fn restore_session_env(before: SharedEnv, wayland_display: &OsStr) {
     if before.is_empty() {
         return;
     }
@@ -60,11 +61,49 @@ pub fn restore_session_env(before: SharedEnv) {
     let assignments = set.into_iter().map(|(name, value)| format!("{name}={}", value.unwrap_or_default())).collect();
     run("dbus-update-activation-environment", &["--systemd"], assignments);
     run("systemctl", &["--user", "unset-environment"], unset.into_iter().map(|(name, _)| name).collect());
-    stop_accessibility_bus();
+    let bus_display = accessibility_bus_wayland_display();
+    if should_stop_accessibility_bus_on_exit(bus_display.as_ref(), wayland_display) {
+        stop_accessibility_bus();
+    }
 }
 
-/// Stops any accessibility bus left over from a previous session (e.g. an X11 session before login) so D-Bus
-/// activation starts a fresh one with the current session's environment.
+/// Extracts `name` from a NUL-separated `/proc/<pid>/environ` buffer.
+fn environ_var(environ: &[u8], name: &[u8]) -> Option<OsString> {
+    environ.split(|&b| b == 0).find_map(|entry| {
+        let value = entry.strip_prefix(name)?.strip_prefix(b"=")?;
+        Some(OsString::from_vec(value.to_vec()))
+    })
+}
+
+/// Returns `Some(wayland_display)` if `at-spi-dbus-bus.service` is currently running (where the inner `Option` is
+/// `None` if it has no `WAYLAND_DISPLAY`, e.g. from an X11 session), or `None` if the service is not running or its
+/// environment could not be read.
+fn accessibility_bus_wayland_display() -> Option<Option<OsString>> {
+    let mut show = Command::new("systemctl");
+    show.args(["--user", "show", "-p", "MainPID", "--value", "at-spi-dbus-bus.service"]);
+    let output = run_in_time(show, PATIENCE).ok().filter(|o| o.status.success())?;
+    let pid: u32 = String::from_utf8_lossy(&output.stdout).trim().parse().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    Some(environ_var(&environ, b"WAYLAND_DISPLAY"))
+}
+
+/// On start, stop a running accessibility bus only if it does not belong to this Wayland session (e.g. left over
+/// from an X11 session or an earlier Wayland display). Keeps a running bus across restarts and crash recoveries
+/// under the same `WAYLAND_DISPLAY`.
+fn should_stop_accessibility_bus_on_start(bus_display: Option<&Option<OsString>>, our_display: &OsStr) -> bool {
+    bus_display.is_some_and(|display| display.as_deref() != Some(our_display))
+}
+
+/// On exit, stop the accessibility bus only if it belongs to this Wayland session, leaving any other session's bus
+/// (such as a parallel i3 on another VT) untouched.
+fn should_stop_accessibility_bus_on_exit(bus_display: Option<&Option<OsString>>, our_display: &OsStr) -> bool {
+    bus_display.and_then(|display| display.as_deref()) == Some(our_display)
+}
+
+/// Stops `at-spi-dbus-bus.service` so D-Bus activation starts a fresh one with the current session's environment.
 fn stop_accessibility_bus() {
     let mut stop = Command::new("systemctl");
     stop.args(["--user", "stop", "at-spi-dbus-bus.service"]);
@@ -266,17 +305,20 @@ impl Ri3 {
             assignment.push(value);
             cmd.arg(assignment);
         }
-        let fresh_systemd = systemd && self.handover.is_none();
+        let wayland_display = self.socket_name.clone();
         let update = move || {
             match run_in_time(cmd, PATIENCE) {
                 Ok(output) if output.status.success() => {}
                 result => tracing::warn!(?result, "could not update D-Bus's environment; portals may not work"),
             }
-            if fresh_systemd {
+            if systemd {
                 let mut unset = Command::new("systemctl");
                 unset.args(["--user", "unset-environment", "AT_SPI_BUS_ADDRESS"]);
                 let _ = run_in_time(unset, PATIENCE);
-                stop_accessibility_bus();
+                let bus_display = accessibility_bus_wayland_display();
+                if should_stop_accessibility_bus_on_start(bus_display.as_ref(), &wayland_display) {
+                    stop_accessibility_bus();
+                }
             }
         };
         if self.handover.is_some() {
@@ -374,5 +416,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"from-custom-path\n");
+    }
+
+    #[test]
+    fn environ_var_parses_nul_separated_entries() {
+        let env = b"DISPLAY=:0\0WAYLAND_DISPLAY=wayland-1\0WAYLAND_DISPLAY_EXTRA=ignored\0";
+        assert_eq!(environ_var(env, b"WAYLAND_DISPLAY"), Some(OsString::from("wayland-1")));
+        assert_eq!(environ_var(env, b"DISPLAY"), Some(OsString::from(":0")));
+        assert_eq!(environ_var(env, b"MISSING"), None);
+        assert_eq!(environ_var(b"WAYLAND_DISPLAY_EXTRA=foo\0", b"WAYLAND_DISPLAY"), None);
+    }
+
+    #[test]
+    fn accessibility_bus_stop_decisions_match_session_owner() {
+        let ours = OsStr::new("wayland-1");
+        let same = Some(OsString::from("wayland-1"));
+        let other = Some(OsString::from("wayland-0"));
+        let x11: Option<OsString> = None;
+
+        // Startup: stop stale X11 or other Wayland session's bus, keep our own or absent bus.
+        assert!(!should_stop_accessibility_bus_on_start(None, ours));
+        assert!(should_stop_accessibility_bus_on_start(Some(&x11), ours));
+        assert!(should_stop_accessibility_bus_on_start(Some(&other), ours));
+        assert!(!should_stop_accessibility_bus_on_start(Some(&same), ours));
+
+        // Exit: stop only our own bus, leave X11 / other Wayland session's bus alone.
+        assert!(!should_stop_accessibility_bus_on_exit(None, ours));
+        assert!(!should_stop_accessibility_bus_on_exit(Some(&x11), ours));
+        assert!(!should_stop_accessibility_bus_on_exit(Some(&other), ours));
+        assert!(should_stop_accessibility_bus_on_exit(Some(&same), ours));
     }
 }

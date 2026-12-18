@@ -1532,7 +1532,24 @@ def accessibility_bus(run):
     # A restart of ri3 keeps the running accessibility bus so existing apps stay connected.
     wait_restart(run, lambda: run.msg("restart"))
     run.check("restart keeps at-spi bus", run.sh("pgrep -x at-spi-bus-laun") == pid, run.sh("pgrep -x at-spi-bus-laun"))
+    # Even after three crashes (keeper clears saved state so handover is None), the same WAYLAND_DISPLAY keeps it.
+    for _ in range(3):
+        wait_restart(run, lambda: run.sh("kill -9 $(pgrep -o -x ri3)"))
+    run.check("three crashes keep at-spi bus", run.sh("pgrep -x at-spi-bus-laun") == pid, run.sh("pgrep -x at-spi-bus-laun"))
     run.stop()
+    run.check("exit stops own at-spi bus", run.sh("pgrep -x at-spi-bus-laun") == "", run.sh("pgrep -x at-spi-bus-laun"))
+
+    # Exit must not stop an accessibility bus that belongs to another session.
+    run.start(program="ri3-session")
+    run.sh("systemctl --user stop at-spi-dbus-bus.service")
+    run.sh("dbus-update-activation-environment --systemd WAYLAND_DISPLAY=wayland-other")
+    run.sh("gdbus call --session -d org.a11y.Bus -o /org/a11y/bus -m org.a11y.Bus.GetAddress >/dev/null")
+    other_pid = run.sh("pgrep -x at-spi-bus-laun")
+    run.stop()
+    run.check("exit leaves another session's at-spi bus", run.sh("pgrep -x at-spi-bus-laun") == other_pid and other_pid != "",
+              f"got={run.sh('pgrep -x at-spi-bus-laun')} want={other_pid}")
+    run.sh("systemctl --user stop at-spi-dbus-bus.service")
+    run.sh("systemctl --user unset-environment WAYLAND_DISPLAY")
 
 
 SCENARIOS = [xwayland_stuck, hung, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch,

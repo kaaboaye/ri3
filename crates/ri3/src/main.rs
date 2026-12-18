@@ -323,7 +323,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             let _ = std::fs::remove_dir_all(dir);
         }
         guide::remove(&state.ipc_socket);
-        environment::restore_session_env(std::mem::take(&mut state.env_before));
+        environment::restore_session_env(std::mem::take(&mut state.env_before), &state.socket_name);
     }
     Ok(())
 }
