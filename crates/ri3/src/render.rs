@@ -20,7 +20,7 @@ use smithay::desktop::{PopupManager, Window};
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
+use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::wlr_layer::Layer;
@@ -422,14 +422,18 @@ pub fn push_window<R>(
     if asked != Some(Some((rect.width, rect.height).into())) {
         let drawn = drawn_size(window);
         let contents = origin.rect(Rect::new(rect.x, rect.y, drawn.w.min(rect.width), drawn.h.min(rect.height)));
-        push_background_fill(renderer, window, &surface, location, scale, drawn, contents, origin.rect(rect), elements);
+        let place = origin.rect(rect);
+        push_background_fill(renderer, window, &surface, (origin.x, origin.y), location, scale, drawn, contents, place, elements);
     }
 }
 
 /// Reusable solid-color buffers for filling uncovered space of a `wl_shm` window while it has not drawn a larger size
-/// yet.
+/// yet, one pair for every output it is on (by the output's position).
 #[derive(Default)]
-struct WindowFill {
+struct WindowFill(HashMap<(i32, i32), FillBuffers>);
+
+#[derive(Default)]
+struct FillBuffers {
     right: SolidColorBuffer,
     bottom: SolidColorBuffer,
 }
@@ -442,6 +446,7 @@ fn push_background_fill<R>(
     renderer: &mut R,
     window: &Window,
     surface: &WlSurface,
+    output: (i32, i32),
     location: Point<i32, Physical>,
     scale: f64,
     drawn: Size<i32, Logical>,
@@ -459,7 +464,8 @@ fn push_background_fill<R>(
     let content = content_surface(surface, window.geometry().loc, drawn);
     if let Some(color) = sample_shm_background(&content) {
         window.user_data().insert_if_missing(|| RefCell::new(WindowFill::default()));
-        let mut fill = window.user_data().get::<RefCell<WindowFill>>().expect("just inserted").borrow_mut();
+        let mut fills = window.user_data().get::<RefCell<WindowFill>>().expect("just inserted").borrow_mut();
+        let fill = fills.0.entry(output).or_default();
         if free.w > 0 {
             let loc = Point::from((contents.loc.x + contents.size.w, place.loc.y));
             fill.right.update((free.w, place.size.h), color);
@@ -485,9 +491,15 @@ fn push_background_fill<R>(
         return;
     }
 
-    // Non-SHM (GPU/dmabuf) texture: enlarge a single interior pixel on the GPU without any readback stall. Pick inside
-    // the body (75%, 75%) to skip top toolbars/menubars and right-edge scrollbars, matching the SHM grid's interior.
-    let sample_at = contents.loc + Point::from((contents.size.w * 3 / 4, contents.size.h * 3 / 4));
+    // Non-SHM (GPU/dmabuf) texture: enlarge a single pixel on the GPU without any readback stall. One just inside the
+    // bottom left corner, which terminals, toolkits and pages mostly leave to their background: away from scroll bars on
+    // the right and toolbars at the top, below the text of a terminal's last row, which a pixel in the middle of a
+    // window would hit (and change color as the text changes).
+    let inset = 2 + scale.ceil() as i32;
+    let sample_at = Point::from((
+        contents.loc.x + inset.min(contents.size.w - 1),
+        contents.loc.y + (contents.size.h - 1 - inset).max(0),
+    ));
     let pixel = Rectangle::new(sample_at, (1, 1).into());
     let strips = [
         (free.w > 0, Point::from((contents.loc.x + contents.size.w, place.loc.y)), (f64::from(free.w), f64::from(place.size.h))),
@@ -536,7 +548,17 @@ fn content_surface(root: &WlSurface, offset: Point<i32, Logical>, drawn: Size<i3
 
 /// Samples a grid of interior pixels directly from a `wl_shm` buffer (no GPU readback, < 1 µs).
 fn sample_shm_background(surface: &WlSurface) -> Option<[f32; 4]> {
-    let buffer = with_renderer_surface_state(surface, |state| state.buffer().cloned()).flatten()?;
+    let (buffer, shown) = with_renderer_surface_state(surface, |state| {
+        // The part of the buffer the window shows (a viewport may crop it), in its pixels, unless it is rotated.
+        let scale = f64::from(state.buffer_scale());
+        let shown = state.view().filter(|_| state.buffer_transform() == Transform::Normal).map(|view| {
+            let src = view.src;
+            let (x, y) = ((src.loc.x * scale).round() as i64, (src.loc.y * scale).round() as i64);
+            (x, y, (src.size.w * scale).round() as i64, (src.size.h * scale).round() as i64)
+        });
+        Some((state.buffer()?.clone(), shown))
+    })
+    .flatten()?;
     with_buffer_contents(&buffer, |ptr, len, spec| {
         let format = match spec.format {
             wl_shm::Format::Argb8888 => PixelOrder::Bgra,
@@ -555,7 +577,14 @@ fn sample_shm_background(surface: &WlSurface) -> Option<[f32; 4]> {
         }
         // Safety: `with_buffer_contents` guards against SIGBUS and `needed <= len`.
         let bytes = unsafe { std::slice::from_raw_parts(ptr.add(offset), h * stride) };
-        sample_grid(bytes, w, h, stride, format)
+        let (x, y, w, h) = match shown {
+            Some((x, y, sw, sh)) => {
+                let (x, y) = (x.clamp(0, w as i64 - 1) as usize, y.clamp(0, h as i64 - 1) as usize);
+                (x, y, (sw.max(1) as usize).min(w - x), (sh.max(1) as usize).min(h - y))
+            }
+            None => (0, 0, w, h),
+        };
+        sample_grid(&bytes[y * stride + x * 4..], w, h, stride, format)
     })
     .ok()
     .flatten()
