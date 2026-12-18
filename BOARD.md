@@ -14,7 +14,7 @@ Goal of the three latency agents: no action slower than on i3, every operation, 
 | what | where | notes |
 | --- | --- | --- |
 | Small protocols of group 2 and the X11 requests i3 answers (sticky, `_NET_WM_DESKTOP`, EWMH lists for wmctrl/xdotool, fullscreen X11 windows on their monitor) | subagent "małe protokoły" | |
-| As quick as i3, A: from a command to the finished picture (first change 5–10 ms vs 1 ms; focus, tab, workspace finished after 17 ms vs 2–5 ms) | subagents (Opus), (Gemini); Astra done | each model on each area, on their own; results are ideas first, merged only what is measured. Astra (no commits): layout changes wait 5–8 ms for the windows before the first frame (i3 shows at once, windows catch up); focus, tab and workspace need a second frame for the client's redraw, which waits for the next refresh. Gemini tries an i3-like variant behind a switch: the new layout at once, windows swapped in as they redraw |
+| As quick as i3, A: from a command to the finished picture (first change 5–10 ms vs 1 ms; focus, tab, workspace finished after 17 ms vs 2–5 ms) | subagent (Opus); Astra and Gemini done | Gemini (branch perf/layout-latency-i3-parity, nothing merged yet): windows that leave the screen no longer use up a frame, windows get their frame callback and messages before ri3 draws (send away 14.8 → 7.9 ms), titles kept between frames (focus 1.1 → 0.4 ms); the same fix as Gemini on C, so merged together after Opus and recordings. The i3-like layout (RI3_IMMEDIATE_LAYOUT) gives the first change at once, but with vsync costs the finished picture one refresh, and growing windows look bad: not the default; it comes back with tearing |
 | As quick as i3, B: opening windows (GTK terminal 54 ms vs 22 ms) | subagent (Opus); Astra and Gemini done | ri3's own share is 0.09 ms; exec without a shell is live (1.5–2.5 ms). The rest is the apps on Wayland: GTK 3 loads the cursor theme itself (5–7 ms) and waits a fixed 16 ms after its first configure, foot spends 4.4 ms on the keymap. The benchmark gives i3 8.5 ms with GTK (no XSETTINGS on its Xvfb). Waiting for a recording: new windows learn their monitor before their first frame (branch perf/faster-window-open-latency) |
 | As quick as i3, C: real monitors and keyboard (key press to picture, vblank, udev), a fair comparison with i3 | subagents (Opus), (Gemini) | |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
@@ -74,6 +74,9 @@ tell the developer what to try, remove the worktree.
 - Nothing is sent to smithay (no issue, PR or comment) until the developer says so, and only after the README and docs
   were cleaned up. Then: the two fixes of the fork (docs/smithay.md), and asking for ri3 in smithay's list of
   compositors as "i3-compatible tiling Wayland compositor with built-in computer use for AI agents".
+- Windows that have not redrawn at their new size yet are drawn with their last column and row of pixels stretched: in
+  foot that is streaks of digits, in xfce4-terminal its scroll bar over half the monitor. Seen after the 30 ms of a
+  transaction (Chromium) and in the i3-like layout. Fill with the window's background color instead.
 - Chromium cuts emoji typed by key to 16 bits; text-input (see above) may be the way around it.
 - Custom modes, adaptive sync, the pointer in screenshots, dmabuf screencopy.
 
