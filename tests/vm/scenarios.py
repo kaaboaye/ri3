@@ -1533,8 +1533,17 @@ def accessibility_bus(run):
     wait_restart(run, lambda: run.msg("restart"))
     run.check("restart keeps at-spi bus", run.sh("pgrep -x at-spi-bus-laun") == pid, run.sh("pgrep -x at-spi-bus-laun"))
     # Even after three crashes (keeper clears saved state so handover is None), the same WAYLAND_DISPLAY keeps it.
-    for _ in range(3):
+    for _ in range(2):
         wait_restart(run, lambda: run.sh("kill -9 $(pgrep -o -x ri3)"))
+    old_ri3 = run.sh("pgrep -o -x ri3")
+    starts = run.log().count("ri3 is running")
+    run.sh(f"kill -9 {old_ri3}")
+    run.eventually(
+        "ri3 recovers without saved state after 3rd crash",
+        lambda: run.sh("pgrep -o -x ri3") not in ("", old_ri3)
+        and run.log().count("ri3 is running") > starts
+        and "major" in run.msg("-t get_version"),
+    )
     run.check("three crashes keep at-spi bus", run.sh("pgrep -x at-spi-bus-laun") == pid, run.sh("pgrep -x at-spi-bus-laun"))
     run.stop()
     run.check("exit stops own at-spi bus", run.sh("pgrep -x at-spi-bus-laun") == "", run.sh("pgrep -x at-spi-bus-laun"))
