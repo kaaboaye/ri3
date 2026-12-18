@@ -820,6 +820,10 @@ impl Ri3 {
             };
             let content = self.windows.has_content(p.window);
             let expect = if size_changed {
+                // A window that is not waited for to draw its new size (see `start_layouts`) is not waited for to draw
+                // its new focus either.
+                let unwaited = self.layouts.slow.contains(&p.window) || self.config.config.immediate_resize;
+                unwaited_focus |= focus && content && unwaited;
                 Expect::Size
             } else if !content {
                 continue;
