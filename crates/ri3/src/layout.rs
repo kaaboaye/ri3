@@ -235,10 +235,15 @@ impl Ri3 {
             self.timings.queued();
             self.layouts.transactions.queue(Rc::new(layout));
             self.start_layouts();
+            // Flush configures and focus updates before updating foreign-toplevel/EWMH/workspace metadata.
+            if let Err(err) = self.display_handle.flush_clients() {
+                tracing::debug!(?err, "could not flush clients after layout");
+            }
             self.sync_xdg_sessions();
         } else if !self.layouts.transactions.is_in_flight() {
             // Nothing moved, but an X11 client may have changed its own geometry: put it back.
             self.configure_windows(&layout, &layout, Instant::now());
+            self.configure_hidden(&layout);
         }
         self.update_foreign_toplevels();
         self.update_ewmh();
@@ -591,15 +596,44 @@ impl Ri3 {
         if layout.outputs.iter().any(|o| o.items.iter().any(wants_icons)) {
             self.icons.start(&self.loop_handle);
         }
+        self.configure_hidden(&layout);
         self.layouts.changes += 1;
         self.needs_redraw = true;
         self.layout_changed = true;
     }
 
-    /// Tells every window its size and state. Returns the ones that were told something, with the serial of the
-    /// configure and what the layout expects of them: those that have to draw a new size first (waited for where somebody
-    /// sees them, held back elsewhere), and those that are told something else. And the ones somebody will see that were
-    /// told something or come into view (from `previous`, the layout on screen), to let them draw at once.
+    /// Tells windows that nobody sees right now (background tabs, other workspaces) their new size and state once the
+    /// visible layout is shown, so they never compete with visible windows on the same client thread.
+    fn configure_hidden(&mut self, layout: &Snapshot) {
+        let mut woken = Vec::new();
+        for p in &layout.windows {
+            if layout.is_seen(p) {
+                continue;
+            }
+            let Some(window) = self.windows.get(p.window).cloned() else { continue };
+            if let Some(x11) = window.x11_surface().cloned() {
+                let hidden = !p.visible && !p.dock;
+                if let Some(cfg) = crate::xwayland::configure(&x11, p.rect, p.visible, hidden, p.fullscreen, p.focused)
+                    && cfg.resized
+                {
+                    self.layouts.focus_told.remove(&p.window);
+                }
+                continue;
+            }
+            let Some(toplevel) = window.toplevel() else { continue };
+            let needs_resize = self.windows.has_content(p.window) && !has_drawn(&window, toplevel, p);
+            let background_tab = needs_resize && layout.windows.iter().any(|o| layout.is_seen(o) && o.rect == p.rect);
+            if configure_toplevel(toplevel, p).is_some() && background_tab {
+                woken.push(p.window);
+            }
+        }
+        self.let_draw(woken.into_iter());
+    }
+
+    /// Tells every visible window its size and state. Returns the ones that were told something, with the serial of
+    /// the configure and what the layout expects of them, and the ones that should be woken to draw at once (waited
+    /// for, or coming into view from `previous`, the layout on screen). Hidden windows wait for
+    /// [`Ri3::configure_hidden`] in [`Ri3::show_layout`].
     fn configure_windows(
         &mut self,
         layout: &Snapshot,
@@ -613,13 +647,13 @@ impl Ri3 {
         // A window gains or loses the focus that cannot be waited for (see below).
         let mut unwaited_focus = false;
         for p in &layout.windows {
+            if !layout.is_seen(p) {
+                continue;
+            }
             let Some(window) = self.windows.get(p.window).cloned() else { continue };
-            let seen = layout.is_seen(p);
-            let revealed = seen && !previous.placement(p.window).is_some_and(|old| previous.is_seen(old));
-            let resized = if seen { Expect::Size } else { Expect::Nothing };
+            let revealed = !previous.placement(p.window).is_some_and(|old| previous.is_seen(old));
             let (serial, focus, size_changed) = if let Some(x11) = window.x11_surface().cloned() {
-                if seen
-                    && !x11.sync_request_supported()
+                if !x11.sync_request_supported()
                     && !self.layouts.slow.contains(&p.window)
                     && crate::xwayland::will_resize(&x11, p.rect)
                     && let Some(until) = self.x11_hold_deadline(now, output_of(layout, p.window))
@@ -651,11 +685,11 @@ impl Ri3 {
             };
             let content = self.windows.has_content(p.window);
             let expect = if size_changed {
-                resized
+                Expect::Size
             } else if !content {
                 continue;
             // A window that has not drawn the last size it was asked for yet is busy with that first.
-            } else if focus && seen && !self.layouts.asked.contains_key(&p.window) {
+            } else if focus && !self.layouts.asked.contains_key(&p.window) {
                 let in_view = self.space.element_location(&window).is_some();
                 let output = output_of(layout, p.window);
                 let wait = match answer_waits.iter().find(|(o, _)| *o == output) {
@@ -680,7 +714,7 @@ impl Ri3 {
                     None => Expect::Nothing,
                 }
             } else {
-                unwaited_focus |= focus && seen && content;
+                unwaited_focus |= focus && content;
                 Expect::Nothing
             };
             // Windows that are waited for, or come into view, draw at once; others when the layout is shown.

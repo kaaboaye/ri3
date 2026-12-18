@@ -15,6 +15,7 @@
 //!     test_client fullscreen TITLE   a window that enters and leaves fullscreen as told on stdin (`enter`,
 //!                                    `enter OUTPUT`, `leave`) and prints every size it is given, `<w>x<h>` and
 //!                                    `fullscreen`
+//!     test_client activated TITLE    a window that prints `activated` or `inactive` on every configure
 //!     test_client wlr-shot N         N frames of the first output through wlr-screencopy (`copy_with_damage`
 //!                                    after the first), printing size, format, top-left pixel and frame times
 
@@ -72,7 +73,7 @@ fn key_name(key: Keysym) -> String {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | keys TITLE | inhibit TITLE | shortcuts TITLE | activate TITLE | fullscreen TITLE | wlr-shot N");
+    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | keys TITLE | inhibit TITLE | shortcuts TITLE | activate TITLE | fullscreen TITLE | activated TITLE | wlr-shot N");
     std::process::exit(2);
 }
 
@@ -95,6 +96,7 @@ struct App {
     says_keys: bool,
     activation: Option<ActivationState>,
     says_sizes: bool,
+    says_activated: bool,
     /// The one size it can have, told with its first picture like GTK 4 does.
     fixed: Option<(u32, u32)>,
     // power
@@ -139,6 +141,7 @@ fn main() {
         says_keys: false,
         activation: None,
         says_sizes: false,
+        says_activated: false,
         fixed: None,
         power: Vec::new(),
         shot: None,
@@ -215,6 +218,10 @@ fn main() {
             app.says_sizes = true;
             app.start_window(&globals, &qh, title);
             app.obey_stdin();
+        }
+        (Some("activated"), Some(title)) => {
+            app.says_activated = true;
+            app.start_window(&globals, &qh, title);
         }
         _ => usage(),
     }
@@ -425,6 +432,9 @@ impl WindowHandler for App {
         }
         if self.says_sizes {
             say(&format!("{w}x{h}{}", if configure.is_fullscreen() { " fullscreen" } else { "" }));
+        }
+        if self.says_activated {
+            say(if configure.is_activated() { "activated" } else { "inactive" });
         }
         let surface = window.wl_surface().clone();
         self.fill(&surface, w, h, 0xff_20_80_20);

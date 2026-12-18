@@ -126,5 +126,41 @@ sleep 1
 check "and then the X11 focus moves" "$(focused)" 641
 
 kill $XLEFT $XRIGHT
+sleep 0.3
+
+# Hidden windows (background tabs and other workspaces) must not stay Activated.
+LOG_A=/src/target/e2e/focus-a.log
+LOG_B=/src/target/e2e/focus-b.log
+/src/target/debug/examples/test_client activated A >"$LOG_A" &
+CLIENT_A=$!
+sleep 0.5
+/src/target/debug/examples/test_client activated B >"$LOG_B" &
+CLIENT_B=$!
+sleep 0.5
+last() { grep -E '^(activated|inactive)$' "$1" | tail -n 1; }
+check "side-by-side: focused window is activated" "$(last "$LOG_B")" "activated"
+check "side-by-side: unfocused window is inactive" "$(last "$LOG_A")" "inactive"
+
+$M 'layout tabbed' >/dev/null
+sleep 0.5
+check "tabbed: visible tab is activated" "$(last "$LOG_B")" "activated"
+check "tabbed: resized background tab stays inactive" "$(last "$LOG_A")" "inactive"
+
+$M 'focus left' >/dev/null
+sleep 0.5
+check "switch tab: newly visible tab is activated" "$(last "$LOG_A")" "activated"
+check "switch tab: hidden background tab becomes inactive" "$(last "$LOG_B")" "inactive"
+
+$M 'workspace 2' >/dev/null
+sleep 0.5
+check "hidden workspace: window becomes inactive" "$(last "$LOG_A")" "inactive"
+check "hidden workspace: background tab stays inactive" "$(last "$LOG_B")" "inactive"
+
+$M 'workspace 1' >/dev/null
+sleep 0.5
+check "return to workspace: focused tab is activated again" "$(last "$LOG_A")" "activated"
+check "return to workspace: background tab stays inactive" "$(last "$LOG_B")" "inactive"
+
+kill $CLIENT_A $CLIENT_B
 echo "== $fails failures"
 $M exit >/dev/null
