@@ -137,10 +137,9 @@ impl XConnection {
         Ok(())
     }
 
-    /// Reads `_NET_WM_DESKTOP`, `WM_WINDOW_ROLE`, `WM_CLIENT_MACHINE`, `_NET_WM_STRUT_PARTIAL`, `_NET_WM_WINDOW_TYPE`
-    /// and `_NET_WM_ICON` in one round trip.
-    fn window_properties(&self, window: u32) -> (Option<u32>, Option<String>, Option<String>, ReservedEdges, bool, Vec<u32>) {
-        const MAX_ICON_LONGS: u32 = 1024 * 1024;
+    /// Reads `_NET_WM_DESKTOP`, `WM_WINDOW_ROLE`, `WM_CLIENT_MACHINE`, `_NET_WM_STRUT_PARTIAL` and
+    /// `_NET_WM_WINDOW_TYPE` in one round trip.
+    fn window_properties(&self, window: u32) -> (Option<u32>, Option<String>, Option<String>, ReservedEdges, bool) {
         let desktop = self
             .ewmh
             .as_ref()
@@ -149,7 +148,6 @@ impl XConnection {
         let machine = self.conn.get_property(false, window, AtomEnum::WM_CLIENT_MACHINE, AtomEnum::ANY, 0, 1024).ok();
         let strut = self.conn.get_property(false, window, self.net_wm_strut_partial, AtomEnum::CARDINAL, 0, 12).ok();
         let wtype = self.conn.get_property(false, window, self.net_wm_window_type, AtomEnum::ATOM, 0, 64).ok();
-        let icon = self.conn.get_property(false, window, self.net_wm_icon, AtomEnum::CARDINAL, 0, MAX_ICON_LONGS).ok();
         let _ = self.conn.flush();
         let desktop = desktop.and_then(|c| c.reply().ok()).and_then(|r| r.value32()?.next());
         let decode = |reply: Option<smithay::reexports::x11rb::protocol::xproto::GetPropertyReply>| {
@@ -167,9 +165,8 @@ impl XConnection {
             .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32().map(|mut v| v.any(|a| a == self.net_wm_window_type_dock)))
             .unwrap_or(false);
-        let icon = decode_icon(icon.and_then(|c| c.reply().ok()));
         self.drain();
-        (desktop, role, machine, reserved, has_dock, icon)
+        (desktop, role, machine, reserved, has_dock)
     }
 
     /// Reads `_NET_WM_STRUT_PARTIAL`.
@@ -178,15 +175,6 @@ impl XConnection {
         let reply = cookie.ok().and_then(|c| c.reply().ok());
         self.drain();
         decode_strut(reply)
-    }
-
-    /// Reads `_NET_WM_ICON` (capped at 4 MiB of 32-bit values).
-    fn window_icon(&self, window: u32) -> Vec<u32> {
-        const MAX_LONGS: u32 = 1024 * 1024;
-        let cookie = self.conn.get_property(false, window, self.net_wm_icon, AtomEnum::CARDINAL, 0, MAX_LONGS);
-        let reply = cookie.ok().and_then(|c| c.reply().ok());
-        self.drain();
-        decode_icon(reply)
     }
 
     /// A text property (`STRING` or `UTF8_STRING`); unset and empty are both `None`.
@@ -222,13 +210,6 @@ fn decode_strut(reply: Option<smithay::reexports::x11rb::protocol::xproto::GetPr
         return ReservedEdges::default();
     };
     ReservedEdges { left, right, top, bottom }
-}
-
-fn decode_icon(reply: Option<smithay::reexports::x11rb::protocol::xproto::GetPropertyReply>) -> Vec<u32> {
-    let Some(reply) = reply.filter(|r| r.format == 32 && r.type_ == u32::from(AtomEnum::CARDINAL)) else {
-        return Vec::new();
-    };
-    reply.value32().map(|v| v.collect()).unwrap_or_default()
 }
 
 fn non_empty(s: String) -> Option<String> {
@@ -491,6 +472,7 @@ impl Ri3 {
                     Err(err) => tracing::warn!(?err, "X11 pagers, wmctrl and xdotool get no answers"),
                 }
                 self.listen_to_x11(&conn);
+                self.icons.set_x11_display(Some((display_number, conn.generation)));
                 self.xwayland.conn = Some(conn);
                 self.update_ewmh();
             }
@@ -578,23 +560,22 @@ impl Ri3 {
         conn.text(surface.window_id(), property(conn))
     }
 
-    /// What the tree needs to know about an X11 window (i3's `manage_window` reads the same properties), plus its
-    /// raw `_NET_WM_ICON` data read in the same round trip.
-    fn x11_window_info(&self, surface: &X11Surface) -> (WindowInfo, Vec<u32>) {
+    /// What the tree needs to know about an X11 window (i3's `manage_window` reads the same properties).
+    fn x11_window_info(&self, surface: &X11Surface) -> WindowInfo {
         let geometry = surface.last_configure();
-        let (desktop, window_role, machine, reserved, has_dock, icon) = self
+        let (desktop, window_role, machine, reserved, has_dock) = self
             .xwayland
             .conn
             .as_ref()
             .map(|x| x.window_properties(surface.window_id()))
-            .unwrap_or((None, None, None, ReservedEdges::default(), false, Vec::new()));
+            .unwrap_or((None, None, None, ReservedEdges::default(), false));
         // Like i3: on the monitor it covers, for presentations on a second monitor (LibreOffice Impress).
         let fullscreen_output = surface.is_fullscreen().then(|| {
             let outputs = self.space.outputs();
             outputs.filter(|o| self.space.output_geometry(o) == Some(geometry)).map(|o| o.name()).next()
         });
         let is_dock = has_dock || surface.window_type() == Some(WmWindowType::Dock);
-        let info = WindowInfo {
+        WindowInfo {
             class: non_empty(surface.class()),
             instance: non_empty(surface.instance()),
             title: non_empty(surface.title()),
@@ -617,8 +598,7 @@ impl Ri3 {
             pid: surface.pid(),
             x11_id: Some(surface.window_id()),
             ..Default::default()
-        };
-        (info, icon)
+        }
     }
 
     fn x11_transient_for(&self, surface: &X11Surface) -> Option<ri3_tree::WindowId> {
@@ -632,24 +612,11 @@ impl Ri3 {
         if self.windows.find_x11(&surface).is_some() {
             return;
         }
-        let (info, icon) = self.x11_window_info(&surface);
+        let info = self.x11_window_info(&surface);
         if let Some(wl) = surface.wl_surface() {
             mark_managed_x11(&wl);
         }
-        self.manage_window(Window::new_x11_window(surface.clone()), info);
-        if !icon.is_empty()
-            && let Some(id) = self.windows.find_x11(&surface).and_then(|w| Windows::id_of(&w))
-        {
-            self.icons.set_window_icon(id, icon);
-            self.needs_redraw = true;
-        }
-    }
-
-    /// Reads `_NET_WM_ICON` for `id` and caches it for titlebar rendering.
-    fn update_x11_icon(&mut self, id: ri3_tree::WindowId, window: u32) {
-        let Some(data) = self.xwayland.conn.as_ref().map(|c| c.window_icon(window)) else { return };
-        self.icons.set_window_icon(id, data);
-        self.needs_redraw = true;
+        self.manage_window(Window::new_x11_window(surface), info);
     }
 
     /// Configures a new X11 window to its container's geometry while still unmapped, then maps it. Returns `false` if
@@ -815,7 +782,16 @@ impl Ri3 {
             }
             WmWindowProperty::Other(atom) if Some(atom) == icon => {
                 if let Some(id) = self.tree.get(con).window.as_ref().and_then(|w| w.id) {
-                    self.update_x11_icon(id, surface.window_id());
+                    self.icons.invalidate_window(id);
+                    let layout = self.layouts.current();
+                    let shown = layout.outputs.iter().any(|o| {
+                        o.items.iter().any(|item| {
+                            matches!(item, ri3_tree::snapshot::Item::Title(t) if t.con == con && t.icon.is_some())
+                        })
+                    });
+                    if shown {
+                        self.needs_redraw = true;
+                    }
                 }
                 return;
             }
@@ -878,6 +854,7 @@ impl Ri3 {
         // With ri3-session the next X11 app starts another.
         self.xwayland.display = self.keeper.as_ref().and_then(|k| k.x11_display);
         self.xwayland.conn = None;
+        self.icons.set_x11_display(None);
         for window in std::mem::take(&mut self.windows.unmanaged) {
             self.space.unmap_elem(&window);
         }

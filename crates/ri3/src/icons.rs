@@ -1,15 +1,19 @@
-//! Window icons in titlebars (`title_window_icon`). Looking one up reads desktop files and icon themes, which
-//! can take tens of milliseconds, so a worker thread does it; until the icon is there, the title is drawn
-//! without it. The thread starts with the first icon that is needed.
+//! Window icons in titlebars (`title_window_icon`). Looking one up reads desktop files, icon themes, or an X11
+//! window's `_NET_WM_ICON` property, so a worker thread does it without blocking the compositor; until the icon is
+//! there, the title is drawn without it. The thread starts with the first icon that is needed.
 
 use std::collections::HashMap;
 use std::sync::mpsc;
 
+use ri3_keeper::x11::{Impatient, connect as connect_x11};
 use ri3_tree::WindowId;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::channel::{self, Event};
+use smithay::reexports::x11rb::errors::ReplyError;
+use smithay::reexports::x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _};
+use smithay::reexports::x11rb::rust_connection::RustConnection;
 use smithay::utils::Transform;
 
 use crate::state::Ri3;
@@ -18,17 +22,66 @@ use crate::text::TextBuffer;
 /// An application (Wayland app id or X11 class) and a size in pixels.
 type Key = (String, u32);
 
+/// Cap on `_NET_WM_ICON` reads (4 MiB of 32-bit values).
+const MAX_ICON_LONGS: u32 = 1024 * 1024;
+
+enum Job {
+    App {
+        app: String,
+        size: u32,
+    },
+    X11 {
+        window: WindowId,
+        x11_id: u32,
+        display: u32,
+        x11_gen: u64,
+        size: u32,
+        generation: u64,
+        has_app: bool,
+    },
+    DisconnectX11,
+}
+
+enum Reply {
+    App {
+        key: Key,
+        image: Option<ri3_icons::Image>,
+    },
+    X11 {
+        window: WindowId,
+        size: u32,
+        generation: u64,
+        has_app: bool,
+        image: Option<ri3_icons::Image>,
+    },
+}
+
+enum WindowIconState {
+    Pending,
+    Refreshing(TextBuffer),
+    Missing,
+    Ready(TextBuffer),
+}
+
+struct WindowIcon {
+    generation: u64,
+    stale: bool,
+    state: WindowIconState,
+}
+
 #[derive(Default)]
 pub struct Icons {
-    worker: Option<mpsc::Sender<Key>>,
+    worker: Option<mpsc::Sender<Job>>,
     /// Finished lookups; `None` while one is running and for applications without an icon.
     cache: HashMap<Key, Option<TextBuffer>>,
     /// How many lookups are running.
     running: usize,
-    /// Raw `_NET_WM_ICON` properties of X11 windows, kept so icons re-scale cleanly on scale/font changes.
-    window_icons: HashMap<WindowId, Vec<u32>>,
-    /// Decoded per-window `_NET_WM_ICON` buffers, keyed by `(window, pixel size)`.
-    window_cache: HashMap<(WindowId, u32), Option<TextBuffer>>,
+    /// Active X11 display and connection generation for background `_NET_WM_ICON` reads.
+    x11: Option<(u32, u64)>,
+    /// Monotonic counter tagging each X11 icon fetch so stale replies are ignored.
+    next_generation: u64,
+    /// Decoded per-window `_NET_WM_ICON` buffer for the requested pixel size (never the raw property).
+    window_cache: HashMap<(WindowId, u32), WindowIcon>,
 }
 
 fn buffer_of(image: ri3_icons::Image) -> TextBuffer {
@@ -37,46 +90,120 @@ fn buffer_of(image: ri3_icons::Image) -> TextBuffer {
     TextBuffer { buffer, size }
 }
 
-impl Icons {
-    /// Stores or clears an X11 window's `_NET_WM_ICON` data.
-    pub fn set_window_icon(&mut self, window: WindowId, data: Vec<u32>) {
-        self.window_cache.retain(|(id, _), _| *id != window);
-        if data.is_empty() {
-            self.window_icons.remove(&window);
-        } else {
-            self.window_icons.insert(window, data);
+struct WorkerX11 {
+    display: u32,
+    x11_gen: u64,
+    conn: RustConnection<Impatient>,
+    net_wm_icon: Atom,
+}
+
+impl WorkerX11 {
+    fn connect(display: u32, x11_gen: u64) -> Option<Self> {
+        let conn = connect_x11(display).ok()?;
+        let net_wm_icon = conn.intern_atom(false, b"_NET_WM_ICON").ok()?.reply().ok()?.atom;
+        Some(Self { display, x11_gen, conn, net_wm_icon })
+    }
+
+    /// Reads `_NET_WM_ICON` for `x11_id`, decodes only `size`, and drops the raw property immediately.
+    /// Returns `Err(())` if the X11 connection itself broke.
+    fn fetch(&self, x11_id: u32, size: u32) -> Result<Option<ri3_icons::Image>, ()> {
+        let cookie = self
+            .conn
+            .get_property(false, x11_id, self.net_wm_icon, AtomEnum::CARDINAL, 0, MAX_ICON_LONGS)
+            .map_err(|_| ())?;
+        match cookie.reply() {
+            Ok(reply) => {
+                if reply.format != 32 || reply.type_ != u32::from(AtomEnum::CARDINAL) {
+                    return Ok(None);
+                }
+                let raw: Vec<u32> = reply.value32().map(|v| v.collect()).unwrap_or_default();
+                Ok(ri3_icons::Image::from_net_wm_icon(&raw, size))
+            }
+            Err(ReplyError::X11Error(_)) => Ok(None),
+            Err(ReplyError::ConnectionError(_)) => Err(()),
         }
+    }
+}
+
+impl Icons {
+    /// Updates the X11 display the worker connects to for lazy `_NET_WM_ICON` fetches.
+    pub fn set_x11_display(&mut self, display: Option<(u32, u64)>) {
+        self.x11 = display;
+        if display.is_none()
+            && let Some(worker) = &self.worker
+        {
+            let _ = worker.send(Job::DisconnectX11);
+        }
+    }
+
+    /// Marks any cached `_NET_WM_ICON` for `window` stale so it is re-fetched only if drawn again.
+    pub fn invalidate_window(&mut self, window: WindowId) {
+        self.window_cache.retain(|&(id, _), entry| {
+            if id != window {
+                return true;
+            }
+            match entry.state {
+                WindowIconState::Missing => false,
+                WindowIconState::Pending | WindowIconState::Refreshing(_) | WindowIconState::Ready(_) => {
+                    entry.stale = true;
+                    true
+                }
+            }
+        });
     }
 
     /// Drops cached icons for a closed window.
     pub fn forget_window(&mut self, window: WindowId) {
-        self.window_icons.remove(&window);
-        self.window_cache.retain(|(id, _), _| *id != window);
+        self.window_cache.retain(|&(id, _), _| id != window);
     }
 
     /// Icon for a titlebar: prefers the window's own `_NET_WM_ICON`, falling back to `.desktop` / icon theme lookup.
-    pub fn get_for(&mut self, window: Option<WindowId>, app: Option<&str>, size: u32) -> Option<TextBuffer> {
+    pub fn get_for(
+        &mut self,
+        window: Option<WindowId>,
+        x11_id: Option<u32>,
+        app: Option<&str>,
+        size: u32,
+    ) -> Option<TextBuffer> {
         if size == 0 {
             return None;
         }
-        if let Some(id) = window
-            && self.window_icons.contains_key(&id)
-        {
-            if let Some(cached) = self.window_cache.get(&(id, size)) {
-                if cached.is_some() {
-                    return cached.clone();
-                }
-            } else {
-                let decoded = self
-                    .window_icons
-                    .get(&id)
-                    .and_then(|data| ri3_icons::Image::from_net_wm_icon(data, size))
-                    .map(buffer_of);
-                self.window_cache.insert((id, size), decoded.clone());
-                if decoded.is_some() {
-                    return decoded;
+        if let (Some(id), Some(x11_id), Some((display, x11_gen))) = (window, x11_id, self.x11) {
+            let key = (id, size);
+            let existing_buffer = match self.window_cache.get(&key) {
+                Some(entry) if !entry.stale => match &entry.state {
+                    WindowIconState::Ready(buf) | WindowIconState::Refreshing(buf) => return Some(buf.clone()),
+                    WindowIconState::Pending => return None,
+                    WindowIconState::Missing => return app.and_then(|app| self.get(app, size)),
+                },
+                Some(entry) => match &entry.state {
+                    WindowIconState::Ready(buf) | WindowIconState::Refreshing(buf) => Some(buf.clone()),
+                    WindowIconState::Pending | WindowIconState::Missing => None,
+                },
+                None => None,
+            };
+            if let Some(worker) = &self.worker {
+                self.next_generation = self.next_generation.wrapping_add(1);
+                let generation = self.next_generation;
+                let job = Job::X11 {
+                    window: id,
+                    x11_id,
+                    display,
+                    x11_gen,
+                    size,
+                    generation,
+                    has_app: app.is_some(),
+                };
+                if worker.send(job).is_ok() {
+                    self.running += 1;
+                    let state = match &existing_buffer {
+                        Some(buf) => WindowIconState::Refreshing(buf.clone()),
+                        None => WindowIconState::Pending,
+                    };
+                    self.window_cache.insert(key, WindowIcon { generation, stale: false, state });
                 }
             }
+            return existing_buffer;
         }
         app.and_then(|app| self.get(app, size))
     }
@@ -88,7 +215,8 @@ impl Icons {
             return icon.clone();
         }
         if let Some(worker) = &self.worker {
-            self.running += usize::from(worker.send(key.clone()).is_ok());
+            let job = Job::App { app: key.0.clone(), size };
+            self.running += usize::from(worker.send(job).is_ok());
             self.cache.insert(key, None);
         }
         None
@@ -103,22 +231,71 @@ impl Icons {
         if self.worker.is_some() {
             return;
         }
-        let (requests, jobs) = mpsc::channel::<Key>();
-        let (results, done) = channel::channel::<(Key, Option<ri3_icons::Image>)>();
+        let (requests, jobs) = mpsc::channel::<Job>();
+        let (results, done) = channel::channel::<Reply>();
         let inserted = loop_handle.insert_source(done, |event, _, state| {
-            let Event::Msg((key, image)) = event else { return };
+            let Event::Msg(reply) = event else { return };
             state.icons.running = state.icons.running.saturating_sub(1);
-            if let Some(image) = image {
-                state.icons.cache.insert(key, Some(buffer_of(image)));
-                state.needs_redraw = true;
+            match reply {
+                Reply::App { key, image } => {
+                    if let Some(image) = image {
+                        state.icons.cache.insert(key, Some(buffer_of(image)));
+                        state.needs_redraw = true;
+                    }
+                }
+                Reply::X11 { window, size, generation, has_app, image } => {
+                    let Some(entry) = state.icons.window_cache.get_mut(&(window, size)) else { return };
+                    if entry.generation != generation {
+                        return;
+                    }
+                    let had_icon = matches!(entry.state, WindowIconState::Refreshing(_));
+                    match image {
+                        Some(image) => {
+                            entry.state = WindowIconState::Ready(buffer_of(image));
+                            state.needs_redraw = true;
+                        }
+                        None => {
+                            entry.state = WindowIconState::Missing;
+                            if had_icon || has_app {
+                                state.needs_redraw = true;
+                            }
+                        }
+                    }
+                }
             }
         });
         let worker = std::thread::Builder::new().name("ri3-icons".into()).spawn(move || {
             let mut icons = ri3_icons::Icons::new(ri3_icons::gtk_icon_theme().as_deref());
-            for (app, size) in jobs {
-                let image = icons.for_app(&app, size);
-                if results.send(((app, size), image)).is_err() {
-                    return;
+            let mut x11: Option<WorkerX11> = None;
+            for job in jobs {
+                match job {
+                    Job::App { app, size } => {
+                        let image = icons.for_app(&app, size);
+                        if results.send(Reply::App { key: (app, size), image }).is_err() {
+                            return;
+                        }
+                    }
+                    Job::X11 { window, x11_id, display, x11_gen, size, generation, has_app } => {
+                        if x11.as_ref().is_none_or(|c| c.display != display || c.x11_gen != x11_gen) {
+                            x11 = WorkerX11::connect(display, x11_gen);
+                        }
+                        let image = match x11.as_ref() {
+                            Some(conn) => match conn.fetch(x11_id, size) {
+                                Ok(img) => img,
+                                Err(()) => {
+                                    x11 = None;
+                                    None
+                                }
+                            },
+                            None => None,
+                        };
+                        if results.send(Reply::X11 { window, size, generation, has_app, image }).is_err() {
+                            return;
+                        }
+                    }
+                    Job::DisconnectX11 => {
+                        x11 = None;
+                    }
                 }
             }
         });

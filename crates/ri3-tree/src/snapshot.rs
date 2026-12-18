@@ -81,6 +81,8 @@ pub enum Side {
 pub struct TitleIcon {
     /// The window itself, for per-window icons such as X11's `_NET_WM_ICON`.
     pub window: Option<WindowId>,
+    /// The X11 window ID when the window is an X11 client.
+    pub x11_id: Option<u32>,
     /// The application's class or Wayland app id, for `.desktop` / icon theme lookup.
     pub app: Option<String>,
     /// Horizontal padding around the icon in pixels.
@@ -270,6 +272,7 @@ impl Tree {
         let marks = c.marks.iter().filter(|m| !m.starts_with('_')).map(|m| format!("[{m}]")).collect();
         let icon = c.window.as_ref().filter(|_| c.window_icon_padding > -1).map(|w| TitleIcon {
             window: w.id,
+            x11_id: w.x11_id,
             app: w.class.clone(),
             padding: c.window_icon_padding.max(1),
         });
@@ -478,7 +481,7 @@ mod tests {
         assert_eq!(title.marks, "[a]");
         assert_eq!(
             title.icon,
-            Some(TitleIcon { window: Some(WindowId(1)), app: Some("w1".to_string()), padding: 3 })
+            Some(TitleIcon { window: Some(WindowId(1)), x11_id: None, app: Some("w1".to_string()), padding: 3 })
         );
         // Placeholders inside the title itself are not expanded a second time.
         tree.update_window(con, |w| w.title = Some("100% %class".into()));

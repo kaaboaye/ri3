@@ -539,7 +539,9 @@ impl Ri3 {
             }
         }
         self.closing.retain(|id| shown.contains(&id));
-        let wants_icons = |item: &Item| matches!(item, Item::Title(title) if title.icon.as_ref().is_some_and(|i| i.app.is_some()));
+        let wants_icons = |item: &Item| {
+            matches!(item, Item::Title(title) if title.icon.as_ref().is_some_and(|i| i.app.is_some() || i.x11_id.is_some()))
+        };
         if layout.outputs.iter().any(|o| o.items.iter().any(wants_icons)) {
             self.icons.start(&self.loop_handle);
         }
