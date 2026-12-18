@@ -14,7 +14,6 @@ Goal for speed: no action slower than on i3 without a compositor, every operatio
 | what | where | notes |
 | --- | --- | --- |
 | The rest of Next 1, put together from two agents: frames that answer a key tear at once for 100 ms (finished picture xfce4 resize 24 → 11 ms, foot open 33 → 19), hidden windows configured after the layout is shown (xfce4 tabs 18.6 → 9 ms), the window's background color where it has not drawn yet instead of stretched edges, one option to show layouts at once like X | subagent "dogonić i3" (Opus) | Neon's and Opus's branches; recorded before it goes live |
-| `fullscreen` (mod+f) puts Chromium into its own fullscreen without tabs; on i3 (X11) the tabs stayed. A Wayland window made fullscreen by a command gets the whole monitor without being told it is fullscreen; only apps that ask themselves (F11, YouTube) get the real state | subagent "pełny ekran jak w i3" (Opus) | reported by the developer 2026-12-18 |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -126,6 +125,9 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 `fullscreen` (mod+f) keeps Chromium's tabs and address bar, as on i3: a Wayland window that a command made
+  fullscreen covers the monitor without being told so; F11 or a video's fullscreen button is the app's own (the real
+  state), Esc there returns to the command's. Kept over restarts. X11 windows as before.
 - 2026-12-18 X11 apps answer about as quick as on i3 (xterm, finished picture): focus 17.5 → 1.9 ms (i3 1.4), workspace
   17.5 → 4 (2.6), tab 11.5 → 3.6 (3.6), split and float 22 → 8 (4.5), close 35 → 9 (5.4), open 50 → 20 (18). ri3 waits
   for X11 windows to draw a new focus like for Wayland ones, configures a new X11 window to its place before it is
