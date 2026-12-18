@@ -36,6 +36,8 @@ pub enum ToCompositor {
         /// Stays the same when ri3 is restarted.
         id: u64,
         pid: i32,
+        /// It came through a sandbox's socket (`wp_security_context_v1`). Older ri3s do not read this.
+        sandbox: Option<Sandbox>,
     },
     /// All clients from before the restart have their windows back.
     Restored,
@@ -99,10 +101,34 @@ pub enum FromSeat {
     Resumed,
 }
 
+/// What a sandbox (Flatpak) says about the apps that connect through its socket.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sandbox {
+    pub engine: Option<String>,
+    pub app_id: Option<String>,
+    pub instance_id: Option<String>,
+}
+
+/// Separates the parts of a sandbox in a message; nothing in them contains it.
+const SEPARATOR: char = '\u{1f}';
+
+impl Sandbox {
+    fn encode(&self) -> String {
+        let part = |p: &Option<String>| p.as_deref().unwrap_or("").replace(SEPARATOR, "");
+        format!("{}{SEPARATOR}{}{SEPARATOR}{}", part(&self.engine), part(&self.app_id), part(&self.instance_id))
+    }
+
+    fn decode(text: &str) -> Sandbox {
+        let mut parts = text.split(SEPARATOR).map(|p| Some(p.to_string()).filter(|p| !p.is_empty()));
+        Sandbox { engine: parts.next().flatten(), app_id: parts.next().flatten(), instance_id: parts.next().flatten() }
+    }
+}
+
 impl ToCompositor {
     pub fn encode(&self) -> String {
         match self {
-            ToCompositor::Client { id, pid } => format!("client {id} {pid}"),
+            ToCompositor::Client { id, pid, sandbox: None } => format!("client {id} {pid}"),
+            ToCompositor::Client { id, pid, sandbox: Some(sandbox) } => format!("client {id} {pid} sandbox {}", sandbox.encode()),
             ToCompositor::Restored => "restored".into(),
             ToCompositor::Xwayland { directory } => format!("xwayland {directory}"),
             ToCompositor::WindowManager => "window-manager".into(),
@@ -116,7 +142,11 @@ impl ToCompositor {
     pub fn decode(text: &str) -> Option<ToCompositor> {
         let mut words = text.split(' ');
         match words.next()? {
-            "client" => Some(ToCompositor::Client { id: words.next()?.parse().ok()?, pid: words.next()?.parse().ok()? }),
+            "client" => {
+                let (id, pid) = (words.next()?.parse().ok()?, words.next()?.parse().ok()?);
+                let sandbox = (words.next() == Some("sandbox")).then(|| Sandbox::decode(text.splitn(5, ' ').nth(4).unwrap_or("")));
+                Some(ToCompositor::Client { id, pid, sandbox })
+            }
             "restored" => Some(ToCompositor::Restored),
             "xwayland" => Some(ToCompositor::Xwayland { directory: text.split_once(' ')?.1.to_string() }),
             "window-manager" => Some(ToCompositor::WindowManager),
@@ -251,7 +281,7 @@ mod tests {
     #[test]
     fn messages_and_descriptors_arrive() {
         let (a, b) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None).unwrap();
-        let message = ToCompositor::Client { id: 3, pid: 1234 };
+        let message = ToCompositor::Client { id: 3, pid: 1234, sandbox: None };
         let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
         send(&a, &message.encode(), Some(&fd)).unwrap();
         send(&a, "something from the future", None).unwrap();
@@ -262,6 +292,17 @@ mod tests {
         let (text, fd) = receive(&b).unwrap().unwrap();
         assert_eq!((ToCompositor::decode(&text), fd.is_none()), (None, true));
         assert!(receive(&b).unwrap().is_none());
+    }
+
+    #[test]
+    fn sandboxed_clients_say_so() {
+        let sandbox = Sandbox { engine: Some("org.flatpak".into()), app_id: Some("org.gimp.GIMP".into()), instance_id: None };
+        let message = ToCompositor::Client { id: 3, pid: 9, sandbox: Some(sandbox) };
+        assert_eq!(message.encode(), "client 3 9 sandbox org.flatpak\u{1f}org.gimp.GIMP\u{1f}");
+        assert_eq!(ToCompositor::decode(&message.encode()), Some(message));
+        // What an older ri3 reads of it: a client.
+        let older = |text: &str| text.split(' ').take(3).collect::<Vec<_>>().join(" ");
+        assert_eq!(older(&ToCompositor::Client { id: 3, pid: 9, sandbox: Some(Sandbox::default()) }.encode()), "client 3 9");
     }
 
     #[test]

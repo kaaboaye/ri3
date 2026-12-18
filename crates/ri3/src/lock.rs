@@ -47,7 +47,7 @@ pub struct Lock {
 impl Lock {
     pub fn new(dh: &DisplayHandle, loop_handle: smithay::reexports::calloop::LoopHandle<'static, Ri3>) -> Lock {
         Lock {
-            manager: SessionLockManagerState::new::<Ri3, _>(dh, |_| true),
+            manager: SessionLockManagerState::new::<Ri3, _>(dh, |c| crate::security::may(c, crate::security::Capability::Lock)),
             locked: false,
             locker: None,
             pending: None,

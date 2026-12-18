@@ -74,15 +74,19 @@ impl Screencopy {
         dh.create_global::<Ri3, ZwlrScreencopyManagerV1, _>(WLR_VERSION, WlrGlobal);
         Screencopy {
             _image_capture_source: ImageCaptureSourceState::new(),
-            output_capture_source: OutputCaptureSourceState::new::<Ri3>(dh),
-            toplevel_capture_source: ToplevelCaptureSourceState::new::<Ri3>(dh),
-            image_copy_capture: ImageCopyCaptureState::new::<Ri3>(dh),
+            output_capture_source: OutputCaptureSourceState::new_with_filter::<Ri3, _>(dh, may_capture),
+            toplevel_capture_source: ToplevelCaptureSourceState::new_with_filter::<Ri3, _>(dh, may_capture),
+            image_copy_capture: ImageCopyCaptureState::new_with_filter::<Ri3, _>(dh, may_capture),
             sessions: Vec::new(),
             pending: Vec::new(),
             frames: HashMap::new(),
             windows: HashMap::new(),
         }
     }
+}
+
+fn may_capture(client: &Client) -> bool {
+    crate::security::may(client, crate::security::Capability::ScreenCapture)
 }
 
 /// The output's size in buffer pixels, as the user sees it (rotation applied).
@@ -442,6 +446,10 @@ impl GlobalDispatch2<ZwlrScreencopyManagerV1, Ri3> for WlrGlobal {
         data_init: &mut DataInit<'_, Ri3>,
     ) {
         data_init.init(resource, WlrManagerData::default());
+    }
+
+    fn can_view(&self, client: &Client) -> bool {
+        crate::security::may(client, crate::security::Capability::ScreenCapture)
     }
 }
 

@@ -245,6 +245,10 @@ impl GlobalDispatch2<ZwlrOutputManagerV1, Ri3> for GlobalData {
         state.output_management.managers.push(Manager { manager, heads: Vec::new(), fresh: true });
         state.sync_output_managers();
     }
+
+    fn can_view(&self, client: &Client) -> bool {
+        crate::security::may(client, crate::security::Capability::Outputs)
+    }
 }
 
 impl Dispatch2<ZwlrOutputManagerV1, Ri3> for ManagerData {

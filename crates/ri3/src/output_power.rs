@@ -153,6 +153,10 @@ impl GlobalDispatch2<ZwlrOutputPowerManagerV1, Ri3> for PowerGlobal {
     ) {
         data_init.init(resource, PowerManagerData);
     }
+
+    fn can_view(&self, client: &Client) -> bool {
+        crate::security::may(client, crate::security::Capability::Outputs)
+    }
 }
 
 impl Dispatch2<ZwlrOutputPowerManagerV1, Ri3> for PowerManagerData {

@@ -71,6 +71,10 @@ use ri3_tree::ConId;
 use crate::state::Ri3;
 use crate::windows::Windows;
 
+fn may_read_clipboard(client: &smithay::reexports::wayland_server::Client) -> bool {
+    crate::security::may(client, crate::security::Capability::Clipboard)
+}
+
 /// Activation tokens older than this are ignored, so a stale token cannot steal focus much later.
 const ACTIVATION_TOKEN_TTL: Duration = Duration::from_secs(60);
 
@@ -95,14 +99,15 @@ pub struct Protocols {
     _fixes: FixesState,
     _pointer_warp: PointerWarpManager,
     _pointer_gestures: PointerGesturesState,
+    _security_context: smithay::wayland::security_context::SecurityContextState,
 }
 
 impl Protocols {
     pub fn new(dh: &DisplayHandle, primary_selection: &smithay::wayland::selection::primary_selection::PrimarySelectionState) -> Protocols {
         let clock = Clock::<Monotonic>::new();
         Protocols {
-            wlr_data_control: wlr_data_control::DataControlState::new::<Ri3, _>(dh, Some(primary_selection), |_| true),
-            ext_data_control: ext_data_control::DataControlState::new::<Ri3, _>(dh, Some(primary_selection), |_| true),
+            wlr_data_control: wlr_data_control::DataControlState::new::<Ri3, _>(dh, Some(primary_selection), may_read_clipboard),
+            ext_data_control: ext_data_control::DataControlState::new::<Ri3, _>(dh, Some(primary_selection), may_read_clipboard),
             activation: XdgActivationState::new::<Ri3>(dh),
             foreign: XdgForeignState::new::<Ri3>(dh),
             kde_decoration: KdeDecorationState::new::<Ri3>(
@@ -123,6 +128,7 @@ impl Protocols {
             _fixes: FixesState::new::<Ri3>(dh),
             _pointer_warp: PointerWarpManager::new::<Ri3>(dh),
             _pointer_gestures: PointerGesturesState::new::<Ri3>(dh),
+            _security_context: crate::security::create_global(dh),
         }
     }
 }

@@ -22,6 +22,9 @@
 //!                                                  with a commit
 //!     protocols_client record TITLE N              N frames of a window (`ext-image-copy-capture` of a toplevel), each
 //!                                                  as `frame WxH COLOR after MS ms`; one that fails as `failed REASON`
+//!     protocols_client sandbox APP_ID SOCKET       makes a socket for apps in a sandbox, as Flatpak does
+//!                                                  (`security-context`), prints `listening` and stays until stdin
+//!                                                  closes; then the socket is closed too
 //!     protocols_client fixes                       makes a registry and destroys it through `wl_fixes`, prints `fixed`
 //!     protocols_client vpointer ACTION…            a virtual pointer (`wlr-virtual-pointer`) does each of: `abs X Y`
 //!                                                  (on the whole layout), `abs-on OUTPUT X Y`, `rel DX DY`, `click`,
@@ -79,6 +82,7 @@ use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gestures_v1::ZwpPointerGesturesV1,
 };
 use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
+use wayland_protocols::wp::security_context::v1::client::wp_security_context_manager_v1::WpSecurityContextManagerV1;
 use wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
 use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
 use wayland_protocols_wlr::gamma_control::v1::client::{
@@ -288,6 +292,27 @@ fn main() {
             let manager: ExtImageCopyCaptureManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("ext_image_copy_capture_manager_v1");
             app.record.frames_left = arg(2).parse().unwrap_or_else(|_| usage());
             app.record.session = Some(manager.create_session(&source, Options::empty(), &qh, Capture));
+        }
+        Some("sandbox") => {
+            use std::os::fd::AsFd;
+            let manager: WpSecurityContextManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("wp_security_context_manager_v1");
+            let path = arg(2);
+            let _ = std::fs::remove_file(&path);
+            let socket = std::os::unix::net::UnixListener::bind(&path).expect("a socket");
+            let (closes, keep) = std::io::pipe().expect("a pipe");
+            let context = manager.create_listener(socket.as_fd(), closes.as_fd(), &qh, Noop);
+            context.set_sandbox_engine("org.flatpak".into());
+            context.set_app_id(arg(1));
+            context.set_instance_id("1".into());
+            context.commit();
+            conn.roundtrip().expect("roundtrip");
+            // The compositor has them now.
+            drop((socket, closes));
+            say("listening");
+            let _ = std::io::stdin().lines().count();
+            drop(keep);
+            let _ = std::fs::remove_file(&path);
+            return;
         }
         Some("fixes") => {
             let fixes: WlFixes = globals.bind(&qh, 1..=1, Noop).expect("wl_fixes");

@@ -37,6 +37,11 @@ pub use output::{
 use crate::criteria::Criteria;
 use crate::parser::ConfigError;
 
+/// What `sandbox_allow` can allow: layer-shell surfaces (panels, launchers), screen capture without the portal, the
+/// clipboard without a focused window (data control), the list of windows and workspaces, the monitors (layout, power,
+/// gamma), making input (virtual keyboard and pointer, input methods), locking the screen.
+pub const SANDBOX_CAPABILITIES: [&str; 7] = ["layer_shell", "screen_capture", "clipboard", "windows", "outputs", "input", "lock"];
+
 /// Everything an i3 config can set. [`Config::default`] holds i3's defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -101,6 +106,9 @@ pub struct Config {
     /// `primary_selection` (ri3 extension, sway's syntax): selected text can be pasted with a middle click.
     pub primary_selection: bool,
     pub tearing_on_input: bool,
+    /// `sandbox_allow APP_ID WHAT` (ri3 extension): what apps in a sandbox may use beyond their own windows, by
+    /// their app id. One of [`SANDBOX_CAPABILITIES`].
+    pub sandbox_allow: Vec<(String, String)>,
     /// `output <name> …` (ri3 extension, sway's syntax), one entry per name in the order first seen.
     pub outputs: Vec<OutputConfig>,
     /// `input <identifier> …` (ri3 extension, sway's syntax), one entry per identifier in the order first seen.
@@ -146,6 +154,7 @@ impl Default for Config {
             bars: Vec::new(),
             primary_selection: true,
             tearing_on_input: true,
+            sandbox_allow: Vec::new(),
             outputs: Vec::new(),
             inputs: Vec::new(),
         }

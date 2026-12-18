@@ -8,7 +8,8 @@ use std::time::Duration;
 use super::{
     AssignTarget, Assignment, BarConfig, Binding, Border, BorderStyle, Color, Config, DEFAULT_MODE, DefaultOrientation,
     Diagnostic, Exec, FocusOnWindowActivation, FocusWrapping, ForWindow, GapsKind, HideEdgeBorders, LoadError,
-    LoadResult, Mode, Modifiers, MouseWarping, PopupDuringFullscreen, Problem, Size, SmartGaps, TilingDrag, TitleAlign,
+    LoadResult, Mode, Modifiers, MouseWarping, PopupDuringFullscreen, Problem, SANDBOX_CAPABILITIES, Size, SmartGaps,
+    TilingDrag, TitleAlign,
     WorkspaceConfig, WorkspaceLayout, include, input, output,
 };
 use crate::command::{Command, CommandList};
@@ -385,6 +386,14 @@ impl Loader {
                 None => problems.push(Problem::Error(format!(
                     "invalid primary_selection \"{}\", expected enabled or disabled",
                     text(0)
+                ))),
+            },
+            "cfg_sandbox_allow" => match SANDBOX_CAPABILITIES.contains(&text(1).as_str()) {
+                true => config.sandbox_allow.push((text(0), text(1))),
+                false => problems.push(Problem::Error(format!(
+                    "invalid sandbox_allow \"{}\", expected one of {}",
+                    text(1),
+                    SANDBOX_CAPABILITIES.join(", ")
                 ))),
             },
             "cfg_bar_start" => self.bar = Some(BarConfig::default()),

@@ -678,3 +678,23 @@ fn a_registry_destroyed_through_wl_fixes_stays_gone() {
     assert_eq!(w.server().len(), 1);
     assert!(w.connection.client.get(9).is_some_and(|r| r.is("wl_registry")));
 }
+
+#[test]
+fn a_sandbox_socket_stays_with_the_keeper() {
+    let mut w = World::new();
+    w.bind(9, "wp_security_context_manager_v1");
+    w.request(9, "create_listener", &[new(10), fd(), fd()]);
+    w.request(10, "set_sandbox_engine", &[s("org.flatpak")]);
+    w.request(10, "set_app_id", &[s("org.gimp.GIMP")]);
+    w.request(10, "commit", &[]);
+    assert_eq!(w.server(), Vec::<String>::new(), "ri3 hears nothing of it, nor gets the descriptors");
+    let sandboxes = std::mem::take(&mut w.connection.sandboxes);
+    assert_eq!(sandboxes.len(), 1);
+    assert_eq!(sandboxes[0].sandbox.app_id.as_deref(), Some("org.gimp.GIMP"));
+    assert_eq!(sandboxes[0].sandbox.engine.as_deref(), Some("org.flatpak"));
+    w.request(10, "destroy", &[]);
+    assert_eq!(w.server(), Vec::<String>::new());
+    assert!(w.connection.client.get(10).is_none(), "the client may use the id again");
+    let asked = w.restart();
+    assert!(!asked.iter().any(|m| m.contains("security_context_v1")), "{asked:?}");
+}

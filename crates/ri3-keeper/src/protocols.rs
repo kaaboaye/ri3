@@ -23,6 +23,7 @@ use wayland_protocols::wp::{
     pointer_constraints::zv1::client::zwp_pointer_constraints_v1, pointer_gestures::zv1::client::zwp_pointer_gestures_v1,
     pointer_warp::v1::client::wp_pointer_warp_v1,
     presentation_time::client::wp_presentation, primary_selection::zv1::client::zwp_primary_selection_device_manager_v1,
+    security_context::v1::client::wp_security_context_manager_v1,
     relative_pointer::zv1::client::zwp_relative_pointer_manager_v1,
     single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1, tablet::zv2::client::zwp_tablet_manager_v2,
     tearing_control::v1::client::wp_tearing_control_manager_v1, text_input::zv3::client::zwp_text_input_manager_v3,
@@ -83,6 +84,7 @@ fn globals() -> &'static [&'static Interface] {
             wl_fixes::WlFixes::interface(),
             wp_presentation::WpPresentation::interface(),
             zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1::interface(),
+            wp_security_context_manager_v1::WpSecurityContextManagerV1::interface(),
             zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1::interface(),
             wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1::interface(),
             zwp_tablet_manager_v2::ZwpTabletManagerV2::interface(),
@@ -178,6 +180,8 @@ pub fn keep(interface: &str, request: &'static str) -> Keep {
         ("zwlr_output_configuration_v1", "apply" | "test") => Keep::Nothing,
         ("zwlr_foreign_toplevel_handle_v1", _) => Keep::Nothing,
         ("ext_workspace_manager_v1", "commit" | "stop") => Keep::Nothing,
+        // Only the keeper knows it, see `Connection::create`.
+        ("wp_security_context_v1", _) => Keep::Nothing,
         ("ext_workspace_handle_v1" | "ext_workspace_group_handle_v1", _) => Keep::Nothing,
         _ => Keep::Last(request),
     }

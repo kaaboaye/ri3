@@ -287,7 +287,7 @@ impl GlobalDispatch2<ExtWorkspaceManagerV1, Ri3> for ManagerGlobal {
     }
 
     fn can_view(&self, client: &Client) -> bool {
-        crate::security::is_trusted(client)
+        crate::security::may(client, crate::security::Capability::Windows)
     }
 }
 

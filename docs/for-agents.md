@@ -139,6 +139,7 @@ Beyond i3's syntax:
     input type:touchpad tap enabled
     primary_selection disabled          # no middle click paste
     bindsym Scroll_Lock global org.example.App push-to-talk     # an app's own shortcut, held as long as the key
+    sandbox_allow org.example.Panel layer_shell                  # a Flatpak app may have panels, which sandboxed ones may not
 
 - Monitors go by the kernel's names (`DP-1`, see `ri3-msg -t get_outputs`); names from `xrandr` on amdgpu and others
   (`DisplayPort-0`) are understood too. `scale` makes things larger. Do not set `Xft.dpi` as well.

@@ -48,6 +48,15 @@ fn defaults_are_i3_defaults() {
 }
 
 #[test]
+fn sandboxed_apps_get_what_is_allowed() {
+    let config = clean("sandbox_allow org.example.Panel layer_shell\nsandbox_allow org.example.Panel windows\n");
+    let allowed = [("org.example.Panel".to_string(), "layer_shell".to_string()), ("org.example.Panel".into(), "windows".into())];
+    assert_eq!(config.sandbox_allow, allowed);
+    let result = load("sandbox_allow org.example.Panel everything\n");
+    assert_eq!(error_messages(&result).len(), 1, "{:?}", error_messages(&result));
+}
+
+#[test]
 fn simple_directives() {
     let config = clean(
         "font pango:DejaVu Sans Mono 10

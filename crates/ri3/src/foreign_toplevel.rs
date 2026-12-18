@@ -66,7 +66,8 @@ impl ToplevelState {
 impl ForeignToplevels {
     pub fn new(dh: &DisplayHandle) -> ForeignToplevels {
         dh.create_global::<Ri3, ZwlrForeignToplevelManagerV1, _>(3, ManagerGlobal);
-        ForeignToplevels { list: ForeignToplevelListState::new::<Ri3>(dh), managers: Vec::new(), toplevels: HashMap::new() }
+        let list = ForeignToplevelListState::new_with_filter::<Ri3>(dh, |c| crate::security::may(c, crate::security::Capability::Windows));
+        ForeignToplevels { list, managers: Vec::new(), toplevels: HashMap::new() }
     }
 }
 
@@ -260,6 +261,10 @@ impl GlobalDispatch2<ZwlrForeignToplevelManagerV1, Ri3> for ManagerGlobal {
         for id in windows {
             state.describe_toplevel(&manager, id);
         }
+    }
+
+    fn can_view(&self, client: &Client) -> bool {
+        crate::security::may(client, crate::security::Capability::Windows)
     }
 }
 

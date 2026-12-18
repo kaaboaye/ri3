@@ -37,6 +37,25 @@ struct Session {
     ready: bool,
     /// ri3 has to be told once all windows are back.
     restoring: bool,
+    /// Sandboxes' sockets (Flatpak's), see [`ri3_keeper::object::SandboxListener`].
+    sandboxes: Vec<Sandboxed>,
+}
+
+/// A sandbox's socket the keeper listens on.
+struct Sandboxed {
+    socket: std::os::unix::net::UnixListener,
+    /// Hangs up when the sandbox wants no more clients there.
+    close: std::os::fd::OwnedFd,
+    sandbox: ri3_keeper::control::Sandbox,
+}
+
+impl Sandboxed {
+    fn new(listener: ri3_keeper::object::SandboxListener) -> Option<Sandboxed> {
+        let owned = |fd: std::rc::Rc<std::os::fd::OwnedFd>| std::rc::Rc::try_unwrap(fd).or_else(|fd| fd.try_clone()).ok();
+        let socket = std::os::unix::net::UnixListener::from(owned(listener.listen)?);
+        socket.set_nonblocking(true).ok()?;
+        Some(Sandboxed { socket, close: owned(listener.close)?, sandbox: listener.sandbox })
+    }
 }
 
 pub fn log(text: &str) {
@@ -67,7 +86,17 @@ fn run(arguments: Vec<OsString>) -> Result<ExitCode, String> {
     let mut supervisor = Supervisor::new(arguments, &listener.name, x11.as_ref().map(|x| x.display))?;
     supervisor.start()?;
     let clients = HashMap::new();
-    let mut session = Session { listener, x11, supervisor, seat: None, clients, last_id: 0, ready: false, restoring: false };
+    let mut session = Session {
+        listener,
+        x11,
+        supervisor,
+        seat: None,
+        clients,
+        last_id: 0,
+        ready: false,
+        restoring: false,
+        sandboxes: Vec::new(),
+    };
     loop {
         if let Some(code) = session.turn()? {
             return Ok(code);
@@ -99,6 +128,9 @@ enum Source {
     /// ri3 made a place for Xwayland.
     StandIn,
     Client(u64),
+    /// An app connects through a sandbox's socket, or the sandbox closes it.
+    Sandbox(usize),
+    SandboxClosed(usize),
 }
 
 impl Session {
@@ -112,6 +144,10 @@ impl Session {
             fds.push(fd);
         };
         watch(Source::Listener, self.listener.socket.as_fd());
+        for (i, sandboxed) in self.sandboxes.iter().enumerate() {
+            watch(Source::Sandbox(i), sandboxed.socket.as_fd());
+            watch(Source::SandboxClosed(i), sandboxed.close.as_fd());
+        }
         let mut writable = Vec::new();
         for (compositor, source) in [(&self.supervisor.running, Source::ControlRoom), (&self.supervisor.next, Source::NextControlRoom)] {
             if let Some(control) = compositor.as_ref().filter(|c| c.has_outbox()).and_then(|c| c.control.as_ref()) {
@@ -171,6 +207,8 @@ impl Session {
         ids.dedup();
         for id in ids {
             self.with_client(id, Client::transfer);
+            let made = self.clients.get_mut(&id).map(|c| std::mem::take(&mut c.connection.sandboxes)).unwrap_or_default();
+            self.sandboxes.extend(made.into_iter().filter_map(Sandboxed::new));
         }
         if happened.contains(&Source::Seat) {
             self.seat_news();
@@ -201,6 +239,7 @@ impl Session {
                 self.introduce(self.last_id);
             }
         }
+        self.sandbox_events(&happened);
         if happened.contains(&Source::Ended)
             && let Some(code) = self.compositor_ended()?
         {
@@ -219,6 +258,32 @@ impl Session {
             self.supervisor.tell(&ToCompositor::Restored, None);
         }
         Ok(None)
+    }
+
+    /// Apps that connect through sandboxes' sockets, and sockets that are closed.
+    fn sandbox_events(&mut self, happened: &[Source]) {
+        for source in happened {
+            let Source::Sandbox(i) = *source else { continue };
+            let Some(sandboxed) = self.sandboxes.get(i) else { continue };
+            let Ok((socket, _)) = sandboxed.socket.accept() else { continue };
+            if socket.set_nonblocking(true).is_err() {
+                continue;
+            }
+            let pid = rustix::net::sockopt::socket_peercred(&socket).map(|c| c.pid.as_raw_nonzero().get()).unwrap_or(0);
+            self.last_id += 1;
+            let mut client = Client::new(self.last_id, pid, socket.into());
+            client.sandbox = Some(sandboxed.sandbox.clone());
+            self.clients.insert(self.last_id, client);
+            if self.ready {
+                self.introduce(self.last_id);
+            }
+        }
+        let mut closed: Vec<usize> = happened.iter().filter_map(|s| if let Source::SandboxClosed(i) = s { Some(*i) } else { None }).collect();
+        closed.sort_unstable();
+        closed.dedup();
+        for i in closed.into_iter().rev() {
+            self.sandboxes.remove(i);
+        }
     }
 
     /// Does something with a client, which may turn out to be gone.
@@ -243,7 +308,10 @@ impl Session {
         }
         let Some(client) = self.clients.get_mut(&id) else { return };
         match client.connect(Instant::now()) {
-            Ok(end) => self.supervisor.tell(&ToCompositor::Client { id, pid: client.pid }, Some(&end)),
+            Ok(end) => {
+                let message = ToCompositor::Client { id, pid: client.pid, sandbox: client.sandbox.clone() };
+                self.supervisor.tell(&message, Some(&end));
+            }
             Err(Closed(reason)) => {
                 self.clients.remove(&id);
                 return reason.iter().for_each(|reason| log(&format!("cannot connect client {id} to ri3: {reason}")));

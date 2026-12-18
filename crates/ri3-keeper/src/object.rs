@@ -91,6 +91,16 @@ pub enum Detail {
     StandIn(Rc<Object>),
     /// `wp_linux_drm_syncobj_timeline_v1`: the last point the compositor was asked to signal.
     Timeline(u64),
+    /// `wp_security_context_v1`, which only the keeper knows, until it is committed.
+    Sandbox(Option<SandboxListener>),
+}
+
+/// A sandbox's socket, which the keeper listens on itself: apps that connect there are clients like others, which ri3 is
+/// told are sandboxed. It stops when the other end of `close` is closed.
+pub struct SandboxListener {
+    pub listen: Rc<std::os::fd::OwnedFd>,
+    pub close: Rc<std::os::fd::OwnedFd>,
+    pub sandbox: crate::control::Sandbox,
 }
 
 #[derive(Default)]

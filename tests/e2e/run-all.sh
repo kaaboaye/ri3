@@ -47,6 +47,9 @@ run moveresize 1280x720 test.config $(agent moveresize)
 run protocols 1280x720 test.config
 run pacing 1280x720 test.config
 RI3_E2E_PROGRAM=ri3-session run workspaces 1280x720,1024x768 test.config
+# Apps in a sandbox: their socket is ri3-session's, or ri3's without it.
+RI3_E2E_PROGRAM=ri3-session RI3_KEEPER_TEST=1 run sandbox 1280x720 sandbox.config
+run sandbox-plain 1280x720 sandbox.config
 run bar 1280x720 bar.config
 run outputs 1920x1080,1280x720 outputs.config
 run lock 1280x720 test.config $(agent lock)

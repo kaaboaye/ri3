@@ -313,6 +313,10 @@ impl GlobalDispatch2<ZwpInputMethodManagerV2, Ri3> for InputMethodGlobal {
     ) {
         data_init.init(resource, InputMethodManagerData);
     }
+
+    fn can_view(&self, client: &Client) -> bool {
+        crate::security::may(client, crate::security::Capability::Input)
+    }
 }
 
 impl Dispatch2<ZwpInputMethodManagerV2, Ri3> for InputMethodManagerData {

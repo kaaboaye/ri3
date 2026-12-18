@@ -67,6 +67,7 @@ state INITIAL:
   'input'                                  -> INPUT
   'primary_selection'                      -> PRIMARY_SELECTION
   'tearing_on_input'                       -> TEARING_ON_INPUT
+  'sandbox_allow'                          -> SANDBOX_ALLOW
 
 # We ignore comments and 'set' lines (variables).
 state IGNORE_LINE:
@@ -889,3 +890,13 @@ state PRIMARY_SELECTION:
 state TEARING_ON_INPUT:
   value = word
       -> call cfg_tearing_on_input($value)
+
+# ri3 extension (not in i3): what an app in a sandbox (Flatpak, by its app id) may use beyond its own windows.
+# sandbox_allow <app_id> layer_shell|screen_capture|clipboard|windows|outputs|input|lock
+state SANDBOX_ALLOW:
+  app_id = word
+      -> SANDBOX_ALLOW_WHAT
+
+state SANDBOX_ALLOW_WHAT:
+  what = word
+      -> call cfg_sandbox_allow($app_id, $what)

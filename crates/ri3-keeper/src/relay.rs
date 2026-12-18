@@ -32,6 +32,8 @@ struct Inbox {
 pub struct Client {
     pub id: u64,
     pub pid: i32,
+    /// It came through a sandbox's socket.
+    pub sandbox: Option<crate::control::Sandbox>,
     pub socket: OwnedFd,
     /// Our end of the connection to ri3, while there is one.
     pub server: Option<OwnedFd>,
@@ -59,6 +61,7 @@ impl Client {
         Client {
             id,
             pid,
+            sandbox: None,
             socket,
             server: None,
             abandoned: None,

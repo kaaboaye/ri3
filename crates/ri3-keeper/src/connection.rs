@@ -90,6 +90,8 @@ pub struct Connection {
     drag: Option<Rc<Object>>,
     /// Timeline points nobody else will signal anymore.
     pub signals: Vec<(Rc<OwnedFd>, u64)>,
+    /// Sandboxes whose sockets the keeper is to listen on from now on.
+    pub sandboxes: Vec<crate::object::SandboxListener>,
     /// Why the compositor ended the connection; nothing more comes after what is in `to_client`.
     pub error: Option<String>,
 }
@@ -118,6 +120,7 @@ impl Connection {
             stand_ins: Vec::new(),
             drag: None,
             signals: Vec::new(),
+            sandboxes: Vec::new(),
             error: None,
         };
         connection.client.insert(1, display.clone());
@@ -186,6 +189,16 @@ impl Connection {
         object.client_id.set(id);
         if !self.client.insert(id, object.clone()) {
             return Err(format!("id {id} is not free"));
+        }
+        if object.is("wp_security_context_v1") {
+            // ri3 never hears of it, nor gets its descriptors: the keeper listens on the sandbox's socket itself.
+            let fds: Vec<Rc<OwnedFd>> =
+                request.args.iter().filter_map(|v| if let Value::Plain(Arg::Fd(fd)) = v { Some(fd.clone()) } else { None }).collect();
+            let [listen, close] = <[Rc<OwnedFd>; 2]>::try_from(fds).map_err(|_| "a sandbox without its descriptors")?;
+            let listener = crate::object::SandboxListener { listen, close, sandbox: Default::default() };
+            *object.detail.borrow_mut() = Detail::Sandbox(Some(listener));
+            object.lost.set(true);
+            return Ok(());
         }
         self.link(&object, &request);
         *object.creation.borrow_mut() = Some(request);
@@ -293,6 +306,22 @@ impl Connection {
                     let registry = registry.clone();
                     self.send(&target, opcode, &args, None);
                     self.destroyed(&registry);
+                }
+                false
+            }
+            ("wp_security_context_v1", name) => {
+                let text = match args.first() {
+                    Some(Value::Plain(Arg::Str(Some(text)))) => Some(String::from_utf8_lossy(text).into_owned()),
+                    _ => None,
+                };
+                if let Detail::Sandbox(pending) = &mut *target.detail.borrow_mut() {
+                    match (name, pending.as_mut()) {
+                        ("set_sandbox_engine", Some(p)) => p.sandbox.engine = text,
+                        ("set_app_id", Some(p)) => p.sandbox.app_id = text,
+                        ("set_instance_id", Some(p)) => p.sandbox.instance_id = text,
+                        ("commit", Some(_)) => self.sandboxes.extend(pending.take()),
+                        _ => {}
+                    }
                 }
                 false
             }

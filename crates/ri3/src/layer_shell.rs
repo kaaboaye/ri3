@@ -44,7 +44,8 @@ pub struct LayerShell {
 
 impl LayerShell {
     pub fn new(dh: &DisplayHandle) -> LayerShell {
-        LayerShell { state: WlrLayerShellState::new::<Ri3>(dh), focus: None }
+        let may = |c: &smithay::reexports::wayland_server::Client| crate::security::may(c, crate::security::Capability::LayerShell);
+        LayerShell { state: WlrLayerShellState::new_with_filter::<Ri3, _>(dh, may), focus: None }
     }
 }
 
