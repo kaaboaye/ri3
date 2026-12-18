@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use ri3_tree::con::FullscreenMode;
+use ri3_tree::con::{AppFullscreen, FullscreenMode};
 use ri3_tree::snapshot::Placement;
 use ri3_tree::{ConId, Owner, WindowId, WindowInfo};
 use smithay::backend::renderer::utils::with_renderer_surface_state;
@@ -199,7 +199,9 @@ impl Ri3 {
         }
     }
 
-    /// `xdg_toplevel.set_fullscreen` and `unset_fullscreen`: F11, the fullscreen button of a video.
+    /// `xdg_toplevel.set_fullscreen` and `unset_fullscreen`: F11, the fullscreen button of a video. Only these tell the
+    /// window that it is fullscreen (see [`AppFullscreen`]). Leaving gets back to the fullscreen of a command, if the
+    /// window had that before; a window that was not told it is fullscreen has nothing to leave.
     pub fn toplevel_fullscreen_request(&mut self, surface: &ToplevelSurface, enable: bool, output: Option<Output>) {
         let Some(window) = self.windows.find_by_surface(surface.wl_surface()) else { return };
         let Some(con) = Windows::id_of(&window).and_then(|id| self.tree.find_window(id)) else {
@@ -209,15 +211,23 @@ impl Ri3 {
             return;
         };
         let told = surface.with_pending_state(|state| state.states.contains(xdg_toplevel::State::Fullscreen));
-        self.fullscreen_request(con, enable, output.as_ref());
+        match (enable, self.tree.get(con).app_fullscreen) {
+            (true, _) | (false, AppFullscreen::Asked) => self.fullscreen_request(con, enable, output.as_ref()),
+            (false, AppFullscreen::AskedInCommand) => {
+                self.tree.set_app_fullscreen(con, AppFullscreen::No);
+                self.apply_layout();
+            }
+            (false, AppFullscreen::No) => {}
+        }
         // Clients wait for an answer. If the window's state is not what they were told last, the layout brings it,
         // now or after the one in flight; otherwise there is no other reason to send them anything.
-        if told == (self.tree.get(con).fullscreen != FullscreenMode::None) {
+        if told == self.tree.get(con).tells_fullscreen() {
             surface.send_configure();
         }
     }
 
-    /// A managed window, or a taskbar for it, wants to enter or leave fullscreen, on `output` if it names one.
+    /// A managed window, or a taskbar for it, wants to enter or leave fullscreen, on `output` if it names one. Unlike
+    /// after the `fullscreen` command, a Wayland window is told that it is fullscreen then.
     pub fn fullscreen_request(&mut self, con: ConId, enable: bool, output: Option<&Output>) {
         let mut commands = Vec::new();
         // A window in the scratchpad is on no output, and stays there.
@@ -232,8 +242,17 @@ impl Ri3 {
         if (self.tree.get(con).fullscreen != FullscreenMode::None) != enable {
             commands.push(format!("fullscreen {}", if enable { "enable" } else { "disable" }));
         }
+        let (before, asked) = (self.tree.get(con).app_fullscreen, self.tree.app_fullscreen_asked(con));
         if !commands.is_empty() {
-            self.run_on_con(con, &commands.join(", "));
+            let owner = self.tree.get(con).owner.clone();
+            let outcome = self.tree.run_command_str(&format!("[con_id={}] {}", con.0, commands.join(", ")), &owner);
+            self.apply_effects(outcome.effects);
+        }
+        if enable {
+            self.tree.set_app_fullscreen(con, asked);
+        }
+        if !commands.is_empty() || self.tree.get(con).app_fullscreen != before {
+            self.apply_layout();
         }
     }
 

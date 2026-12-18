@@ -105,6 +105,7 @@ RI3_LAYOUT_TIMEOUT_MS=4000 RI3_FOCUS_WAIT_MS=3000 run focus 1280x720 test.config
 run fullscreen 1280x720,1920x1080 fullscreen.config $(agent fullscreen)
 # Under ri3-session, which keeps the apps while ri3 restarts.
 RI3_E2E_PROGRAM=ri3-session run fullscreen-video 1280x720,1920x1080 fullscreen.config $(agent fullscreen-video)
+RI3_E2E_PROGRAM=ri3-session run fullscreen-state 1280x720,1920x1080 fullscreen.config
 RI3_E2E_PROGRAM=ri3-session run restart 1280x720 test.config
 RI3_E2E_PROGRAM=ri3-session run hung 1280x720 test.config
 RI3_E2E_PROGRAM=ri3-session run bar-crash 1280x720 bar.config

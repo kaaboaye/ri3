@@ -50,12 +50,31 @@ page_is "the binding ends it, and the page knows" "page playing"
 restart
 # The page asked for fullscreen last, but the user ended it since.
 check "another restart does not bring it back" "$(tree)" "3: left T[tab page playing*]"
+# The binding gives the window the whole monitor without telling it that it is fullscreen: Chromium keeps its tabs and
+# toolbar, as it did on X11 under i3.
 $A key super+f >/dev/null
 sleep 0.5
+check "the binding gives it the whole monitor" "$(tree)" "3: left T[tab page playing*(1280x720+1280+0)]"
+page_is "with its tabs" "page playing"
+grim -o HEADLESS-2 "$E/fullscreen-video-binding.png"
+$A key Escape >/dev/null
+sleep 0.5
+check "Escape is the page's then" "$(tree)" "3: left T[tab page playing*(1280x720+1280+0)]"
 $A key f >/dev/null
 page_is "in a window that is fullscreen already" "fullscreen 1280x720 playing"
+$A key Escape >/dev/null
+page_is "Escape gets back to the binding's" "page playing"
+check "on the whole monitor" "$(tree)" "3: left T[tab page playing*(1280x720+1280+0)]"
+$A key f >/dev/null
+page_is "the page again" "fullscreen 1280x720 playing"
+restart
+page_is "over a restart" "fullscreen 1280x720 playing"
 $A key f >/dev/null
 page_is "and back" "page playing"
+check "to the binding's" "$(tree)" "3: left T[tab page playing*(1280x720+1280+0)]"
+$A key super+f >/dev/null
+sleep 0.5
+check "which the binding ends" "$(tree)" "3: left T[tab page playing*]"
 
 $M '[class="chromium"] kill' >/dev/null
 sleep 0.5

@@ -82,6 +82,15 @@ run 'kill'
 xterm -fullscreen -T x11 -bg '#305070' -fg '#305070' -cr '#305070' -e sleep 120 &
 eventually "an X11 window that does" 305070 color 2
 check "on its whole monitor, too" "$(tree | grep -o 'x11.*)')" "x11*(1280x720+1280+0)"
+x11=$($M -t get_tree | python3 -c "
+import json, sys
+def f(n): return n if n['name'] == 'x11' else next(filter(None, map(f, n['nodes'] + n['floating_nodes'])), None)
+print(f(json.load(sys.stdin))['window'])")
+told_x11() { xprop -id "$x11" _NET_WM_STATE | grep -c FULLSCREEN; }
+run 'fullscreen disable'
+eventually "an X11 window hears when it ends" 0 told_x11
+run 'fullscreen enable'
+eventually "and that the command makes it fullscreen, as in i3" 1 told_x11
 run 'kill'
 run '[title="^b$"] focus'
 mkfifo "$DIR/orders"

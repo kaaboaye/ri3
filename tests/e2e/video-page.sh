@@ -1,7 +1,8 @@
 #!/bin/sh
 # Makes DIR/page.html: a page with a video like YouTube's, for fullscreen.sh and the virtual machine. The player, not
 # the video itself, goes fullscreen by the key `f` and by a button; the title tells what the page sees, such as
-# `fullscreen 1280x720 playing`. The video is blue with a red ball.
+# `fullscreen 1280x720 playing`, or `page without tabs playing` if the browser is fullscreen without the page. The video
+# is blue with a red ball.
 #   video-page.sh DIR
 set -e
 gst-launch-1.0 -q videotestsrc num-buffers=90 pattern=ball background-color=0xff0000aa foreground-color=0xffff0000 \
@@ -24,7 +25,9 @@ onkeydown = event => { if (event.key == 'f') toggle() }
 let last = 0
 // Chromium drops clicks that come before the page was drawn.
 onload = () => setInterval(() => {
-  const size = document.fullscreenElement ? 'fullscreen ' + innerWidth + 'x' + innerHeight : 'page'
+  // Chromium shows no tabs and toolbar in its own fullscreen, also when the page did not ask for it.
+  const size = document.fullscreenElement ? 'fullscreen ' + innerWidth + 'x' + innerHeight
+    : innerHeight < outerHeight ? 'page' : 'page without tabs'
   document.title = size + (video.currentTime != last ? ' playing' : ' stuck')
   last = video.currentTime
 }, 200)

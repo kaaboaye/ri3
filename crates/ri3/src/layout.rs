@@ -737,8 +737,11 @@ fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<(Seri
         } else if p.rect.width > 0 && p.rect.height > 0 {
             state.size = Some((p.rect.width, p.rect.height).into());
         }
-        let tiled = [State::TiledLeft, State::TiledRight, State::TiledTop, State::TiledBottom].map(|s| (s, !p.floating));
-        for (flag, on) in tiled.into_iter().chain([(State::Fullscreen, p.fullscreen), (State::Activated, p.focused)]) {
+        // Only a window that asked for fullscreen is told so; one a command made fullscreen fills the output like a
+        // tile, floating or not, and keeps its tabs and toolbars.
+        let tiled = !p.floating || p.fullscreen;
+        let tiled = [State::TiledLeft, State::TiledRight, State::TiledTop, State::TiledBottom].map(|s| (s, tiled));
+        for (flag, on) in tiled.into_iter().chain([(State::Fullscreen, p.app_fullscreen), (State::Activated, p.focused)]) {
             if on {
                 state.states.set(flag);
             } else {

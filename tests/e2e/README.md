@@ -44,6 +44,11 @@ restarts ri3), `app-shortcuts-chromium.sh` and `app-shortcuts-electron.sh` (the 
 (xterm, and GTK 3 with `_NET_WM_SYNC_REQUEST`) grow or open; `frames.py` reads the recording. `x11-redraw.sh` counts
 the frames of each change that resizes xterm: one, with what xterm drew, as its commits are held back while it draws.
 
+`fullscreen.sh` is fullscreen as people use it (tabs, splits, two monitors, by the binding and by the window),
+`fullscreen-video.sh` a video in Chromium (`video-page.sh` makes the page, whose title says what it sees) and
+`fullscreen-state.sh` what a Wayland window is told: the `fullscreen` command leaves it tiled, only a window that asks
+itself is told it is fullscreen, also after ri3 restarted under `ri3-session`.
+
 `outputs.sh` (monitor setup: scale, rotation, wlr-output-management) needs two outputs and its own config:
 
     ./dev sh -c 'target/debug/ri3 --backend headless --headless-outputs 1920x1080,1280x720 \
