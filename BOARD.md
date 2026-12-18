@@ -18,7 +18,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | The benchmark counts CPU work too (perf counters: instructions, cycles, CPU time over all threads, context switches, how many cores at once; cache and TLB misses, page faults, allocations, memory growth), for i3 with its X server and ri3 with Xwayland and ri3-session, per operation and idle: ri3 must not be quicker only by using more cores or doing more. Then Astra, Neon and Opus each analyse and optimise with it | subagent "liczniki CPU" (Opus), then three | asked by the developer 2026-12-18 |
 | X11 as on i3, the rest: dock windows (`_NET_WM_STRUT_PARTIAL`, `_NET_WM_WINDOW_TYPE_DOCK`), `_NET_WM_VISIBLE_NAME`, icons from `_NET_WM_ICON`, the defunct `Xwayland` child under ri3-session: done (no difference from i3 left in tests/e2e/ewmh), in review and tests | subagent "X11 reszta" (Neon) | branch x11-i3-parity-docks-icons-zombie |
 | xdg-toplevel-drag (browser tabs dragged out as windows, tried with Chromium), tablets (tablet-v2), xdg-session-management (GTK 4, Qt 6 and Firefox use it): done, in review (does the new ri3 work under the ri3-session of the current login?) and tests | subagent "protokoły 3" (Neon) | branch toplevel-drag-tablet-session-management |
-| Portals RemoteDesktop and InputCapture (libei): done, a security review found what has to be fixed first (any client on the session bus can call `impl.portal` methods, also of the portals already in: ScreenCast, Screenshot, GlobalShortcuts; Super+Escape can be blocked; unbounded scrolling freezes ri3; held keys at the lock; signed `restore_data` and revoking) | subagent "portale" (Neon) | the bus check goes to `main` first, on its own |
+| Portals RemoteDesktop and InputCapture (libei): done, a security review found what has to be fixed first (Super+Escape can be blocked; unbounded scrolling freezes ri3; held keys at the lock; signed `restore_data` and revoking; and more) | subagent "portale" (Neon) | the session bus check for all portals is on `main` |
 | Restarts and saving: the layout saved half a second late (a crash forgets the last change), a restart that sometimes holds the old picture for a second, a window hidden by an empty buffer that comes back empty, the accessibility bus after the first login, `surface missing from known popups` | subagent "restart i drobne" (Neon) | from Later |
 | Moving the mouse costs ri3 a fifth of a core (main thread 21–23 % in htop, another thread 5–8 %, idle 0.7 %; 4K, xfce4-terminal and Chromium): on i3 the X server moves the cursor for almost nothing. Most of it when the pointer crosses windows (focus follows the mouse: a focus change each time), less but still a lot inside one window. Find where it goes (per motion event or per frame), compare with i3 on Xorg moving the same mouse, bring it down | subagent "kursor CPU" (Neon) | reported by the developer with a video 2026-12-18 |
 | A standing efficiency suite, so that ri3 stays optimised everywhere, not fixed once: everyday workloads in the VM on the real `udev` backend (idle, moving the mouse at 1000 Hz over a terminal and Chromium, typing, scrolling, a video windowed and fullscreen, dragging and resizing a floating window, switching workspaces, 50 windows, sharing the screen) for ri3 and for i3 on Xorg, counting CPU, instructions, cache misses, wakeups, frames drawn, memory growth; limits against i3 and against the last baseline, a `--check` that fails on a regression, run after changes to rendering or input and every day on `main` | subagent "benchmarki wydajności" (Opus), with the CPU counters | asked by the developer 2026-12-18 |
@@ -67,6 +67,8 @@ tell the developer what to try, remove the worktree.
 - `surface missing from known popups` in the log, now and then in everyday work (Thunderbird, Chromium): most likely
   an app asks for a grab for a menu and destroys it before its next commit; smithay keeps the asked grab and only logs.
   Harmless; smithay could forget the grab when the popup goes (`wayland/shell/xdg/mod.rs`). Found by `./health`.
+- ri3 panicked once in e2e `screencast` during a full run on a busy machine (2026-12-18, with the portal sender
+  check); the log was overwritten before it was read, and four runs since showed no panic. Watch for it.
 - `zbus::connection: Failed to parse NameLost signal … failed to receive message` (span `monitor_name_lost`, name
   `org.freedesktop.impl.portal.desktop.ri3session`) after agent sessions end: the session's dbus-daemon goes before the
   nested ri3's portal settings bridge (`agent/settings.rs`). Harmless. Found by `./health` 2026-12-18.
@@ -147,6 +149,9 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 ri3's portals (screen casting, screenshots, global shortcuts) answer only xdg-desktop-portal, not any program
+  on the session bus: a security scan showed a screenshot without asking, a screen cast from forged `restore_data` and
+  another app's global shortcut.
 - 2026-12-18 `fullscreen` (mod+f) keeps Chromium's tabs and address bar, as on i3: a Wayland window that a command made
   fullscreen covers the monitor without being told so; F11 or a video's fullscreen button is the app's own (the real
   state), Esc there returns to the command's. Kept over restarts. X11 windows as before.
