@@ -8,6 +8,7 @@ use futures_channel::oneshot;
 use zbus::{ObjectServer, OwnedObjectPath, OwnedVariant, Variant, interface};
 
 use crate::portal::{CANCELLED, FAILED, Response, SUCCESS, Sessions, ToCompositor, Vardict, variant};
+use crate::portal_grants::MAX_RESTORE_DATA;
 
 /// Source types (`AvailableSourceTypes`): monitors and windows. Groups are offered as windows.
 pub const SOURCE_MONITOR: u32 = 1;
@@ -204,7 +205,8 @@ pub fn parse_source_options(options: &Vardict) -> SourceOptions {
     out
 }
 
-/// ri3's private data from `restore_data` (`(suv)`): vendor `ri3`, version 1, a string.
+/// ri3's private data from `restore_data` (`(suv)`): vendor `ri3`, version 1, a string of at most
+/// [`MAX_RESTORE_DATA`] bytes.
 pub fn restore_payload(value: &OwnedVariant) -> Option<String> {
     let variant = Variant::try_from(value).ok()?;
     let (vendor, version, data): (String, u32, OwnedVariant) = variant.downcast().ok()?;
@@ -215,12 +217,19 @@ pub fn restore_payload(value: &OwnedVariant) -> Option<String> {
     while let Variant::Variant(inner) = data {
         data = *inner;
     }
-    String::try_from(data).ok()
+    String::try_from(data).ok().filter(|data| data.len() <= MAX_RESTORE_DATA)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_data_too_long_is_not_read() {
+        let restore = |data: String| variant(("ri3", 1u32, Variant::from(data)));
+        assert!(restore_payload(&restore("x".repeat(MAX_RESTORE_DATA))).is_some());
+        assert!(restore_payload(&restore("x".repeat(MAX_RESTORE_DATA + 1))).is_none());
+    }
 
     #[test]
     fn source_options_with_restore_data() {

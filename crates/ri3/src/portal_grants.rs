@@ -30,6 +30,10 @@ const GRANTS_FILE: &str = "portal-grants.json";
 const VERSION: u32 = 1;
 /// Cap on state file size read from disk (prevents unbounded allocations on corrupt/malicious files).
 const MAX_STATE_FILE_BYTES: u64 = 1024 * 1024;
+/// The most `restore_data` ri3 reads (it comes back from xdg-desktop-portal's permission store). What ri3 writes is
+/// far less: a signed grant of a few hundred bytes, with a screen cast's choice (an output, or a window's app id and
+/// title, or a group's layout summary) at most a few KiB.
+pub const MAX_RESTORE_DATA: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -135,6 +139,9 @@ impl PortalGrants {
 
     /// Verifies the HMAC-SHA256 signature, `kind`, `app_id`, requested `mask` subset, and active grant-store entry.
     pub fn verify(&self, kind: GrantKind, app_id: &str, requested_mask: u32, data: &str) -> Option<&PortalGrant> {
+        if data.len() > MAX_RESTORE_DATA {
+            return None;
+        }
         let parsed: SignedRestore = serde_json::from_str(data).ok()?;
         if parsed.v != VERSION
             || parsed.kind != kind
@@ -437,6 +444,9 @@ mod tests {
         assert!(store.verify(GrantKind::RemoteDesktop, "com.example.App", 3, &tampered_mask).is_none());
         let forged = "{\"kind\":\"remote_desktop\",\"devices\":7}";
         assert!(store.verify(GrantKind::RemoteDesktop, "com.example.App", 1, forged).is_none());
+        // Nothing longer than MAX_RESTORE_DATA is parsed, even a valid token with blanks after it.
+        let padded = format!("{token}{}", " ".repeat(MAX_RESTORE_DATA));
+        assert!(store.verify(GrantKind::RemoteDesktop, "com.example.App", 3, &padded).is_none());
 
         // Reloading from disk preserves secret and grants.
         let mut reloaded = PortalGrants::load(dir.clone());
