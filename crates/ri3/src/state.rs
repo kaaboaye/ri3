@@ -456,6 +456,10 @@ impl Ri3 {
         self.update_idle_inhibit();
         if std::mem::take(&mut self.needs_refresh) || self.needs_redraw || self.layout_changed {
             self.space.refresh();
+            // Only now does smithay know whether a moved window is on a dark output.
+            if self.layout_changed {
+                self.arm_hidden_frames();
+            }
             if !self.active_popups.is_empty() {
                 self.popups.cleanup();
                 self.active_popups.retain(|s| s.is_alive());

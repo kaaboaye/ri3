@@ -1996,8 +1996,7 @@ impl Ri3 {
         Some((earliest, at_once, refresh?))
     }
 
-    /// Frame callbacks for what is on `output`, plus hidden windows (on the first output's pace) and the
-    /// client's cursor.
+    /// Frame callbacks for what is on `output`, including the client's cursor.
     fn send_frame_callbacks(&mut self, output: &Output) {
         let time = frame_time();
         let throttle = Some(Duration::ZERO);

@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 
 use smithay::backend::renderer::element::RenderElementStates;
 use smithay::desktop::utils::send_frames_surface_tree;
-use smithay::desktop::{Window, layer_map_for_output};
+use smithay::desktop::{Window, WindowSurfaceType, find_popup_root_surface, layer_map_for_output};
 use smithay::output::Output;
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Clock, Monotonic};
-use smithay::wayland::compositor::{SurfaceAttributes, SurfaceData};
+use smithay::wayland::compositor::{SurfaceAttributes, SurfaceData, with_states};
 use smithay::wayland::fifo::FifoBarrierCachedState;
 
 use crate::backend::Backend;
@@ -206,13 +206,25 @@ impl Ri3 {
 
     /// A client may start drawing long after it became hidden. Visible windows get their frames
     /// from the output. A popup or layer surface has no Window of its own.
-    pub fn hidden_commit(&self, window: Option<&Window>) {
-        if self.frame_clock.hidden.as_ref().is_some_and(Alarm::is_armed) {
+    pub fn hidden_commit(&self, surface: &WlSurface, root: &WlSurface, window: Option<&Window>) {
+        let Some(alarm) = &self.frame_clock.hidden else { return };
+        if alarm.is_armed() || window.is_some_and(|w| !self.is_hidden(w)) || !with_states(surface, waiting_for_frame) {
             return;
         }
-        if window.is_none_or(|w| self.is_hidden(w)) {
-            self.arm_hidden_frames();
+        if window.is_some() || self.hidden_popup_or_layer(root) {
+            alarm.set_earlier(&self.loop_handle, Instant::now() + HIDDEN_FRAME_INTERVAL);
         }
+    }
+
+    fn hidden_popup_or_layer(&self, root: &WlSurface) -> bool {
+        let parent = self.popups.find_popup(root).and_then(|popup| find_popup_root_surface(&popup).ok());
+        if let Some(window) = parent.as_ref().and_then(|s| self.windows.find_by_surface(s)) {
+            return self.is_hidden(&window);
+        }
+        let layer = parent.as_ref().unwrap_or(root);
+        self.space.outputs().any(|o| {
+            self.is_dark(o) && layer_map_for_output(o).layer_for_surface(layer, WindowSurfaceType::TOPLEVEL).is_some()
+        })
     }
 
     /// Recheck on visibility changes. The alarm itself never repeats: another frame or FIFO
@@ -221,8 +233,7 @@ impl Ri3 {
         let Some(alarm) = &self.frame_clock.hidden else { return };
         let mut waiting = false;
         self.with_hidden_surfaces(|_, states| {
-            waiting = waiting || !states.cached_state.get::<SurfaceAttributes>().current().frame_callbacks.is_empty()
-                || states.cached_state.get::<FifoBarrierCachedState>().current().barrier.is_some();
+            waiting = waiting || waiting_for_frame(states);
         });
         if waiting {
             alarm.set_earlier(&self.loop_handle, Instant::now() + HIDDEN_FRAME_INTERVAL);
@@ -230,4 +241,9 @@ impl Ri3 {
             alarm.cancel(&self.loop_handle);
         }
     }
+}
+
+fn waiting_for_frame(states: &SurfaceData) -> bool {
+    !states.cached_state.get::<SurfaceAttributes>().current().frame_callbacks.is_empty()
+        || states.cached_state.get::<FifoBarrierCachedState>().current().barrier.is_some()
 }

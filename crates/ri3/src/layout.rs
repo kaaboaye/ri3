@@ -573,7 +573,6 @@ impl Ri3 {
         if layout.outputs.iter().any(|o| o.items.iter().any(wants_icons)) {
             self.icons.start(&self.loop_handle);
         }
-        self.arm_hidden_frames();
         self.layouts.changes += 1;
         self.needs_redraw = true;
         self.layout_changed = true;
