@@ -19,8 +19,10 @@ Goal of the three latency agents: no action slower than on i3, every operation, 
 | As quick as i3, C: real monitors and keyboard (key press to picture, vblank, udev), a fair comparison with i3 | subagents (Opus), (Gemini) | |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
-Still to start when a latency agent is done (disk: each worktree takes 10–14 GB): C with Astra. Rule for all of them: what
-only makes the headless benchmark quicker does not count; the measure is a monitor with vblank, against i3 with picom.
+Still to start when a latency agent is done (disk: each worktree takes 10–14 GB): C with Astra, on tearing (async page
+flips) as an option. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
+a real monitor, against i3 on Xorg without a compositor (the developer had no picom): it draws into the buffer on the
+monitor at once, never waits for vblank and tears, so a tear-free ri3 loses about half a refresh on average (8 ms at 60 Hz).
 
 Each branch has its own worktree and subagent thread. When one is done: review, rebase onto `main`, all checks, `./update`,
 tell the developer what to try, remove the worktree.
