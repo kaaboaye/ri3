@@ -391,7 +391,31 @@ impl Ri3 {
         }
     }
 
-    fn parse_region(&self, v: &Value, name: &str) -> Result<[f64; 4], Failure> {
+    /// Computes a fast 64-bit FNV-1a hash of the pixels in `region` (screenshot coordinates).
+    /// When `render_if_dirty` is false, reads the current CPU framebuffer without flushing pending redraws
+    /// so a change already in flight is still detected when it renders.
+    pub(super) fn region_hash(&mut self, region: [f64; 4], render_if_dirty: bool) -> Result<u64, Failure> {
+        let output = self.space.outputs().next().cloned().ok_or(Failure::new("failed", "no output"))?;
+        if self.backend.has_cpu_framebuffer(&output) {
+            if self.backend.cpu_framebuffer(&output).is_none()
+                || (render_if_dirty && (self.needs_redraw || !self.damaged_outputs.is_empty()))
+            {
+                self.render();
+            }
+            if let Some(img) = self.backend.cpu_framebuffer(&output) {
+                let (w, h, stride) = (img.width(), img.height(), img.stride());
+                // Safety: `img` owns `stride * h` bytes and nothing mutates it while borrowed.
+                let pixels = unsafe { std::slice::from_raw_parts(img.data().cast::<u8>(), stride * h) };
+                let s = self.scale_to_screenshot_width(w as u32);
+                let [x0, y0, x1, y1] = region;
+                return Ok(fnv1a_region(pixels, w, h, stride, x0 / s, y0 / s, x1 / s, y1 / s));
+            }
+        }
+        let img = self.capture_rgb(Some(region), 1.0)?;
+        Ok(fnv1a_bytes(&img.rgb))
+    }
+
+    pub(super) fn parse_region(&self, v: &Value, name: &str) -> Result<[f64; 4], Failure> {
         let region = v.as_array().and_then(|a| {
             let vals: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
             (vals.len() == 4).then(|| [vals[0], vals[1], vals[2], vals[3]])
@@ -424,6 +448,9 @@ impl Ri3 {
                 | "key_up"
                 | "launch_status"
                 | "close_windows"
+                | "expect_focus"
+                | "wait_for_window"
+                | "wait_for_change"
         );
         // What was typed before comes first, also for a client that does not wait until it is.
         self.type_queued(mutating && action != "type");
@@ -448,9 +475,16 @@ impl Ri3 {
                 Err(failure) => Some(failure.reply()),
             };
         }
+        if action == "wait_for_window" {
+            return self.start_wait_for_window(client_id, message_type, r);
+        }
+        if action == "wait_for_change" {
+            return self.start_wait_for_change(client_id, message_type, r);
+        }
         let result: Result<Value, Failure> = match action {
             "screenshot" => Self::parse_scale(&r["scale"]).and_then(|scale| self.agent_screenshot(scale)),
             "zoom" => self.parse_region(&r["region"], "zoom").and_then(|region| self.agent_zoom(region)),
+            "expect_focus" => self.expect_focus(r),
             "mouse_move" => match self.place(r, "coordinate") {
                 Ok(Some(p)) => {
                     self.pointer_to(p);
@@ -702,32 +736,35 @@ impl Ri3 {
         json!({ "success": true, "pids": pids })
     }
 
-    fn windows_list(&self) -> Vec<Value> {
+    pub(super) fn window_has_drawn(&self, con: ri3_tree::ConId) -> bool {
+        let window = self.tree.get(con).window.as_ref();
+        window.is_some_and(|w| w.x11_id.is_some() || w.id.is_some_and(|id| self.windows.has_content(id)))
+    }
+
+    pub(super) fn window_json(&self, con: ri3_tree::ConId) -> Option<Value> {
         let s = self.screenshot_scale();
         let focused = self.tree.focused(&Owner::User);
-        self.tree
-            .all_windows()
-            .into_iter()
-            .map(|con| {
-                let c = self.tree.get(con);
-                let w = c.window.as_ref().unwrap();
-                let r = ri3_tree::Rect::new(
-                    c.rect.x + c.window_rect.x,
-                    c.rect.y + c.window_rect.y,
-                    c.window_rect.width,
-                    c.window_rect.height,
-                );
-                json!({
-                    "id": con.0,
-                    "app_id": w.class,
-                    "title": w.title,
-                    "focused": focused == Some(con),
-                    "visible": self.tree.is_window_visible(con),
-                    "floating": self.tree.is_floating(con),
-                    "rect": [(r.x as f64 * s).round(), (r.y as f64 * s).round(), (r.width as f64 * s).round(), (r.height as f64 * s).round()],
-                })
-            })
-            .collect()
+        let c = self.tree.get(con);
+        let w = c.window.as_ref()?;
+        let r = ri3_tree::Rect::new(
+            c.rect.x + c.window_rect.x,
+            c.rect.y + c.window_rect.y,
+            c.window_rect.width,
+            c.window_rect.height,
+        );
+        Some(json!({
+            "id": con.0,
+            "app_id": w.class,
+            "title": w.title,
+            "focused": focused == Some(con),
+            "visible": self.tree.is_window_visible(con),
+            "floating": self.tree.is_floating(con),
+            "rect": [(r.x as f64 * s).round(), (r.y as f64 * s).round(), (r.width as f64 * s).round(), (r.height as f64 * s).round()],
+        }))
+    }
+
+    fn windows_list(&self) -> Vec<Value> {
+        self.tree.all_windows().into_iter().filter_map(|con| self.window_json(con)).collect()
     }
 }
 
@@ -864,6 +901,44 @@ fn crop_to_rgb(
     RgbImage { width: w as u32, height: h as u32, rgb }
 }
 
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fnv1a_region(
+    pixels: &[u8],
+    src_w: usize,
+    src_h: usize,
+    stride: usize,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+) -> u64 {
+    let clamp = |v: f64, max: usize| (v.round().max(0.0) as usize).min(max);
+    let (lo_x, hi_x) = (x0.min(x1), x0.max(x1));
+    let (lo_y, hi_y) = (y0.min(y1), y0.max(y1));
+    let x0 = clamp(lo_x, src_w.saturating_sub(1));
+    let x1 = clamp(hi_x, src_w).max((x0 + 1).min(src_w));
+    let y0 = clamp(lo_y, src_h.saturating_sub(1));
+    let y1 = clamp(hi_y, src_h).max((y0 + 1).min(src_h));
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for y in y0..y1 {
+        let row = &pixels[y * stride + x0 * 4..y * stride + x1 * 4];
+        for &b in row {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,5 +950,17 @@ mod tests {
         }
         assert_eq!(session_of_title("ri3 agent: old"), Some("old"));
         assert_eq!(session_of_title("something else"), None);
+    }
+
+    #[test]
+    fn region_hash_only_tracks_pixels_inside_the_region() {
+        let mut pixels = vec![10u8; 4 * 4 * 4];
+        let h0 = fnv1a_region(&pixels, 4, 4, 16, 1.0, 1.0, 3.0, 3.0);
+        // Outside (0, 0)
+        pixels[0] = 99;
+        assert_eq!(fnv1a_region(&pixels, 4, 4, 16, 1.0, 1.0, 3.0, 3.0), h0);
+        // Inside (2, 2)
+        pixels[(2 * 4 + 2) * 4] = 99;
+        assert_ne!(fnv1a_region(&pixels, 4, 4, 16, 1.0, 1.0, 3.0, 3.0), h0);
     }
 }

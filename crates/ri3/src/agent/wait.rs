@@ -6,11 +6,15 @@
 
 use std::time::{Duration, Instant};
 
+use regex::Regex;
+use ri3_tree::Owner;
+use serde_json::{Value, json};
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::shell::xdg::ShellClient;
 
+use super::Failure;
 use crate::state::Ri3;
 
 /// How long settling waits for at least one frame after a mutating action when the client draws nothing.
@@ -19,6 +23,8 @@ pub const REACT_WAIT: Duration = Duration::from_millis(150);
 pub const QUIET_AFTER_FRAME: Duration = Duration::from_millis(50);
 /// Maximum time settling waits (e.g. during continuous animations or an unresponsive client).
 pub const STILL_AT_MOST: Duration = Duration::from_secs(2);
+/// Default timeout for `wait_for_window` and `wait_for_change`.
+const DEFAULT_WAIT_TIMEOUT: f64 = 5.0;
 
 #[derive(Default)]
 pub struct Waits {
@@ -45,6 +51,8 @@ struct PendingWait {
 
 enum WaitKind {
     Settle(SettleWait),
+    Window(WindowWait),
+    Change(ChangeWait),
 }
 
 struct SettleWait {
@@ -57,12 +65,263 @@ struct SettleWait {
     shot: ShotKind,
 }
 
+struct WindowWait {
+    started: Instant,
+    deadline: Instant,
+    timeout_s: f64,
+    matcher: WindowMatcher,
+}
+
+struct ChangeWait {
+    started: Instant,
+    deadline: Instant,
+    timeout_s: f64,
+    region: [f64; 4],
+    initial_hash: u64,
+    last_checked_frame: u64,
+}
+
+enum Pattern {
+    Exact(String),
+    Regex(Regex),
+}
+
+impl Pattern {
+    fn parse(raw: &str, is_regex: bool) -> Result<Pattern, Failure> {
+        if is_regex {
+            Regex::new(raw)
+                .map(Pattern::Regex)
+                .map_err(|err| Failure::new("invalid_params", format!("invalid regex {raw:?}: {err}")))
+        } else {
+            Ok(Pattern::Exact(raw.to_string()))
+        }
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        match self {
+            Pattern::Exact(s) => value == s,
+            Pattern::Regex(re) => re.is_match(value),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Pattern::Exact(s) => format!("{s:?}"),
+            Pattern::Regex(re) => format!("/{}/", re.as_str()),
+        }
+    }
+}
+
+pub(super) struct WindowMatcher {
+    title: Option<Pattern>,
+    app_id: Option<Pattern>,
+    focused: bool,
+}
+
+impl WindowMatcher {
+    pub(super) fn parse(r: &Value, action: &str, allow_focused: bool) -> Result<WindowMatcher, Failure> {
+        let is_regex = match &r["regex"] {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            _ => return Err(Failure::from("regex must be a boolean")),
+        };
+        let focused = if allow_focused {
+            match &r["focused"] {
+                Value::Null => false,
+                Value::Bool(b) => *b,
+                _ => return Err(Failure::from("focused must be a boolean")),
+            }
+        } else {
+            false
+        };
+        let title = match &r["title"] {
+            Value::Null => None,
+            Value::String(s) => Some(Pattern::parse(s, is_regex)?),
+            _ => return Err(Failure::from("title must be a string")),
+        };
+        let app_id = match &r["app_id"] {
+            Value::Null => None,
+            Value::String(s) => Some(Pattern::parse(s, is_regex)?),
+            _ => return Err(Failure::from("app_id must be a string")),
+        };
+        if title.is_none() && app_id.is_none() {
+            return Err(Failure::from(format!("{action} needs title or app_id")));
+        }
+        Ok(WindowMatcher { title, app_id, focused })
+    }
+
+    fn matches(&self, title: Option<&str>, app_id: Option<&str>, is_focused: bool) -> bool {
+        if self.focused && !is_focused {
+            return false;
+        }
+        if let Some(pat) = &self.title
+            && !title.is_some_and(|t| pat.matches(t))
+        {
+            return false;
+        }
+        if let Some(pat) = &self.app_id
+            && !app_id.is_some_and(|a| pat.matches(a))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(t) = &self.title {
+            parts.push(format!("title {}", t.describe()));
+        }
+        if let Some(a) = &self.app_id {
+            parts.push(format!("app_id {}", a.describe()));
+        }
+        if self.focused {
+            parts.push("focused".into());
+        }
+        parts.join(", ")
+    }
+}
+
+fn parse_timeout(v: &Value, default_s: f64) -> Result<f64, Failure> {
+    match v {
+        Value::Null => Ok(default_s),
+        _ => match v.as_f64() {
+            Some(s) if s.is_finite() && (0.0..=300.0).contains(&s) => Ok(s),
+            _ => Err(Failure::from("timeout must be a number of seconds between 0 and 300")),
+        },
+    }
+}
+
 enum Decision {
     Done(bool),
     Until(Instant),
 }
 
 impl Ri3 {
+    /// Checks whether the currently focused window matches `title` and/or `app_id`.
+    pub(super) fn expect_focus(&self, r: &Value) -> Result<Value, Failure> {
+        let matcher = WindowMatcher::parse(r, "expect_focus", false)?;
+        let focused_con = self.tree.focused(&Owner::User);
+        let focused_window = focused_con.and_then(|con| {
+            let win = self.tree.get(con).window.as_ref()?;
+            Some((win.title.as_deref(), win.class.as_deref(), self.window_json(con)))
+        });
+        if let Some((title, app_id, info)) = focused_window {
+            if matcher.matches(title, app_id, true) {
+                return Ok(json!({ "success": true, "focused": info }));
+            }
+            let got = format!(
+                "{} (app_id: {})",
+                title.map_or_else(|| "untitled".into(), |t| format!("{t:?}")),
+                app_id.map_or_else(|| "none".into(), |a| format!("{a:?}")),
+            );
+            return Ok(json!({
+                "success": false,
+                "code": "focus_changed",
+                "error": format!("focused window is {got}, expected {}", matcher.describe()),
+                "focused": info,
+            }));
+        }
+        Ok(json!({
+            "success": false,
+            "code": "focus_changed",
+            "error": format!("no window has the focus, expected {}", matcher.describe()),
+            "focused": null,
+        }))
+    }
+
+    /// Starts a `wait_for_window` request. Replies immediately if already matched, or defers until matched/timeout.
+    pub(super) fn start_wait_for_window(
+        &mut self,
+        client_id: u64,
+        message_type: u32,
+        r: &Value,
+    ) -> Option<Value> {
+        let matcher = match WindowMatcher::parse(r, "wait_for_window", true) {
+            Ok(m) => m,
+            Err(f) => return Some(f.reply()),
+        };
+        let timeout_s = match parse_timeout(&r["timeout"], DEFAULT_WAIT_TIMEOUT) {
+            Ok(t) => t,
+            Err(f) => return Some(f.reply()),
+        };
+        if let Some(window) = self.find_matching_window(&matcher) {
+            return Some(json!({ "success": true, "window": window, "waited_ms": 0 }));
+        }
+        let now = Instant::now();
+        let timeout = Duration::from_secs_f64(timeout_s);
+        if timeout.is_zero() {
+            return Some(window_timeout_reply(&matcher, timeout_s));
+        }
+        self.agent.waits.pending.push(PendingWait {
+            client_id,
+            message_type,
+            kind: WaitKind::Window(WindowWait { started: now, deadline: now + timeout, timeout_s, matcher }),
+        });
+        self.arm_agent_wait_timer();
+        None
+    }
+
+    /// Starts a `wait_for_change` request. Defers until pixels in `region` differ from their initial hash or timeout.
+    pub(super) fn start_wait_for_change(
+        &mut self,
+        client_id: u64,
+        message_type: u32,
+        r: &Value,
+    ) -> Option<Value> {
+        let region = if r["region"].is_null() {
+            let (w, h) = self.screenshot_size();
+            [0.0, 0.0, w, h]
+        } else {
+            match self.parse_region(&r["region"], "wait_for_change") {
+                Ok(region) => region,
+                Err(f) => return Some(f.reply()),
+            }
+        };
+        let timeout_s = match parse_timeout(&r["timeout"], DEFAULT_WAIT_TIMEOUT) {
+            Ok(t) => t,
+            Err(f) => return Some(f.reply()),
+        };
+        let initial_hash = match self.region_hash(region, false) {
+            Ok(h) => h,
+            Err(f) => return Some(f.reply()),
+        };
+        let now = Instant::now();
+        let timeout = Duration::from_secs_f64(timeout_s);
+        if timeout.is_zero() {
+            return Some(change_timeout_reply(region, timeout_s));
+        }
+        let last_checked_frame = self.agent.frame_seq;
+        self.agent.waits.pending.push(PendingWait {
+            client_id,
+            message_type,
+            kind: WaitKind::Change(ChangeWait {
+                started: now,
+                deadline: now + timeout,
+                timeout_s,
+                region,
+                initial_hash,
+                last_checked_frame,
+            }),
+        });
+        self.arm_agent_wait_timer();
+        None
+    }
+
+    fn find_matching_window(&self, matcher: &WindowMatcher) -> Option<Value> {
+        let focused = self.tree.focused(&Owner::User);
+        for con in self.tree.all_windows() {
+            if !self.window_has_drawn(con) {
+                continue;
+            }
+            let Some(win) = self.tree.get(con).window.as_ref() else { continue };
+            if matcher.matches(win.title.as_deref(), win.class.as_deref(), focused == Some(con)) {
+                return self.window_json(con);
+            }
+        }
+        None
+    }
+
     /// Starts a settled `screenshot` or `zoom` request. Returns `Some(reply)` immediately if already settled,
     /// or `None` once queued for an asynchronous reply.
     pub(super) fn start_settled_shot(
@@ -70,7 +329,7 @@ impl Ri3 {
         client_id: u64,
         message_type: u32,
         shot: ShotKind,
-    ) -> Option<serde_json::Value> {
+    ) -> Option<Value> {
         let now = Instant::now();
         let action = self.agent.last_action.filter(|&(at, seq)| {
             self.agent.frame_seq <= seq && now.saturating_duration_since(at) < REACT_WAIT
@@ -98,7 +357,7 @@ impl Ri3 {
     }
 
     fn focused_shell_client(&self) -> Option<ShellClient> {
-        let con = self.tree.focused(&ri3_tree::Owner::User)?;
+        let con = self.tree.focused(&Owner::User)?;
         let id = self.tree.get(con).window.as_ref()?.id?;
         let window = self.windows.get(id)?;
         Some(window.toplevel()?.client())
@@ -135,16 +394,16 @@ impl Ri3 {
         Decision::Done(true)
     }
 
-    fn finish_settled_shot(&mut self, wait: &SettleWait, settled: bool, settle_us: u64) -> serde_json::Value {
+    fn finish_settled_shot(&mut self, wait: &SettleWait, settled: bool, settle_us: u64) -> Value {
         let mut reply = match wait.shot {
             ShotKind::Screenshot { scale } => self.agent_screenshot(scale),
             ShotKind::Zoom(region) => self.agent_zoom(region),
         }
-        .unwrap_or_else(super::Failure::reply);
+        .unwrap_or_else(Failure::reply);
         if reply["success"] == true {
-            reply["settled"] = serde_json::json!(settled);
-            if let Some(timings) = reply.get_mut("_timings").and_then(serde_json::Value::as_object_mut) {
-                timings.insert("settle_us".into(), serde_json::json!(settle_us));
+            reply["settled"] = json!(settled);
+            if let Some(timings) = reply.get_mut("_timings").and_then(Value::as_object_mut) {
+                timings.insert("settle_us".into(), json!(settle_us));
             }
         }
         reply
@@ -154,8 +413,9 @@ impl Ri3 {
     pub fn agent_client_pong(&mut self, client: &ShellClient) {
         let mut woke = false;
         for wait in &mut self.agent.waits.pending {
-            let WaitKind::Settle(settle) = &mut wait.kind;
-            if settle.ping.as_ref() == Some(client) {
+            if let WaitKind::Settle(settle) = &mut wait.kind
+                && settle.ping.as_ref() == Some(client)
+            {
                 settle.ping = None;
                 woke = true;
             }
@@ -181,25 +441,68 @@ impl Ri3 {
             return;
         }
         let now = Instant::now();
-        let mut remaining = Vec::with_capacity(self.agent.waits.pending.len());
-        let mut ready = Vec::new();
-        for wait in std::mem::take(&mut self.agent.waits.pending) {
-            match &wait.kind {
+        let pending = std::mem::take(&mut self.agent.waits.pending);
+        let mut remaining = Vec::with_capacity(pending.len());
+        let mut replies: Vec<(u64, u32, Value)> = Vec::new();
+        for mut wait in pending {
+            match &mut wait.kind {
                 WaitKind::Settle(settle) => match self.evaluate_settle(settle, now) {
-                    Decision::Done(settled) => ready.push((wait, settled)),
+                    Decision::Done(settled) => {
+                        let settle_us = now.saturating_duration_since(settle.started).as_micros() as u64;
+                        let reply = self.finish_settled_shot(settle, settled, settle_us);
+                        replies.push((wait.client_id, wait.message_type, reply));
+                    }
                     Decision::Until(_) => remaining.push(wait),
                 },
+                WaitKind::Window(win_wait) => {
+                    if let Some(window) = self.find_matching_window(&win_wait.matcher) {
+                        let waited_ms = now.saturating_duration_since(win_wait.started).as_millis() as u64;
+                        replies.push((
+                            wait.client_id,
+                            wait.message_type,
+                            json!({ "success": true, "window": window, "waited_ms": waited_ms }),
+                        ));
+                    } else if now >= win_wait.deadline {
+                        replies.push((
+                            wait.client_id,
+                            wait.message_type,
+                            window_timeout_reply(&win_wait.matcher, win_wait.timeout_s),
+                        ));
+                    } else {
+                        remaining.push(wait);
+                    }
+                }
+                WaitKind::Change(chg) => {
+                    let frame = self.agent.frame_seq;
+                    let mut done_reply = None;
+                    if frame != chg.last_checked_frame {
+                        chg.last_checked_frame = frame;
+                        match self.region_hash(chg.region, true) {
+                            Ok(hash) if hash != chg.initial_hash => {
+                                let waited_ms = now.saturating_duration_since(chg.started).as_millis() as u64;
+                                done_reply = Some(json!({ "success": true, "changed": true, "waited_ms": waited_ms }));
+                            }
+                            Ok(_) => {}
+                            Err(f) => done_reply = Some(f.reply()),
+                        }
+                    }
+                    if let Some(reply) = done_reply {
+                        replies.push((wait.client_id, wait.message_type, reply));
+                    } else if now >= chg.deadline {
+                        replies.push((
+                            wait.client_id,
+                            wait.message_type,
+                            change_timeout_reply(chg.region, chg.timeout_s),
+                        ));
+                    } else {
+                        remaining.push(wait);
+                    }
+                }
             }
         }
         self.agent.waits.pending = remaining;
-        for (wait, settled) in ready {
-            let reply = match &wait.kind {
-                WaitKind::Settle(settle) => {
-                    let settle_us = now.saturating_duration_since(settle.started).as_micros() as u64;
-                    self.finish_settled_shot(settle, settled, settle_us)
-                }
-            };
-            self.reply_ipc(wait.client_id, wait.message_type, &reply);
+        for (client_id, message_type, reply) in replies {
+            self.reply_ipc(client_id, message_type, &reply);
         }
         self.arm_agent_wait_timer();
     }
@@ -216,6 +519,8 @@ impl Ri3 {
                     Decision::Until(at) => at,
                     Decision::Done(_) => now,
                 },
+                WaitKind::Window(win_wait) => win_wait.deadline,
+                WaitKind::Change(chg) => chg.deadline,
             })
             .min();
         let Some(due) = next else {
@@ -239,5 +544,40 @@ impl Ri3 {
         }) {
             self.agent.waits.timer = Some((token, due));
         }
+    }
+}
+
+fn window_timeout_reply(matcher: &WindowMatcher, timeout_s: f64) -> Value {
+    Failure::new("timeout", format!("no window matching {} appeared within {timeout_s} s", matcher.describe())).reply()
+}
+
+fn change_timeout_reply([x0, y0, x1, y1]: [f64; 4], timeout_s: f64) -> Value {
+    Failure::new(
+        "timeout",
+        format!("region [{x0}, {y0}, {x1}, {y1}] did not change within {timeout_s} s"),
+    )
+    .reply()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_matcher_exact_and_regex() {
+        let m = WindowMatcher::parse(&json!({ "title": "Save As" }), "wait_for_window", true).unwrap();
+        assert!(m.matches(Some("Save As"), Some("gtk"), false));
+        assert!(!m.matches(Some("Save As…"), Some("gtk"), false));
+
+        let m = WindowMatcher::parse(&json!({ "title": "^Save", "app_id": "mouse", "regex": true, "focused": true }), "wait_for_window", true).unwrap();
+        assert!(m.matches(Some("Save As"), Some("org.xfce.mousepad"), true));
+        assert!(!m.matches(Some("Save As"), Some("org.xfce.mousepad"), false));
+        assert!(!m.matches(Some("Open"), Some("org.xfce.mousepad"), true));
+
+        assert_eq!(WindowMatcher::parse(&json!({}), "wait_for_window", true).err().unwrap().code, "invalid_params");
+        assert_eq!(
+            WindowMatcher::parse(&json!({ "title": "[unclosed", "regex": true }), "wait_for_window", true).err().unwrap().code,
+            "invalid_params"
+        );
     }
 }

@@ -166,6 +166,34 @@ check "multi-frame redraw settles on final frame" "$(echo '{"actions": [{"action
 sleep 0.4
 $A key a >/dev/null
 check "standalone screenshot waits for delayed redraw" "$($A screenshot -o "$E/agent-settle-3.png" | field "r['success'], r.get('settled')") $(pixel_name "$E/agent-settle-3.png")" "True True blue"
+check "scaled screenshot on request" "$($A screenshot --scale 0.5 -o "$E/agent-half.png" | field "r['width'], r['height']")" "640 400"
+
+echo "== conditions"
+check "expect_focus matches" "$($A expect_focus --title delayed-redraw | field "r['success'], r['focused']['title']")" "True delayed-redraw"
+check "expect_focus regex matches" "$($A expect_focus --title '^delayed-' --regex | field "r['success']")" "True"
+check "expect_focus fails with focus_changed" "$($A expect_focus --title other | field "r['success'], r.get('code')")" "False focus_changed"
+check "batch stops on expect_focus failure" "$(echo '{"actions": [
+    {"action": "expect_focus", "title": "delayed-redraw"},
+    {"action": "expect_focus", "title": "wrong-window"},
+    {"action": "key", "text": "Return"}
+], "screenshot": true}' | $A batch -o "$E/agent-cond-1.png" | field "r['success'], r['done'], r.get('failed_at'), r.get('code'), 'file' in r")" "False 1 1 focus_changed True"
+check "wait_for_window already open" "$($A wait_for_window --title delayed-redraw --focused --timeout 1 | field "r['success'], r['window']['title']")" "True delayed-redraw"
+check "wait_for_window times out" "$($A wait_for_window --title never-appears --timeout 0.15 | field "r['success'], r.get('code')")" "False timeout"
+# Launch a window asynchronously in a batch and wait for it by regex + focus, then verify focus.
+check "batch launches and waits for window" "$(echo '{"actions": [
+    {"action": "i3_command", "command": "exec foot -T Save\\ As sh -c \"exec sleep 60\""},
+    {"action": "wait_for_window", "title": "^Save ", "app_id": "foot", "regex": true, "focused": true, "timeout": 5},
+    {"action": "expect_focus", "title": "Save As", "app_id": "foot"}
+], "screenshot": true}' | $A batch -o "$E/agent-cond-2.png" | field "r['success'], r['done'], r['results'][1]['window']['title']")" "True 3 Save As"
+$A i3_command '[title="Save As"] kill' >/dev/null
+$A i3_command '[title="delayed-redraw"] focus' >/dev/null
+# wait_for_change catches a delayed redraw in a region and times out when nothing changes.
+check "batch wait_for_change catches delayed color change" "$(echo '{"actions": [
+    {"action": "key", "text": "Return"},
+    {"action": "wait_for_change", "region": [400, 200, 800, 600], "timeout": 2}
+], "screenshot": true}' | $A batch -o "$E/agent-cond-3.png" | field "r['success'], r['done'], r['results'][1]['changed']") $(pixel_name "$E/agent-cond-3.png")" "True 2 True green"
+check "wait_for_change times out when screen is still" "$($A wait_for_change 400 200 800 600 --timeout 0.15 | field "r['success'], r.get('code')")" "False timeout"
+
 $A i3_command '[title="delayed-redraw"] kill' >/dev/null
 $A i3_command '[title="inside"] focus' >/dev/null
 rm -rf "$settle_work"
@@ -253,6 +281,11 @@ print("required:", *(f"{n}({', '.join(t['required'])})" for n, t in tools.items(
 print("before a session:", *call("windows"), structured("windows")["code"])
 print("start:", call("session_start", name="mcp")[0], call("screenshot"))
 print("launch:", *(json.loads(t)["windows"][0]["title"] if not e else t for e, t in [call("launch", command="foot -T mcp sleep 60")]))
+assert "wait_for_window" in tools and "expect_focus" in tools and "wait_for_change" in tools
+assert structured("expect_focus", title="mcp")["success"] is True
+assert structured("expect_focus", title="nope")["code"] == "focus_changed"
+assert structured("wait_for_window", title="^mc", regex=True, focused=True, timeout=2)["window"]["title"] == "mcp"
+assert structured("screenshot", scale=0.5)["width"] == 640
 print("command:", *call("i3_command", command="floating enable"))
 print("codes:", structured("left_click", coordinate=[5000, 1])["code"], structured("key", text="no-such-key")["code"],
       structured("type", from_command=["false"])["code"], structured("nonsense")["code"])

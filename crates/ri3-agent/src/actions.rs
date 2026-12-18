@@ -168,18 +168,54 @@ pub const ACTIONS: &[Action] = &[
         required: &[],
     },
     Action {
+        name: "wait_for_window",
+        description: "Wait until a window matching title and/or app_id is open and drawn (optionally focused). Useful inside \
+                      batch to pause for dialogs (e.g. Save As) or newly opened windows before continuing.",
+        params: || json!({
+            "title": { "type": "string", "description": "window title to match (exact, or regex when regex is true)" },
+            "app_id": { "type": "string", "description": "window app_id / X11 class to match (exact, or regex when regex is true)" },
+            "regex": { "type": "boolean", "description": "treat title and app_id as regular expressions, default false" },
+            "focused": { "type": "boolean", "description": "also require the matching window to have keyboard focus, default false" },
+            "timeout": { "type": "number", "description": "seconds to wait, default 5" },
+        }),
+        required: &[],
+    },
+    Action {
+        name: "expect_focus",
+        description: "Assert that the currently focused window matches title and/or app_id; fails with code focus_changed \
+                      otherwise. Use inside batch before typing or shortcuts so the batch stops if focus moved.",
+        params: || json!({
+            "title": { "type": "string", "description": "expected focused window title (exact, or regex when regex is true)" },
+            "app_id": { "type": "string", "description": "expected focused window app_id / X11 class (exact, or regex when regex is true)" },
+            "regex": { "type": "boolean", "description": "treat title and app_id as regular expressions, default false" },
+        }),
+        required: &[],
+    },
+    Action {
+        name: "wait_for_change",
+        description: "Wait until pixels inside a rectangle (or the whole screen if region is omitted) change. Useful inside \
+                      batch after clicking a button or submitting a form.",
+        params: || json!({
+            "region": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "[x0, y0, x1, y1] in screenshot pixels; defaults to the whole screen" },
+            "timeout": { "type": "number", "description": "seconds to wait, default 5" },
+        }),
+        required: &[],
+    },
+    Action {
         name: "batch",
-        description: "Run several actions in a row, in one call: e.g. key ctrl+f, type, key Return, then a screenshot. Stops at \
-                      the first that fails (also when the user takes control) and says which one; the others did not run. \
-                      With screenshot or zoom it ends with a picture taken once the screen is still.",
+        description: "Run several actions in a row in one call — the fastest way to drive an app. Combine actions with \
+                      wait_for_window, expect_focus and wait_for_change to run multi-step flows without round trips, and end \
+                      with screenshot: true or zoom to get the settled picture after the last action. Stops at the first \
+                      failure (reporting failed_at, done and code) and still takes the final picture if requested.",
         params: || json!({
             "actions": {
                 "type": "array",
-                "description": "actions as for their own tools, with the name in \"action\": [{\"action\": \"key\", \"text\": \"ctrl+l\"}, \
-                                {\"action\": \"type\", \"text\": \"example.com\\n\"}]",
+                "description": "actions as for their own tools, with the name in \"action\": e.g. [{\"action\": \"key\", \"text\": \"ctrl+s\"}, \
+                                {\"action\": \"wait_for_window\", \"title\": \"Save As\", \"timeout\": 3}, \
+                                {\"action\": \"expect_focus\", \"title\": \"Save As\"}, {\"action\": \"type\", \"text\": \"out.txt\\n\"}]",
                 "items": { "type": "object", "properties": { "action": { "type": "string" } }, "required": ["action"] },
             },
-            "screenshot": { "type": "boolean", "description": "end with a screenshot" },
+            "screenshot": { "type": "boolean", "description": "end with a screenshot once the picture settles after the last action" },
             "screenshot_scale": { "type": "number", "description": "optional scale factor 0.25-1.0 for the final screenshot (default 1.0)" },
             "zoom": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "end with this region at full resolution instead" },
         }),

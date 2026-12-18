@@ -45,6 +45,12 @@ actions (coordinates are pixels of the session's screenshots):
   windows                              list the session's windows, and whether the user is in control
   session_status                       who is in control, the screen size, the focused window, how still the picture is
   wait_for_control [SECONDS]           wait until the user is no longer in control (default 60 s)
+  wait_for_window [--title T] [--app-id A] [--regex] [--focused] [--timeout S]
+                                       wait until a matching window is open and drawn
+  expect_focus [--title T] [--app-id A] [--regex]
+                                       succeed only if the focused window matches (else code focus_changed)
+  wait_for_change [X0 Y0 X1 Y1] [--timeout S]
+                                       wait until pixels in the region (or whole screen) change
   batch [-o FILE]                      run the actions in the JSON on stdin, in one go; stops at the first that fails:
                                        {\"actions\": [{\"action\": \"key\", \"text\": \"ctrl+l\"}, …], \"screenshot\": true}
 
@@ -165,6 +171,55 @@ fn main() -> ExitCode {
             Some(Err(_)) => return usage(),
             None => json!({}),
         },
+        "wait_for_window" | "expect_focus" => {
+            let mut p = json!({});
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--title" => {
+                        let Some(v) = rest.get(i + 1) else { return usage() };
+                        p["title"] = json!(v);
+                        i += 2;
+                    }
+                    "--app-id" => {
+                        let Some(v) = rest.get(i + 1) else { return usage() };
+                        p["app_id"] = json!(v);
+                        i += 2;
+                    }
+                    "--regex" => {
+                        p["regex"] = json!(true);
+                        i += 1;
+                    }
+                    "--focused" if action == "wait_for_window" => {
+                        p["focused"] = json!(true);
+                        i += 1;
+                    }
+                    "--timeout" if action == "wait_for_window" => {
+                        let Some(secs) = rest.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else { return usage() };
+                        p["timeout"] = json!(secs);
+                        i += 2;
+                    }
+                    _ => return usage(),
+                }
+            }
+            p
+        }
+        "wait_for_change" => {
+            let mut p = json!({});
+            let mut rest = rest.clone();
+            if let Some(i) = rest.iter().position(|a| a == "--timeout") {
+                let Some(secs) = rest.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else { return usage() };
+                p["timeout"] = json!(secs);
+                rest.remove(i + 1);
+                rest.remove(i);
+            }
+            match (num(rest.first()), num(rest.get(1)), num(rest.get(2)), num(rest.get(3))) {
+                (Some(a), Some(b), Some(c), Some(d)) if rest.len() == 4 => p["region"] = json!([a, b, c, d]),
+                (None, None, None, None) if rest.is_empty() => {}
+                _ => return usage(),
+            }
+            p
+        }
         "batch" => {
             let mut input = String::new();
             if let Err(e) = std::io::stdin().read_to_string(&mut input) {
