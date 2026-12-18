@@ -62,6 +62,8 @@ $M 'workspace 6' >/dev/null
 xterm -T x11 -e sh -c "$count$work/xcounter; sleep 0.1; done" &
 XTERM=$!
 sleep 1.5
+defunct_xwayland() { ps -o state= -o comm= --ppid "$(ri3_pid)" 2>/dev/null | grep -c '^Z.*Xwayland'; }
+check "no defunct Xwayland child" "$(defunct_xwayland)" 0
 A=/src/target/debug/ri3-agent
 $A session start keep >/dev/null; sleep 1.5
 $A --session keep launch "foot -T inside sh -c 'cat >$work/agent'" >/dev/null; sleep 1
@@ -85,6 +87,7 @@ same_picture "still windows look the same" 4 1 2
 goes_on "apps went on" "$work/counter"
 goes_on "X11 apps went on" "$work/xcounter"
 changes "X11 apps still draw" 6
+check "no defunct Xwayland child after restart" "$(defunct_xwayland)" 0
 
 check "agent sessions are known" "$($A session list | python3 -c 'import json, sys; print(*[v for s in json.load(sys.stdin)["sessions"] for v in (s["name"], s["workspace"])])')" "keep 6"
 $A --session keep type hello >/dev/null; $A --session keep key Return >/dev/null; sleep 0.3

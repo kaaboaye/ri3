@@ -13,9 +13,12 @@
 //! position.
 
 use std::cell::Cell;
+use std::os::fd::AsFd;
 use std::os::unix::io::OwnedFd;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ri3_config::command::KillMode;
@@ -45,7 +48,7 @@ use smithay::wayland::selection::primary_selection::{
 };
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
 use smithay::xwayland::xwm::{Reorder, ResizeEdge, SpaceAssignment, WmWindowProperty, WmWindowType, XwmId};
-use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
+use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandClientData, XWaylandEvent, XwmHandler};
 
 use crate::focus::KeyboardFocusTarget;
 use crate::render::Origin;
@@ -374,23 +377,18 @@ impl Ri3 {
         }
     }
 
-    /// `ri3-session` runs the real Xwayland. smithay makes the client for it all the same, with a program that
-    /// hands its connection over.
+    /// `ri3-session` runs the real Xwayland. Gives it a Wayland socket backed by an [`XWaylandClientData`] client
+    /// directly instead of spawning a stand-in `Xwayland` child (which exited immediately and stayed defunct until
+    /// Xwayland disconnected).
     pub fn make_place_for_xwayland(&mut self, directory: &str) {
-        let environment = [("PATH", directory)];
-        let none = std::iter::empty::<String>();
-        let spawned =
-            XWayland::spawn(&self.display_handle, None, environment, none, false, Stdio::null(), Stdio::null(), |_| ());
-        match spawned {
-            Ok((xwayland, client)) => {
-                // The display it took is not used. Its handle would close the connection when dropped, and free
-                // the display only then, so both is done here.
-                let display = xwayland.display_number();
-                std::mem::forget(xwayland);
-                let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{display}"));
-                let _ = std::fs::remove_file(format!("/tmp/.X{display}-lock"));
-                self.xwayland.client = Some(client);
-            }
+        let mut attach = || -> std::io::Result<Client> {
+            let (mine, theirs) = UnixStream::pair()?;
+            let keeper = UnixStream::connect(Path::new(directory).join("socket"))?;
+            ri3_keeper::control::send(keeper.as_fd(), "xwayland", Some(&OwnedFd::from(theirs)))?;
+            self.display_handle.insert_client(mine, Arc::new(XWaylandClientData::new_external(|_| ())))
+        };
+        match attach() {
+            Ok(client) => self.xwayland.client = Some(client),
             Err(err) => tracing::warn!(?err, "could not make a client for Xwayland"),
         }
     }
