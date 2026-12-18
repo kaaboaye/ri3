@@ -783,35 +783,28 @@ fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<(Seri
     use xdg_toplevel::State;
     let focused = |states: &smithay::wayland::shell::xdg::ToplevelState| states.states.contains(State::Activated);
     let mut focus = toplevel.with_committed_state(|state| state.map(focused)) != Some(p.focused);
-    let mut changed = false;
     toplevel.with_pending_state(|state| {
         if focused(state) != p.focused {
             focus = true;
         }
-        let wanted_size = if p.natural_size {
-            None
+        if p.natural_size {
+            state.size = None;
         } else if p.rect.width > 0 && p.rect.height > 0 {
-            Some((p.rect.width, p.rect.height).into())
-        } else {
-            state.size
-        };
-        if state.size != wanted_size {
-            state.size = wanted_size;
-            changed = true;
+            state.size = Some((p.rect.width, p.rect.height).into());
         }
         // Only a window that asked for fullscreen is told so; one a command made fullscreen fills the output like a
         // tile, floating or not, and keeps its tabs and toolbars.
         let tiled = !p.floating || p.fullscreen;
         let tiled = [State::TiledLeft, State::TiledRight, State::TiledTop, State::TiledBottom].map(|s| (s, tiled));
         for (flag, on) in tiled.into_iter().chain([(State::Fullscreen, p.app_fullscreen), (State::Activated, p.focused)]) {
-            let diff = if on { state.states.set(flag) } else { state.states.unset(flag) };
-            changed |= diff;
+            if on {
+                state.states.set(flag);
+            } else {
+                state.states.unset(flag);
+            }
         }
     });
     let serial = if toplevel.is_initial_configure_sent() {
-        if !changed {
-            return None;
-        }
         toplevel.send_pending_configure()
     } else {
         Some(toplevel.send_configure())
