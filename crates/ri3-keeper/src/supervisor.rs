@@ -147,7 +147,7 @@ impl Compositor {
     /// A stop can race the initial handshake or an answer already in the socket. Leave it
     /// pending until we can ask a fresh question. Only pidfd's exit path may reap the child.
     pub fn check_stop(&mut self) {
-        if !self.watched || self.pinged.is_some() {
+        if !self.answers || !self.watched || self.pinged.is_some() {
             return;
         }
         let flags = WaitIdOptions::STOPPED | WaitIdOptions::NOHANG;
@@ -158,8 +158,8 @@ impl Compositor {
         }
     }
 
-    pub fn watch(&mut self) {
-        self.watched = true;
+    pub fn set_watched(&mut self, watched: bool) {
+        self.watched = watched;
         self.check_stop();
     }
 

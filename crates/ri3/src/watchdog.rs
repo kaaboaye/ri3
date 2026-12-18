@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use ri3_keeper::control::{ToKeeper, send_now};
+use ri3_keeper::control::{ToKeeper, send, send_now};
 use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create, timerfd_settime};
 use smithay::reexports::calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
 use smithay::reexports::x11rb::protocol::xproto::ConnectionExt;
@@ -24,6 +24,32 @@ const BUSY: Duration = Duration::from_secs(3);
 /// … and again after this, while it still is: it may have waited for something else first.
 const AGAIN: Duration = Duration::from_secs(1);
 const NO_DISPLAY: u32 = u32::MAX;
+
+/// The thread itself announces both transitions, so even an early exit or panic restores pings.
+struct Reporting(OwnedFd);
+
+impl Reporting {
+    fn start(socket: OwnedFd) -> Option<Self> {
+        send_now(&socket, ToKeeper::Watching.encode(), None).ok()?;
+        Some(Self(socket))
+    }
+}
+
+impl Drop for Reporting {
+    fn drop(&mut self) {
+        let _ = rustix::io::retry_on_intr(|| send(&self.0, ToKeeper::Unwatched.encode(), None));
+    }
+}
+
+#[test]
+fn watchdog_exit_restores_pings() {
+    let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    let message = || ri3_keeper::control::receive(&receiver).unwrap().unwrap().0;
+    let reporting = Reporting::start(sender.into()).unwrap();
+    assert_eq!(ToKeeper::decode(&message()), Some(ToKeeper::Watching));
+    drop(reporting);
+    assert_eq!(ToKeeper::decode(&message()), Some(ToKeeper::Unwatched));
+}
 
 /// What the event loop and the watching thread share.
 pub struct Watchdog {
@@ -39,11 +65,11 @@ pub struct Watchdog {
 impl Watchdog {
     /// Starts the thread. Without a timer there is no watchdog.
     pub fn start(keeper: Option<&crate::restart::Keeper>) -> Option<Arc<Watchdog>> {
-        let control = keeper.map(crate::restart::Keeper::watchdog_socket).transpose()
-            .inspect_err(|err| tracing::warn!(?err, "no watchdog socket")).ok()?;
         let timer = timerfd_create(TimerfdClockId::Monotonic, TimerfdFlags::CLOEXEC)
             .inspect_err(|err| tracing::warn!(?err, "no event loop watchdog"))
             .ok()?;
+        // Even if there is no spare descriptor for the keeper, still watch Xwayland.
+        let control = keeper.and_then(|k| k.watchdog_socket().inspect_err(|err| tracing::warn!(?err, "no watchdog socket")).ok());
         let watchdog =
             Arc::new(Watchdog { timer, turn: AtomicU64::new(0), display: AtomicU32::new(NO_DISPLAY), ended: AtomicBool::new(false) });
         let watching = watchdog.clone();
@@ -81,6 +107,7 @@ impl Watchdog {
     }
 
     fn watch(&self, control: Option<OwnedFd>) {
+        let control = control.and_then(Reporting::start);
         let mut buffer = [0; 8];
         loop {
             match rustix::io::read(&self.timer, &mut buffer) {
@@ -90,7 +117,7 @@ impl Watchdog {
             }
             if let Some(socket) = &control {
                 // A full control socket must not stall the Xwayland watchdog. AGAIN retries.
-                let _ = send_now(socket, ToKeeper::Busy.encode(), None);
+                let _ = send_now(&socket.0, ToKeeper::Busy.encode(), None);
             }
             let turn = self.turn.load(Ordering::Relaxed);
             let x11 = self.display.load(Ordering::Relaxed);

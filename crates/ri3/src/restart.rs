@@ -286,7 +286,6 @@ impl Ri3 {
         if let Some(watchdog) = &self.watchdog {
             // Cover the rest of startup too, until the first before_sleep.
             watchdog.start_turn();
-            keeper.tell(ToKeeper::Watching);
         }
         Ok(())
     }

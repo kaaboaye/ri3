@@ -77,6 +77,8 @@ pub enum ToKeeper {
     Alive,
     /// The watchdog will report long event-loop turns. An older keeper ignores this and keeps pinging.
     Watching,
+    /// The watchdog exited. Resume periodic pings.
+    Unwatched,
     /// The event loop is still in the same turn after several seconds. Check whether it answers.
     Busy,
 }
@@ -178,6 +180,7 @@ impl ToKeeper {
             ToKeeper::Prepared => "prepared",
             ToKeeper::Alive => "alive",
             ToKeeper::Watching => "watching",
+            ToKeeper::Unwatched => "unwatched",
             ToKeeper::Busy => "busy",
         }
     }
@@ -191,6 +194,7 @@ impl ToKeeper {
             "prepared" => Some(ToKeeper::Prepared),
             "alive" => Some(ToKeeper::Alive),
             "watching" => Some(ToKeeper::Watching),
+            "unwatched" => Some(ToKeeper::Unwatched),
             "busy" => Some(ToKeeper::Busy),
             _ => None,
         }

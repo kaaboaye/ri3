@@ -378,11 +378,8 @@ impl Session {
             Some(ToKeeper::ManagesX11) => self.with_xwayland(|display, server| server.present_windows(display)),
             Some(ToKeeper::Replace) => self.supervisor.start_next(),
             Some(ToKeeper::Alive) => running.alive(),
-            Some(ToKeeper::Watching) => {
-                if self.child_events.is_some() {
-                    running.watch();
-                }
-            }
+            Some(ToKeeper::Watching) => running.set_watched(self.child_events.is_some()),
+            Some(ToKeeper::Unwatched) => running.set_watched(false),
             Some(ToKeeper::Busy) => running.probe(),
             Some(ToKeeper::Prepared) | None => {}
         }
