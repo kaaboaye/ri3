@@ -9,7 +9,6 @@
 pub mod barriers;
 pub mod portal;
 
-use std::collections::HashSet;
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -17,7 +16,7 @@ use smithay::backend::input::InputTime;
 use smithay::input::pointer::AxisFrame;
 use smithay::utils::{Logical, Point};
 
-use self::barriers::{Barrier, RawBarrier, Zone, crossed_barrier, validate_barrier};
+use self::barriers::{Barrier, RawBarrier, Zone, crossed_barrier, select_barriers};
 use self::portal::{InputCaptureRequest, SUPPORTED_CAPABILITIES, Signal, StartOutcome, StartRequest};
 use crate::eis::{DEV_KEYBOARD, DEV_POINTER, EisRole};
 use crate::portal::ToPortal;
@@ -29,7 +28,6 @@ use crate::state::Ri3;
 
 const MAX_SESSIONS_PER_APP: usize = 8;
 const MAX_SESSIONS_TOTAL: usize = 32;
-const MAX_BARRIERS_PER_SESSION: usize = 64;
 
 pub struct CaptureSession {
     pub id: u64,
@@ -278,22 +276,7 @@ impl Ri3 {
         let zones = self.input_capture.zones.clone();
         let current_set = self.input_capture.zone_set;
 
-        let mut accepted = Vec::new();
-        let mut failed = Vec::new();
-        let mut seen = HashSet::new();
-        for raw in raw_barriers {
-            if zone_set != current_set || !seen.insert(raw.id) || accepted.len() >= MAX_BARRIERS_PER_SESSION {
-                if raw.id != 0 {
-                    failed.push(raw.id);
-                }
-                continue;
-            }
-            match validate_barrier(raw, &zones) {
-                Some(barrier) => accepted.push(barrier),
-                None if raw.id != 0 => failed.push(raw.id),
-                None => {}
-            }
-        }
+        let (accepted, failed) = select_barriers(raw_barriers, &zones, zone_set == current_set);
         if let Some(s) = self.input_capture.sessions.iter_mut().find(|s| s.session == session) {
             s.enabled = false;
             s.barriers = accepted;

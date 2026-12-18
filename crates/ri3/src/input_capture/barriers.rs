@@ -4,7 +4,12 @@
 //! InputCapture specification (must lie on a single zone's external edge, horizontal or vertical, non-zero id, and not
 //! border another zone), and detects when a relative pointer motion crosses an armed barrier toward the outside.
 
+use std::collections::HashSet;
+
 use smithay::utils::{Logical, Point};
+
+/// The most barriers a session may have, and so the most one `SetPointerBarriers` call may carry.
+pub const MAX_BARRIERS: usize = 64;
 
 /// One monitor zone as `GetZones` reports it: `(width, height, x, y)` in logical coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +70,24 @@ pub struct RawBarrier {
     pub y1: i32,
     pub x2: i32,
     pub y2: i32,
+}
+
+/// Picks the barriers of one `SetPointerBarriers` call: the valid ones (see [`validate_barrier`]) with an id not used
+/// before in the call, if the call was for the current zones. Returns them and the non-zero ids of the others, for
+/// `failed_barriers`. Looks at no more than [`MAX_BARRIERS`] (the portal turns longer lists away).
+pub fn select_barriers(raw: Vec<RawBarrier>, zones: &[Zone], current_zones: bool) -> (Vec<Barrier>, Vec<u32>) {
+    let mut accepted = Vec::new();
+    let mut failed = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in raw.into_iter().take(MAX_BARRIERS) {
+        let barrier = if current_zones && seen.insert(raw.id) { validate_barrier(raw, zones) } else { None };
+        match barrier {
+            Some(barrier) => accepted.push(barrier),
+            None if raw.id != 0 => failed.push(raw.id),
+            None => {}
+        }
+    }
+    (accepted, failed)
 }
 
 /// Validates a barrier against `zones`. Returns `Some(Barrier)` if it sits cleanly on an external boundary of a
@@ -206,6 +229,21 @@ mod tests {
         assert_eq!(validate_barrier(RawBarrier { id: 0, x1: 0, y1: 0, x2: 0, y2: 1079 }, &zones), None);
         // Spanning across two zones must be rejected (must be within one zone).
         assert_eq!(validate_barrier(RawBarrier { id: 7, x1: 0, y1: 0, x2: 3839, y2: 0 }, &zones), None);
+    }
+
+    #[test]
+    fn selects_at_most_the_limit_of_distinct_valid_barriers() {
+        let zones = vec![Zone { width: 1280, height: 720, x: 0, y: 0 }];
+        let right = |id| RawBarrier { id, x1: 1280, y1: 0, x2: 1280, y2: 719 };
+        let (accepted, failed) = select_barriers(vec![right(1), right(1), right(2), right(0)], &zones, true);
+        assert_eq!(accepted.iter().map(|b| b.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(failed, [1]);
+        let (accepted, failed) = select_barriers(vec![right(1)], &zones, false);
+        assert!(accepted.is_empty());
+        assert_eq!(failed, [1]);
+        let (accepted, failed) = select_barriers((1..=10_000).map(right).collect(), &zones, true);
+        assert_eq!(accepted.len(), MAX_BARRIERS);
+        assert!(failed.is_empty());
     }
 
     #[test]

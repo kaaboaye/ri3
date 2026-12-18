@@ -10,7 +10,7 @@ use futures_channel::oneshot;
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, ObjectPath, ObjectServer, OwnedObjectPath, Variant, interface};
 
-use super::barriers::RawBarrier;
+use super::barriers::{MAX_BARRIERS, RawBarrier};
 use crate::eis::{DEV_KEYBOARD, DEV_POINTER};
 use crate::portal::{CANCELLED, FAILED, OBJECT_PATH, Response, SUCCESS, Sessions, ToCompositor, Vardict, variant};
 use crate::screencast::portal::restore_payload;
@@ -261,20 +261,14 @@ impl InputCapturePortal {
         if !self.sessions.is_open(&session) {
             return Ok((FAILED, Vardict::new()));
         }
-        let mut parsed = Vec::with_capacity(barriers.len());
-        let mut failed_parse = Vec::new();
-        for dict in barriers {
-            let id = dict.get("barrier_id").and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
-            let pos = dict.get("position").and_then(|v| {
-                let variant = Variant::try_from(v).ok()?;
-                variant.downcast::<(i32, i32, i32, i32)>().ok()
-            });
-            match pos {
-                Some((x1, y1, x2, y2)) => parsed.push(RawBarrier { id, x1, y1, x2, y2 }),
-                None if id != 0 => failed_parse.push(id),
-                None => {}
+        // A D-Bus error would make xdg-desktop-portal close the session: answer that the call failed.
+        let (parsed, failed_parse) = match parse_barriers(&barriers) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(session, %err, "SetPointerBarriers turned away");
+                return Ok((FAILED, Vardict::new()));
             }
-        }
+        };
         let ask = |reply| {
             ToCompositor::InputCapture(InputCaptureRequest::SetPointerBarriers {
                 session,
@@ -417,6 +411,29 @@ impl InputCapturePortal {
     }
 }
 
+/// The barriers of a `SetPointerBarriers` call, and the non-zero ids of those without a position. At most
+/// [`MAX_BARRIERS`]: more is an error (which also keeps `failed_barriers` short).
+fn parse_barriers(barriers: &[Vardict]) -> Result<(Vec<RawBarrier>, Vec<u32>), String> {
+    if barriers.len() > MAX_BARRIERS {
+        return Err(format!("{} pointer barriers, at most {MAX_BARRIERS}", barriers.len()));
+    }
+    let mut parsed = Vec::with_capacity(barriers.len());
+    let mut failed = Vec::new();
+    for dict in barriers {
+        let id = dict.get("barrier_id").and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+        let pos = dict.get("position").and_then(|v| {
+            let variant = Variant::try_from(v).ok()?;
+            variant.downcast::<(i32, i32, i32, i32)>().ok()
+        });
+        match pos {
+            Some((x1, y1, x2, y2)) => parsed.push(RawBarrier { id, x1, y1, x2, y2 }),
+            None if id != 0 => failed.push(id),
+            None => {}
+        }
+    }
+    Ok((parsed, failed))
+}
+
 pub async fn emit(connection: &Connection, signal: Signal) {
     let emitter = SignalEmitter::new(connection, OBJECT_PATH).expect("valid portal path");
     let path = |session: String| ObjectPath::try_from(session).expect("came as an object path");
@@ -443,5 +460,30 @@ pub async fn emit(connection: &Connection, signal: Signal) {
     };
     if let Err(err) = result {
         tracing::warn!(%err, "cannot emit InputCapture signal");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn barrier(id: u32) -> Vardict {
+        HashMap::from([
+            ("barrier_id".to_string(), variant(id)),
+            ("position".to_string(), variant((1280i32, 0i32, 1280i32, 719i32))),
+        ])
+    }
+
+    #[test]
+    fn parses_barriers_up_to_the_limit() {
+        let mut list: Vec<Vardict> = (1..=MAX_BARRIERS as u32).map(barrier).collect();
+        list.push(HashMap::from([("barrier_id".to_string(), variant(99u32))]));
+        assert!(parse_barriers(&list).unwrap_err().contains("at most 64"));
+        list.pop();
+        list.pop();
+        list.push(HashMap::from([("barrier_id".to_string(), variant(99u32))]));
+        let (parsed, failed) = parse_barriers(&list).unwrap();
+        assert_eq!(parsed.len(), MAX_BARRIERS - 1);
+        assert_eq!(failed, [99]);
     }
 }

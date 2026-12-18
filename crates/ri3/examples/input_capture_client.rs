@@ -9,7 +9,8 @@
 //! received EIS events (`ei_keymap`, `ei_start_emulating`, `ei_stop_emulating`, `ei_key`, `ei_motion`, `ei_button`,
 //! `ei_scroll`, `ei_disconnected`).
 //!
-//! Besides the portal calls, stdin takes `eis_stall` (stop reading the EIS socket, prints `stalled`), `eis_resume`
+//! Besides the portal calls, stdin takes `barriers_many ZONE_SET N` (N barriers on the right edge of a 1280x720
+//! output, prints `barriers failed_count=K` or `barriers_error E`), `eis_stall` (stop reading the EIS socket, prints `stalled`), `eis_resume`
 //! (read it again), `eis_rebind N` (bind the seat N times, with and without the keyboard by turns) and `eis_sync N` (send N `ei_connection.sync` requests as fast as the socket takes them, prints
 //! `eis_sync_sent K`, those that went out before ri3 hung up).
 
@@ -370,6 +371,32 @@ async fn run(o: Options) -> zbus::Result<u32> {
                         .unwrap_or_default();
                     let list: Vec<String> = failed.iter().map(u32::to_string).collect();
                     say(&format!("barriers failed={}", list.join(",")));
+                }
+            }
+            ["barriers_many", zone_set, n] => {
+                // N barriers on the right edge of a 1280x720 output, ids 1 to N.
+                let zone_set: u32 = zone_set.parse().unwrap();
+                let n: u32 = n.parse().unwrap();
+                let barriers: Vec<Vardict> = (1..=n)
+                    .map(|id| {
+                        HashMap::from([
+                            ("barrier_id".to_string(), variant(id)),
+                            ("position".to_string(), variant((1280i32, 0i32, 1280i32, 719i32))),
+                        ])
+                    })
+                    .collect();
+                let tok = format!("bar{seq}");
+                let options = HashMap::from([("handle_token", variant(tok.as_str()))]);
+                match request(&conn, IC, "SetPointerBarriers", &tok, (&session, options, barriers, zone_set)).await {
+                    Ok((0, res)) => {
+                        let failed: Vec<u32> = res
+                            .get("failed_barriers")
+                            .and_then(|v| v.try_clone().ok()?.try_into().ok())
+                            .unwrap_or_default();
+                        say(&format!("barriers failed_count={}", failed.len()));
+                    }
+                    Ok((code, _)) => say(&format!("barriers_error {code}")),
+                    Err(err) => say(&format!("barriers_error {err}")),
                 }
             }
             ["eis_connect"] => {

@@ -394,7 +394,39 @@ rm -f "$work/cmd_stall"
 kill "$ptr_win" 2>/dev/null
 
 
-# ----- 9. A receiver that keeps binding its seat (each keyboard a keymap descriptor) is disconnected -----
+# ----- 9. SetPointerBarriers with more than 64 barriers is turned away -----
+mkfifo "$work/cmd_many"
+"$IC" --app org.ri3.CaptureTest --capabilities 3 <"$work/cmd_many" >"$work/ic_many.out" 2>"$OUT/input-capture-many.log" &
+pid_many=$!
+exec 3>"$work/cmd_many"
+wait_for "ic_status | jq -e '.prompt.kind == \"consent\"'" || { fail "consent for the barrier limit did not open"; finish; }
+$M -t input-capture '{"action":"allow"}' | jq -e '.success' >/dev/null
+wait_for "grep -q '^started capabilities=3' $work/ic_many.out" || { fail "session for the barrier limit did not start"; finish; }
+echo "zones" >&3
+wait_for "grep -q '^zones set=' $work/ic_many.out"
+zs_many=$(grep '^zones ' "$work/ic_many.out" | tail -n1 | sed -n 's/zones set=\([0-9]*\) .*/\1/p')
+echo "barriers_many $zs_many 64" >&3
+wait_for "grep -q '^barriers failed_count=0' $work/ic_many.out" \
+    && pass "SetPointerBarriers takes 64 barriers" \
+    || fail "SetPointerBarriers did not take 64 barriers: $(cat "$work/ic_many.out")"
+# xdg-desktop-portal closes a session whose call failed.
+echo "barriers_many $zs_many 10000" >&3
+wait_for "grep -q '^barriers_error' $work/ic_many.out && grep -q '^closed' $work/ic_many.out" \
+    && pass "SetPointerBarriers with 10000 barriers fails and the session closes ($(grep '^barriers_error' "$work/ic_many.out"))" \
+    || fail "SetPointerBarriers took 10000 barriers: $(cat "$work/ic_many.out")"
+wait_for "ic_status | jq -e '.sessions == []'" \
+    && pass "ri3 ends the session that sent too many barriers" \
+    || fail "the session that sent too many barriers stays: $(ic_status)"
+grep -q 'SetPointerBarriers turned away.*10000 pointer barriers, at most 64' "$OUT/input-capture-ri3.log" \
+    && pass "ri3 logs why it turned SetPointerBarriers away" \
+    || fail "no log line about the turned away SetPointerBarriers"
+echo quit >&3
+exec 3>&-
+wait "$pid_many" 2>/dev/null
+rm -f "$work/cmd_many"
+
+
+# ----- 10. A receiver that keeps binding its seat (each keyboard a keymap descriptor) is disconnected -----
 mkfifo "$work/cmd_rebind"
 "$IC" --app org.ri3.CaptureTest --capabilities 3 <"$work/cmd_rebind" >"$work/ic_rebind.out" 2>"$OUT/input-capture-rebind.log" &
 pid_rebind=$!

@@ -260,7 +260,7 @@ ri3-msg -t screencast '{"action":"stop","cast":1}'        # stop an active cast
 With [desktop portals](running.md#desktop-portals) installed, ri3 implements `org.freedesktop.impl.portal.RemoteDesktop` (v2) and `org.freedesktop.impl.portal.InputCapture` (v2), including EIS (`libei`) over `ConnectToEIS`:
 
 - **`RemoteDesktop`:** Lets an approved app inject keyboard, pointer and touchscreen events (via D-Bus `Notify*` calls or an EIS sender connection), either standalone or combined with a `ScreenCast` PipeWire stream in the same session.
-- **`InputCapture`:** Lets a KVM-sharing app (such as Input Leap or Deskflow) install pointer barriers on external monitor edges. Moving the cursor across an armed barrier redirects local keyboard and pointer input over an EIS receiver connection until released.
+- **`InputCapture`:** Lets a KVM-sharing app (such as Input Leap or Deskflow) install pointer barriers on external monitor edges (at most 64 per session; a call with more fails, and xdg-desktop-portal then closes the session). Moving the cursor across an armed barrier redirects local keyboard and pointer input over an EIS receiver connection until released.
 
 ### Consent and safety
 
