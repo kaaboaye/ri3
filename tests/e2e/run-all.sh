@@ -102,6 +102,10 @@ RI3_E2E_PROGRAM=ri3-session run restart 1280x720 test.config
 RI3_E2E_PROGRAM=ri3-session run hung 1280x720 test.config
 RI3_E2E_PROGRAM=ri3-session run bar-crash 1280x720 bar.config
 RI3_E2E_PROGRAM=ri3-session run restart-input 1280x720 input-method.config
+RI3_E2E_PROGRAM=ri3-session run restart-windows 1280x720 test.config
+# The same under an older ri3-session, if there is one: the developer's is from their last login, and ri3 has to cope.
+[ -x target/e2e/old-ri3-session ] &&
+    RI3_PROGRAM=/src/target/debug/ri3 RI3_E2E_PROGRAM=../e2e/old-ri3-session run restart-windows-old 1280x720 test.config
 mkdir -p /tmp/ri3-upgrade && cp target/debug/ri3 target/debug/ri3-nagbar /tmp/ri3-upgrade/
 RI3_PROGRAM=/tmp/ri3-upgrade/ri3 RI3_E2E_PROGRAM=ri3-session run upgrade 1280x720 test.config
 # On the GPU, where there is one (any scenario runs there with RI3_E2E_BACKEND=headless-gpu).

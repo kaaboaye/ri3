@@ -197,6 +197,23 @@ impl World {
         *self.objects.iter().find(|(_, i)| i.name == interface).unwrap_or_else(|| panic!("no {interface}")).0
     }
 
+    /// Another window: surface `id`, xdg_surface `id + 1`, toplevel `id + 2`, with a first size and a buffer (`id + 3`)
+    /// from `pool`.
+    fn window_at(&mut self, id: u32, pool: u32) {
+        self.request(3, "create_surface", &[new(id)]);
+        self.request(5, "get_xdg_surface", &[new(id + 1), o(id)]);
+        self.request(id + 1, "get_toplevel", &[new(id + 2)]);
+        self.request(id, "commit", &[]);
+        self.server();
+        self.event(id + 1, "configure", &[n(7)]);
+        self.request(id + 1, "ack_configure", &[n(7)]);
+        self.request(pool, "create_buffer", &[new(id + 3), n(0), n(5), n(5), n(20), n(0)]);
+        self.request(id, "attach", &[o(id + 3), n(0), n(0)]);
+        self.request(id, "commit", &[]);
+        self.server();
+        self.client();
+    }
+
     /// A window: surface 10, xdg_surface 11, toplevel 12, with a first size and a buffer (14, from pool 13).
     fn window(&mut self) {
         self.request(3, "create_surface", &[new(9)]);
@@ -299,6 +316,79 @@ fn an_answer_to_the_old_compositor_is_dropped() {
     w.configure(2);
     w.request(10, "ack_configure", &[n(2)]);
     assert_eq!(w.server(), ["xdg_surface@11.ack_configure(2)"]);
+}
+
+#[test]
+fn sizes_the_keeper_answered_are_not_answered_again() {
+    // Seen with Chromium: one window got a second size before the other one got its first. The keeper answered the
+    // second one, so the compositor forgot the first, and the client's own answer to that ended the client.
+    let mut w = World::new();
+    w.window();
+    w.window_at(14, 12);
+    w.restart();
+    w.client();
+    let (one, two) = (w.on_server(10), w.on_server(15));
+    w.event(one, "configure", &[n(1)]);
+    w.event(one, "configure", &[n(2)]);
+    assert_eq!(w.server(), [""; 0], "the other window has no size yet");
+    w.event(two, "configure", &[n(3)]);
+    let shown = w.server();
+    assert!(shown.contains(&format!("xdg_surface@{one}.ack_configure(2)")), "{shown:#?}");
+    assert!(shown.contains(&format!("xdg_surface@{two}.ack_configure(3)")), "{shown:#?}");
+    assert!(w.connection.is_live());
+    assert_eq!(w.client(), ["xdg_surface@10.configure(1)", "xdg_surface@10.configure(2)", "xdg_surface@15.configure(3)"]);
+    // The client answers every size, like Chromium.
+    w.request(10, "ack_configure", &[n(1)]);
+    w.request(10, "ack_configure", &[n(2)]);
+    w.request(15, "ack_configure", &[n(3)]);
+    assert_eq!(w.server(), [""; 0]);
+    w.event(one, "configure", &[n(4)]);
+    w.request(10, "ack_configure", &[n(4)]);
+    assert_eq!(w.server(), [format!("xdg_surface@{one}.ack_configure(4)")]);
+}
+
+#[test]
+fn windows_are_made_again_in_their_order_each_with_its_icon() {
+    let mut w = World::new();
+    // Like Chromium: the icon manager is bound at the start, the windows come later.
+    w.bind(9, "xdg_toplevel_icon_manager_v1");
+    w.request(4, "create_pool", &[new(10), fd(), n(100)]);
+    w.window_at(11, 10);
+    w.window_at(15, 10);
+    for (toplevel, icon, name) in [(13, 19, "one"), (17, 20, "two")] {
+        w.request(9, "create_icon", &[new(icon)]);
+        w.request(icon, "set_name", &[s(name)]);
+        w.request(9, "set_icon", &[o(toplevel), o(icon)]);
+        w.request(icon, "destroy", &[]);
+    }
+    w.server();
+    w.client();
+    let asked = w.restart();
+    let position = |what: &str| asked.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("{what}: {asked:#?}"));
+    let made = |id| position(&format!("get_toplevel(new @{})", w.on_server(id)));
+    assert!(made(13) < made(17), "{asked:#?}");
+    let icons: Vec<&String> = asked.iter().filter(|l| l.contains("set_icon")).collect();
+    assert_eq!(icons.len(), 2, "{asked:#?}");
+    assert!(position("set_icon") > made(17), "{asked:#?}");
+    for toplevel in [13, 17] {
+        assert!(icons.iter().any(|l| l.contains(&format!("set_icon(@{}, @", w.on_server(toplevel)))), "{asked:#?}");
+    }
+}
+
+#[test]
+fn an_icon_goes_with_its_window() {
+    let mut w = World::new();
+    w.bind(9, "xdg_toplevel_icon_manager_v1");
+    w.request(4, "create_pool", &[new(10), fd(), n(100)]);
+    w.window_at(11, 10);
+    w.request(9, "create_icon", &[new(15)]);
+    w.request(9, "set_icon", &[o(13), o(15)]);
+    w.request(13, "destroy", &[]);
+    w.request(12, "destroy", &[]);
+    w.server();
+    w.client();
+    let asked = w.restart();
+    assert!(!asked.iter().any(|l| l.contains("set_icon") || l.contains("get_toplevel")), "{asked:#?}");
 }
 
 #[test]

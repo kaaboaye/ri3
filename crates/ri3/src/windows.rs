@@ -11,6 +11,8 @@ use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::desktop::Window;
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::compositor::{get_parent, with_states};
@@ -38,6 +40,9 @@ pub struct Windows {
     pending: Vec<Window>,
     /// Toplevels that did, waiting for the end of the event loop iteration.
     new: Vec<Window>,
+    /// When each toplevel was announced the first time, counted; see [`Windows::announced`].
+    announced: HashMap<ObjectId, u64>,
+    announcements: u64,
     /// Managed Wayland windows that have drawn something.
     with_content: HashSet<WindowId>,
     /// Override-redirect X11 windows (menus, tooltips), bottom to top: not in the tree, drawn above everything
@@ -84,6 +89,13 @@ impl Windows {
 
     pub fn all(&self) -> impl Iterator<Item = &Window> {
         self.by_id.values()
+    }
+
+    /// When a toplevel announced itself with its first commit, counted from the start of this ri3: its order among its app's
+    /// windows that `ri3-session` brings back after a restart, which announces them in the order the app made them.
+    /// Hidden ones count too: the keeper brings them back as well.
+    pub fn announced(&self, toplevel: &ToplevelSurface) -> Option<u64> {
+        self.announced.get(&toplevel.xdg_toplevel().id()).copied()
     }
 
     /// Whether a Wayland window has drawn something.
@@ -158,7 +170,16 @@ impl Ri3 {
     /// right after (portal dialogs name their parent then), so it is managed once all their requests are read.
     pub fn toplevel_announced(&mut self, surface: &WlSurface) {
         let is_it = |w: &mut Window| w.toplevel().is_some_and(|t| t.wl_surface() == surface);
-        self.windows.new.extend(self.windows.pending.extract_if(.., is_it));
+        for window in self.windows.pending.extract_if(.., is_it) {
+            if let Some(toplevel) = window.toplevel() {
+                let count = &mut self.windows.announcements;
+                self.windows.announced.entry(toplevel.xdg_toplevel().id()).or_insert_with(|| {
+                    *count += 1;
+                    *count
+                });
+            }
+            self.windows.new.push(window);
+        }
     }
 
     /// Manages the windows announced since the last call.
@@ -252,6 +273,7 @@ impl Ri3 {
     }
 
     pub fn remove_toplevel(&mut self, surface: &ToplevelSurface) {
+        self.windows.announced.remove(&surface.xdg_toplevel().id());
         self.windows.pending.retain(|w| w.toplevel().is_none_or(|t| t != surface));
         self.windows.new.retain(|w| w.toplevel().is_none_or(|t| t != surface));
         let Some(window) = self.windows.find_by_surface(surface.wl_surface()) else { return };

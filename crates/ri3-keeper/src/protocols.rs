@@ -133,6 +133,9 @@ pub enum Keep {
     /// Like `Last` and `All`, but the objects they mention have to be set up first.
     LastLate(&'static str),
     AllLate,
+    /// A request to a manager about another object, named first: the last one for each such object counts. It is
+    /// repeated late, so that it does not make that object earlier than the client did, and forgotten with the object.
+    AboutLate,
     /// It was about that moment: damage, a drag, an answer to an event that will come again.
     Nothing,
 }
@@ -145,6 +148,9 @@ pub fn keep(interface: &str, request: &'static str) -> Keep {
         ("ext_data_control_source_v1" | "zwlr_data_control_source_v1", "offer") => Keep::All,
         ("zwp_linux_buffer_params_v1", "add") => Keep::All,
         ("xdg_toplevel_icon_v1", "add_buffer") => Keep::All,
+        // Each window has its own icon. Repeating the last one early made its window before the others, so ri3 found
+        // the windows of an app (Chromium) in another order after a restart.
+        ("xdg_toplevel_icon_manager_v1", "set_icon") => Keep::AboutLate,
         // Written into the request that created the pool.
         ("wl_shm_pool", "resize") | ("zwp_linux_buffer_params_v1", "create") => Keep::Nothing,
         // Go with the contents they are for.

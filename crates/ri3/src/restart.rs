@@ -6,8 +6,9 @@
 //! managed as new ones.
 //!
 //! Windows are recognized by their app's connection, which keeps its number, and their position among that
-//! app's windows: the keeper brings them back in the order they were made.
+//! app's windows: the keeper announces them again in the order they were made (see [`Place`]).
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -23,9 +24,13 @@ use smithay::desktop::Window;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, Mode, PostAction};
-use smithay::reexports::wayland_server::Resource;
-use smithay::utils::SERIAL_COUNTER;
-use smithay::wayland::shell::xdg::ToplevelSurface;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_surface::{self, XdgSurface};
+use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1};
+use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::utils::{SERIAL_COUNTER, Serial};
+use smithay::wayland::compositor::with_states;
+use smithay::wayland::shell::wlr_layer::LayerSurfaceData;
+use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellSurfaceUserData, XdgToplevelSurfaceData};
 
 use crate::agent::sessions::SavedSession;
 use crate::backend::Backend;
@@ -122,12 +127,35 @@ struct SavedWindow {
 }
 
 /// What a window is recognized by.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum Place {
-    /// The keeper's number for the app's connection, and the window's position among the app's windows.
-    Wayland { client: u64, index: usize },
+    /// The keeper's number for the app's connection, and the window's position among the app's windows: `order` among
+    /// all it announced, in the order it did (see [`Windows::announced`]); `index` among those ri3 manages, in the order
+    /// smithay has them. The keeper may make an app's toplevels again in another order than the app did (before
+    /// 2026-12-18 it made the window with the last icon first), so `index` mixed up Chromium's windows. A ri3 from before
+    /// then saved only `index`.
+    Wayland {
+        client: u64,
+        index: usize,
+        #[serde(default)]
+        order: Option<usize>,
+    },
     /// Xwayland keeps running, and so do its window ids.
     X11(u32),
+}
+
+impl Place {
+    /// Whether the window found here is the one that was saved at `saved`.
+    fn is(&self, saved: &Place) -> bool {
+        match (self, saved) {
+            (Place::Wayland { client, order: Some(order), .. }, Place::Wayland { client: c, order: Some(o), .. }) => {
+                client == c && order == o
+            }
+            (Place::Wayland { client, index, .. }, Place::Wayland { client: c, index: i, order: None }) => client == c && index == i,
+            (Place::X11(a), Place::X11(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 impl Keeper {
@@ -326,7 +354,7 @@ impl Ri3 {
         }
         let place = self.place_of(window)?;
         let expected = &mut self.keeper.as_mut()?.expected;
-        let same = |w: &SavedWindow| w.place == place && w.app_id.as_deref() == app_id;
+        let same = |w: &SavedWindow| place.is(&w.place) && w.app_id.as_deref() == app_id;
         let Some(saved) = expected.iter().position(same) else {
             // Either a new window, or one that is not recognized: the log tells which, should a place stay empty.
             let waiting: Vec<_> = expected.iter().map(|w| (w.app_id.clone().unwrap_or_default(), w.place.clone())).collect();
@@ -346,13 +374,51 @@ impl Ri3 {
         let client = toplevel.wl_surface().client()?;
         let id = client.get_data::<ClientState>()?.keeper_id?;
         let of_client = |t: &&ToplevelSurface| t.wl_surface().client().is_some_and(|c| c.id() == client.id());
-        // Only windows ri3 manages count, and this one: apps also have toplevels they never show or have hidden (Chromium
-        // does), which come back in another order or not at all.
+        // For `index` only windows ri3 manages count, and this one.
         let managed = |t: &&ToplevelSurface| {
             *t == toplevel || self.windows.find_by_surface(t.wl_surface()).and_then(|w| Windows::id_of(&w)).is_some()
         };
         let mut windows = self.xdg_shell_state.toplevel_surfaces().iter().filter(of_client).filter(managed);
-        Some(Place::Wayland { client: id, index: windows.position(|t| t == toplevel)? })
+        let index = windows.position(|t| t == toplevel)?;
+        let order = self.windows.announced(toplevel).map(|mine| {
+            let announced = self.xdg_shell_state.toplevel_surfaces().iter().filter(of_client).filter_map(|t| self.windows.announced(t));
+            announced.filter(|other| *other < mine).count()
+        });
+        Some(Place::Wayland { client: id, index, order })
+    }
+
+    /// Whether a request is an app's answer to a size that was answered for it already: `ack_configure` with a serial
+    /// no newer than the last one acknowledged. After a restart, a `ri3-session` from before 2026-12-18 answered the
+    /// latest size of each window itself and then passed on the app's own answers to the earlier sizes, which smithay
+    /// forgot with that answer. An answer smithay does not know is an error that ends the app: it ended Chromium when one
+    /// of its windows got two sizes before another got its first. Such an answer changes nothing, so it is dropped.
+    pub fn answers_an_answered_size(&self, client: &Client, resource: &dyn Any, request: &dyn Any) -> bool {
+        let (serial, surface) = if let (Some(xdg), Some(xdg_surface::Request::AckConfigure { serial })) =
+            (resource.downcast_ref::<XdgSurface>(), request.downcast_ref::<xdg_surface::Request>())
+        {
+            let is_it = |t: &&ToplevelSurface| t.xdg_toplevel().data::<XdgShellSurfaceUserData>().is_some_and(|d| d.xdg_surface() == xdg);
+            (*serial, self.xdg_shell_state.toplevel_surfaces().iter().find(is_it).map(|t| t.wl_surface().clone()))
+        } else if let (Some(shell), Some(zwlr_layer_surface_v1::Request::AckConfigure { serial })) =
+            (resource.downcast_ref::<ZwlrLayerSurfaceV1>(), request.downcast_ref::<zwlr_layer_surface_v1::Request>())
+        {
+            (*serial, self.layer_shell.state.layer_surfaces().find(|l| l.shell_surface() == shell).map(|l| l.wl_surface().clone()))
+        } else {
+            return false;
+        };
+        if !client.get_data::<ClientState>().is_some_and(|c| c.keeper_id.is_some()) {
+            return false;
+        }
+        let Some(surface) = surface else { return false };
+        let last = with_states(&surface, |states| {
+            let toplevel = states.data_map.get::<XdgToplevelSurfaceData>().map(|d| d.lock().unwrap().last_acked.as_ref().map(|c| c.serial));
+            let layer = || states.data_map.get::<LayerSurfaceData>().map(|d| d.lock().unwrap().last_acked.as_ref().map(|c| c.serial));
+            toplevel.or_else(layer).flatten()
+        });
+        let answered = last.is_some_and(|last| Serial::from(serial) <= last);
+        if answered {
+            tracing::info!(serial, "an app answered a size that was answered for it already");
+        }
+        answered
     }
 
     /// Something changed that the next ri3 should know.

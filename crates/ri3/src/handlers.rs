@@ -11,9 +11,11 @@ use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_to
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface};
-use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
+use smithay::wayland::{Dispatch2, GlobalDispatch2};
 use smithay::wayland::compositor::{
     CompositorClientState, CompositorHandler, CompositorState, add_destruction_hook, add_pre_commit_hook, get_parent, get_role,
     is_sync_subsurface,
@@ -287,4 +289,43 @@ fn handle_xdg_commit(popups: &mut PopupManager, surface: &WlSurface) {
     }
 }
 
-smithay::delegate_dispatch2!(Ri3);
+// What `smithay::delegate_dispatch2!(Ri3)` does, with a look at each request first.
+impl<I, U> Dispatch<I, U> for Ri3
+where
+    I: Resource + 'static,
+    I::Request: 'static,
+    U: Dispatch2<I, Ri3>,
+{
+    fn request(
+        state: &mut Ri3,
+        client: &Client,
+        resource: &I,
+        request: I::Request,
+        data: &U,
+        dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Ri3>,
+    ) {
+        if state.answers_an_answered_size(client, resource, &request) {
+            return;
+        }
+        data.request(state, client, resource, request, dhandle, data_init);
+    }
+
+    fn destroyed(state: &mut Ri3, client: ClientId, resource: &I, data: &U) {
+        data.destroyed(state, client, resource);
+    }
+}
+
+impl<I, U> GlobalDispatch<I, U> for Ri3
+where
+    I: Resource,
+    U: GlobalDispatch2<I, Ri3>,
+{
+    fn bind(state: &mut Ri3, dhandle: &DisplayHandle, client: &Client, resource: New<I>, data: &U, data_init: &mut DataInit<'_, Ri3>) {
+        data.bind(state, dhandle, client, resource, data_init);
+    }
+
+    fn can_view(client: Client, data: &U) -> bool {
+        data.can_view(&client)
+    }
+}

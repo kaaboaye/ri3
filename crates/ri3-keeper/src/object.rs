@@ -142,10 +142,8 @@ pub struct Shell {
     pub surface: Weak<Object>,
     /// The role is complete, so a commit brings a `configure`.
     pub ready: bool,
-    /// Serials the client has not acknowledged yet.
+    /// Serials the client has not acknowledged yet, and the keeper has not on the client's behalf.
     pub serials: VecDeque<u32>,
-    /// The serial the keeper acknowledged on the client's behalf.
-    pub acknowledged: Option<u32>,
 }
 
 impl Object {

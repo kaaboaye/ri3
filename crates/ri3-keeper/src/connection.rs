@@ -335,16 +335,22 @@ impl Connection {
             _ => true,
         };
         if !desc.is_destructor {
-            let how = match keep(target.interface.name, desc.name) {
+            let keep = keep(target.interface.name, desc.name);
+            let how = match keep {
                 Keep::Last(key) => Some((Some(key), false)),
                 Keep::LastLate(key) => Some((Some(key), true)),
                 Keep::All => Some((None, false)),
-                Keep::AllLate => Some((None, true)),
+                Keep::AllLate | Keep::AboutLate => Some((None, true)),
                 Keep::Nothing => None,
             };
             if let Some((key, late)) = how {
                 let mut kept = target.kept.borrow_mut();
-                kept.retain(|k| key.is_none() || k.key != key);
+                if keep == Keep::AboutLate {
+                    let about = args.first().and_then(as_object);
+                    kept.retain(|k| k.opcode != opcode || !same(k.args.first().and_then(as_object), about));
+                } else {
+                    kept.retain(|k| key.is_none() || k.key != key);
+                }
                 kept.push(Kept { key, late, opcode, args: args.clone() });
             }
         }
@@ -359,6 +365,13 @@ impl Connection {
     /// The client destroyed an object.
     fn destroyed(&mut self, object: &Rc<Object>) {
         object.ended.set(true);
+        if object.is("xdg_toplevel") {
+            // Its icon goes with it, see `Keep::AboutLate`.
+            let about = |k: &Kept| same(k.args.first().and_then(as_object), Some(object));
+            for manager in self.client.iter().filter(|o| o.is("xdg_toplevel_icon_manager_v1")) {
+                manager.kept.borrow_mut().retain(|k| !about(k));
+            }
+        }
         self.selections.retain(|(device, source)| !Rc::ptr_eq(device, object) && !Rc::ptr_eq(source, object));
         let stand_in = self.stand_ins.iter().position(|(_, source, _)| Rc::ptr_eq(source, object));
         if let Some((.., own)) = stand_in.map(|i| self.stand_ins.swap_remove(i)) {
@@ -831,10 +844,7 @@ impl Connection {
         self.phase = Phase::Sizes;
         for object in &objects {
             let surface = object.shell(|s| (s.ready).then(|| s.surface.upgrade()).flatten()).flatten();
-            object.shell(|s| {
-                s.serials.clear();
-                s.acknowledged = None;
-            });
+            object.shell(|s| s.serials.clear());
             let Some(surface) = surface.filter(|_| object.server_id.get() != 0) else { continue };
             if surface.surface(|s| s.committed) == Some(true) {
                 // Lock screens get their size right away, and must not commit before that.
@@ -870,7 +880,9 @@ impl Connection {
             if let Some(shell) = shell.filter(|s| !s.ended.get()) {
                 // Without an answer it has to wait for the client, which gets the size as usual.
                 let Some(serial) = shell.shell(|s| s.serials.back().copied()).flatten() else { continue };
-                shell.shell(|s| s.acknowledged = Some(serial));
+                // This answers the earlier sizes too. The client answers them all itself as well, but the compositor
+                // forgot them with this answer: hearing about one again would be an error that ends the client.
+                shell.shell(|s| s.serials.clear());
                 self.send(&shell, shell.request("ack_configure"), &[Value::Plain(Arg::Number(serial))], None);
             }
             if let Some(buffer) = buffer.filter(|b| self.ensure(b)) {
@@ -1007,16 +1019,28 @@ impl Default for Connection {
 
 impl Shell {
     /// The client acknowledged `serial`. Returns whether the compositor should hear about it: not if the serial
-    /// came from a previous one, or the keeper did it already.
+    /// came from a previous one, or the keeper answered it (or a later one) already.
     fn acknowledge(&mut self, serial: u32) -> bool {
         let Some(i) = self.serials.iter().position(|s| *s == serial) else { return false };
         self.serials.drain(..=i);
-        self.acknowledged != Some(serial)
+        true
     }
 }
 
 fn number(value: &Value) -> Option<u32> {
     if let Value::Plain(arg) = value { arg.number() } else { None }
+}
+
+fn as_object(value: &Value) -> Option<&Rc<Object>> {
+    if let Value::Object(Some(object)) = value { Some(object) } else { None }
+}
+
+/// Whether both are the same object, or both none.
+fn same(a: Option<&Rc<Object>>, b: Option<&Rc<Object>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
 }
 
 /// The timeline and point in the arguments of `set_acquire_point` and `set_release_point`.

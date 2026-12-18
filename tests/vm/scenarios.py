@@ -1020,7 +1020,8 @@ def restart_input(run):
 
 
 def restart_apps(run, keeper="ri3-session"):
-    """Everyday apps keep their places over restarts: Chromium, GTK 3 (xfce4-terminal, gtk3-demo), foot, in tabs."""
+    """Everyday apps keep their places over restarts: Chromium, GTK 3 (xfce4-terminal, gtk3-demo), foot, in tabs, and an
+    app with two windows with icons, like Chromium with two (`restart_client`)."""
     run.start(BAR, env="RI3_PROGRAM=/src/target/debug/ri3", program=keeper)
     run.msg("'exec foot -T term'")
     run.wait(lambda: "term" in run.windows())
@@ -1028,11 +1029,14 @@ def restart_apps(run, keeper="ri3-session"):
     run.msg("exec xfce4-terminal --disable-server -T xfce")
     run.msg("exec gtk3-demo")
     run.msg("'exec chromium --no-sandbox --test-type --no-first-run --user-data-dir=/tmp/chromium-profile about:blank 2>/dev/null'")
-    places = lambda: sorted((c["id"], c.get("app_id") or "") for c in leaves(run.get("tree")))
-    run.wait(lambda: len(places()) >= 4, 20)
+    run.msg("'exec /src/target/debug/examples/restart_client one two >/tmp/restart_client 2>&1'")
+    # The two windows of restart_client are told apart by their titles; other apps may change theirs.
+    title = lambda c: c["name"] if c.get("app_id") == "restart_client" else ""
+    places = lambda: sorted((c["id"], c.get("app_id") or "", title(c)) for c in leaves(run.get("tree")))
+    run.wait(lambda: len(places()) >= 6, 20)
     time.sleep(2)
     before = places()
-    run.check("four apps", len(before) == 4, before)
+    run.check("six windows", len(before) == 6, before)
     for time_ in ("first", "second", "third"):
         old = run.sh("pgrep -x ri3")
         run.msg("restart")
@@ -1040,11 +1044,13 @@ def restart_apps(run, keeper="ri3-session"):
         time.sleep(3)
         run.check(f"{time_} restart: every window back in its place", places() == before, places())
         run.check("no window left out", "did not come back" not in run.log(), run.log().count("did not come back"))
+    run.check("no app was disconnected", "protocol error" not in run.log(), run.log().count("protocol error"))
     run.stop()
 
 
 def restart_apps_old(run):
-    """The same under a ri3-session from before 2026-12-17 22:30, if target/vm/old-ri3-session has one."""
+    """The same under an older ri3-session, if target/vm/old-ri3-session has one: the developer's is from their last
+    login."""
     if run.sh("ls target/vm/old-ri3-session 2>/dev/null"):
         restart_apps(run, "../vm/old-ri3-session")
 
