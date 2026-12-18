@@ -7,7 +7,6 @@ use smithay::backend::renderer::element::RenderElementStates;
 use smithay::desktop::utils::send_frames_surface_tree;
 use smithay::desktop::{Window, layer_map_for_output};
 use smithay::output::Output;
-use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Clock, Monotonic};
@@ -16,6 +15,7 @@ use smithay::wayland::seat::WaylandFocus;
 use crate::backend::Backend;
 use crate::layout::AnswerWait;
 use crate::state::Ri3;
+use crate::timer::Alarm;
 
 /// Shortest time between two frames of the headless and nested backends (60 Hz).
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
@@ -25,8 +25,8 @@ pub const HIDDEN_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub struct FrameClock {
     pub last_action: Option<Duration>,
-    /// A render of headless or nested outputs is scheduled for this time.
-    scheduled: Option<(RegistrationToken, Instant)>,
+    /// A render of headless or nested outputs is scheduled.
+    scheduled: Alarm,
     last_render: Option<Instant>,
     /// The last render that changed the picture.
     last_change: Option<Instant>,
@@ -59,27 +59,15 @@ impl Ri3 {
         let now = Instant::now();
         let due = last.map_or(now, |at| (at + FRAME_INTERVAL).max(now));
         if due <= now {
-            if let Some((token, _)) = clock.scheduled.take() {
-                self.loop_handle.remove(token);
-            }
+            clock.scheduled.cancel(&self.loop_handle);
             self.render();
             return;
         }
-        if let Some((token, at)) = clock.scheduled.take() {
-            if at <= due {
-                clock.scheduled = Some((token, at));
-                return;
-            }
-            self.loop_handle.remove(token);
-        }
-        let token = self.loop_handle.insert_source(Timer::from_deadline(due), |_, _, state| {
-            state.frame_clock.scheduled = None;
+        clock.scheduled.set_earlier(&self.loop_handle, due, |state| {
             if !state.layouts.holds_frames() {
                 state.render();
             }
-            TimeoutAction::Drop
         });
-        self.frame_clock.scheduled = token.ok().map(|token| (token, due));
     }
 
     /// How long a new layout may wait for windows on the monitor named `output` to draw a new focus (see

@@ -54,6 +54,7 @@ mod tablet;
 mod text;
 mod tearing_control;
 mod text_input;
+mod timer;
 mod timings;
 mod toplevel_drag;
 mod security;

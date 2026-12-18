@@ -11,13 +11,11 @@
 //!
 //! smithay holds the pictures back; this module only decides when they may come.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay::desktop::layer_map_for_output;
 use smithay::desktop::utils::with_surfaces_surface_tree;
 use smithay::output::Output;
-use smithay::reexports::calloop::RegistrationToken;
-use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource, Weak};
 use smithay::utils::{Monotonic, Time};
@@ -28,6 +26,7 @@ use smithay::wayland::compositor::{CompositorHandler, SurfaceData, with_states};
 use smithay::wayland::fifo::{FifoBarrierCachedState, FifoManagerState};
 
 use crate::state::Ri3;
+use crate::timer::Alarm;
 
 /// How long before its time a picture is let in, when the monitor's refresh is unknown.
 const DEFAULT_FRAME: Duration = Duration::from_micros(16_667);
@@ -37,8 +36,9 @@ pub struct Pacing {
     _commit_timing: CommitTimingManagerState,
     /// Surfaces with pictures that wait for their time.
     timed: Vec<Weak<WlSurface>>,
-    /// The timer for the earliest of those, and when it fires.
-    wake: Option<(RegistrationToken, Duration)>,
+    /// The timer for the earliest of those, and when it fires on the monotonic clock.
+    wake: Alarm,
+    wake_at: Option<Duration>,
 }
 
 impl Pacing {
@@ -47,7 +47,8 @@ impl Pacing {
             _fifo: FifoManagerState::new::<Ri3>(dh),
             _commit_timing: CommitTimingManagerState::new::<Ri3>(dh),
             timed: Vec::new(),
-            wake: None,
+            wake: Alarm::default(),
+            wake_at: None,
         }
     }
 }
@@ -131,21 +132,17 @@ impl Ri3 {
     /// Makes sure ri3 wakes up a frame before `time`.
     fn wake_for(&mut self, time: Duration) {
         let at = time.saturating_sub(self.frame_period());
-        if let Some((token, scheduled)) = self.pacing.wake {
-            if scheduled <= at {
-                return;
-            }
-            self.loop_handle.remove(token);
-            self.pacing.wake = None;
+        if self.pacing.wake.is_armed() && self.pacing.wake_at.is_some_and(|scheduled| scheduled <= at) {
+            return;
         }
         let now = Duration::from(self.protocols.clock.now());
-        let timer = Timer::from_duration(at.saturating_sub(now));
-        let token = self.loop_handle.insert_source(timer, |_, _, state| {
-            state.pacing.wake = None;
+        let due = Instant::now() + at.saturating_sub(now);
+        if self.pacing.wake.set(&self.loop_handle, due, |state| {
+            state.pacing.wake_at = None;
             state.let_timed_pictures_in();
-            TimeoutAction::Drop
-        });
-        self.pacing.wake = token.ok().map(|token| (token, at));
+        }) {
+            self.pacing.wake_at = Some(at);
+        }
     }
 
     /// Lets in every picture whose time falls before the end of the next frame, and waits for the next one.
