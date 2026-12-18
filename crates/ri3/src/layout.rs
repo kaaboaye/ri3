@@ -203,7 +203,7 @@ impl Ri3 {
     pub fn apply_pointer_focus(&mut self) {
         self.layouts.changes += 1;
         self.update_keyboard_focus();
-        self.save_soon();
+        self.save_focus_later();
         let layout = self.tree.snapshot(&self.screencast.groups());
         if layout != **self.layouts.transactions.latest() {
             self.timings.queued();

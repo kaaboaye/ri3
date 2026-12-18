@@ -22,6 +22,11 @@ def show(n, d=0):
           'focused' if n['focused'] else '', r['x'], r['y'], r['width'], r['height'])))
     for c in n['nodes'] + n['floating_nodes']: show(c, d + 1)
 show(json.load(sys.stdin))"; }
+focused() { $M -t get_tree | python3 -c "
+import json, sys
+def find(n):
+    return n['name'] if n['focused'] else next(filter(None, map(find, n['nodes'] + n['floating_nodes'])), None)
+print(find(json.load(sys.stdin)))"; }
 wait_restart() { # old pid
     for _ in $(seq 100); do
         new=$(ri3_pid)
@@ -98,6 +103,17 @@ $M 'mode default; [title="^floating$"] kill; workspace 1' >/dev/null
 open new "sleep 100" 208080
 check "windows open and close" "$(tree | grep -oE ' (counter|two|three|hidden|floating|x11|new|keep \(agent\)) ' | tr -d '\n')" \
     " counter  two  three  new  hidden  x11  keep (agent) "
+
+# The pointer moves the focus and ri3 restarts at once: that is saved without waiting (see save_focus_later).
+$M 'workspace 7' >/dev/null
+open west "sleep 100" 204040
+open east "sleep 100" 404020
+/src/target/debug/examples/protocols_client vpointer abs 250 500 >/dev/null
+check "the pointer focused a window" "$(focused)" west
+old=$(ri3_pid)
+$M restart >/dev/null
+wait_restart "$old"
+check "which is focused after a restart right away" "$(focused)" west
 
 # A crash right after a layout change (no delay waiting for a save timer).
 $M 'mark instant' >/dev/null

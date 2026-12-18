@@ -46,6 +46,9 @@ use crate::windows::Windows;
 /// with a 1000 Hz mouse) does not serialize and write on every dispatch. Isolated changes still save
 /// immediately; the final state of a burst saves once this interval elapses.
 const SAVE_INTERVAL: Duration = Duration::from_millis(100);
+/// How long the focus has to stay where the pointer put it before that is saved: moving the pointer over windows saves
+/// nothing on its way. A restart saves it anyway (see [`Ri3::leave`]); only a crash in between forgets it.
+const POINTER_FOCUS_SAVE_DELAY: Duration = Duration::from_secs(1);
 
 /// The next ri3 does not take over while a key or button is down, but waits no longer than this.
 const KEYS_UP: Duration = Duration::from_secs(2);
@@ -88,6 +91,9 @@ pub struct Keeper {
     save_alarm: Option<Alarm>,
     /// Reused across saves: 8-byte length prefix followed by the serialized JSON.
     save_buffer: Vec<u8>,
+    /// Saves a focus the pointer moved once it stayed there for [`POINTER_FOCUS_SAVE_DELAY`] (see
+    /// [`Ri3::save_focus_later`]); any save before that takes it along.
+    focus_save_alarm: Option<Alarm>,
 }
 
 #[derive(Deserialize)]
@@ -224,12 +230,14 @@ impl Keeper {
             last_save: None,
             save_alarm: None,
             save_buffer: Vec::new(),
+            focus_save_alarm: None,
         })
     }
 
     /// Registers the keeper's reusable alarms on the event loop.
     pub fn init_timers(&mut self, loop_handle: &smithay::reexports::calloop::LoopHandle<'static, Ri3>) {
         self.save_alarm = Alarm::new(loop_handle, Ri3::on_save_timer);
+        self.focus_save_alarm = Alarm::new(loop_handle, Ri3::save_soon);
     }
 
     /// Waits until the previous ri3 is gone.
@@ -467,6 +475,16 @@ impl Ri3 {
         }
     }
 
+    /// The pointer moved the focus: saved once it stays there for [`POINTER_FOCUS_SAVE_DELAY`], not for every window
+    /// the pointer crosses on its way.
+    pub fn save_focus_later(&mut self) {
+        if let Some(alarm) = self.keeper.as_ref().and_then(|k| k.focus_save_alarm.as_ref()) {
+            alarm.set(&self.loop_handle, Instant::now() + POINTER_FOCUS_SAVE_DELAY);
+        } else {
+            self.save_soon();
+        }
+    }
+
     /// Writes pending state to the keeper's memory file, rate-limited to [`SAVE_INTERVAL`].
     pub fn save_if_needed(&mut self) {
         let Some(keeper) = &self.keeper else { return };
@@ -535,7 +553,7 @@ impl Ri3 {
         let keeper = self.keeper.as_mut().unwrap();
         keeper.save_pending = false;
         keeper.last_save = Some(Instant::now());
-        if let Some(alarm) = &keeper.save_alarm {
+        for alarm in [&keeper.save_alarm, &keeper.focus_save_alarm].into_iter().flatten() {
             alarm.cancel(&self.loop_handle);
         }
         if let Err(err) = state::write_framed(&keeper.state, &buffer) {
