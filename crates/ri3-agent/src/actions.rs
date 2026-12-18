@@ -61,7 +61,14 @@ fn at() -> Value {
 }
 
 pub const ACTIONS: &[Action] = &[
-    Action { name: "screenshot", description: "Take a screenshot of the session. Coordinates of all other actions are pixels of this image.", params: none, required: &[] },
+    Action {
+        name: "screenshot",
+        description: "Take a screenshot of the session (default full 1280x800). Coordinates of all other actions are always in full 1280x800 pixels.",
+        params: || json!({
+            "scale": { "type": "number", "description": "optional scale factor 0.25-1.0 for a smaller preview image (default 1.0); action coordinates stay in 1280x800 pixels" },
+        }),
+        required: &[],
+    },
     Action {
         name: "zoom",
         description: "Screenshot of a region at full resolution, for reading small text.",
@@ -173,6 +180,7 @@ pub const ACTIONS: &[Action] = &[
                 "items": { "type": "object", "properties": { "action": { "type": "string" } }, "required": ["action"] },
             },
             "screenshot": { "type": "boolean", "description": "end with a screenshot" },
+            "screenshot_scale": { "type": "number", "description": "optional scale factor 0.25-1.0 for the final screenshot (default 1.0)" },
             "zoom": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "end with this region at full resolution instead" },
         }),
         required: &["actions"],
@@ -271,7 +279,9 @@ pub fn type_text(session: &str, text: &str, window: Option<u64>) -> Reply {
             return Ok(reply);
         }
         typed += piece.len();
-        typed_out(session)?;
+        if reply["typing"].as_u64() != Some(0) {
+            typed_out(session)?;
+        }
     }
     Ok(json!({ "success": true }))
 }
@@ -368,7 +378,13 @@ fn batch(session: &str, params: &Value) -> Reply {
     // The picture shows how far it got, also after a failure.
     let picture = match (&params["zoom"], params["screenshot"] == true) {
         (region @ Value::Array(_), _) => Some(json!({ "action": "zoom", "region": region })),
-        (_, true) => Some(json!({ "action": "screenshot" })),
+        (_, true) => {
+            let mut shot = json!({ "action": "screenshot" });
+            if let Some(scale) = params.get("screenshot_scale").or_else(|| params.get("scale")) {
+                shot["scale"] = scale.clone();
+            }
+            Some(shot)
+        }
         _ => None,
     };
     if let Some(mut picture) = picture.filter(|_| reply["code"] != "no_session") {

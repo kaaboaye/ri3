@@ -282,6 +282,11 @@ impl Nested {
         &self.output
     }
 
+    /// Already-rendered pixel buffer, once at least one frame has been drawn.
+    pub fn framebuffer(&self) -> Option<&pixman::Image<'static, 'static>> {
+        self.rendered_once.then_some(&self.buffer)
+    }
+
     /// Sends buffered requests to the parent.
     pub fn flush(&self) {
         let _ = self.conn.flush();

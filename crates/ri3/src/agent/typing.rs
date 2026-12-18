@@ -15,9 +15,8 @@
 //! field also waits until the app answered what it got before and has not said anything for a moment. `ri3-agent` waits
 //! until everything is typed before it goes on.
 
-use std::collections::{HashMap, HashSet};
-
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use smithay::input::keyboard::{Keysym, xkb};
@@ -35,7 +34,7 @@ const QUIET: Duration = Duration::from_millis(40);
 const LOOK: Duration = Duration::from_millis(5);
 
 /// Whether text has characters that do not arrive intact as keys everywhere.
-fn needs_text_input(text: &str) -> bool {
+pub(super) fn needs_text_input(text: &str) -> bool {
     text.chars().any(|c| c as u32 > 0xffff)
 }
 
@@ -239,9 +238,17 @@ fn keysyms(text: &str) -> Result<Vec<Keysym>, String> {
 }
 
 impl Ri3 {
-    pub fn key_table(&mut self) -> Result<KeyTable, String> {
+    pub fn key_table(&mut self) -> Result<Rc<KeyTable>, String> {
+        let id = self.seat.get_keyboard().unwrap().keymap_file().id();
+        if let Some((cached_id, table)) = &self.agent.key_table
+            && *cached_id == id
+        {
+            return Ok(Rc::clone(table));
+        }
         let keymap = self.keymap_string();
-        KeyTable::from_keymap(&keymap).ok_or_else(|| "could not read the keymap".into())
+        let table = Rc::new(KeyTable::from_keymap(&keymap).ok_or_else(|| "could not read the keymap".to_string())?);
+        self.agent.key_table = Some((id, Rc::clone(&table)));
+        Ok(table)
     }
 
     fn keymap_string(&mut self) -> String {
@@ -309,14 +316,15 @@ impl Ri3 {
     fn type_with_keys(&mut self, syms: &[Keysym]) -> Result<(), String> {
         let layout = self.key_table()?;
         let keyboard = self.seat.get_keyboard().unwrap();
-        let original = self.keymap_string();
+        let mut original: Option<String> = None;
         let mut replaced = false;
         let mut result = Ok(());
         for passage in passages(syms, &layout) {
             let keymap = passage.keymap(&layout);
             if keymap.is_some() || replaced {
+                let saved = original.get_or_insert_with(|| self.keymap_string());
                 replaced = keymap.is_some();
-                result = keyboard.set_keymap_from_string(self, keymap.unwrap_or_else(|| original.clone()));
+                result = keyboard.set_keymap_from_string(self, keymap.unwrap_or_else(|| saved.clone()));
                 if result.is_err() {
                     break;
                 }
@@ -332,8 +340,10 @@ impl Ri3 {
                 }
             }
         }
-        if replaced || result.is_err() {
-            result = result.and(keyboard.set_keymap_from_string(self, original));
+        if (replaced || result.is_err())
+            && let Some(saved) = original
+        {
+            result = result.and(keyboard.set_keymap_from_string(self, saved));
         }
         result.map_err(|err| format!("cannot use a keymap for this text: {err:?}"))
     }

@@ -136,6 +136,18 @@ impl Headless {
         self.outputs.clone()
     }
 
+    pub fn is_cpu(&self) -> bool {
+        matches!(self.painter, Painter::Cpu { .. })
+    }
+
+    /// Already-rendered CPU framebuffer for `output`, once at least one frame has been drawn.
+    pub fn framebuffer(&self, output: &Output) -> Option<&pixman::Image<'static, 'static>> {
+        let Painter::Cpu { screens, .. } = &self.painter else { return None };
+        let index = self.outputs.iter().position(|o| o == output)?;
+        let screen = screens.get(index)?;
+        screen.rendered_once.then_some(&screen.buffer)
+    }
+
     /// Returns whether any picture changed.
     pub fn render(&mut self, scene: &mut Scene) -> bool {
         let mut changed = false;

@@ -33,7 +33,7 @@ impl Waits {
 }
 
 pub enum ShotKind {
-    Screenshot,
+    Screenshot { scale: f64 },
     Zoom([f64; 4]),
 }
 
@@ -137,7 +137,7 @@ impl Ri3 {
 
     fn finish_settled_shot(&mut self, wait: &SettleWait, settled: bool, settle_us: u64) -> serde_json::Value {
         let mut reply = match wait.shot {
-            ShotKind::Screenshot => self.agent_screenshot(),
+            ShotKind::Screenshot { scale } => self.agent_screenshot(scale),
             ShotKind::Zoom(region) => self.agent_zoom(region),
         }
         .unwrap_or_else(super::Failure::reply);

@@ -24,7 +24,7 @@ usage: ri3-agent session start NAME | session stop NAME | session list
        ri3-agent [--session NAME] mcp
 
 actions (coordinates are pixels of the session's screenshots):
-  screenshot [-o FILE]                 save a PNG and print its path and size
+  screenshot [-o FILE] [--scale S]     save a PNG and print its path and size (scale 0.25-1.0, default 1.0)
   zoom X0 Y0 X1 Y1 [-o FILE]           full-resolution crop of a region
   left_click|right_click|middle_click|double_click|triple_click [X Y] [--mod ctrl+shift]
   left_click_drag X0 Y0 X1 Y1
@@ -146,7 +146,20 @@ fn main() -> ExitCode {
     }
 
     let params = match action.as_str() {
-        "screenshot" | "cursor_position" | "windows" | "session_status" => json!({}),
+        "screenshot" => {
+            if let Some(i) = rest.iter().position(|a| a == "--scale") {
+                let Some(scale) = rest.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else { return usage() };
+                if rest.len() != 2 {
+                    return usage();
+                }
+                json!({ "scale": scale })
+            } else if rest.is_empty() {
+                json!({})
+            } else {
+                return usage();
+            }
+        }
+        "cursor_position" | "windows" | "session_status" => json!({}),
         "wait_for_control" => match rest.first().map(|s| s.parse::<f64>()) {
             Some(Ok(secs)) => json!({ "timeout": secs }),
             Some(Err(_)) => return usage(),

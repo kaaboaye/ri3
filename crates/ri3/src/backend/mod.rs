@@ -96,6 +96,28 @@ impl Backend {
         }
     }
 
+    /// Whether `output` renders into a persistent CPU framebuffer readable via [`Self::cpu_framebuffer`].
+    pub fn has_cpu_framebuffer(&self, output: &Output) -> bool {
+        output.current_transform() == Transform::Normal
+            && match self {
+                Backend::Nested(b) => b.output() == output,
+                Backend::Headless(b) => b.is_cpu(),
+                _ => false,
+            }
+    }
+
+    /// Direct access to the already-rendered CPU framebuffer of `output`, avoiding an offscreen re-render.
+    pub fn cpu_framebuffer(&self, output: &Output) -> Option<&smithay::reexports::pixman::Image<'static, 'static>> {
+        if output.current_transform() != Transform::Normal {
+            return None;
+        }
+        match self {
+            Backend::Nested(b) if b.output() == output => b.framebuffer(),
+            Backend::Headless(b) => b.framebuffer(output),
+            _ => None,
+        }
+    }
+
     /// Puts an output into the configured state where the backend controls it (mode, on/off). Returns whether
     /// the output is on.
     pub fn apply_output_config(&mut self, output: &Output, config: &OutputConfig) -> bool {
@@ -268,6 +290,27 @@ impl Backend {
             Backend::Winit(b) => Ok(job.run::<_, GlesTexture>(b.renderer())),
             Backend::Udev(b) => b.gpus.with_renderer(job),
         }
+    }
+}
+
+/// An opaque RGB image (3 bytes/pixel), rows top to bottom, tightly packed.
+pub struct RgbImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+impl RgbImage {
+    pub fn to_png(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity((self.width as usize * self.height as usize) / 4);
+        let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("PNG header");
+        writer.write_image_data(&self.rgb).expect("PNG data");
+        writer.finish().expect("PNG finish");
+        out
     }
 }
 

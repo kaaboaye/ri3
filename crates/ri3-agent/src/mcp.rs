@@ -156,7 +156,9 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                 Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
                 Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e }),
             };
-            if writeln!(stdout, "{response}").and_then(|_| stdout.flush()).is_err() {
+            let mut out = serde_json::to_vec(&response).unwrap_or_default();
+            out.push(b'\n');
+            if stdout.write_all(&out).and_then(|_| stdout.flush()).is_err() {
                 break;
             }
             if let (Some(tool), Some(started)) = (called_tool, send_started) {

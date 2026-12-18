@@ -16,18 +16,19 @@ mod typing;
 mod wait;
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Instant;
 
 use base64::Engine;
 use serde_json::{Value, json};
 use smithay::backend::input::{ButtonState, InputTime, KeyState};
-use smithay::input::keyboard::{Keysym, xkb};
+use smithay::input::keyboard::{KeymapFileId, Keysym, xkb};
 use smithay::input::pointer::AxisFrame;
 use smithay::reexports::rustix::process::{Pid, Signal, getppid, kill_process};
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Logical, Point};
 
-use crate::backend::{Backend, Screenshot};
+use crate::backend::{Backend, RgbImage};
 use ri3_config::command::KillMode;
 use ri3_ipc::runtime_dir;
 use ri3_tree::Owner;
@@ -62,6 +63,8 @@ pub struct AgentState {
     last_action: Option<(Instant, u64)>,
     /// Asynchronous agent waits (settle, window/change conditions).
     waits: wait::Waits,
+    /// Cached keymap lookup table, invalidated whenever the seat's keymap changes.
+    key_table: Option<(KeymapFileId, Rc<typing::KeyTable>)>,
 }
 
 impl AgentState {
@@ -85,6 +88,7 @@ impl Default for AgentState {
             frame_seq: 0,
             last_action: None,
             waits: Default::default(),
+            key_table: None,
         }
     }
 }
@@ -249,8 +253,8 @@ impl Ri3 {
     }
 
     /// Screenshot pixels per pixel of the desktop as it is drawn, which is sharper in a large window.
-    fn scale_to_screenshot(&self, shot: &Screenshot) -> f64 {
-        self.screenshot_scale() * f64::from(self.desktop_size().0) / f64::from(shot.width)
+    fn scale_to_screenshot_width(&self, drawn_width: u32) -> f64 {
+        self.screenshot_scale() * f64::from(self.desktop_size().0) / f64::from(drawn_width)
     }
 
     fn to_output(&self, (x, y): (f64, f64)) -> Point<f64, Logical> {
@@ -332,29 +336,59 @@ impl Ri3 {
         }
     }
 
-    fn capture(&mut self) -> Result<Screenshot, Failure> {
+    /// Reads the current output pixels into an [`RgbImage`], directly from the backend's CPU framebuffer when
+    /// available (avoiding an offscreen re-render) and falling back to offscreen rendering otherwise.
+    fn capture_rgb(&mut self, region: Option<[f64; 4]>, scale_factor: f64) -> Result<RgbImage, Failure> {
         let output = self.space.outputs().next().cloned().ok_or(Failure::new("failed", "no output"))?;
+        if self.backend.has_cpu_framebuffer(&output) {
+            if self.needs_redraw || !self.damaged_outputs.is_empty() || self.backend.cpu_framebuffer(&output).is_none() {
+                self.render();
+            }
+            if let Some(img) = self.backend.cpu_framebuffer(&output)
+                && let Some(bgra) = pixman_is_bgra(img.format())
+            {
+                let (w, h, stride) = (img.width(), img.height(), img.stride());
+                // Safety: `img` owns `stride * h` bytes and nothing mutates it while borrowed.
+                let pixels = unsafe { std::slice::from_raw_parts(img.data().cast::<u8>(), stride * h) };
+                let s = self.scale_to_screenshot_width(w as u32);
+                return Ok(match region {
+                    Some([x0, y0, x1, y1]) => crop_to_rgb(pixels, w, h, stride, bgra, x0 / s, y0 / s, x1 / s, y1 / s),
+                    None => scale_to_rgb(pixels, w, h, stride, bgra, s * scale_factor),
+                });
+            }
+        }
         let (mut scene, backend) = self.scene();
-        backend.screenshot(&mut scene, &output).map_err(|err| Failure::new("failed", err))
-    }
-
-    pub(super) fn agent_screenshot(&mut self) -> Result<Value, Failure> {
-        let t = timings_enabled().then(Instant::now);
-        self.capture().map(|shot| {
-            let scaled = scale_image(&shot, self.scale_to_screenshot(&shot));
-            let capture_us = t.map(|s| s.elapsed().as_micros() as u64);
-            image_reply(&scaled, capture_us)
+        let shot = backend.screenshot(&mut scene, &output).map_err(|err| Failure::new("failed", err))?;
+        let s = self.scale_to_screenshot_width(shot.width);
+        let (w, h) = (shot.width as usize, shot.height as usize);
+        Ok(match region {
+            Some([x0, y0, x1, y1]) => crop_to_rgb(&shot.rgba, w, h, w * 4, false, x0 / s, y0 / s, x1 / s, y1 / s),
+            None => scale_to_rgb(&shot.rgba, w, h, w * 4, false, s * scale_factor),
         })
     }
 
-    pub(super) fn agent_zoom(&mut self, [x0, y0, x1, y1]: [f64; 4]) -> Result<Value, Failure> {
+    pub(super) fn agent_screenshot(&mut self, scale: f64) -> Result<Value, Failure> {
         let t = timings_enabled().then(Instant::now);
-        self.capture().map(|shot| {
-            let s = self.scale_to_screenshot(&shot);
-            let cropped = crop(&shot, x0 / s, y0 / s, x1 / s, y1 / s);
-            let capture_us = t.map(|s| s.elapsed().as_micros() as u64);
-            image_reply(&cropped, capture_us)
-        })
+        let image = self.capture_rgb(None, scale)?;
+        let capture_us = t.map(|s| s.elapsed().as_micros() as u64);
+        Ok(image_reply(&image, capture_us))
+    }
+
+    pub(super) fn agent_zoom(&mut self, region: [f64; 4]) -> Result<Value, Failure> {
+        let t = timings_enabled().then(Instant::now);
+        let image = self.capture_rgb(Some(region), 1.0)?;
+        let capture_us = t.map(|s| s.elapsed().as_micros() as u64);
+        Ok(image_reply(&image, capture_us))
+    }
+
+    fn parse_scale(v: &Value) -> Result<f64, Failure> {
+        match v {
+            Value::Null => Ok(1.0),
+            _ => match v.as_f64() {
+                Some(s) if s.is_finite() && (0.25..=1.0).contains(&s) => Ok(s),
+                _ => Err("scale must be a number between 0.25 and 1.0".into()),
+            },
+        }
     }
 
     fn parse_region(&self, v: &Value, name: &str) -> Result<[f64; 4], Failure> {
@@ -403,7 +437,10 @@ impl Ri3 {
             )));
         }
         if action == "screenshot" && r["settle"] == true {
-            return self.start_settled_shot(client_id, message_type, wait::ShotKind::Screenshot);
+            return match Self::parse_scale(&r["scale"]) {
+                Ok(scale) => self.start_settled_shot(client_id, message_type, wait::ShotKind::Screenshot { scale }),
+                Err(failure) => Some(failure.reply()),
+            };
         }
         if action == "zoom" && r["settle"] == true {
             return match self.parse_region(&r["region"], "zoom") {
@@ -412,7 +449,7 @@ impl Ri3 {
             };
         }
         let result: Result<Value, Failure> = match action {
-            "screenshot" => self.agent_screenshot(),
+            "screenshot" => Self::parse_scale(&r["scale"]).and_then(|scale| self.agent_screenshot(scale)),
             "zoom" => self.parse_region(&r["region"], "zoom").and_then(|region| self.agent_zoom(region)),
             "mouse_move" => match self.place(r, "coordinate") {
                 Ok(Some(p)) => {
@@ -499,7 +536,13 @@ impl Ri3 {
                 (Some(_), Some(window)) if self.tree.focused(&Owner::User).map(|con| con.0) != Some(window) => {
                     Err(Failure::new("focus_changed", "another window has the focus now; nothing was typed"))
                 }
-                (Some(text), _) => self.type_text(text).map(|_| json!({ "success": true })).map_err(Failure::from),
+                (Some(text), _) => self.type_text(text).map(|()| {
+                    // Plain keyboard text does not wait on text-input commits and can go out at once.
+                    if !typing::needs_text_input(text) {
+                        self.type_queued(false);
+                    }
+                    json!({ "success": true, "typing": self.agent.typing.pending() })
+                }).map_err(Failure::from),
                 (None, _) => Err("type needs text".into()),
             },
             "key" | "key_down" | "key_up" => match r["text"].as_str() {
@@ -571,6 +614,10 @@ impl Ri3 {
 
     /// Holds `mods` down around `f`.
     fn with_modifiers(&mut self, mods: &[Keysym], f: impl FnOnce(&mut Self)) -> Result<(), String> {
+        if mods.is_empty() {
+            f(self);
+            return Ok(());
+        }
         let table = self.key_table()?;
         let codes: Vec<u32> = mods
             .iter()
@@ -689,7 +736,7 @@ fn timings_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("RI3_AGENT_TIMINGS").is_some_and(|v| !v.is_empty()))
 }
 
-fn image_reply(shot: &Screenshot, capture_us: Option<u64>) -> Value {
+fn image_reply(shot: &RgbImage, capture_us: Option<u64>) -> Value {
     let t_enc = capture_us.map(|_| Instant::now());
     let png = shot.to_png();
     let encode_us = t_enc.map(|s| s.elapsed().as_micros() as u64);
@@ -712,47 +759,109 @@ fn image_reply(shot: &Screenshot, capture_us: Option<u64>) -> Value {
     reply
 }
 
-/// Box-filter downscale (good enough for UI screenshots).
-fn scale_image(shot: &Screenshot, scale: f64) -> Screenshot {
-    if scale >= 1.0 {
-        return Screenshot { width: shot.width, height: shot.height, rgba: shot.rgba.clone() };
+/// Whether `format` is 4-byte little-endian BGRX/BGRA (`true`) or RGBX/RGBA (`false`).
+fn pixman_is_bgra(format: smithay::reexports::pixman::FormatCode) -> Option<bool> {
+    use smithay::reexports::pixman::FormatCode;
+    match format {
+        FormatCode::A8R8G8B8 | FormatCode::X8R8G8B8 => Some(true),
+        FormatCode::A8B8G8R8 | FormatCode::X8B8G8R8 => Some(false),
+        _ => None,
     }
-    let (w, h) = ((shot.width as f64 * scale).round().max(1.0) as u32, (shot.height as f64 * scale).round().max(1.0) as u32);
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h {
-        let (y0, y1) = ((y as f64 / scale) as u32, (((y + 1) as f64 / scale) as u32).min(shot.height).max((y as f64 / scale) as u32 + 1));
-        for x in 0..w {
-            let (x0, x1) = ((x as f64 / scale) as u32, (((x + 1) as f64 / scale) as u32).min(shot.width).max((x as f64 / scale) as u32 + 1));
-            let mut sum = [0u32; 4];
-            let mut n = 0;
-            for sy in y0..y1.min(shot.height) {
-                for sx in x0..x1.min(shot.width) {
-                    let i = ((sy * shot.width + sx) * 4) as usize;
-                    for c in 0..4 {
-                        sum[c] += shot.rgba[i + c] as u32;
-                    }
-                    n += 1;
+}
+
+/// Extracts (and optionally box-filter downscales) a 4-byte-per-pixel buffer directly into packed RGB.
+fn scale_to_rgb(pixels: &[u8], src_w: usize, src_h: usize, stride: usize, bgra: bool, scale: f64) -> RgbImage {
+    let (r_i, b_i) = if bgra { (2, 0) } else { (0, 2) };
+    if scale >= 1.0 - 1e-6 {
+        let mut rgb = vec![0u8; src_w * src_h * 3];
+        for (y, dst_row) in rgb.chunks_exact_mut(src_w * 3).enumerate() {
+            let src_row = &pixels[y * stride..y * stride + src_w * 4];
+            for (src, dst) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<3>().0.iter_mut()) {
+                dst[0] = src[r_i];
+                dst[1] = src[1];
+                dst[2] = src[b_i];
+            }
+        }
+        return RgbImage { width: src_w as u32, height: src_h as u32, rgb };
+    }
+    let dst_w = (src_w as f64 * scale).round().max(1.0) as usize;
+    let dst_h = (src_h as f64 * scale).round().max(1.0) as usize;
+    let x_ranges: Vec<(usize, usize)> = (0..dst_w)
+        .map(|x| {
+            let x0 = ((x as f64 / scale) as usize).min(src_w - 1);
+            let x1 = (((x + 1) as f64 / scale) as usize).max(x0 + 1).min(src_w);
+            (x0, x1)
+        })
+        .collect();
+    // Precomputed fixed-point reciprocals for fast division: (sum * inv) >> 16 == sum / n for small n.
+    let mut inv = [0u32; 65];
+    for (n, slot) in inv.iter_mut().enumerate().skip(1) {
+        *slot = (1u32 << 16).div_ceil(n as u32);
+    }
+    let mut rgb = vec![0u8; dst_w * dst_h * 3];
+    for (y, dst_row) in rgb.chunks_exact_mut(dst_w * 3).enumerate() {
+        let y0 = ((y as f64 / scale) as usize).min(src_h - 1);
+        let y1 = (((y + 1) as f64 / scale) as usize).max(y0 + 1).min(src_h);
+        let y_count = y1 - y0;
+        for (&(x0, x1), dst) in x_ranges.iter().zip(dst_row.as_chunks_mut::<3>().0.iter_mut()) {
+            let mut sum = [0u32; 3];
+            for sy in y0..y1 {
+                let row = &pixels[sy * stride + x0 * 4..sy * stride + x1 * 4];
+                for px in row.as_chunks::<4>().0 {
+                    sum[0] += px[r_i] as u32;
+                    sum[1] += px[1] as u32;
+                    sum[2] += px[b_i] as u32;
                 }
             }
-            for s in sum {
-                rgba.push((s / n.max(1)) as u8);
+            let n = y_count * (x1 - x0);
+            if n < inv.len() {
+                let m = inv[n];
+                dst[0] = ((sum[0] * m) >> 16) as u8;
+                dst[1] = ((sum[1] * m) >> 16) as u8;
+                dst[2] = ((sum[2] * m) >> 16) as u8;
+            } else {
+                let n = n as u32;
+                dst[0] = (sum[0] / n) as u8;
+                dst[1] = (sum[1] / n) as u8;
+                dst[2] = (sum[2] / n) as u8;
             }
         }
     }
-    Screenshot { width: w, height: h, rgba }
+    RgbImage { width: dst_w as u32, height: dst_h as u32, rgb }
 }
 
-fn crop(shot: &Screenshot, x0: f64, y0: f64, x1: f64, y1: f64) -> Screenshot {
-    let clamp = |v: f64, max: u32| (v.round().max(0.0) as u32).min(max);
-    let (x0, x1) = (clamp(x0.min(x1), shot.width), clamp(x0.max(x1), shot.width));
-    let (y0, y1) = (clamp(y0.min(y1), shot.height), clamp(y0.max(y1), shot.height));
-    let (w, h) = ((x1 - x0).max(1), (y1 - y0).max(1));
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    for y in y0..y0 + h {
-        let start = ((y.min(shot.height - 1) * shot.width + x0) * 4) as usize;
-        rgba.extend_from_slice(&shot.rgba[start..start + (w * 4) as usize]);
+/// Crops a 4-byte-per-pixel buffer directly into packed RGB without copying the rest of the frame.
+#[allow(clippy::too_many_arguments)]
+fn crop_to_rgb(
+    pixels: &[u8],
+    src_w: usize,
+    src_h: usize,
+    stride: usize,
+    bgra: bool,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+) -> RgbImage {
+    let clamp = |v: f64, max: usize| (v.round().max(0.0) as usize).min(max);
+    let (lo_x, hi_x) = (x0.min(x1), x0.max(x1));
+    let (lo_y, hi_y) = (y0.min(y1), y0.max(y1));
+    let x0 = clamp(lo_x, src_w.saturating_sub(1));
+    let x1 = clamp(hi_x, src_w).max((x0 + 1).min(src_w));
+    let y0 = clamp(lo_y, src_h.saturating_sub(1));
+    let y1 = clamp(hi_y, src_h).max((y0 + 1).min(src_h));
+    let (w, h) = (x1 - x0, y1 - y0);
+    let (r_i, b_i) = if bgra { (2, 0) } else { (0, 2) };
+    let mut rgb = vec![0u8; w * h * 3];
+    for (row_idx, dst_row) in rgb.chunks_exact_mut(w * 3).enumerate() {
+        let src_row = &pixels[(y0 + row_idx) * stride + x0 * 4..(y0 + row_idx) * stride + x1 * 4];
+        for (src, dst) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<3>().0.iter_mut()) {
+            dst[0] = src[r_i];
+            dst[1] = src[1];
+            dst[2] = src[b_i];
+        }
     }
-    Screenshot { width: w, height: h, rgba }
+    RgbImage { width: w as u32, height: h as u32, rgb }
 }
 
 #[cfg(test)]

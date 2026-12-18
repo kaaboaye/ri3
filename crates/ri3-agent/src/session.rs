@@ -1,11 +1,31 @@
 //! Talking to ri3: the user's ri3 for session management, a session's ri3 for Computer Use actions.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ri3_ipc::{MessageType, runtime_dir};
 use ri3_ipc::client::Client;
 use serde_json::{Value, json};
+
+thread_local! {
+    /// Persistent IPC connections, reused across MCP calls and actions in a batch.
+    static POOL: RefCell<Pool> = RefCell::new(Pool::default());
+}
+
+#[derive(Default)]
+struct Pool {
+    main: Option<Client>,
+    sessions: HashMap<String, Client>,
+}
+
+/// Drops any cached connection to session `name` (e.g. when starting or stopping it).
+pub fn disconnect(name: &str) {
+    POOL.with(|pool| {
+        pool.borrow_mut().sessions.remove(name);
+    });
+}
 
 /// Environment variable naming the session to act on when `--session` is not given.
 pub const SESSION_ENV: &str = "RI3_AGENT_SESSION";
@@ -63,27 +83,55 @@ fn send(client: &mut Client, request: &Value) -> Reply {
     Ok(reply)
 }
 
-/// A request to the user's ri3 (found through `RI3SOCK`/`I3SOCK`).
-pub fn to_main(request: Value) -> Reply {
+fn connect_main() -> Result<Client, Failure> {
     let connect_started = crate::timings::enabled().then(Instant::now);
-    let mut client = Client::connect_env().map_err(|e| Failure::new("no_ri3", format!("cannot reach ri3: {e}")))?;
+    let client = Client::connect_env().map_err(|e| Failure::new("no_ri3", format!("cannot reach ri3: {e}")))?;
     if let Some(started) = connect_started {
         crate::timings::add_connect(started.elapsed());
     }
-    send(&mut client, &request)
+    Ok(client)
 }
 
-/// A Computer Use request to the session `name`.
-pub fn to_session(name: &str, request: Value) -> Reply {
+fn connect_session(name: &str) -> Result<Client, Failure> {
     let connect_started = crate::timings::enabled().then(Instant::now);
     // Inside a session this is a link, whose own path may be too long for a socket.
     let path = session_socket(name);
     let client = path.canonicalize().and_then(Client::connect);
-    let mut client = client.map_err(|e| Failure::new("no_session", format!("no agent session {name:?} runs ({e})")))?;
+    let client = client.map_err(|e| Failure::new("no_session", format!("no agent session {name:?} runs ({e})")))?;
     if let Some(started) = connect_started {
         crate::timings::add_connect(started.elapsed());
     }
-    send(&mut client, &request)
+    Ok(client)
+}
+
+/// A request to the user's ri3 (found through `RI3SOCK`/`I3SOCK`).
+pub fn to_main(request: Value) -> Reply {
+    let cached = POOL.with(|pool| pool.borrow_mut().main.take());
+    if let Some(mut client) = cached
+        && let Ok(reply) = send(&mut client, &request)
+    {
+        POOL.with(|pool| pool.borrow_mut().main = Some(client));
+        return Ok(reply);
+    }
+    let mut client = connect_main()?;
+    let reply = send(&mut client, &request)?;
+    POOL.with(|pool| pool.borrow_mut().main = Some(client));
+    Ok(reply)
+}
+
+/// A Computer Use request to the session `name`.
+pub fn to_session(name: &str, request: Value) -> Reply {
+    let cached = POOL.with(|pool| pool.borrow_mut().sessions.remove(name));
+    if let Some(mut client) = cached
+        && let Ok(reply) = send(&mut client, &request)
+    {
+        POOL.with(|pool| pool.borrow_mut().sessions.insert(name.to_string(), client));
+        return Ok(reply);
+    }
+    let mut client = connect_session(name)?;
+    let reply = send(&mut client, &request)?;
+    POOL.with(|pool| pool.borrow_mut().sessions.insert(name.to_string(), client));
+    Ok(reply)
 }
 
 /// How long a session may take to start or to stop. Its apps get a few seconds to finish.
@@ -92,6 +140,7 @@ const POLL: Duration = Duration::from_millis(50);
 
 /// Starts a session (or finds the running one) and waits until it accepts requests.
 pub fn start(name: &str) -> Reply {
+    disconnect(name);
     let deadline = Instant::now() + PATIENCE;
     let mut reply = to_main(json!({ "action": "session_start", "name": name }))?;
     while reply["stopping"] == true && Instant::now() < deadline {
@@ -121,6 +170,7 @@ pub fn start(name: &str) -> Reply {
 
 /// Stops a session and waits until everything in it has ended.
 pub fn stop(name: &str) -> Reply {
+    disconnect(name);
     let reply = to_main(json!({ "action": "session_stop", "name": name }))?;
     let deadline = Instant::now() + PATIENCE;
     while reply["success"] == true && find(name)?.is_some() {
