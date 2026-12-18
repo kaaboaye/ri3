@@ -39,7 +39,7 @@ Night light: `exec wlsunset -l LATITUDE -L LONGITUDE` (or `gammastep`, the Wayla
 
 ### Tearing on input
 
-On a physical display, ri3 can show the answer to a key or mouse button press without waiting for the next refresh, as i3 without a compositor does. This reduces latency but can show parts of two frames at once. The answer is the first frames after the action: the new layout, and what windows draw next, such as a terminal's text after its first picture or a tab that comes into view; what several windows draw in answer to the same change comes in one frame. The display must have been quiet for 100 ms, and only up to eight frames within 100 ms of the action qualify, so the first frames of an animation can too. Continuous updates use vsync, as do displays that cannot flip asynchronously.
+On a physical display, ri3 can show the answer to a key or mouse button press without waiting for the next refresh, as i3 without a compositor does. This reduces latency but can show parts of two frames at once. The answer is the first frame after the action and what windows the action told something (a new layout, a new size, the focus, a tab that comes into view) draw in answer to it, at most two pictures each, such as a terminal's first picture and its text after it; what several windows draw in answer to the same change comes in one frame. The display must have been quiet for 100 ms, and only frames within 100 ms of the action qualify, at most eight. Continuous updates (scrolling, a terminal's output, a video, animations) use vsync, as do displays that cannot flip asynchronously.
 
 To always wait for the next refresh, set `tearing_on_input disabled`. The default is `tearing_on_input enabled`.
 

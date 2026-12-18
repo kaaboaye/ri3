@@ -16,6 +16,8 @@
 //!                                    `enter OUTPUT`, `leave`) and prints every size it is given, `<w>x<h>` and
 //!                                    `fullscreen`
 //!     test_client activated TITLE    a window that prints `activated` or `inactive` on every configure
+//!     test_client spin TITLE         a window that commits again, with nothing new, at every frame callback and prints
+//!                                    `frame` for each, like a toolkit that keeps its own pace with them
 //!     test_client wlr-shot N         N frames of the first output through wlr-screencopy (`copy_with_damage`
 //!                                    after the first), printing size, format, top-left pixel and frame times
 
@@ -73,7 +75,7 @@ fn key_name(key: Keysym) -> String {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | keys TITLE | inhibit TITLE | shortcuts TITLE | activate TITLE | fullscreen TITLE | activated TITLE | wlr-shot N");
+    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | keys TITLE | inhibit TITLE | shortcuts TITLE | activate TITLE | fullscreen TITLE | activated TITLE | spin TITLE | wlr-shot N");
     std::process::exit(2);
 }
 
@@ -97,6 +99,8 @@ struct App {
     activation: Option<ActivationState>,
     says_sizes: bool,
     says_activated: bool,
+    /// Commits again at every frame callback.
+    spins: bool,
     /// The one size it can have, told with its first picture like GTK 4 does.
     fixed: Option<(u32, u32)>,
     // power
@@ -142,6 +146,7 @@ fn main() {
         activation: None,
         says_sizes: false,
         says_activated: false,
+        spins: false,
         fixed: None,
         power: Vec::new(),
         shot: None,
@@ -221,6 +226,10 @@ fn main() {
         }
         (Some("activated"), Some(title)) => {
             app.says_activated = true;
+            app.start_window(&globals, &qh, title);
+        }
+        (Some("spin"), Some(title)) => {
+            app.spins = true;
             app.start_window(&globals, &qh, title);
         }
         _ => usage(),
@@ -423,7 +432,7 @@ impl WindowHandler for App {
         self.exit = true;
     }
 
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window, configure: WindowConfigure, _: u32) {
+    fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, window: &Window, configure: WindowConfigure, _: u32) {
         let (mut w, mut h) = (configure.new_size.0.map_or(200, |w| w.get()), configure.new_size.1.map_or(150, |h| h.get()));
         if let Some(size) = self.fixed {
             window.set_min_size(Some(size));
@@ -437,6 +446,9 @@ impl WindowHandler for App {
             say(if configure.is_activated() { "activated" } else { "inactive" });
         }
         let surface = window.wl_surface().clone();
+        if self.spins {
+            surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
+        }
         self.fill(&surface, w, h, 0xff_20_80_20);
     }
 }
@@ -555,7 +567,13 @@ impl SeatHandler for App {
 impl CompositorHandler for App {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
+        if self.spins {
+            say("frame");
+            surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
+            surface.commit();
+        }
+    }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }

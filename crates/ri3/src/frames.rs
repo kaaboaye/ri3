@@ -34,6 +34,8 @@ pub struct FrameClock {
     hidden: Option<Alarm>,
     /// Which frames answer an action, see [`crate::backend::tearing`].
     changes: crate::backend::tearing::Changes,
+    /// A new layout is to be drawn.
+    layout_pending: bool,
 }
 
 impl FrameClock {
@@ -52,6 +54,7 @@ impl FrameClock {
                 state.release_hidden_fifo();
             }),
             changes: Default::default(),
+            layout_pending: false,
         }
     }
 
@@ -70,19 +73,22 @@ impl Ri3 {
     /// Headless and nested outputs have no vblank: render once something changed, at most once per frame
     /// interval. Nothing changes → no wakeups. A new layout does not wait for a frame that showed nothing new, as it
     /// does not on a monitor, and neither do the frames that answer an action, as they would not on a monitor that may
-    /// tear for them; except to have the answers of all windows told something by the change in one frame.
+    /// tear for them (see [`crate::backend::tearing`]); except that what one window drew waits for the answers of the
+    /// others told something by the same change, as long as the frame would have waited anyway.
     pub fn schedule_render(&mut self) {
         if self.layouts.holds_frames() {
             return; // Drawn when the layout is shown.
         }
-        let answers = self.answers_action().is_some();
         let layout = std::mem::take(&mut self.layout_changed);
+        self.frame_clock.layout_pending |= layout;
+        let answer = self.frame_clock.layout_pending || !self.layouts.answer_outputs.is_empty();
+        let answers = self.answers_action(answer).is_some();
         let now = Instant::now();
-        let owed = self.layouts.answers_owed_until(now, FRAME_INTERVAL).filter(|_| answers && !layout);
+        let owed = answers && !self.frame_clock.layout_pending && self.layouts.answers_owed(None, now);
         let clock = &mut self.frame_clock;
         let last = if layout { clock.last_change } else { clock.last_render };
         let throttled = last.map_or(now, |at| (at + FRAME_INTERVAL).max(now));
-        let due = if answers { owed.map_or(now, |owed| owed.min(throttled)) } else { throttled };
+        let due = if answers && !owed { now } else { throttled };
         if due <= now {
             if let Some(scheduled) = &clock.scheduled {
                 scheduled.cancel(&self.loop_handle);
@@ -121,10 +127,11 @@ impl Ri3 {
         }
     }
 
-    /// The action that a frame drawn now would answer, if it may be shown at once (see [`crate::backend::tearing`]).
-    fn answers_action(&self) -> Option<Duration> {
+    /// The action that a frame drawn now would answer, if it may be shown at once (see [`crate::backend::tearing`]):
+    /// `answer` says whether it has a new layout or what a window told something drew in it.
+    fn answers_action(&self, answer: bool) -> Option<Duration> {
         let action = self.frame_clock.last_action.filter(|_| self.config.config.tearing_on_input);
-        action.filter(|_| self.frame_clock.changes.isolated(action, frame_time()))
+        action.filter(|_| self.frame_clock.changes.isolated(action, frame_time(), answer))
     }
 
     /// Renders all outputs and sends frame callbacks.
@@ -133,13 +140,18 @@ impl Ri3 {
         if tracing::enabled!(target: "ri3::frames", tracing::Level::DEBUG) {
             tracing::debug!(target: "ri3::frames", torn = self.layout_is_torn(), "frame");
         }
-        let answers = self.answers_action();
+        let answer = std::mem::take(&mut self.frame_clock.layout_pending) | !self.layouts.answer_outputs.is_empty();
+        self.layouts.answer_outputs.clear();
+        let answers = self.answers_action(answer);
         let (mut scene, backend) = self.scene();
         let (changed, damage) = backend.render(&mut scene);
         self.needs_redraw = false;
         if changed {
             self.frame_clock.last_change = self.frame_clock.last_render;
             self.frame_clock.changes.queued(frame_time(), answers);
+        } else {
+            // A window that commits nothing new at every frame callback would otherwise get them as fast as it can.
+            self.frame_clock.changes.unchanged(answers);
         }
         if self.agent_name.is_some() {
             self.agent_frame_rendered(changed, &damage);

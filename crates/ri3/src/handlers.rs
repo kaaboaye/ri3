@@ -107,6 +107,7 @@ impl CompositorHandler for Ri3 {
             self.window_capture_drew(window);
             if root == *surface {
                 self.toplevel_committed(window, surface);
+                self.answer_drawn(window);
             }
         }
         handle_xdg_commit(&mut self.popups, surface);

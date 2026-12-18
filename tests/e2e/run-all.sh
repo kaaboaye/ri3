@@ -112,6 +112,7 @@ wrapper="dbus-run-session --"
 run tray 1280x720 tray.config $(agent tray)
 wrapper=""
 RI3_LAYOUT_TIMEOUT_MS=2000 run transactions 1280x720 test.config
+run answers 1280x720 test.config
 RI3_LAYOUT_TIMEOUT_MS=2000 run immediate-resize 1280x720 immediate-resize.config
 RI3_LAYOUT_TIMEOUT_MS=4000 RI3_FOCUS_WAIT_MS=3000 run focus 1280x720 test.config $(agent focus)
 run fullscreen 1280x720,1920x1080 fullscreen.config $(agent fullscreen)

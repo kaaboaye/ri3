@@ -47,6 +47,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::Serial;
 
+use crate::backend::tearing::RESPONSE;
 use crate::state::Ri3;
 use crate::timer::Alarm;
 use crate::windows::Windows;
@@ -110,7 +111,36 @@ pub struct Layouts {
     shown_scratch: HashSet<WindowId>,
     /// See [`X11_HOLD_MAX`].
     x11_hold: Duration,
+    /// Windows the latest changes told something or brought into view, see [`Told`].
+    answers: Answers,
+    /// The monitors with an answer to an action to draw: what a window told something drew (see `backend::tearing`).
+    pub answer_outputs: Vec<String>,
+    /// The monitors whose part of the layout changed since they last drew.
+    pub layout_outputs: Vec<String>,
+    /// The layout last shown.
+    shown: Rc<Snapshot>,
 }
+
+/// A window a change told something (a new size, the focus, another state) or brought into view, so that what it draws
+/// in answer to that is shown at once, in one frame with the answers of the others, and only once (see
+/// `backend::tearing`).
+#[derive(Debug, Clone)]
+struct Told {
+    since: Instant,
+    /// The monitor that shows it.
+    output: Option<String>,
+    /// It drew since, or a commit of it waits for the layout.
+    drew: bool,
+    /// How many of its pictures since are part of the answer: its answer to what it was told, and one more, such as a
+    /// toolkit's second picture after a new size or a terminal's text after its first picture. What comes after that is
+    /// its own pace.
+    pictures: u8,
+    /// Its commits held back for the layout, not applied yet: they are in the layout's own frame.
+    held: u8,
+}
+
+/// How many pictures of a window told something are part of the answer, see [`Told::pictures`].
+const ANSWER_PICTURES: u8 = 2;
 
 /// How many quick answers in a row make a slow window worth waiting for again.
 const QUICK_AGAIN: u8 = 3;
@@ -169,6 +199,10 @@ impl Layouts {
             x11_commit_timer: Alarm::new(loop_handle, Ri3::release_x11_commits),
             shown_scratch: HashSet::new(),
             x11_hold: ms(X11_HOLD_ENV).unwrap_or(X11_HOLD_MAX),
+            answers: Answers::default(),
+            answer_outputs: Vec::new(),
+            layout_outputs: Vec::new(),
+            shown: Rc::default(),
         }
     }
 
@@ -199,15 +233,61 @@ impl Layouts {
         self.held_outputs.iter().any(|o| o == output) && self.holds_frames()
     }
 
-    /// Until when a frame that answers a change may wait for more windows to draw their answer to it, so that their
-    /// answers come in one frame instead of one each (on a monitor that tears for them, a tear each): windows told
-    /// about their focus, or asked for a new size and not known to take longer than a layout waits, that have not drawn
-    /// it yet. At most a `refresh` after they were told, when, kept in step with the monitor, the frame would have come
-    /// anyway.
-    pub fn answers_owed_until(&self, now: Instant, refresh: Duration) -> Option<Instant> {
-        let told = self.focus_told.values().map(|told| told.since);
-        let asked = self.asked.iter().filter(|(id, _)| !self.slow.contains(*id)).map(|(_, since)| *since);
-        told.chain(asked).map(|since| since + refresh).filter(|until| *until > now).max()
+    /// Whether windows on the monitor named `output` (on any, without a name) that a change told something a moment ago
+    /// have not drawn their answer yet, see [`Answers::owed`].
+    pub fn answers_owed(&self, output: Option<&str>, now: Instant) -> bool {
+        self.answers.owed(output, now)
+    }
+}
+
+/// The windows the latest changes told something or brought into view, and what became of it.
+#[derive(Default)]
+struct Answers {
+    told: HashMap<WindowId, Told>,
+}
+
+impl Answers {
+    /// Whether windows on the monitor named `output` (on any, without a name) that a change told something a moment ago
+    /// have not drawn their answer yet: a frame with what another one drew may wait for them, so that their answers come
+    /// in one frame instead of one each (on a monitor that tears for them, a tear each).
+    fn owed(&self, output: Option<&str>, now: Instant) -> bool {
+        self.told.values().any(|told| {
+            !told.drew && now.saturating_duration_since(told.since) <= RESPONSE && output.is_none_or(|o| told.output.as_deref() == Some(o))
+        })
+    }
+
+    /// The layout just told `window`, on the monitor named `output`, something.
+    fn tell(&mut self, window: WindowId, output: Option<String>, now: Instant) {
+        self.told.retain(|_, told| now.saturating_duration_since(told.since) <= RESPONSE);
+        self.told.insert(window, Told { since: now, output, drew: false, pictures: 0, held: 0 });
+    }
+
+    /// A commit of `window` waits for the layout.
+    fn held(&mut self, window: WindowId) {
+        if let Some(told) = self.told.get_mut(&window) {
+            told.drew = true;
+            told.held = told.held.saturating_add(1);
+        }
+    }
+
+    /// A commit of `window` was applied. Returns the monitor whose next frame shows a part of its answer to what it was
+    /// told, if it is that (see [`Told::pictures`]). One that waited for the layout is in the layout's own frame.
+    fn drew(&mut self, window: WindowId, now: Instant) -> Option<String> {
+        let told = self.told.get_mut(&window)?;
+        told.drew = true;
+        told.pictures = told.pictures.saturating_add(1);
+        if told.held > 0 {
+            told.held -= 1;
+            return None;
+        }
+        if told.pictures > ANSWER_PICTURES || now.saturating_duration_since(told.since) > RESPONSE {
+            return None;
+        }
+        told.output.clone()
+    }
+
+    fn forget(&mut self, window: WindowId) {
+        self.told.remove(&window);
     }
 }
 
@@ -267,6 +347,12 @@ impl Ri3 {
             let now = Instant::now();
             let previous = self.layouts.current();
             let (mut configured, woken) = self.configure_windows(&layout, &previous, now);
+            // What these draw in answer is shown at once (see `backend::tearing`).
+            for &id in configured.iter().map(|c| &c.0).chain(&woken) {
+                if layout.placement(id).is_some_and(|p| layout.is_seen(p)) {
+                    self.layouts.answers.tell(id, output_of(&layout, id).map(str::to_owned), now);
+                }
+            }
             self.let_draw(woken.into_iter());
             {
                 let tree = &self.tree;
@@ -390,6 +476,7 @@ impl Ri3 {
         add_blocker(surface, barrier.clone());
         let fences = self.fences.pending_for(surface);
         self.layouts.held.push(HeldCommit { window, serial, fences, barrier, client });
+        self.layouts.answers.held(window);
         if first_picture {
             draw_ahead(surface);
         }
@@ -508,6 +595,7 @@ impl Ri3 {
     /// Stops waiting for a window that is gone.
     pub fn forget_in_layouts(&mut self, window: WindowId) {
         self.timings.forget(window);
+        self.layouts.answers.forget(window);
         self.layouts.asked.remove(&window);
         self.layouts.slow.remove(&window);
         self.layouts.focus_told.remove(&window);
@@ -568,6 +656,15 @@ impl Ri3 {
     pub fn show_layout(&mut self) {
         self.timings.shown();
         let layout = self.layouts.current();
+        // Only the monitors whose part of it changed draw a new layout: the others go on answering an action as before.
+        for output in &layout.outputs {
+            if self.layouts.shown.output(&output.name) != Some(output)
+                && !self.layouts.layout_outputs.iter().any(|name| *name == output.name)
+            {
+                self.layouts.layout_outputs.push(output.name.clone());
+            }
+        }
+        self.layouts.shown = layout.clone();
         // Back to front, floating windows above the tiling ones of every output.
         let mut shown = std::mem::take(&mut self.layouts.shown_scratch);
         shown.clear();
@@ -754,6 +851,16 @@ impl Ri3 {
         (configured, woken)
     }
 
+    /// A commit of `window` was applied: if it is its answer to what a change told it, the next frame of its monitor may
+    /// show it at once (see `backend::tearing`).
+    pub fn answer_drawn(&mut self, window: &Window) {
+        let Some(id) = Windows::id_of(window) else { return };
+        let Some(output) = self.layouts.answers.drew(id, Instant::now()) else { return };
+        if !self.layouts.answer_outputs.contains(&output) {
+            self.layouts.answer_outputs.push(output);
+        }
+    }
+
     /// A window that a layout waits for committed something else than what the layout waits for, which is not drawn:
     /// it may draw the next picture at once instead of with the next frame, which waits for it. Toolkits that draw only
     /// when told to (a frame callback) would otherwise not answer before the layout stops waiting.
@@ -876,24 +983,33 @@ fn output_of(layout: &Snapshot, window: WindowId) -> Option<&str> {
 mod tests {
     use super::*;
 
-    const REFRESH: Duration = Duration::from_micros(16_667);
+    const A: WindowId = WindowId(1);
+    const B: WindowId = WindowId(2);
 
     #[test]
-    fn a_frame_waits_for_the_answers_still_owed_to_a_change_at_most_a_refresh() {
-        let event_loop = smithay::reexports::calloop::EventLoop::<'static, Ri3>::try_new().expect("event loop");
-        let mut layouts = Layouts::new(&event_loop.handle());
+    fn each_window_told_something_answers_with_two_pictures_on_its_own_monitor() {
+        let mut answers = Answers::default();
         let now = Instant::now();
-        assert_eq!(layouts.answers_owed_until(now, REFRESH), None, "nobody was told anything");
-        let told = now - Duration::from_millis(2);
-        let worth = Duration::from_millis(8);
-        layouts.focus_told.insert(WindowId(1), FocusTold { serial: 1, since: told, in_view: true, worth });
-        assert_eq!(layouts.answers_owed_until(now, REFRESH), Some(told + REFRESH));
-        assert_eq!(layouts.answers_owed_until(told + REFRESH, REFRESH), None, "not after a refresh");
-        layouts.focus_told.clear();
-        layouts.asked.insert(WindowId(2), told);
-        layouts.slow.insert(WindowId(2));
-        assert_eq!(layouts.answers_owed_until(now, REFRESH), None, "a window that took longer than a layout waits");
-        layouts.slow.clear();
-        assert_eq!(layouts.answers_owed_until(now, REFRESH), Some(told + REFRESH), "a new size");
+        assert!(!answers.owed(None, now), "nobody was told anything");
+        answers.tell(A, Some("DP-1".into()), now);
+        answers.tell(B, Some("DP-2".into()), now);
+        assert!(answers.owed(Some("DP-1"), now) && answers.owed(None, now));
+        assert!(!answers.owed(Some("HDMI-1"), now), "a frame waits only for windows on its own monitor");
+        assert!(!answers.owed(Some("DP-1"), now + RESPONSE + Duration::from_millis(1)), "not after the answer");
+
+        assert_eq!(answers.drew(A, now).as_deref(), Some("DP-1"), "its answer");
+        assert!(!answers.owed(Some("DP-1"), now));
+        assert_eq!(answers.drew(A, now).as_deref(), Some("DP-1"), "and the picture after it");
+        assert_eq!(answers.drew(A, now), None, "what it draws after that is its own pace");
+
+        answers.held(B);
+        assert!(!answers.owed(Some("DP-2"), now), "a commit held for the layout is an answer");
+        assert_eq!(answers.drew(B, now), None, "which is in the layout's own frame");
+        assert_eq!(answers.drew(B, now).as_deref(), Some("DP-2"), "the picture after it may follow at once");
+        assert_eq!(answers.drew(B, now), None);
+        assert_eq!(answers.drew(WindowId(3), now), None, "nobody told it anything");
+
+        answers.tell(A, Some("DP-1".into()), now);
+        assert_eq!(answers.drew(A, now + RESPONSE + Duration::from_millis(1)), None, "too late to be an answer");
     }
 }

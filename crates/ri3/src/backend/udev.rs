@@ -177,6 +177,8 @@ struct Connector {
     cursor_only_frame: bool,
     /// A new layout is to be drawn: its frame does not wait for windows' answers.
     layout: bool,
+    /// What a window told something by a change drew in answer is to be drawn (see [`super::tearing`]).
+    answer: bool,
     /// Turned off through output power management: not drawn until it is turned on again.
     powered_off: bool,
     /// Clients waiting to hear when the queued frame reaches the screen (`presentation-time`).
@@ -290,7 +292,7 @@ enum Wait {
     /// There is time until the next vblank, in which more may change.
     Pace,
     /// The frame answers an action and may be shown at once, but more windows still have to draw their answer to it,
-    /// which it waits for (see `Layouts::answers_owed_until`).
+    /// which it waits for (see `Layouts::answers_owed`).
     Answers,
 }
 
@@ -813,7 +815,7 @@ impl Udev {
         id: OutputId,
         geometry: Rectangle<i32, Logical>,
         pointer: Point<f64, Logical>,
-        action: Option<Duration>,
+        (action, answer): (Option<Duration>, bool),
         tears: Option<smithay::backend::renderer::element::Id>,
     ) -> RenderOutcome {
         if !self.session.is_active() || self.interrupted {
@@ -871,13 +873,14 @@ impl Udev {
                     PrimaryPlaneElement::Swapchain(_) => None,
                 };
                 let window_tears = picture.is_some_and(|id| Some(id) == tears.as_ref());
-                let isolated = conn.changes.isolated(action, frame_time());
+                let isolated = conn.changes.isolated(action, frame_time(), answer);
                 let allow = isolated || window_tears;
                 match surface.with_compositor(|c| c.queue_frame_with_tearing((), allow)) {
                     Ok(asynchronous) => {
                         counts.sent(&output.name(), drawn, asynchronous);
                         conn.asynchronous = asynchronous;
-                        conn.changes.queued(frame_time(), action.filter(|_| isolated));
+                        // Where the driver flipped in step with vblank after all, the answer goes on in step too.
+                        conn.changes.queued(frame_time(), action.filter(|_| isolated && asynchronous));
                         if isolated {
                             tracing::debug!(target: "ri3::frames", output = output.name(), asynchronous, "isolated change");
                         }
@@ -1466,6 +1469,7 @@ impl Ri3 {
             cursor_on_primary: false,
             cursor_only_frame: false,
             layout: false,
+            answer: false,
             powered_off: asleep,
             feedback: None,
             locked_frame: false,
@@ -1711,19 +1715,23 @@ impl Ri3 {
             return; // Resuming redraws everything.
         }
         let any_held = self.layouts.holds_frames();
+        let answers = std::mem::take(&mut self.layouts.answer_outputs);
+        let layouts = std::mem::take(&mut self.layouts.layout_outputs);
         let mut ready = Vec::new();
         for (&node, device) in &mut udev.devices {
             for (&crtc, conn) in &mut device.connectors {
+                let name = conn.output.name();
                 conn.redraw |= mark_all || (!self.damaged_outputs.is_empty() && self.damaged_outputs.contains(&conn.output));
                 conn.cursor_redraw |=
                     !self.cursor_damaged_outputs.is_empty() && self.cursor_damaged_outputs.contains(&conn.output);
                 conn.cursor_image_dirty |= cursor_image;
-                conn.layout |= at_once;
+                conn.layout |= layouts.contains(&name);
+                conn.answer |= answers.contains(&name);
                 // A new layout does not wait for a retry, nor for answers, and once they are all there neither does the
                 // frame that waited for them.
-                let answered = || self.layouts.answers_owed_until(Instant::now(), refresh_period(&conn.output)).is_none();
+                let answered = || !self.layouts.answers_owed(Some(&name), Instant::now());
                 let waiting = conn.frame.waiting();
-                if (at_once && waiting.is_some_and(|wait| wait != Wait::Pace)) || (waiting == Some(Wait::Answers) && answered()) {
+                if (at_once && waiting == Some(Wait::Retry)) || (waiting == Some(Wait::Answers) && (conn.layout || answered())) {
                     conn.frame.set_idle(&self.loop_handle);
                 }
                 // A monitor whose frame waits for the layout is drawn when the layout is shown.
@@ -1768,20 +1776,22 @@ impl Ri3 {
         let Some(device) = udev.devices.get_mut(&id.node) else { return };
         let Some(conn) = device.connectors.get_mut(&id.crtc) else { return };
         let now = frame_time();
-        let answers = !cursor_only && device.async_flip && conn.changes.isolated(action, now);
+        // After its first frame, the answer to an action goes on only with what windows told something drew, and not on
+        // a monitor that keeps its own pace (see `super::tearing`).
+        let answer = (conn.layout || conn.answer) && !own_pace;
+        let answers = !cursor_only && device.async_flip && conn.changes.isolated(action, now, answer);
         let at_once = !late_frames || own_pace || answers;
-        // What windows draw in answer to the action waits for the others' answers, at most a refresh after the change.
-        let owed = (answers && !own_pace && !conn.layout)
-            .then(|| self.layouts.answers_owed_until(Instant::now(), refresh_period(&conn.output)))
-            .flatten();
-        let (start, wait) = if let Some(owed) = owed {
-            (Some(now + owed.saturating_duration_since(Instant::now())), Wait::Answers)
+        let last = vblank.or_else(|| {
+            (!conn.pace.has_fresh_vblank(now)).then(|| last_vblank(device.drm.device(), conn)).flatten()
+        });
+        // What one window drew in answer waits for the answers of the others on this monitor, but not past the moment
+        // it would have been drawn for the next vblank anyway.
+        let owed = answers && !conn.layout && self.layouts.answers_owed(Some(&conn.output.name()), Instant::now());
+        let (start, wait) = if let Some(deadline) = owed.then(|| conn.pace.deadline(last, timing(conn), now, false)).flatten() {
+            (Some(deadline), Wait::Answers)
         } else if at_once {
             (None, Wait::Pace)
         } else {
-            let last = vblank.or_else(|| {
-                (!conn.pace.has_fresh_vblank(now)).then(|| last_vblank(device.drm.device(), conn)).flatten()
-            });
             let start = conn.pace.start(last, timing(conn), now);
             tracing::debug!(target: "ri3::frames", output = conn.output.name(), ?now, ?last, ?start, pace = ?conn.pace, "pace");
             (start, Wait::Pace)
@@ -1798,7 +1808,7 @@ impl Ri3 {
     /// `paced`: the frame waited for the time [`Pace::start`] gave.
     fn render_connector(&mut self, id: OutputId, paced: bool) {
         let Backend::Udev(udev) = &mut self.backend else { return };
-        let Some(output) = udev.connector(id).map(|c| c.output.clone()) else { return };
+        let Some((output, answer)) = udev.connector(id).map(|c| (c.output.clone(), c.layout || c.answer)) else { return };
         let Some(geometry) = self.space.output_geometry(&output) else { return };
         let pointer = self.seat.get_pointer().map(|p| p.current_location()).unwrap_or_default();
 
@@ -1824,10 +1834,11 @@ impl Ri3 {
 
         let action = self.frame_clock.last_action.filter(|_| self.config.config.tearing_on_input);
         let tears = self.tearing_window_on(&output);
+        let answer = answer && tears.is_none() && !self.shows_moving_pictures(&output);
         let (mut scene, backend) = self.scene();
         let Backend::Udev(udev) = backend else { return };
         let started = frame_time();
-        let outcome = udev.render(&mut scene, id, geometry, pointer, action, tears);
+        let outcome = udev.render(&mut scene, id, geometry, pointer, (action, answer), tears);
         if matches!(outcome, RenderOutcome::Queued { .. })
             && let Some(conn) = udev.connector(id)
         {
@@ -1837,6 +1848,7 @@ impl Ri3 {
             && let Some(conn) = udev.connector(id)
         {
             conn.layout = false;
+            conn.answer = false;
         }
         if !matches!(outcome, RenderOutcome::Skipped) {
             // Decoration buffers not used for a while are dropped once every lit monitor drew a frame.
@@ -2015,7 +2027,8 @@ impl Ri3 {
                 let last = last_vblank(device.drm.device(), conn);
                 if !udev.late_frames
                     || own_pace
-                    || (device.async_flip && conn.changes.isolated(action, now))
+                    // The frame of a new layout is part of the answer.
+                    || (device.async_flip && conn.changes.isolated(action, now, true))
                     || !conn.pace.knows_rhythm(last, now)
                 {
                     at_once = true;
