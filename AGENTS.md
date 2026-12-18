@@ -8,7 +8,8 @@ work (subagents leave it to whoever merges their branch).
 - Single developer, no PRs: commit small, tested steps straight to `main` and push.
 - Build, test and run only inside the dev container: `./dev cargo build`, `./dev cargo test`.
   Never install packages on the host; add them to `docker/dev/Dockerfile` instead.
-- Before a commit: `./dev tests/check.sh` (unit tests, clippy, e2e; about a minute). After changing anything about
+- Before a commit: `./dev tests/check.sh` (unit tests, clippy, e2e; about a minute). `./dev tests/e2e/run-all.sh NAME…`
+  runs only those scenarios, as they run in the whole set. After changing anything about
   rendering also `./dev env RI3_E2E_BACKEND=headless-gpu tests/e2e/run-all.sh`, after changing the `udev` backend or
   `ri3-keeper` also `tests/vm/run.sh`.
 - The developer may be working inside ri3. `./update` builds a release, replaces the programs in `dist/` and makes the

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs every e2e scenario in a fresh headless ri3 and prints each script's output.
-# Usage (from the repository root): ./dev tests/e2e/run-all.sh
+# Usage (from the repository root): ./dev tests/e2e/run-all.sh [NAME…]   (all scenarios, or only these, as they run here)
 set -u
 cd /src
 cargo build -q --workspace --bins --examples || exit 1
@@ -12,12 +12,16 @@ flock 9
 out=target/e2e/out
 rm -rf "$out" && mkdir -p "$out"
 names=""
+only=" $* "
+# Whether the scenario NAME is one of those asked for.
+wanted() { [ "$only" = "  " ] || case "$only" in *" $1 "*) true ;; *) false ;; esac; }
 # Scenarios run side by side, each with its own runtime directory (sockets, ri3 instances). Only those in $x11 have X11
 # windows: the others do without Xwayland, as there are just 33 displays for all ri3s in here, agent sessions included.
 # `$wrapper` is put in front of ri3.
 wrapper=""
 x11="xwayland xwayland-stuck x11-paste hung drag fullscreen move restart restart-input shortcuts window-list ewmh moveresize"
 run() { # name outputs config [ri3 options…]
+    wanted "$1" || return 0
     name=$1 outputs=$2 config=$3
     shift 3
     case " $x11 " in *" $name "*) ;; *) set -- --no-xwayland "$@" ;; esac
@@ -104,6 +108,7 @@ RI3_PROGRAM=/tmp/ri3-upgrade/ri3 RI3_E2E_PROGRAM=ri3-session run upgrade 1280x72
 [ -e /dev/dri/renderD128 ] && RI3_E2E_BACKEND=headless-gpu RI3_LAYOUT_TIMEOUT_MS=2000 run fences 1280x720 test.config
 # What goes through the desktop portal needs that, a session bus and PipeWire around ri3.
 portal() { # name [config [outputs]]
+    wanted "$1" || return 0
     names="$names $1"
     timeout 180 tests/e2e/with-portal.sh debug "${3:-1280x720}" "/src/tests/e2e/$1.sh" "${2:-}" >"$out/$1" 2>&1 </dev/null &
 }
