@@ -256,6 +256,9 @@ impl Ri3 {
         info.opens_unfocused = info.class.as_deref() == Some(crate::agent::APP_ID);
         let con = self.tree.manage(info);
         tracing::debug!(?id, ?con, "managed window");
+        if !self.map_x11_in_place(id, con) {
+            return;
+        }
         self.apply_layout();
     }
 
@@ -267,6 +270,9 @@ impl Ri3 {
             w.title = info.title;
             (w.min_size, w.max_size) = (info.min_size, info.max_size);
         });
+        if !self.map_x11_in_place(id, con) {
+            return;
+        }
         self.apply_layout();
         // The layout already has the window, it just was not there yet.
         self.show_layout();

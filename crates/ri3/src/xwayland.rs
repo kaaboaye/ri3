@@ -111,6 +111,30 @@ impl XConnection {
         Ok(())
     }
 
+    /// Reads `_NET_WM_DESKTOP`, `WM_WINDOW_ROLE` and `WM_CLIENT_MACHINE` in one round trip.
+    fn window_properties(&self, window: u32) -> (Option<u32>, Option<String>, Option<String>) {
+        let desktop = self
+            .ewmh
+            .as_ref()
+            .and_then(|e| self.conn.get_property(false, window, e.atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL, 0, 1).ok());
+        let role = self.conn.get_property(false, window, self.wm_window_role, AtomEnum::ANY, 0, 1024).ok();
+        let machine = self.conn.get_property(false, window, AtomEnum::WM_CLIENT_MACHINE, AtomEnum::ANY, 0, 1024).ok();
+        let _ = self.conn.flush();
+        let desktop = desktop.and_then(|c| c.reply().ok()).and_then(|r| r.value32()?.next());
+        let decode = |reply: Option<smithay::reexports::x11rb::protocol::xproto::GetPropertyReply>| {
+            let reply = reply?;
+            if reply.format != 8 {
+                return None;
+            }
+            let bytes = reply.value.split(|&b| b == 0).next().unwrap_or_default();
+            Some(String::from_utf8_lossy(bytes).into_owned()).filter(|s| !s.is_empty())
+        };
+        let role = decode(role.and_then(|c| c.reply().ok()));
+        let machine = decode(machine.and_then(|c| c.reply().ok()));
+        self.drain();
+        (desktop, role, machine)
+    }
+
     /// A text property (`STRING` or `UTF8_STRING`); unset and empty are both `None`.
     fn text(&self, window: u32, property: Atom) -> Option<String> {
         let cookie = self.conn.get_property(false, window, property, AtomEnum::ANY, 0, 1024);
@@ -487,8 +511,8 @@ impl Ri3 {
     /// What the tree needs to know about an X11 window (i3's `manage_window` reads the same properties).
     fn x11_window_info(&self, surface: &X11Surface) -> WindowInfo {
         let geometry = surface.last_configure();
-        let x = self.xwayland.conn.as_ref();
-        let desktop = x.and_then(|x| Some(crate::ewmh::wm_desktop(&x.conn, &x.ewmh.as_ref()?.atoms, surface.window_id())));
+        let (desktop, window_role, machine) =
+            self.xwayland.conn.as_ref().map(|x| x.window_properties(surface.window_id())).unwrap_or((None, None, None));
         // Like i3: on the monitor it covers, for presentations on a second monitor (LibreOffice Impress).
         let fullscreen_output = surface.is_fullscreen().then(|| {
             let outputs = self.space.outputs();
@@ -498,16 +522,16 @@ impl Ri3 {
             class: non_empty(surface.class()),
             instance: non_empty(surface.instance()),
             title: non_empty(surface.title()),
-            window_role: self.x11_text(surface, |c| c.wm_window_role),
+            window_role,
             window_type: Some(window_type_name(surface.window_type()).into()),
-            machine: self.x11_text(surface, |_| AtomEnum::WM_CLIENT_MACHINE.into()),
+            machine,
             transient_for: self.x11_transient_for(surface),
             urgent: is_urgent(surface),
             min_size: size(surface.min_size()),
             max_size: size(surface.max_size()),
             fullscreen: surface.is_fullscreen(),
             fullscreen_output: fullscreen_output.flatten(),
-            desktop: desktop.flatten(),
+            desktop,
             sticky: surface.is_sticky(),
             modal: surface.is_modal(),
             requested_size: size(Some(geometry.size)),
@@ -522,21 +546,41 @@ impl Ri3 {
         self.windows.all().find(|w| w.x11_surface().is_some_and(|s| s.window_id() == parent)).and_then(Windows::id_of)
     }
 
-    /// A window asked to be mapped: map it and manage it. Unlike i3, it is mapped before it gets its first
-    /// configure: X11 refuses input focus for unmapped windows, and managing focuses it.
+    /// A window asked to be mapped: put it into the tree, give it its place and map it there (like i3 does), so it
+    /// draws at its real size from the start and can take input focus when `apply_layout` follows.
     fn manage_x11(&mut self, surface: X11Surface) {
-        let info = self.x11_window_info(&surface);
-        if let Err(err) = surface.set_mapped(true) {
-            tracing::warn!(?err, window = surface.window_id(), "could not map X11 window");
-            return;
-        }
         if self.windows.find_x11(&surface).is_some() {
             return;
         }
+        let info = self.x11_window_info(&surface);
         if let Some(wl) = surface.wl_surface() {
             mark_managed_x11(&wl);
         }
         self.manage_window(Window::new_x11_window(surface), info);
+    }
+
+    /// Configures a new X11 window to its container's geometry while still unmapped, then maps it. Returns `false` if
+    /// mapping failed and the window was dropped.
+    pub(crate) fn map_x11_in_place(&mut self, id: ri3_tree::WindowId, con: ConId) -> bool {
+        let Some(x11) = self.windows.get(id).and_then(|w| w.x11_surface()).cloned() else { return true };
+        let usable = self.usable_areas();
+        self.tree.render(&usable);
+        let c = self.tree.get(con);
+        let rect = Rect::new(c.rect.x + c.window_rect.x, c.rect.y + c.window_rect.y, c.window_rect.width, c.window_rect.height);
+        if rect.width > 0 && rect.height > 0 {
+            let geometry = Rectangle::new((rect.x, rect.y).into(), (rect.width, rect.height).into());
+            if latest_configure(&x11) != geometry {
+                let _ = x11.configure(geometry);
+            }
+        }
+        if let Err(err) = x11.set_mapped(true) {
+            tracing::warn!(?err, window = x11.window_id(), "could not map X11 window");
+            if let Some(window) = self.windows.get(id).cloned() {
+                self.unmanage(&window);
+            }
+            return false;
+        }
+        true
     }
 
     /// Shows a menu, tooltip or other override-redirect window.

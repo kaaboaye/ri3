@@ -335,12 +335,6 @@ impl Ri3 {
     }
 }
 
-/// The desktop an X11 window asks to open on (`_NET_WM_DESKTOP`): smithay reads "none" as the first one.
-pub fn wm_desktop(conn: &RustConnection<Impatient>, atoms: &Atoms, window: Window) -> Option<u32> {
-    let reply = conn.get_property(false, window, atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok()?;
-    reply.value32()?.next()
-}
-
 /// Reads what has arrived on the connection: the client messages, for [`Ri3::x11_messages`].
 pub fn read_events(conn: &RustConnection<Impatient>, into: &mut Vec<ClientMessageEvent>) {
     while let Ok(Some(event)) = conn.poll_for_event() {
