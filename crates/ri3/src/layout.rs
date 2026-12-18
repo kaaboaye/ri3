@@ -719,7 +719,7 @@ impl Ri3 {
     /// Tells windows that nobody sees right now (background tabs, other workspaces) their new size and state once the
     /// visible layout is shown, so they never compete with visible windows on the same client thread.
     fn configure_hidden(&mut self, layout: &Snapshot) {
-        let mut woken = Vec::new();
+        let (mut woken, mut background) = (Vec::new(), Vec::new());
         for p in &layout.windows {
             if layout.is_seen(p) {
                 continue;
@@ -736,14 +736,32 @@ impl Ri3 {
             }
             let Some(toplevel) = window.toplevel() else { continue };
             let needs_resize = self.windows.has_content(p.window) && !has_drawn(&window, toplevel, p);
-            let background_tab = needs_resize && layout.windows.iter().any(|o| layout.is_seen(o) && o.rect == p.rect);
-            if let Some((_, focus)) = configure_toplevel(toplevel, p)
-                && (background_tab || (focus && !needs_resize))
-            {
-                woken.push(p.window);
+            // A tab behind a visible one of its workspace, in the same place: it may draw its new size in the background,
+            // but no more often than hidden windows draw anyway, so that resizing its container does not wake all tabs
+            // at every step.
+            let workspace = self.tree.workspace_of(p.con);
+            let behind = |o: &Placement| layout.is_seen(o) && o.rect == p.rect && self.tree.workspace_of(o.con) == workspace;
+            let background_tab = needs_resize && layout.windows.iter().any(behind);
+            if let Some((_, focus)) = configure_toplevel(toplevel, p) {
+                if focus && !needs_resize {
+                    woken.push(p.window);
+                } else if background_tab {
+                    background.push(p.window);
+                }
             }
         }
         self.let_draw(woken.into_iter());
+        self.let_draw_hidden(background.into_iter());
+    }
+
+    /// Lets hidden windows draw, but not more often than once per [`crate::frames::HIDDEN_FRAME_INTERVAL`].
+    fn let_draw_hidden(&self, windows: impl Iterator<Item = WindowId>) {
+        let Some(first) = self.space.outputs().next() else { return };
+        let time = crate::frames::frame_time();
+        let throttle = Some(crate::frames::HIDDEN_FRAME_INTERVAL);
+        for window in windows.filter_map(|id| self.windows.get(id)) {
+            window.send_frame(first, time, throttle, |_, _| None);
+        }
     }
 
     /// Tells every visible window its size and state. Returns the ones that were told something, with the serial of
