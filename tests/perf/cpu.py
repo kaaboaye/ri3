@@ -182,7 +182,7 @@ def number(path, key):
     with open(path) as file:
         for line in file:
             if line.startswith(key):
-                return int(line.split()[1])
+                return int(line[len(key):].replace(":", " ").split()[0])
     return 0
 
 

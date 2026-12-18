@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 
+import baseline
 import cpu
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -416,12 +417,13 @@ def main():
     parser.add_argument("--here", action="store_true", help="the ri3 this runs in, by its own account")
     parser.add_argument("--child", help=argparse.SUPPRESS)
     cpu.add_arguments(parser)
+    baseline.add_arguments(parser)
     options = parser.parse_args()
     if options.details and (not options.json or options.timings or options.here or options.backend != "headless" or options.only == "i3"):
         parser.error("--details needs --json and a headless ri3 watched through its framebuffer")
     if options.child:
         return child(options)
-    results = []
+    results, complete = [], True
     if options.here:
         desktops = ["ri3"]
         bench = Bench(Here(options), results.append)
@@ -438,14 +440,16 @@ def main():
             children = list(pool.map(measure, desktops))
         for process in children:
             results += map(json.loads, process.stdout.splitlines())
-        if any(process.returncode for process in children):
+        complete = not any(process.returncode for process in children)
+        if not complete:
             print("not everything was measured", file=sys.stderr)
     if options.json:
         with open(options.json, "w") as file:
             json.dump(results, file)
     print(f"load average {os.getloadavg()[0]:.0f} on {os.cpu_count()} processors", end="")
     report(results, desktops)
+    return baseline.finish(options, results, complete)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

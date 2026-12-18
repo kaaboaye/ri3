@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """How the ri3 that runs on this desktop is doing. Looks for about 12 seconds, changes nothing, prints what it found and
-exits with 1 if something needs attention. `./health --all` also prints log lines seen before.
+exits with 1 if something needs attention. `./health --all` also prints log lines seen before. `./health --counters`
+also counts with the processor's counters (instructions, cycles, caches; tests/perf/cpu.py), only reading them.
 
 Only ri3's own log lines are read: the session's log has private things of other programs in it.
 """
@@ -101,7 +102,13 @@ def main():
         print("ri3 does not run on the monitors of this machine")
         return 0
     first = {name: sample(pid) for name, pid in pids.items()}
-    time.sleep(SECONDS)
+    counted = None
+    if "--counters" in sys.argv:
+        sys.path.insert(0, f"{HERE}/tests/perf")
+        import cpu as counters
+        counted = counters.look({pid: name for name, pid in pids.items()}, SECONDS)
+    else:
+        time.sleep(SECONDS)
     print(f"{'':12} {'CPU':>6} {'wakeups/s':>10} {'own MB':>11}")
     memory = {}
     for name, pid in pids.items():
@@ -118,6 +125,9 @@ def main():
         old = before.get("memory", {}).get(name)
         if old and before.get("pids", {}).get(name) == pid and memory[name] > old * 1.5 + 10:
             problems.append(f"{name} grew from {old:.0f} to {memory[name]:.0f} MB since the last look")
+
+    if counted:
+        counters.print_look(*counted)
 
     changes = timings()
     if changes:
