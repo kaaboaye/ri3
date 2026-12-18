@@ -51,6 +51,7 @@ use crate::portal::ToPortal;
 use crate::prompt::{Action, Question, View};
 use crate::render::Scene;
 use crate::state::Ri3;
+use crate::timer::Alarm;
 
 /// How long a new stream may take to show up in PipeWire.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -103,8 +104,9 @@ pub struct ScreenCast {
     pipewire: Option<(PipeWire, RegistrationToken)>,
     casts: Vec<Cast>,
     next_id: u64,
-    /// The next time casts are drawn, if anything is due.
-    frame_timer: Option<(RegistrationToken, Instant)>,
+    /// The next time casts are drawn, if anything is due. Registered with the first cast and kept: moved and disarmed,
+    /// never taken out (see [`crate::timer`]).
+    frame_timer: Option<Alarm>,
     /// The pointer image clients asked for, for casts with an embedded cursor.
     pub cursor_image: CursorImageStatus,
     cursor_theme: Option<CursorTheme>,
@@ -540,8 +542,8 @@ impl Ri3 {
                 self.loop_handle.remove(token);
                 drop(pipewire);
             }
-            if let Some((token, _)) = self.screencast.frame_timer.take() {
-                self.loop_handle.remove(token);
+            if let Some(timer) = &self.screencast.frame_timer {
+                timer.cancel(&self.loop_handle);
             }
             self.screencast.cursor_theme = None;
         }
@@ -581,21 +583,15 @@ impl Ri3 {
         }
         let now = Instant::now();
         let Some(next) = self.screencast.casts.iter().filter_map(|c| c.due(now)).min() else { return };
-        if let Some((token, at)) = self.screencast.frame_timer.take() {
-            if at <= next {
-                self.screencast.frame_timer = Some((token, at));
-                return;
-            }
-            self.loop_handle.remove(token);
+        if self.screencast.frame_timer.is_none() {
+            self.screencast.frame_timer = Alarm::new(&self.loop_handle, |state| {
+                state.render_casts();
+                state.schedule_casts();
+            });
         }
-        let timer = Timer::from_duration(next.saturating_duration_since(now));
-        let token = self.loop_handle.insert_source(timer, |_, _, state| {
-            state.screencast.frame_timer = None;
-            state.render_casts();
-            state.schedule_casts();
-            TimeoutAction::Drop
-        });
-        self.screencast.frame_timer = token.ok().map(|token| (token, next));
+        if let Some(timer) = &self.screencast.frame_timer {
+            timer.set_earlier(&self.loop_handle, next);
+        }
     }
 
     /// Draws every cast that is due, sends what changed, and lets the hidden windows among them draw again.

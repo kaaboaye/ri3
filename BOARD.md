@@ -181,8 +181,10 @@ tell the developer what to try, remove the worktree.
   not half a second later, so a crash no longer forgets it; a restart no longer holds the old picture for a second; a
   window that showed an empty buffer comes back with its contents; a stale accessibility bus from an X11 login is
   replaced at the first ri3 login. Gone from the log: `surface missing from known popups` (smithay fork), the zbus
-  `NameLost` warning after agent sessions, calloop's `event for non-existent source` from the frame and udev timers (timers are moved, not removed; the
-  agent's wait timer and the screen cast's still remove theirs and are being moved too).
+  `NameLost` warning after agent sessions, calloop's `event for non-existent source` everywhere (timers are moved, not
+  removed: also those of the agent's waits and of screen casts, after `./health` found it again while an agent tried
+  the MCP; e2e `agent-timers`). Taken out still only where that is rare: a tray menu's hover, a dropped tab, an IPC
+  client that stopped reading.
 - 2026-12-18 MCP and `ri3-agent` quicker: a screenshot 272 → 13 ms, zoom 259 → 2, a batch of 500 actions 373 → 11 ms
   (keymap cached, IPC connections reused, the picture read straight from the session's framebuffer). `settled: true`
   now means a frame drawn after the action and quiet after it, no longer idle time from before. Batches can wait and
