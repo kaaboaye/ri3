@@ -21,6 +21,7 @@ base64 = "0.22"
 pangocairo = "0.22"
 smithay-client-toolkit = "0.21"
 wayland-client = "0.31"
+wayland-scanner = "0.31"
 xcursor = "0.3"
 # Signal handling after a crash.
 libc = "0.2"

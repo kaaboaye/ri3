@@ -124,6 +124,9 @@ struct SavedWindow {
     /// What the user decided about ri3's keys for it, see [`crate::shortcuts`].
     #[serde(default)]
     shortcuts: Option<bool>,
+    /// `(session_id, toplevel_name)` from `xdg-session-management-v1`, if any.
+    #[serde(default)]
+    session: Option<(String, String)>,
 }
 
 /// What a window is recognized by.
@@ -352,17 +355,24 @@ impl Ri3 {
         if self.keeper.as_ref()?.expected.is_empty() {
             return None;
         }
-        let place = self.place_of(window)?;
+        let session = self.session_management.window_session(window);
+        let place = self.place_of(window);
         let expected = &mut self.keeper.as_mut()?.expected;
-        let same = |w: &SavedWindow| place.is(&w.place) && w.app_id.as_deref() == app_id;
-        let Some(saved) = expected.iter().position(same) else {
+        let by_session = session
+            .as_ref()
+            .and_then(|s| expected.iter().position(|w| w.session.as_ref() == Some(s)));
+        let saved = by_session.or_else(|| {
+            let place = place.as_ref()?;
+            expected.iter().position(|w| place.is(&w.place) && w.app_id.as_deref() == app_id)
+        });
+        let Some(saved) = saved else {
             // Either a new window, or one that is not recognized: the log tells which, should a place stay empty.
             let waiting: Vec<_> = expected.iter().map(|w| (w.app_id.clone().unwrap_or_default(), w.place.clone())).collect();
-            tracing::info!(?app_id, ?place, ?waiting, "a window that is not expected");
+            tracing::info!(?app_id, ?place, ?session, ?waiting, "a window that is not expected");
             return None;
         };
         let id = WindowId(expected.swap_remove(saved).id);
-        tracing::info!(?app_id, ?place, "a window is back");
+        tracing::info!(?app_id, ?place, ?session, "a window is back");
         self.tree.find_window(id).map(|_| id)
     }
 
@@ -432,6 +442,7 @@ impl Ri3 {
                 keeper.save_scheduled = false;
             }
             state.save();
+            state.session_management.save_if_dirty();
             TimeoutAction::Drop
         });
         if saving.is_err() {
@@ -448,7 +459,8 @@ impl Ri3 {
             let id = Windows::id_of(window)?;
             let con = self.tree.find_window(id)?;
             let app_id = self.tree.get(con).window.as_ref().and_then(|w| w.class.clone());
-            Some(SavedWindow { id: id.0, place, app_id, shortcuts: self.shortcuts.decision(id) })
+            let session = self.session_management.window_session(window);
+            Some(SavedWindow { id: id.0, place, app_id, shortcuts: self.shortcuts.decision(id), session })
         }));
         let saved = Saved {
             tree: self.tree.save(),
@@ -535,6 +547,8 @@ impl Ri3 {
     fn leave(&mut self) {
         tracing::info!("making room for the next ri3");
         self.release_shortcuts();
+        self.sync_xdg_sessions();
+        self.session_management.save_if_dirty();
         self.save();
         self.broadcast(ri3_ipc::EventType::Shutdown, &serde_json::json!({ "change": "restart" }));
         self.end_casts("ri3 restarts");

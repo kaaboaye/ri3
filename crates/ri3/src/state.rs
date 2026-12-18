@@ -166,6 +166,8 @@ pub struct Ri3 {
     pub drag: crate::drag::Drag,
     /// `xdg-toplevel-drag-v1`: windows moved along with a drag-and-drop operation.
     pub toplevel_drag: crate::toplevel_drag::ToplevelDrag,
+    /// `xdg-session-management-v1`: persistent window placement per application session.
+    pub session_management: crate::session_management::SessionManagement,
 }
 
 impl Ri3 {
@@ -203,6 +205,8 @@ impl Ri3 {
         crate::ext_workspace::create_global(&dh);
         crate::tearing_control::create_global(&dh);
         crate::toplevel_drag::create_global(&dh);
+        crate::session_management::create_global(&dh);
+        let session_management = crate::session_management::SessionManagement::load();
         let foreign_toplevels = crate::foreign_toplevel::ForeignToplevels::new(&dh);
         let screencopy = crate::screencopy::Screencopy::new(&dh);
         let output_power = crate::output_power::OutputPower::new(&dh);
@@ -350,6 +354,7 @@ impl Ri3 {
             input_method: Default::default(),
             drag: Default::default(),
             toplevel_drag: Default::default(),
+            session_management,
         })
     }
 
@@ -491,6 +496,8 @@ impl Ri3 {
                 }
                 Effect::Exit if self.agent.supervisor.is_some() => self.end_session(),
                 Effect::Exit => {
+                    self.sync_xdg_sessions();
+                    self.session_management.save_if_dirty();
                     self.broadcast(ri3_ipc::EventType::Shutdown, &serde_json::json!({ "change": "exit" }));
                     self.sessions.stop_all();
                     self.loop_signal.stop();

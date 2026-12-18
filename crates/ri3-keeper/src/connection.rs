@@ -712,7 +712,7 @@ impl Connection {
             }
             return;
         }
-        if object.is("xdg_toplevel_drag_v1") {
+        if object.is("xdg_toplevel_drag_v1") || object.is("xdg_toplevel_session_v1") {
             object.lost.set(true);
             return;
         }

@@ -276,6 +276,7 @@ impl Ri3 {
         let con = self.tree.manage(info);
         tracing::debug!(?id, ?con, "managed window");
         if let Some(surface) = self.windows.get(id).and_then(|w| w.wl_surface()).map(|s| s.into_owned()) {
+            self.apply_session_restore(con, &surface, false);
             self.toplevel_drag_managed(con, &surface);
         }
         if !self.map_x11_in_place(id, con, true) {
@@ -292,6 +293,9 @@ impl Ri3 {
             w.title = info.title;
             (w.min_size, w.max_size) = (info.min_size, info.max_size);
         });
+        if let Some(surface) = self.windows.get(id).and_then(|w| w.wl_surface()).map(|s| s.into_owned()) {
+            self.apply_session_restore(con, &surface, true);
+        }
         if !self.map_x11_in_place(id, con, false) {
             return;
         }
@@ -302,6 +306,7 @@ impl Ri3 {
 
     pub fn remove_toplevel(&mut self, surface: &ToplevelSurface) {
         self.toplevel_drag_unmapped(surface.wl_surface());
+        self.xdg_session_unmanaged(surface.wl_surface());
         self.windows.announced.remove(&surface.xdg_toplevel().id());
         self.windows.pending.retain(|w| w.toplevel().is_none_or(|t| t != surface));
         self.windows.new.retain(|w| w.toplevel().is_none_or(|t| t != surface));
@@ -324,6 +329,7 @@ impl Ri3 {
     pub fn unmanage(&mut self, window: &Window) {
         if let Some(surface) = window.wl_surface() {
             self.toplevel_drag_unmapped(&surface);
+            self.xdg_session_unmanaged(&surface);
         }
         let Some(id) = Windows::id_of(window) else { return };
         if self.windows.by_id.remove(&id).is_none() {

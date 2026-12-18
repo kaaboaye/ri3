@@ -847,7 +847,7 @@ impl Tree {
 
     /// Moves a workspace to another output when outputs come and go, keeping the target output's visible
     /// workspace visible and giving the old output a new workspace if it would be left without one.
-    fn move_workspace_to_output(&mut self, ws: ConId, output: ConId) {
+    pub(crate) fn move_workspace_to_output(&mut self, ws: ConId, output: ConId) {
         let old_output = self.output_of(ws).unwrap();
         self.transfer_workspace(ws, output);
         if self.get(self.output_content(old_output)).nodes.is_empty() {

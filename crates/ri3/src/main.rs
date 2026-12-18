@@ -46,6 +46,7 @@ mod restart;
 mod screencast;
 mod screencopy;
 mod screenshot;
+mod session_management;
 mod shortcuts;
 mod stand_ins;
 mod state;

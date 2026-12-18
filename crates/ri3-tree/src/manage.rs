@@ -174,6 +174,62 @@ impl Tree {
         nc
     }
 
+    /// Applies saved placement from `xdg-session-management-v1` to a newly managed window before its initial configure.
+    /// `workspace` and `output` are provided when restoring a recovered or session-restored app; newly launched apps
+    /// stay on the active workspace while still restoring floating geometry and fullscreen state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_session_placement(
+        &mut self,
+        con: ConId,
+        workspace: Option<&str>,
+        output: Option<&str>,
+        floating: bool,
+        floating_rect: Option<Rect>,
+        sticky: bool,
+        fullscreen: bool,
+        owner: &Owner,
+    ) {
+        if !self.exists(con) {
+            return;
+        }
+        if let Some(ws_name) = workspace {
+            let target_ws = self.get_or_create_workspace(ws_name, owner);
+            if let Some(out_name) = output
+                && let Some(out_con) = self.output_named(out_name, owner)
+                && self.output_of(target_ws) != Some(out_con)
+            {
+                self.move_workspace_to_output(target_ws, out_con);
+            }
+            if self.workspace_of(con) != Some(target_ws) {
+                self.move_con_to_workspace(con, target_ws, false, false, owner);
+            }
+        }
+        if floating {
+            if !self.is_floating(con) {
+                self.floating_enable(con, false, owner);
+            }
+            if let Some(rect) = floating_rect
+                && let Some(fc) = self.floating_con_of(con)
+            {
+                self.get_mut(con).natural_size = false;
+                self.floating_resize(fc, rect.width, rect.height);
+                if self.output_containing_rect(rect, owner).is_some() {
+                    let r = &mut self.get_mut(fc).rect;
+                    r.x = rect.x;
+                    r.y = rect.y;
+                }
+            }
+            if sticky {
+                self.get_mut(con).sticky = true;
+            }
+        }
+        if fullscreen {
+            self.enable_fullscreen(con, FullscreenMode::Output, owner);
+            self.set_app_fullscreen(con, AppFullscreen::Asked);
+        }
+        self.announce_focus();
+    }
+
     /// The workspace of the window this one is transient for, if that belongs to the same owner and is not
     /// the focused workspace already (dialogs open next to their parent window).
     fn transient_parent_workspace(&self, info: &WindowInfo, focused: ConId) -> Option<ConId> {

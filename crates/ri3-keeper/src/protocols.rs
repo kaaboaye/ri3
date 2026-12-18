@@ -35,6 +35,28 @@ use wayland_protocols::xdg::{
     system_bell::v1::client::xdg_system_bell_v1, toplevel_drag::v1::client::xdg_toplevel_drag_manager_v1,
     toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1, xdg_output::zv1::client::zxdg_output_manager_v1,
 };
+
+mod xdg_session_management {
+    #![allow(dead_code, non_camel_case_types, unused_unsafe, unused_variables)]
+    #![allow(non_upper_case_globals, non_snake_case, unused_imports)]
+    #![allow(missing_docs, clippy::all)]
+
+    use wayland_client;
+    use wayland_client::protocol::*;
+    use wayland_protocols::xdg::shell::client::*;
+
+    pub mod __interfaces {
+        use wayland_client::backend as wayland_backend;
+        use wayland_client::protocol::__interfaces::*;
+        use wayland_protocols::xdg::shell::client::__interfaces::*;
+        wayland_scanner::generate_interfaces!("../../protocols/xdg-session-management-v1.xml");
+    }
+    use self::__interfaces::*;
+
+    wayland_scanner::generate_client_code!("../../protocols/xdg-session-management-v1.xml");
+}
+
+use xdg_session_management::xdg_session_manager_v1;
 use wayland_protocols::xwayland::{
     keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_manager_v1, shell::v1::client::xwayland_shell_v1,
 };
@@ -100,6 +122,7 @@ fn globals() -> &'static [&'static Interface] {
             xwayland_shell_v1::XwaylandShellV1::interface(),
             zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1::interface(),
             xdg_system_bell_v1::XdgSystemBellV1::interface(),
+            xdg_session_manager_v1::XdgSessionManagerV1::interface(),
             xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1::interface(),
             xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1::interface(),
             zxdg_output_manager_v1::ZxdgOutputManagerV1::interface(),
@@ -161,7 +184,7 @@ pub fn keep(interface: &str, request: &'static str) -> Keep {
         // Belong to the event they answer.
         ("wl_pointer", "set_cursor") | ("wp_cursor_shape_device_v1", "set_shape") | ("zwp_tablet_tool_v2", "set_cursor") => Keep::Nothing,
         ("wl_data_device", "start_drag") | ("wl_data_offer" | "zwp_primary_selection_offer_v1", _) => Keep::Nothing,
-        ("xdg_toplevel_drag_v1", _) => Keep::Nothing,
+        ("xdg_toplevel_drag_v1", _) | ("xdg_session_v1" | "xdg_toplevel_session_v1", _) => Keep::Nothing,
         // Keeping the pipe in `receive` would hide from the client that it has read everything.
         ("ext_data_control_offer_v1" | "zwlr_data_control_offer_v1", _) => Keep::Nothing,
         ("wl_data_device" | "zwp_primary_selection_device_v1", "set_selection") => Keep::Nothing,
@@ -208,6 +231,7 @@ pub fn farewell(interface: &str) -> Option<&'static str> {
         "zwlr_output_configuration_v1" => "cancelled",
         "wp_presentation_feedback" => "discarded",
         "zwp_tablet_v2" | "zwp_tablet_tool_v2" | "zwp_tablet_pad_v2" => "removed",
+        "xdg_session_v1" => "replaced",
         _ => return None,
     })
 }
@@ -242,6 +266,7 @@ mod tests {
             "wp_presentation",
             "ext_workspace_manager_v1",
             "zwp_tablet_manager_v2",
+            "xdg_session_manager_v1",
         ];
         for name in [
             "xdg_popup",
@@ -259,6 +284,7 @@ mod tests {
             "zwp_tablet_v2",
             "zwp_tablet_tool_v2",
             "zwp_tablet_pad_v2",
+            "xdg_session_v1",
         ] {
             let interface = managers.iter().find_map(|m| find(global(m).unwrap(), name, &mut Vec::new()));
             let interface = interface.unwrap_or_else(|| panic!("no interface {name}"));

@@ -394,3 +394,26 @@ fn floating_move_window_to_tracks_cursor_across_workspaces() {
     assert!(tree.floating_move_window_to(a, 200, 150, 240, 170, &Owner::User));
     assert_eq!(tree.workspace_of(a), Some(ws2));
 }
+
+#[test]
+fn restore_session_placement_restores_workspace_and_floating_rect() {
+    let (mut tree, _) = tree_with_output();
+    let con = tree.manage(window(1));
+    tree.restore_session_placement(
+        con,
+        Some("3"),
+        Some("OUT-1"),
+        true,
+        Some(Rect::new(100, 80, 420, 310)),
+        true,
+        false,
+        &Owner::User,
+    );
+    tree.render(&[]);
+    let ws = tree.workspace_of(con).unwrap();
+    assert_eq!(tree.get(ws).name(), "3");
+    assert!(tree.is_floating(con));
+    assert!(tree.get(con).sticky);
+    let fc = tree.floating_con_of(con).unwrap();
+    assert_eq!(tree.get(fc).rect, Rect::new(100, 80, 420, 310));
+}
