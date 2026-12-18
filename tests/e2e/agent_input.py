@@ -129,10 +129,10 @@ check("  after the key that crashed it", 50 <= (reply.get("failed_at") or 0) < 3
 check("  with a picture of what is left", "file" in reply, True)
 check("  and says which window", "fragile" in (reply.get("error") or ""), True)
 check("the next batch goes on", batch(keys(2)).get("success"), True)
-launch(f"python3 {EDITOR} fragile 55", "fragile")
+launch(f"python3 {EDITOR} fragile 30", "fragile")
 reply = batch(keys(60))
-check("without a picture too", (reply.get("success"), reply.get("code")), (False, "window_gone"))
-check("  at its end", 55 <= (reply.get("failed_at") or 0) < 60, True)
+check("without a picture too", (reply.get("success"), reply.get("code"), reply.get("error")), (False, "window_gone", reply.get("error")))
+check("  after the key that crashed it", 30 <= (reply.get("failed_at") or 0) < 60, True)
 
 print("== submitting in a file dialog")
 docs = os.path.join(WORK, "docs")

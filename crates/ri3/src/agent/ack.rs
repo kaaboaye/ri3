@@ -11,9 +11,9 @@
 //! Replies to the agent's actions wait while an app has more than [`LIMIT`] input events it has not confirmed, so the
 //! agent never runs ahead of the app by more than that. What is typed waits the same way.
 //!
-//! An app that ends (crashes, loses its connection) before it confirmed what it got leaves a note, `window_gone`: the
-//! agent hears that instead of success. An app that quits because of a key has read the question with the key, and
-//! answers before it goes.
+//! An app that ends (crashes, loses its connection) before it confirmed what it got, or with its windows still open
+//! within [`RECENT`] of the agent's input, leaves a note, `window_gone`: the agent hears that instead of success. GTK
+//! can answer before it handles the key it crashes on. An app that quits because of a key closes its windows first.
 //!
 //! X11: Xwayland reads ri3's Wayland events and the window manager's requests on two connections, so a `_NET_WM_PING`
 //! may overtake the keys before it. An answer only confirms what came before the question before it, so X11 windows
@@ -41,6 +41,9 @@ pub const LIMIT: u32 = 64;
 pub const PATIENCE: Duration = Duration::from_secs(10);
 /// A new keymap (for characters the layout does not have) costs an app like this many events: it compiles it.
 pub const KEYMAP: u32 = 8;
+/// Input an app has not confirmed for so long does not hold up pictures and waits: the app hangs, and a picture shows
+/// it as it is.
+pub const RECENT: Duration = Duration::from_secs(2);
 
 /// Who got input: what to ask, and where. A Wayland app is asked through one of its windows' `xdg_wm_base`.
 #[derive(Clone)]
@@ -92,6 +95,9 @@ struct Recipient {
     owing_since: Option<Instant>,
     /// Answers in a row since it last got input (see [`Ri3::agent_probe`]).
     quiet_rounds: u8,
+    /// The agent action it got input from last, and when.
+    touched: u64,
+    touched_at: Instant,
 }
 
 struct Asked {
@@ -102,6 +108,10 @@ struct Asked {
 }
 
 impl Recipient {
+    fn new(peer: Peer, name: String) -> Recipient {
+        Recipient { peer, name, fresh: 0, asked: None, owing_since: None, quiet_rounds: 0, touched: 0, touched_at: Instant::now() }
+    }
+
     fn unconfirmed(&self) -> u32 {
         self.fresh + self.asked.as_ref().map_or(0, |a| a.covers)
     }
@@ -119,6 +129,8 @@ pub struct Acks {
     confirmed: Option<Instant>,
     /// Whether some was not, when that was looked at last.
     was_outstanding: bool,
+    /// Counts the agent's input actions.
+    action: u64,
 }
 
 impl Acks {
@@ -127,19 +139,43 @@ impl Acks {
         self.recipients.iter().any(|r| r.unconfirmed() > 0)
     }
 
-    /// Whether the agent has to wait before it sends more.
+    /// Whether some app has input from the last [`RECENT`] it has not confirmed.
+    pub fn pending(&self) -> bool {
+        let cutoff = Instant::now().checked_sub(RECENT);
+        self.owing(cutoff).is_some()
+    }
+
+    /// Since when the oldest unconfirmed input waits that came after `cutoff`.
+    pub fn owing(&self, cutoff: Option<Instant>) -> Option<Instant> {
+        let recent = |since: &Instant| cutoff.is_none_or(|cutoff| *since >= cutoff);
+        self.recipients.iter().filter(|r| r.unconfirmed() > 0).filter_map(|r| r.owing_since).filter(recent).min()
+    }
+
+    /// An input action begins: its recipients are those whose pace it goes at.
+    pub fn begin_action(&mut self) -> u64 {
+        self.action += 1;
+        self.action
+    }
+
+    /// The last input action begun.
+    pub fn current_action(&self) -> u64 {
+        self.action
+    }
+
+    /// Whether an app that got input from `action` or later is too far behind for the agent to go on, and since when.
+    pub fn behind(&self, action: u64) -> Option<Instant> {
+        let behind = self.recipients.iter().filter(|r| r.touched >= action && r.unconfirmed() > LIMIT);
+        behind.map(|r| r.owing_since.unwrap_or_else(Instant::now)).min()
+    }
+
+    /// Whether the app that got the last input action's input is too far behind.
     pub fn backlogged(&self) -> bool {
-        self.recipients.iter().any(|r| r.unconfirmed() > LIMIT)
+        self.behind(self.action).is_some()
     }
 
     /// When the last of the input was confirmed, if it all was.
     pub fn confirmed_at(&self) -> Option<Instant> {
         if self.outstanding() { None } else { self.confirmed }
-    }
-
-    /// Since when the oldest unconfirmed input waits.
-    pub fn owing_since(&self) -> Option<Instant> {
-        self.recipients.iter().filter(|r| r.unconfirmed() > 0).filter_map(|r| r.owing_since).min()
     }
 
     /// The note of a window that went away with unconfirmed input, once.
@@ -177,7 +213,7 @@ impl Ri3 {
         let recipient = match acks.recipients.iter_mut().position(|r| r.peer == peer) {
             Some(i) => &mut acks.recipients[i],
             None => {
-                acks.recipients.push(Recipient { peer, name, fresh: 0, asked: None, owing_since: None, quiet_rounds: 0 });
+                acks.recipients.push(Recipient::new(peer, name));
                 acks.recipients.last_mut().expect("just pushed")
             }
         };
@@ -186,6 +222,8 @@ impl Ri3 {
         }
         recipient.fresh += events;
         recipient.quiet_rounds = 0;
+        recipient.touched = acks.action;
+        recipient.touched_at = Instant::now();
         acks.was_outstanding = true;
     }
 
@@ -325,22 +363,26 @@ impl Ri3 {
         self.agent_ask();
     }
 
-    /// A Wayland app's `xdg_wm_base` went away: it ended, or lost its connection.
+    /// A Wayland app's `xdg_wm_base` went away: it ended, or lost its connection. An app that quits closes its windows
+    /// first; one that still has some crashed or lost its connection, and if that was right after the agent's input, the
+    /// input may have been why.
     pub(super) fn agent_shell_gone(&mut self, client: &ShellClient) {
-        if let Some(peer) = self.agent.acks.recipients.iter().map(|r| &r.peer).find(|p| p.is(client)).cloned() {
-            self.peer_gone(&peer);
-        }
+        let Some(peer) = self.agent.acks.recipients.iter().map(|r| &r.peer).find(|p| p.is(client)).cloned() else { return };
+        let windows = self.xdg_shell_state.toplevel_surfaces().iter().any(|t| t.client() == *client);
+        let recipient = self.agent.acks.recipients.iter().find(|r| r.peer == peer).expect("found above");
+        let crashed = windows && recipient.touched_at.elapsed() < RECENT;
+        self.peer_gone(&peer, crashed);
     }
 
-    fn peer_gone(&mut self, peer: &Peer) {
+    fn peer_gone(&mut self, peer: &Peer, crashed: bool) {
         let acks = &mut self.agent.acks;
         let Some(i) = acks.recipients.iter().position(|r| r.peer == *peer) else { return };
         let recipient = acks.recipients.remove(i);
         // X11 windows close without their app ending; only a Wayland app that ends is a loss.
-        if recipient.unconfirmed() > 0 && matches!(peer, Peer::Wayland(_)) {
+        if (recipient.unconfirmed() > 0 || crashed) && matches!(peer, Peer::Wayland(_)) {
             acks.gone = Some(format!(
-                "the window {} went away before its app took the input it got last: the app crashed or lost its \
-                 connection. Take a screenshot to see what is there now",
+                "the window {} went away with its app, before or right after it took your input: the app crashed or \
+                 lost its connection (or quit without closing its windows). Take a screenshot to see what is there now",
                 recipient.name
             ));
         }
@@ -352,7 +394,7 @@ impl Ri3 {
         let dead: Vec<Peer> =
             self.agent.acks.recipients.iter().filter(|r| !r.peer.alive()).map(|r| r.peer.clone()).collect();
         for peer in dead {
-            self.peer_gone(&peer);
+            self.peer_gone(&peer, false);
         }
     }
 
@@ -371,7 +413,7 @@ impl Ri3 {
         if let Some((peer, name)) = self.input_peer(Device::Keyboard)
             && !self.agent.acks.recipients.iter().any(|r| r.peer == peer)
         {
-            self.agent.acks.recipients.push(Recipient { peer, name, fresh: 0, asked: None, owing_since: None, quiet_rounds: 0 });
+            self.agent.acks.recipients.push(Recipient::new(peer, name));
         }
         if self.agent.acks.quiet_for(rounds) {
             return true;

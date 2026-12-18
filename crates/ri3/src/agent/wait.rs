@@ -127,6 +127,9 @@ struct InputWait {
     typed: bool,
     /// Until the apps took all of it, not only all but [`super::ack::LIMIT`] events.
     all: bool,
+    /// The action whose recipients it waits for; `sync`: input from after this.
+    action: u64,
+    since: Option<Instant>,
 }
 
 struct IdleWait {
@@ -459,7 +462,7 @@ impl Ri3 {
             || self.needs_redraw
             || !self.damaged_outputs.is_empty()
             || self.frame_clock.is_scheduled()
-            || self.agent.acks.outstanding()
+            || self.agent.acks.pending()
     }
 
     fn evaluate_settle(&self, wait: &SettleWait, now: Instant) -> Decision {
@@ -504,12 +507,16 @@ impl Ri3 {
 
     /// Holds back the reply to an input action until the apps took enough of the input, or the text is typed.
     pub(super) fn defer_input_reply(&mut self, client_id: u64, message_type: u32, reply: Value, typed: bool) -> Option<Value> {
-        self.start_input_wait(client_id, message_type, InputWait { reply, typed, all: false })
+        let action = self.agent.acks.current_action();
+        self.start_input_wait(client_id, message_type, InputWait { reply, typed, all: false, action, since: None })
     }
 
-    /// `sync`: answers once the apps took all of the agent's input. A batch ends with it.
+    /// `sync`: answers once the apps took all of the agent's input. A batch ends with it. Input an app has not taken
+    /// for longer than [`super::ack::PATIENCE`] is not waited for: that app hung before, and was reported.
     pub(super) fn start_sync(&mut self, client_id: u64, message_type: u32) -> Option<Value> {
-        self.start_input_wait(client_id, message_type, InputWait { reply: json!({ "success": true }), typed: true, all: true })
+        let since = Instant::now().checked_sub(super::ack::PATIENCE);
+        let wait = InputWait { reply: json!({ "success": true }), typed: true, all: true, action: 0, since };
+        self.start_input_wait(client_id, message_type, wait)
     }
 
     fn start_input_wait(&mut self, client_id: u64, message_type: u32, wait: InputWait) -> Option<Value> {
@@ -532,12 +539,11 @@ impl Ri3 {
             return Some(Failure::new("no_text_field", message).reply());
         }
         let acks = &self.agent.acks;
-        let behind = if wait.all { acks.outstanding() } else { acks.backlogged() };
+        let owing = if wait.all { acks.owing(wait.since) } else { acks.behind(wait.action) };
         let typing = wait.typed && self.agent.typing.pending() > 0;
-        if !behind && !typing {
+        if owing.is_none() && !typing {
             return Some(wait.reply.clone());
         }
-        let owing = acks.owing_since().filter(|_| behind);
         if owing.is_some_and(|since| now >= since + super::ack::PATIENCE) {
             let left = self.agent.typing.pending();
             let mut message = format!(
@@ -611,9 +617,9 @@ impl Ri3 {
             return Some(Failure::new("window_gone", note).reply());
         }
         self.track_idle_focus(wait, now);
-        let busy = self.agent.typing.pending() > 0 || self.layouts.holds_frames() || self.agent.acks.outstanding();
+        let busy = self.agent.typing.pending() > 0 || self.layouts.holds_frames() || self.agent.acks.pending();
         if busy {
-            wait.quiet_since = wait.quiet_since.max(self.agent.acks.owing_since().unwrap_or(now).min(now));
+            wait.quiet_since = now;
         }
         // Asked twice since its last input: it also went through what it queued for itself.
         let answered = !busy && self.agent_probe(2);
@@ -735,8 +741,10 @@ impl Ri3 {
                 },
                 WaitKind::Window(win_wait) => win_wait.deadline,
                 WaitKind::Change(chg) => chg.deadline,
-                WaitKind::Input(_) => {
-                    self.agent.acks.owing_since().map_or(now + super::ack::PATIENCE, |since| since + super::ack::PATIENCE)
+                WaitKind::Input(input) => {
+                    let acks = &self.agent.acks;
+                    let owing = if input.all { acks.owing(input.since) } else { acks.behind(input.action) };
+                    owing.map_or(now + super::ack::PATIENCE, |since| since + super::ack::PATIENCE)
                 }
                 WaitKind::Idle(idle) => idle.deadline.min((idle.quiet_since + idle.quiet).max(now)),
             })

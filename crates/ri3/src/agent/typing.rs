@@ -334,7 +334,7 @@ impl Ri3 {
                     let answered = typing.sent.is_none_or(|(before, at)| before != commits || at.elapsed() >= ANSWER);
                     let quiet = typing.seen.is_none_or(|(_, at)| at.elapsed() >= QUIET);
                     // After a click, the text goes to the field the click put the text cursor in.
-                    let taken = !self.agent.acks.outstanding();
+                    let taken = !self.agent.acks.pending();
                     if !(answered && quiet && taken) && !hurry {
                         self.agent.typing.queue.push_front(Piece::Text(text));
                         return self.look_again();
@@ -371,7 +371,7 @@ impl Ri3 {
             return None;
         }
         // First the app takes the click that may have put the text cursor into a field.
-        if self.agent.acks.outstanding() {
+        if self.agent.acks.pending() {
             return Some(true);
         }
         let since = *self.agent.typing.field_wait.get_or_insert_with(Instant::now);

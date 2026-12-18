@@ -515,6 +515,9 @@ impl Ri3 {
         if input && let Some(note) = self.agent.acks.take_gone() {
             return Some(error("window_gone", note));
         }
+        if input {
+            self.agent.acks.begin_action();
+        }
         let settle = match wait::SettleMode::parse(&r["settle"]) {
             Ok(settle) => settle.filter(|_| self.agent_name.is_some()),
             Err(failure) => return Some(failure.reply()),
