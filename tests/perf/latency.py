@@ -82,6 +82,11 @@ class Framebuffer:
     def __init__(self, path, size, ipc):
         self.ipc = ipc
         width, height = map(int, size.split("x"))
+        # ri3 may take its IPC socket a moment before its screen, more so on a busy machine.
+        for _ in range(200):
+            if os.path.exists(path) and os.path.getsize(path):
+                break
+            time.sleep(0.05)
         with open(path, "rb") as file:
             self.memory = mmap.mmap(file.fileno(), 0, prot=mmap.PROT_READ)
         start, stride = 0, width * 4
