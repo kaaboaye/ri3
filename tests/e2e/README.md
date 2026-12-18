@@ -41,7 +41,8 @@ restarts ri3), `app-shortcuts-chromium.sh` and `app-shortcuts-electron.sh` (the 
 /src/tests/e2e/ipc-clients.config`, where ri3 loses patience sooner.
 
 `x11-frames.sh` records every frame (`RI3_HEADLESS_RECORD`) on a 3840x2160 output and looks for black where X11 windows
-(xterm, and GTK 3 with `_NET_WM_SYNC_REQUEST`) grow or open; `frames.py` reads the recording.
+(xterm, and GTK 3 with `_NET_WM_SYNC_REQUEST`) grow or open; `frames.py` reads the recording. `x11-redraw.sh` counts
+the frames of each change that resizes xterm: one, with what xterm drew, as its commits are held back while it draws.
 
 `outputs.sh` (monitor setup: scale, rotation, wlr-output-management) needs two outputs and its own config:
 

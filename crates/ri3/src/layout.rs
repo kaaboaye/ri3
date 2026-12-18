@@ -57,6 +57,8 @@ const TIMEOUT: Duration = Duration::from_millis(30);
 /// client finishes clearing and redrawing before Xwayland commits the buffer. On monitors in step with vblank, held
 /// up to [`X11_COMMIT_MARGIN`] before the frame deadline (costing nothing).
 const X11_HOLD_MAX: Duration = Duration::from_millis(5);
+/// Overrides [`X11_HOLD_MAX`] in milliseconds, for tests.
+const X11_HOLD_ENV: &str = "RI3_X11_HOLD_MS";
 /// Margin before a monitor's vblank render deadline to allow held X11 commits so Xwayland delivers the buffer in time.
 const X11_COMMIT_MARGIN: Duration = Duration::from_millis(2);
 /// Overrides [`TIMEOUT`] in milliseconds, for tests.
@@ -97,6 +99,8 @@ pub struct Layouts {
     /// they redraw a resize or initial map, and the timer that releases them.
     x11_held_commits: Vec<WindowId>,
     x11_commit_timer: Option<(RegistrationToken, Instant)>,
+    /// See [`X11_HOLD_MAX`].
+    x11_hold: Duration,
 }
 
 /// How many quick answers in a row make a slow window worth waiting for again.
@@ -151,6 +155,7 @@ impl Default for Layouts {
             chained: false,
             x11_held_commits: Vec::new(),
             x11_commit_timer: None,
+            x11_hold: ms(X11_HOLD_ENV).unwrap_or(X11_HOLD_MAX),
         }
     }
 }
@@ -348,7 +353,7 @@ impl Ri3 {
         let wait = self.answer_wait(now, output)?;
         let until = wait.until.checked_sub(X11_COMMIT_MARGIN)?;
         // On a monitor in step with vblank, holding until shortly before the frame deadline costs nothing.
-        let cap = if wait.costs { X11_HOLD_MAX } else { self.layouts.timeout };
+        let cap = if wait.costs { self.layouts.x11_hold } else { self.layouts.timeout };
         let until = until.min(now + cap);
         (until > now).then_some(until)
     }
