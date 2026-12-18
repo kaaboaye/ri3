@@ -3,6 +3,7 @@
 #   ./dev build-image        rebuild the image
 #   RI3_NESTED=1 ./dev ...   also expose the host display (Wayland or X11), to show a nested ri3 window
 #   RI3_DEV_IMAGE=name ./dev ...   use another image (e.g. one being tried out before ri3-dev is rebuilt)
+#   RI3_PERF=1 ./dev ...     may use the processor's counters and perf (tests/perf/README.md), for this command only
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -34,6 +35,14 @@ if [[ -n "${RI3_NESTED:-}" ]]; then
     else
         args+=(-e DISPLAY -v /tmp/.X11-unix:/tmp/.X11-unix:ro -v "${HOME}/.Xauthority:/home/dev/.Xauthority:ro")
     fi
+fi
+
+if [[ -n "${RI3_PERF:-}" ]]; then
+    # perf_event_open(2) passes Docker's seccomp filter with CAP_PERFMON, which also lifts the host's
+    # perf_event_paranoid; CAP_SYSLOG lets perf read the kernel's symbols. capsh starts as root and hands both on to the
+    # image's user as ambient capabilities, so that what runs is not root and its files are the user's.
+    args+=(--cap-add PERFMON --cap-add SYSLOG --user root -e HOME=/home/dev)
+    set -- capsh --keep=1 --user=dev --inh=cap_perfmon,cap_syslog --addamb=cap_perfmon,cap_syslog -- -c 'exec "$@"' sh "$@"
 fi
 
 exec docker run "${args[@]}" "${image}" "$@"

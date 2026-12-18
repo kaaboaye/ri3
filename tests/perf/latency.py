@@ -21,6 +21,8 @@ import sys
 import tempfile
 import time
 
+import cpu
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Equal shares of the machine, so all can be measured side by side under the same conditions: the processors of the
 # window manager and its clients, and the one that watches. "before" is another build of ri3 (--before).
@@ -125,6 +127,7 @@ class Framebuffer:
             time.sleep(0.0002)
         for _ in commands:
             self.ipc.receive()
+        self.span = (last - begun) * 1000 if last and last > sent else None
         return ((first - begun) * 1000, (last - sent) * 1000) if last and last > sent else None
 
 
@@ -153,6 +156,7 @@ class Timings:
                 seen += [at + t / 1000 for t in [change.get("presented"), *late] if t is not None]
             if now - max(seen, default=begun) > (quiet if seen and max(seen) > sent else 2):
                 break
+        self.span = (max(seen) - begun) * 1000 if seen and max(seen) > sent else None
         return ((min(seen) - begun) * 1000, (max(seen) - sent) * 1000) if seen and max(seen) > sent else None
 
 
@@ -215,6 +219,7 @@ class Desktop:
             self.ipc = self.connect(path)
             in_memory = self.options.backend == "headless" and not self.options.timings
             self.watcher = Framebuffer(f"{self.directory}/HEADLESS-1", self.options.size, self.ipc) if in_memory else Timings(self.ipc)
+        self.roots = [process.pid for process in self.processes]
         time.sleep(1)
 
     def stop(self):
@@ -256,8 +261,10 @@ class Bench:
 
     def measure(self, operation, *commands):
         watcher = self.desktop.watcher
+        counted = self.work.begin(operation)
         times = watcher.watch(commands, 0.03, self.quiet)
-        result = {"desktop": self.desktop.which, "clients": self.clients, "operation": operation, "times": times}
+        result = {"desktop": self.desktop.which, "clients": self.clients, "operation": operation, "times": times,
+                  **self.work.end(operation, counted, watcher)}
         if isinstance(watcher, Framebuffer) and watcher.details:
             # Ask after the picture settled. The midpoint of the round trip approximates when ri3 measured "ago".
             start = time.monotonic()
@@ -281,10 +288,16 @@ class Bench:
             self.wait_windows(i + 2)
         self.command("mark it")
         time.sleep(1.5)
+        self.work = cpu.Work(self.desktop, clients)
+        idle = self.work.idle(self.desktop.options.idle if self.work.enabled else 0)
+        if idle:
+            self.emit({"desktop": self.desktop.which, "clients": clients, **idle})
+        held = self.work.memory()
         count = len(windows) + 1
         for number in range(rounds + 1):
             # The first round warms up caches and is not counted.
             measure = self.measure if number else lambda _, *commands: self.desktop.watcher.watch(commands, 0.03, self.quiet)
+            self.work.round(number)
             measure("open", self.program(opened))
             self.wait_windows(count + 1)
             measure("close", "kill")
@@ -311,6 +324,12 @@ class Bench:
             measure("send away", "[con_mark=it] move container to workspace 1, focus")
             measure("six quick keys", "resize set width 60 ppt", "resize set width 70 ppt", "resize set width 60 ppt",
                     "resize set width 50 ppt", "focus left", "focus right")
+        if held is not None:
+            self.emit({"desktop": self.desktop.which, "clients": clients, "operation": "memory", "start": held,
+                       "end": self.work.memory(), **self.work.counted()})
+        error = self.work.close()
+        if error:
+            print(error, file=sys.stderr)
         self.command("[all] kill")
         self.wait_windows(0)
 
@@ -341,6 +360,7 @@ def report(results, desktops):
                 missed = f" -{len(times) - len(seen)}" if len(seen) < len(times) else ""
                 line += f"{statistics.median(first):>10.1f} |{statistics.median(last):>6.1f}{percentile(last, 0.95):>7.1f}{missed:1}"
             print(line.rstrip())
+    cpu.report(results, desktops, {name: clients[0] for name, clients in CLIENTS.items()}, OPERATIONS)
 
 
 def child(options):
@@ -349,7 +369,8 @@ def child(options):
     directory = tempfile.mkdtemp(prefix="ri3-latency-")
     desktop = Desktop(options.child, options, directory)
     try:
-        desktop.start()
+        with cpu.starting(options, directory):
+            desktop.start()
         if options.details and desktop.which != "i3" and isinstance(desktop.watcher, Framebuffer):
             desktop.watcher.details = True
         for _ in range(BUSY_LOOPS if options.load else 0):
@@ -394,6 +415,7 @@ def main():
     parser.add_argument("--details", action="store_true", help="include ri3 layout timings alongside headless framebuffer times in --json")
     parser.add_argument("--here", action="store_true", help="the ri3 this runs in, by its own account")
     parser.add_argument("--child", help=argparse.SUPPRESS)
+    cpu.add_arguments(parser)
     options = parser.parse_args()
     if options.details and (not options.json or options.timings or options.here or options.backend != "headless" or options.only == "i3"):
         parser.error("--details needs --json and a headless ri3 watched through its framebuffer")

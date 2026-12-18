@@ -37,6 +37,9 @@ RUN pacman -S --noconfirm --needed wlsunset waybar wayvnc vulkan-tools vulkan-sw
 # For tests/visual: contact sheets and videos of recorded frames.
 RUN pacman -S --noconfirm --needed ffmpeg python-pillow && pacman -Scc --noconfirm
 
+# For tests/perf: perf counts and profiles (RI3_PERF=1 ./dev), heaptrack finds where allocations come from.
+RUN pacman -S --noconfirm --needed perf heaptrack && pacman -Scc --noconfirm
+
 ARG UID=1000
 ARG GID=1000
 RUN groupadd -g ${GID} dev && useradd -m -u ${UID} -g ${GID} dev \
