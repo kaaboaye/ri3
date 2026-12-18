@@ -127,7 +127,13 @@ wait_for "grep -q '^enabled' $work/ic2.out" || { fail "Enable failed"; finish; }
 sleep 0.2
 "$BIN/ri3-agent" user-screenshot -o "$OUT/input-capture-armed.png" >/dev/null
 
-# ----- 3. Crossing right barrier activates capture and redirects input to EIS -----
+# ----- 3. Crossing right barrier with held button/key does NOT activate (#3); clean crossing activates -----
+"$PC" vpointer abs 980 500 drag 50 0 >/dev/null
+sleep 0.2
+ic_status | jq -e '.capturing == false' >/dev/null \
+    && pass "crossing barrier while a local mouse button is held does not activate InputCapture" \
+    || fail "InputCapture activated while local mouse button was held"
+
 # Move pointer near right edge (x=1250, y=360), then push past x=1280 with relative motion.
 "$PC" vpointer abs 980 500 rel 50 0 >/dev/null
 wait_for "grep -q '^activated id=.*barrier=1' $work/ic2.out" && pass "crossing right edge triggered Activated(barrier=1)" || { fail "barrier did not trigger: $(cat "$work/ic2.out")"; finish; }
@@ -221,20 +227,21 @@ exec 3>&-
 wait "$pid2" 2>/dev/null
 rm -f "$work/cmd"
 
-# #6: Pointer-only InputCapture (--capabilities 2) captures pointer without swallowing keyboard!
+# #2 (second review): Partially bound EIS receiver (session granted keyboard+pointer, client binds ONLY pointer)
+# must capture ONLY pointer and must NOT swallow local keyboard; clicking [Stop] during active capture stops it!
 mkfifo "$work/cmd_ptr"
-"$IC" --app org.ri3.CaptureTest --capabilities 2 <"$work/cmd_ptr" >"$work/ic_ptr.out" 2>"$OUT/input-capture-ptr.log" &
+"$IC" --app org.ri3.CaptureTest --capabilities 3 <"$work/cmd_ptr" >"$work/ic_ptr.out" 2>"$OUT/input-capture-ptr.log" &
 pid_ptr=$!
 exec 3>"$work/cmd_ptr"
-wait_for "ic_status | jq -e '.prompt.kind == \"consent\"'" || { fail "pointer-only consent did not open"; finish; }
+wait_for "ic_status | jq -e '.prompt.kind == \"consent\"'" || { fail "partial-bind consent did not open"; finish; }
 $M -t input-capture '{"action":"allow"}' | jq -e '.success' >/dev/null
-wait_for "grep -q '^started capabilities=2' $work/ic_ptr.out" || { fail "pointer-only start failed"; finish; }
+wait_for "grep -q '^started capabilities=3' $work/ic_ptr.out" || { fail "partial-bind start failed"; finish; }
 echo "zones" >&3
 wait_for "grep -q '^zones set=' $work/ic_ptr.out"
 zs_ptr=$(grep '^zones ' "$work/ic_ptr.out" | tail -n1 | sed -n 's/zones set=\([0-9]*\) .*/\1/p')
 echo "barriers $zs_ptr 1:1280,0,1280,719" >&3
 wait_for "grep -q '^barriers failed=' $work/ic_ptr.out"
-echo "eis_connect" >&3
+echo "eis_connect_pointer_only" >&3
 wait_for "grep -q '^eis_ready' $work/ic_ptr.out"
 echo "enable" >&3
 wait_for "grep -q '^enabled' $work/ic_ptr.out"
@@ -243,9 +250,15 @@ wait_for "grep -q '^activated id=' $work/ic_ptr.out"
 clear_keys
 wtype -k z
 wait_for "grep -q '^key z' $work/keys" \
-    && pass "pointer-only InputCapture does not swallow local keyboard" \
-    || fail "pointer-only InputCapture swallowed keyboard"
-$M -t input-capture '{"action":"stop","all":true}' >/dev/null
+    && pass "partially bound EIS receiver (pointer-only on kbd+ptr session) does not swallow local keyboard" \
+    || fail "partially bound EIS receiver swallowed local keyboard"
+
+# #1 (second review): Clicking [Stop] at local cursor position during active pointer capture stops InputCapture!
+sleep 0.2
+"$PC" vpointer abs 975 25 click >/dev/null
+wait_for "ic_status | jq -e '.sessions == [] and .capturing == false'" 50 \
+    && pass "clicking [Stop] pill stops InputCapture even while pointer capture is active" \
+    || fail "clicking [Stop] pill during active InputCapture did not stop session"
 echo quit >&3
 exec 3>&-
 wait "$pid_ptr" 2>/dev/null

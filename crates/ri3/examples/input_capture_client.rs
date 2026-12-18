@@ -65,7 +65,7 @@ fn parse_args() -> Options {
     o
 }
 
-fn connect_eis_receiver(fd: std::os::fd::OwnedFd, expected_devices: u32) -> UnixStream {
+fn connect_eis_receiver(fd: std::os::fd::OwnedFd, bind_caps: BitFlags<DeviceCapability>, expected_devices: u32) -> UnixStream {
     let stream = UnixStream::from(fd);
     let handle = stream.try_clone().expect("clone EIS stream");
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -81,11 +81,7 @@ fn connect_eis_receiver(fd: std::os::fd::OwnedFd, expected_devices: u32) -> Unix
             };
             match event {
                 EiEvent::SeatAdded(ev) => {
-                    let caps = BitFlags::from(DeviceCapability::Keyboard)
-                        | DeviceCapability::Pointer
-                        | DeviceCapability::Button
-                        | DeviceCapability::Scroll;
-                    ev.seat.bind_capabilities(caps);
+                    ev.seat.bind_capabilities(bind_caps);
                     let _ = conn.flush();
                 }
                 EiEvent::DeviceAdded(ev) => {
@@ -309,9 +305,24 @@ async fn run(o: Options) -> zbus::Result<u32> {
                 }
             }
             ["eis_connect"] => {
+                let all_caps = BitFlags::from(DeviceCapability::Keyboard)
+                    | DeviceCapability::Pointer
+                    | DeviceCapability::Button
+                    | DeviceCapability::Scroll;
                 match conn.call_method(Some(DEST), PATH, Some(IC), "ConnectToEIS", &(&session, Vardict::new())).await {
                     Ok(reply) => match reply.body().deserialize::<zbus::OwnedFd>() {
-                        Ok(fd) => eis_handle = Some(connect_eis_receiver(fd.into(), expected_devices.max(1))),
+                        Ok(fd) => eis_handle = Some(connect_eis_receiver(fd.into(), all_caps, expected_devices.max(1))),
+                        Err(err) => say(&format!("eis_error {err}")),
+                    },
+                    Err(err) => say(&format!("eis_error {err}")),
+                }
+            }
+            ["eis_connect_pointer_only"] => {
+                let ptr_caps =
+                    BitFlags::from(DeviceCapability::Pointer) | DeviceCapability::Button | DeviceCapability::Scroll;
+                match conn.call_method(Some(DEST), PATH, Some(IC), "ConnectToEIS", &(&session, Vardict::new())).await {
+                    Ok(reply) => match reply.body().deserialize::<zbus::OwnedFd>() {
+                        Ok(fd) => eis_handle = Some(connect_eis_receiver(fd.into(), ptr_caps, 1)),
                         Err(err) => say(&format!("eis_error {err}")),
                     },
                     Err(err) => say(&format!("eis_error {err}")),

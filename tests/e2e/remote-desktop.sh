@@ -170,6 +170,18 @@ echo "keysym 98 1" >&3
 echo "keysym 98 0" >&3
 wait_for "grep -q '^key a' $work/keys && grep -q '^key b' $work/keys" && pass "D-Bus NotifyKeyboardKeycode/Keysym reach focused window (out-of-range keycode safely ignored)" || fail "D-Bus keys missing: $(keys_seen)"
 
+# #4 (second review): Unheld remote key/button releases must NOT be forwarded to the shared seat!
+clear_logs
+echo "key 30 0" >&3
+echo "key 42 0" >&3
+echo "button 272 0" >&3
+sleep 0.2
+if grep -q '^up ' "$work/keys" || grep -q '^button ' "$work/ptr"; then
+    fail "unheld remote release leaked to windows: keys='$(keys_seen)' ptr='$(ptr_seen)'"
+else
+    pass "unheld remote key and button releases are ignored (cannot bypass rate limit or release local input)"
+fi
+
 # Direct D-Bus pointer motion + button + #3 extreme/NaN scroll values + normal scroll
 clear_logs
 echo "motion 960 360" >&3

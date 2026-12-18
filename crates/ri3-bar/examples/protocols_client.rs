@@ -468,6 +468,14 @@ impl App {
                     pointer.frame();
                     pointer.button(time + 5, 0x110, wl_pointer::ButtonState::Released);
                 }
+                "drag" => {
+                    let (dx, dy) = (number(actions.next()), number(actions.next()));
+                    pointer.button(time, 0x110, wl_pointer::ButtonState::Pressed);
+                    pointer.frame();
+                    pointer.motion(time + 5, dx, dy);
+                    pointer.frame();
+                    pointer.button(time + 10, 0x110, wl_pointer::ButtonState::Released);
+                }
                 "scroll" => {
                     pointer.axis_source(wl_pointer::AxisSource::Wheel);
                     let clicks = number(actions.next());
