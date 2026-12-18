@@ -476,3 +476,50 @@ fn restore_session_placement_does_not_move_existing_workspace_between_outputs() 
     assert_eq!(tree.output_of(ws9), Some(out2));
     assert_eq!(tree.output_of(tree.workspace_named(&Owner::User, "1").unwrap()), Some(out1));
 }
+
+#[test]
+fn event_mask_and_direct_json_serialization() {
+    use ri3_ipc::EventType;
+
+    let (mut tree, _) = tree_with_output();
+    tree.take_events();
+
+    // Mask 0 records nothing while still updating announced_focus.
+    tree.set_event_mask(0);
+    let a = tree.manage(window(1));
+    let b = tree.manage(window(2));
+    tree.run_command_str("workspace 2", &Owner::User);
+    assert!(tree.take_events().is_empty());
+
+    // Direct JSON serialization matches serde_json::Value dump_tree.
+    tree.render(&[]);
+    let parsed: serde_json::Value = serde_json::from_slice(&tree.dump_tree_json()).unwrap();
+    assert_eq!(parsed, tree.dump_tree());
+
+    // Subscribing only to Window skips Workspace events and produces valid JSON matching dump_node.
+    tree.set_event_mask(EventType::Window.bit());
+    tree.run_command_str("workspace 1", &Owner::User);
+    tree.run_command_str("focus left", &Owner::User);
+    let events = tree.take_events();
+    assert!(!events.is_empty());
+    assert!(events.iter().all(|e| e.event_type == EventType::Window));
+    let last: serde_json::Value = serde_json::from_slice(&events.last().unwrap().payload).unwrap();
+    assert_eq!(last["change"], "focus");
+    assert_eq!(last["container"]["id"], a.0);
+    assert_eq!(last["container"]["output"], "OUT-1");
+    assert_eq!(last["container"], tree.dump_node(a));
+    let _ = b;
+}
+
+#[test]
+fn fullscreen_con_handles_large_tree_bfs() {
+    let (mut tree, _) = tree_with_output();
+    let mut last = ConId(0);
+    for i in 1..=70u64 {
+        last = tree.manage(window(i));
+    }
+    tree.run_command_str("fullscreen enable", &Owner::User);
+    let ws = tree.workspace_of(last).unwrap();
+    assert_eq!(tree.fullscreen_con(ws, FullscreenMode::Output), Some(last));
+    assert_eq!(tree.fullscreen_con(last, FullscreenMode::Output), None);
+}

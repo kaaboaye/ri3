@@ -116,6 +116,11 @@ pub enum EventType {
 }
 
 impl EventType {
+    /// Single-bit mask identifying this event type in subscription bitmasks.
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as u32 & !EVENT_MASK)
+    }
+
     /// The name used in `SUBSCRIBE` payloads.
     pub fn name(self) -> &'static str {
         match self {

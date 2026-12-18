@@ -2,7 +2,7 @@
 //! waits for it: what its socket does not take at once waits in a queue of its own, in order. Like in i3, a client that
 //! takes nothing for `ipc_kill_timeout` (10 seconds) is disconnected.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -39,13 +39,15 @@ pub struct IpcClients {
     postponed: Vec<u64>,
     /// The program last logged for having too many connections.
     crowding: Option<i32>,
+    /// Bitmask of [`EventType::bit`] subscribed to by at least one connected client.
+    subscribed_mask: u32,
 }
 
 struct IpcClient {
     stream: Rc<UnixStream>,
     pid: i32,
     decoder: Decoder,
-    subscriptions: HashSet<u32>,
+    subscriptions: u32,
     outbox: Outbox,
     /// Watches for requests.
     reader: RegistrationToken,
@@ -120,14 +122,29 @@ impl IpcClients {
     }
 
     pub fn is_subscribed(&self, client: u64, event: EventType) -> bool {
-        self.clients.get(&client).is_some_and(|c| c.subscriptions.contains(&(event as u32)))
+        self.clients.get(&client).is_some_and(|c| c.subscriptions & event.bit() != 0)
+    }
+
+    pub fn has_subscribers(&self, event: EventType) -> bool {
+        self.subscribed_mask & event.bit() != 0
+    }
+
+    pub fn subscribed_mask(&self) -> u32 {
+        self.subscribed_mask
     }
 
     /// Returns whether the client is still there.
     pub fn subscribe(&mut self, client: u64, events: impl IntoIterator<Item = EventType>) -> bool {
         let Some(client) = self.clients.get_mut(&client) else { return false };
-        client.subscriptions.extend(events.into_iter().map(|event| event as u32));
+        for event in events {
+            client.subscriptions |= event.bit();
+            self.subscribed_mask |= event.bit();
+        }
         true
+    }
+
+    fn recompute_subscribed_mask(&mut self) {
+        self.subscribed_mask = self.clients.values().fold(0, |mask, c| mask | c.subscriptions);
     }
 
     /// The oldest connection of the program that has the most.
@@ -173,7 +190,7 @@ impl Ri3 {
             stream,
             pid,
             decoder: Decoder::with_limit(LONGEST_REQUEST),
-            subscriptions: HashSet::new(),
+            subscriptions: 0,
             outbox: Outbox::new(),
             reader,
             waiting: None,
@@ -189,6 +206,10 @@ impl Ri3 {
     fn remove_ipc_client(&mut self, id: u64) {
         self.cancel_agent_waits(id);
         let Some(client) = self.ipc_clients.clients.remove(&id) else { return };
+        if client.subscriptions != 0 {
+            self.ipc_clients.recompute_subscribed_mask();
+            self.tree.set_event_mask(self.ipc_clients.subscribed_mask());
+        }
         // Tells the client, and wakes the event loop. Its sources go once all events of this turn are handled, as there may
         // be more for them.
         let _ = client.stream.shutdown(Shutdown::Both);
@@ -407,12 +428,15 @@ impl Ri3 {
 
     /// Sends an already serialized event to every client subscribed to it.
     pub fn broadcast_json(&mut self, event: EventType, bytes: &[u8]) {
-        let subscribed = |client: &IpcClient| client.subscriptions.contains(&(event as u32));
+        if !self.ipc_clients.has_subscribers(event) {
+            return;
+        }
+        let bit = event.bit();
         let ids: Vec<(u64, bool)> = self
             .ipc_clients
             .clients
             .iter()
-            .filter(|(_, client)| subscribed(client))
+            .filter(|(_, client)| client.subscriptions & bit != 0)
             .map(|(&id, client)| (id, client.outbox.bytes > TOO_MUCH))
             .collect();
         if ids.is_empty() {

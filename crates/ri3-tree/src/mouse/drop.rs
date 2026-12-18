@@ -214,7 +214,7 @@ impl Tree {
                     self.activate(old, owner);
                 }
                 // The container moved even when the directional move found nowhere to go.
-                let moved = |e: &crate::IpcEvent| e.event_type == EventType::Window && e.payload["change"] == "move";
+                let moved = |e: &crate::IpcEvent| e.event_type == EventType::Window && e.change == "move";
                 if !self.events[events..].iter().any(moved) {
                     self.push_event(Event::window("move", dragged));
                 }

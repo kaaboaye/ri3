@@ -635,7 +635,7 @@ impl Ri3 {
         self.sync_xdg_sessions();
         self.session_management.save_if_dirty();
         self.save();
-        self.broadcast(ri3_ipc::EventType::Shutdown, &serde_json::json!({ "change": "restart" }));
+        self.broadcast_json(ri3_ipc::EventType::Shutdown, br#"{"change":"restart"}"#);
         self.end_casts("ri3 restarts");
         self.restarting = true;
         self.loop_signal.stop();

@@ -23,6 +23,9 @@ pub struct Tree {
     /// Name of the previously focused workspace per owner, for `workspace back_and_forth`.
     pub previous_workspace: HashMap<Owner, String>,
     pub(crate) events: Vec<IpcEvent>,
+    /// Bitmask of [`ri3_ipc::EventType::bit`] currently subscribed to. Defaults to all events so
+    /// standalone callers and unit tests observe them; the compositor updates it from IPC clients.
+    event_mask: u32,
     /// Effects produced outside of [`Tree::run_commands`] (by `for_window` rules), see [`Tree::take_effects`].
     pub(crate) pending_effects: Vec<Effect>,
     /// The user's focused window as last announced with a `window::focus` event.
@@ -45,6 +48,7 @@ impl Tree {
             focused: HashMap::new(),
             previous_workspace: HashMap::new(),
             events: Vec::new(),
+            event_mask: u32::MAX,
             pending_effects: Vec::new(),
             announced_focus: None,
             user_pointer: None,
@@ -980,7 +984,15 @@ impl Tree {
         Some(next)
     }
 
+    /// Sets which IPC event types are serialized and queued (bitmask of [`ri3_ipc::EventType::bit`]).
+    pub fn set_event_mask(&mut self, mask: u32) {
+        self.event_mask = mask;
+    }
+
     pub(crate) fn push_event(&mut self, event: Event) {
+        if self.event_mask & event.event_type().bit() == 0 {
+            return;
+        }
         let event = self.serialize_event(event);
         self.events.push(event);
     }

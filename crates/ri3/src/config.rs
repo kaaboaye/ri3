@@ -180,7 +180,7 @@ impl Ri3 {
         self.run_startup_execs(false);
         self.apply_layout();
         self.announce_shortcuts();
-        self.broadcast(ri3_ipc::EventType::Workspace, &serde_json::json!({ "change": "reload" }));
+        self.broadcast_json(ri3_ipc::EventType::Workspace, br#"{"change":"reload"}"#);
         self.restart_bars();
         self.stop_nagbars();
         self.show_config_errors();

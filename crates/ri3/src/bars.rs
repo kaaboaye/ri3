@@ -224,6 +224,9 @@ impl Ri3 {
     }
 
     fn broadcast_bar_config(&mut self, index: usize) {
+        if !self.ipc_clients.has_subscribers(EventType::BarconfigUpdate) {
+            return;
+        }
         let json = serde_json::to_vec(&bar_reply(&self.config.config.bars[index])).expect("bar config serializes");
         self.broadcast_json(EventType::BarconfigUpdate, &json);
     }
@@ -381,9 +384,11 @@ impl Ri3 {
                 updates.push(reply::BarStateUpdate { id: bar.id.clone(), visible_by_modifier: visible });
             }
         }
-        for update in updates {
-            let json = serde_json::to_vec(&update).expect("bar state serializes");
-            self.broadcast_json(EventType::BarStateUpdate, &json);
+        if !updates.is_empty() && self.ipc_clients.has_subscribers(EventType::BarStateUpdate) {
+            for update in updates {
+                let json = serde_json::to_vec(&update).expect("bar state serializes");
+                self.broadcast_json(EventType::BarStateUpdate, &json);
+            }
         }
     }
 }

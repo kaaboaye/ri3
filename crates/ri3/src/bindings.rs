@@ -95,22 +95,36 @@ impl Ri3 {
     /// Runs a binding's command for the user and announces it to IPC subscribers. Mouse bindings run on the
     /// clicked container, like i3's `[con_id=…] command`.
     pub fn run_binding(&mut self, binding: &Binding, con: Option<ri3_tree::ConId>) {
-        let (symbol, code) = match &binding.input {
-            BindingInput::Keysym(s) => (Some(s.clone()), 0),
-            BindingInput::Keycode(c) => (None, *c),
-            BindingInput::Button(b) => (None, *b),
-        };
-        let payload = serde_json::json!({
-            "change": "run",
-            "binding": {
-                "command": binding.command,
-                "event_state_mask": modifier_names(binding.modifiers),
-                "input_code": code,
-                "symbol": symbol,
-                "input_type": if matches!(binding.input, BindingInput::Button(_)) { "mouse" } else { "keyboard" },
+        self.broadcast_with(ri3_ipc::EventType::Binding, || {
+            #[derive(serde::Serialize)]
+            struct BindingDetails<'a> {
+                command: &'a str,
+                event_state_mask: Vec<&'static str>,
+                input_code: u32,
+                symbol: Option<&'a str>,
+                input_type: &'static str,
+            }
+            #[derive(serde::Serialize)]
+            struct BindingEvent<'a> {
+                change: &'static str,
+                binding: BindingDetails<'a>,
+            }
+            let (symbol, code) = match &binding.input {
+                BindingInput::Keysym(s) => (Some(s.as_str()), 0),
+                BindingInput::Keycode(c) => (None, *c),
+                BindingInput::Button(b) => (None, *b),
+            };
+            BindingEvent {
+                change: "run",
+                binding: BindingDetails {
+                    command: &binding.command,
+                    event_state_mask: modifier_names(binding.modifiers),
+                    input_code: code,
+                    symbol,
+                    input_type: if matches!(binding.input, BindingInput::Button(_)) { "mouse" } else { "keyboard" },
+                },
             }
         });
-        self.broadcast(ri3_ipc::EventType::Binding, &payload);
         self.app_shortcuts.binding_runs(binding);
         let results = match con {
             Some(con) => self.run_user_command(&format!("[con_id={}] {}", con.0, binding.command)),

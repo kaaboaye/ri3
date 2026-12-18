@@ -83,9 +83,13 @@ fn json(value: &impl serde::Serialize) -> Vec<u8> {
 }
 
 impl Ri3 {
-    /// Sends an event to every client subscribed to it.
-    pub fn broadcast(&mut self, event: EventType, payload: &serde_json::Value) {
-        self.broadcast_json(event, &json(payload));
+    /// Builds and sends an event to every client subscribed to it, doing nothing when nobody subscribes.
+    pub fn broadcast_with<T: serde::Serialize>(&mut self, event: EventType, build: impl FnOnce() -> T) {
+        if !self.ipc_clients.has_subscribers(event) {
+            return;
+        }
+        let payload = build();
+        self.broadcast_json(event, &json(&payload));
     }
 
     /// Handles one request and returns the reply payload (the reply type equals the request type),
@@ -94,7 +98,7 @@ impl Ri3 {
         self.needs_refresh = true;
         let reply = match MessageType::from_u32(message_type) {
             Some(MessageType::RunCommand) => json(&self.run_user_command(&String::from_utf8_lossy(payload))),
-            Some(MessageType::GetTree) => json(&self.tree.dump_tree()),
+            Some(MessageType::GetTree) => self.tree.dump_tree_json(),
             Some(MessageType::GetWorkspaces) => json(&self.tree.workspaces_reply()),
             Some(MessageType::GetOutputs) => json(&self.tree.outputs_reply()),
             Some(MessageType::GetMarks) => json(&self.tree.marks_reply()),
@@ -134,11 +138,21 @@ impl Ri3 {
                 let names: Vec<String> = serde_json::from_slice(payload).unwrap_or_default();
                 let events: Option<Vec<EventType>> = names.iter().map(|n| EventType::from_name(n)).collect();
                 let success = events.is_some_and(|events| self.ipc_clients.subscribe(client, events));
+                if success {
+                    self.tree.set_event_mask(self.ipc_clients.subscribed_mask());
+                }
                 json(&reply::Success { success })
             }
             Some(MessageType::SendTick) => {
-                let tick = serde_json::json!({ "first": false, "payload": String::from_utf8_lossy(payload) });
-                self.broadcast(EventType::Tick, &tick);
+                #[derive(serde::Serialize)]
+                struct Tick<'a> {
+                    first: bool,
+                    payload: std::borrow::Cow<'a, str>,
+                }
+                self.broadcast_with(EventType::Tick, || Tick {
+                    first: false,
+                    payload: String::from_utf8_lossy(payload),
+                });
                 json(&reply::Success { success: true })
             }
             Some(MessageType::GetBarConfig) => self.bar_config_reply(&String::from_utf8_lossy(payload)),

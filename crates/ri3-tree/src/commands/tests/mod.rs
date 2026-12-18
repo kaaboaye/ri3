@@ -252,7 +252,10 @@ impl Fixture {
         self.tree
             .take_events()
             .into_iter()
-            .map(|e| (e.event_type, e.payload["change"].as_str().unwrap_or_default().to_string()))
+            .map(|e| {
+                let payload: serde_json::Value = serde_json::from_slice(&e.payload).unwrap();
+                (e.event_type, payload["change"].as_str().unwrap_or_default().to_string())
+            })
             .collect()
     }
 
@@ -261,8 +264,13 @@ impl Fixture {
         self.tree
             .take_events()
             .into_iter()
-            .filter(|e| e.event_type == EventType::Window && e.payload["change"] == change)
-            .map(|e| e.payload["container"]["name"].as_str().unwrap_or("_").to_string())
+            .filter_map(|e| {
+                if e.event_type != EventType::Window {
+                    return None;
+                }
+                let payload: serde_json::Value = serde_json::from_slice(&e.payload).unwrap();
+                (payload["change"] == change).then(|| payload["container"]["name"].as_str().unwrap_or("_").to_string())
+            })
             .collect()
     }
 

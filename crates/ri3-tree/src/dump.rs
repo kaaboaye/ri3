@@ -3,14 +3,201 @@
 //! `shell`, and `window` is null for them (it is an X11 id).
 
 use ri3_ipc::reply;
-use serde_json::{Value, json};
+use serde::ser::{SerializeMap, SerializeSeq};
+use serde::{Serialize, Serializer};
+use serde_json::Value;
 
-use crate::con::{ConId, ConKind, Owner};
+use crate::con::{ConId, ConKind, Gaps, Owner, WindowInfo};
 use crate::rect::Rect;
 use crate::tree::Tree;
 
-fn rect(r: Rect) -> Value {
-    json!({ "x": r.x, "y": r.y, "width": r.width, "height": r.height })
+struct RectSer(Rect);
+
+impl Serialize for RectSer {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(4))?;
+        map.serialize_entry("x", &self.0.x)?;
+        map.serialize_entry("y", &self.0.y)?;
+        map.serialize_entry("width", &self.0.width)?;
+        map.serialize_entry("height", &self.0.height)?;
+        map.end()
+    }
+}
+
+struct GapsSer(Gaps);
+
+impl Serialize for GapsSer {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(5))?;
+        map.serialize_entry("inner", &self.0.inner)?;
+        map.serialize_entry("top", &self.0.top)?;
+        map.serialize_entry("right", &self.0.right)?;
+        map.serialize_entry("bottom", &self.0.bottom)?;
+        map.serialize_entry("left", &self.0.left)?;
+        map.end()
+    }
+}
+
+struct FocusIds<'a>(&'a [ConId]);
+
+impl Serialize for FocusIds<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for c in self.0 {
+            seq.serialize_element(&c.0)?;
+        }
+        seq.end()
+    }
+}
+
+struct WindowPropsSer<'a> {
+    tree: &'a Tree,
+    w: &'a WindowInfo,
+}
+
+impl Serialize for WindowPropsSer<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in [
+            ("class", &self.w.class),
+            ("instance", &self.w.instance),
+            ("window_role", &self.w.window_role),
+            ("machine", &self.w.machine),
+            ("title", &self.w.title),
+        ] {
+            if let Some(v) = value {
+                map.serialize_entry(key, v)?;
+            }
+        }
+        let transient_for = self.w.transient_for.and_then(|t| self.tree.find_window(t)).map(|c| c.0);
+        map.serialize_entry("transient_for", &transient_for)?;
+        map.end()
+    }
+}
+
+struct DumpNodes<'a> {
+    tree: &'a Tree,
+    ids: &'a [ConId],
+    user_focus: Option<ConId>,
+    output_name: Option<&'a str>,
+}
+
+impl Serialize for DumpNodes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.ids.len()))?;
+        for &id in self.ids {
+            seq.serialize_element(&DumpNode {
+                tree: self.tree,
+                id,
+                user_focus: self.user_focus,
+                output_name: self.output_name,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+/// Direct `serde::Serialize` view of a container node, matching i3's `dump_node` without building an
+/// intermediate `serde_json::Value`.
+pub struct DumpNode<'a> {
+    tree: &'a Tree,
+    id: ConId,
+    user_focus: Option<ConId>,
+    output_name: Option<&'a str>,
+}
+
+impl Serialize for DumpNode<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let con = self.tree.get(self.id);
+        let (node_output, child_output) = match con.kind {
+            ConKind::Root => (None, None),
+            ConKind::Output => (None, Some(con.name())),
+            _ => (self.output_name, self.output_name),
+        };
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("id", &self.id.0)?;
+        map.serialize_entry("type", con.kind.ipc_name())?;
+        map.serialize_entry("orientation", con.layout.orientation().ipc_name())?;
+        map.serialize_entry("scratchpad_state", con.scratchpad.ipc_name())?;
+        let percent = if con.percent == 0.0 { None } else { Some(con.percent) };
+        map.serialize_entry("percent", &percent)?;
+        map.serialize_entry("urgent", &con.urgent)?;
+        map.serialize_entry("marks", &con.marks)?;
+        map.serialize_entry("focused", &(self.user_focus == Some(self.id)))?;
+        map.serialize_entry("layout", con.layout.ipc_name())?;
+        map.serialize_entry("workspace_layout", con.workspace_layout.ipc_name())?;
+        let last_split = if con.last_split_layout == crate::con::Layout::SplitV { "splitv" } else { "splith" };
+        map.serialize_entry("last_split_layout", last_split)?;
+        map.serialize_entry("border", con.border_style.ipc_name())?;
+        map.serialize_entry("current_border_width", &self.tree.effective_border_width(self.id))?;
+        map.serialize_entry("rect", &RectSer(con.rect))?;
+        map.serialize_entry("window_rect", &RectSer(con.window_rect))?;
+        map.serialize_entry("geometry", &RectSer(con.geometry))?;
+        let name = con.window.as_ref().and_then(|w| w.title.as_deref()).or(con.name.as_deref());
+        map.serialize_entry("name", &name)?;
+        map.serialize_entry("window_icon_padding", &con.window_icon_padding)?;
+        let window_id = con.window.as_ref().and_then(|w| w.x11_id);
+        map.serialize_entry("window", &window_id)?;
+        let window_type = con.window.as_ref().map(|w| w.window_type.as_deref().unwrap_or("normal"));
+        map.serialize_entry("window_type", &window_type)?;
+        map.serialize_entry(
+            "nodes",
+            &DumpNodes {
+                tree: self.tree,
+                ids: &con.nodes,
+                user_focus: self.user_focus,
+                output_name: child_output,
+            },
+        )?;
+        map.serialize_entry(
+            "floating_nodes",
+            &DumpNodes {
+                tree: self.tree,
+                ids: &con.floating_nodes,
+                user_focus: self.user_focus,
+                output_name: child_output,
+            },
+        )?;
+        map.serialize_entry("focus", &FocusIds(&con.focus))?;
+        map.serialize_entry("fullscreen_mode", &self.tree.fullscreen_mode(self.id).ipc_value())?;
+        map.serialize_entry("sticky", &con.sticky)?;
+        map.serialize_entry("floating", con.floating.ipc_name())?;
+        map.serialize_entry("swallows", &[(); 0])?;
+        if let Some(o) = node_output {
+            map.serialize_entry("output", o)?;
+        }
+        if self.tree.draws_deco_into_frame(self.id) {
+            let parent_rect = con.parent.map(|p| self.tree.get(p).rect).unwrap_or_default();
+            let mut simulated = con.deco_rect;
+            simulated.x = con.rect.x - parent_rect.x;
+            simulated.y = con.rect.y - parent_rect.y;
+            map.serialize_entry("deco_rect", &RectSer(simulated))?;
+            map.serialize_entry("actual_deco_rect", &RectSer(con.deco_rect))?;
+        } else {
+            map.serialize_entry("deco_rect", &RectSer(con.deco_rect))?;
+        }
+        if let Some(f) = &con.title_format {
+            map.serialize_entry("title_format", f)?;
+        }
+        if con.kind == ConKind::Workspace {
+            map.serialize_entry("num", &con.num)?;
+            map.serialize_entry("gaps", &GapsSer(con.gaps))?;
+        }
+        if let Some(w) = &con.window {
+            map.serialize_entry("window_properties", &WindowPropsSer { tree: self.tree, w })?;
+            if w.x11_id.is_none() {
+                map.serialize_entry("app_id", &w.class)?;
+                map.serialize_entry("shell", "xdg_shell")?;
+            } else {
+                map.serialize_entry("shell", "xwayland")?;
+            }
+            map.serialize_entry("pid", &w.pid)?;
+        }
+        if let Owner::Agent(session) = &con.owner {
+            map.serialize_entry("ri3_agent_session", session)?;
+        }
+        map.end()
+    }
 }
 
 impl Tree {
@@ -25,97 +212,29 @@ impl Tree {
             })
     }
 
-    pub fn dump_node(&self, id: ConId) -> Value {
+    pub fn node_serializer(&self, id: ConId) -> DumpNode<'_> {
         let con = self.get(id);
-        let user_focus = self.focused(&Owner::User);
         let output_name = match con.kind {
             ConKind::Root | ConKind::Output => None,
-            _ => self.output_of(id).map(|o| self.get(o).name().to_string()),
+            _ => self.output_of(id).map(|o| self.get(o).name()),
         };
-        let mut node = json!({
-            "id": id.0,
-            "type": con.kind.ipc_name(),
-            "orientation": con.layout.orientation().ipc_name(),
-            "scratchpad_state": con.scratchpad.ipc_name(),
-            "percent": if con.percent == 0.0 { Value::Null } else { json!(con.percent) },
-            "urgent": con.urgent,
-            "marks": con.marks,
-            "focused": user_focus == Some(id),
-            "layout": con.layout.ipc_name(),
-            "workspace_layout": con.workspace_layout.ipc_name(),
-            "last_split_layout": if con.last_split_layout == crate::con::Layout::SplitV { "splitv" } else { "splith" },
-            "border": con.border_style.ipc_name(),
-            "current_border_width": self.effective_border_width(id),
-            "rect": rect(con.rect),
-            "window_rect": rect(con.window_rect),
-            "geometry": rect(con.geometry),
-            "name": con.window.as_ref().and_then(|w| w.title.clone()).or_else(|| con.name.clone()),
-            "window_icon_padding": con.window_icon_padding,
-            "window": con.window.as_ref().and_then(|w| w.x11_id),
-            "window_type": con.window.as_ref().map(|w| w.window_type.clone().unwrap_or_else(|| "normal".into())),
-            "nodes": con.nodes.iter().map(|&c| self.dump_node(c)).collect::<Vec<_>>(),
-            "floating_nodes": con.floating_nodes.iter().map(|&c| self.dump_node(c)).collect::<Vec<_>>(),
-            "focus": con.focus.iter().map(|c| c.0).collect::<Vec<_>>(),
-            "fullscreen_mode": self.fullscreen_mode(id).ipc_value(),
-            "sticky": con.sticky,
-            "floating": con.floating.ipc_name(),
-            "swallows": [],
-        });
-        let obj = node.as_object_mut().unwrap();
-        if let Some(o) = output_name {
-            obj.insert("output".into(), json!(o));
-        }
-        if self.draws_deco_into_frame(id) {
-            let parent_rect = con.parent.map(|p| self.get(p).rect).unwrap_or_default();
-            let mut simulated = con.deco_rect;
-            simulated.x = con.rect.x - parent_rect.x;
-            simulated.y = con.rect.y - parent_rect.y;
-            obj.insert("deco_rect".into(), rect(simulated));
-            obj.insert("actual_deco_rect".into(), rect(con.deco_rect));
-        } else {
-            obj.insert("deco_rect".into(), rect(con.deco_rect));
-        }
-        if let Some(f) = &con.title_format {
-            obj.insert("title_format".into(), json!(f));
-        }
-        if con.kind == ConKind::Workspace {
-            obj.insert("num".into(), json!(con.num));
-            let g = con.gaps;
-            obj.insert(
-                "gaps".into(),
-                json!({ "inner": g.inner, "top": g.top, "right": g.right, "bottom": g.bottom, "left": g.left }),
-            );
-        }
-        if let Some(w) = &con.window {
-            let mut props = serde_json::Map::new();
-            for (key, value) in [
-                ("class", &w.class),
-                ("instance", &w.instance),
-                ("window_role", &w.window_role),
-                ("machine", &w.machine),
-                ("title", &w.title),
-            ] {
-                if let Some(v) = value {
-                    props.insert(key.into(), json!(v));
-                }
-            }
-            props.insert(
-                "transient_for".into(),
-                w.transient_for.and_then(|t| self.find_window(t)).map_or(Value::Null, |c| json!(c.0)),
-            );
-            obj.insert("window_properties".into(), Value::Object(props));
-            if w.x11_id.is_none() {
-                obj.insert("app_id".into(), json!(w.class));
-                obj.insert("shell".into(), json!("xdg_shell"));
-            } else {
-                obj.insert("shell".into(), json!("xwayland"));
-            }
-            obj.insert("pid".into(), json!(w.pid));
-        }
-        if let Owner::Agent(session) = &con.owner {
-            obj.insert("ri3_agent_session".into(), json!(session));
-        }
-        node
+        DumpNode { tree: self, id, user_focus: self.focused(&Owner::User), output_name }
+    }
+
+    pub fn dump_node_json(&self, id: ConId) -> Vec<u8> {
+        let mut out = Vec::with_capacity(512);
+        serde_json::to_writer(&mut out, &self.node_serializer(id)).expect("node serializes");
+        out
+    }
+
+    pub fn dump_tree_json(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4096);
+        serde_json::to_writer(&mut out, &self.node_serializer(self.root)).expect("tree serializes");
+        out
+    }
+
+    pub fn dump_node(&self, id: ConId) -> Value {
+        serde_json::to_value(self.node_serializer(id)).expect("node serializes")
     }
 
     pub fn dump_tree(&self) -> Value {

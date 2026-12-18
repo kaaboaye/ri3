@@ -89,13 +89,61 @@ impl Tree {
 
     /// Breadth-first search below `con` for a container in fullscreen `mode` (i3's `con_get_fullscreen_con`).
     pub fn fullscreen_con(&self, con: ConId, mode: FullscreenMode) -> Option<ConId> {
-        let c = self.get(con);
-        for &child in c.nodes.iter().chain(&c.floating_nodes) {
-            if self.fullscreen_mode(child) == mode {
-                return Some(child);
+        let root = self.get(con);
+        if root.nodes.is_empty() && root.floating_nodes.is_empty() {
+            return None;
+        }
+        struct Queue {
+            buf: [ConId; 64],
+            head: usize,
+            tail: usize,
+            overflow: Option<std::collections::VecDeque<ConId>>,
+        }
+        impl Queue {
+            fn push(&mut self, id: ConId) {
+                if let Some(q) = &mut self.overflow {
+                    q.push_back(id);
+                } else if self.tail - self.head < self.buf.len() {
+                    self.buf[self.tail % self.buf.len()] = id;
+                    self.tail += 1;
+                } else {
+                    let mut q = std::collections::VecDeque::with_capacity(128);
+                    for i in self.head..self.tail {
+                        q.push_back(self.buf[i % self.buf.len()]);
+                    }
+                    q.push_back(id);
+                    self.overflow = Some(q);
+                }
             }
-            if let Some(found) = self.fullscreen_con(child, mode) {
-                return Some(found);
+            fn pop(&mut self) -> Option<ConId> {
+                if let Some(q) = &mut self.overflow {
+                    q.pop_front()
+                } else if self.head < self.tail {
+                    let id = self.buf[self.head % self.buf.len()];
+                    self.head += 1;
+                    Some(id)
+                } else {
+                    None
+                }
+            }
+        }
+        let mut queue = Queue { buf: [ConId(0); 64], head: 0, tail: 0, overflow: None };
+        for &c in &root.nodes {
+            queue.push(c);
+        }
+        for &c in &root.floating_nodes {
+            queue.push(c);
+        }
+        while let Some(current) = queue.pop() {
+            if self.fullscreen_mode(current) == mode {
+                return Some(current);
+            }
+            let c = self.get(current);
+            for &child in &c.nodes {
+                queue.push(child);
+            }
+            for &child in &c.floating_nodes {
+                queue.push(child);
             }
         }
         None

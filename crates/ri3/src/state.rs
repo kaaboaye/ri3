@@ -292,6 +292,7 @@ impl Ri3 {
 
         // The tree mirrors the backend's outputs.
         let mut tree = Tree::new(settings);
+        tree.set_event_mask(0);
         for output in backend.outputs() {
             let Some(geo) = space.output_geometry(&output) else { continue };
             tree.add_output(&output.name(), Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h), Owner::User);
@@ -449,7 +450,7 @@ impl Ri3 {
             self.apply_layout();
         }
         for event in self.tree.take_events() {
-            self.broadcast(event.event_type, &event.payload);
+            self.broadcast_json(event.event_type, &event.payload);
         }
         self.continue_handover();
         self.lock_sync_outputs();
@@ -563,7 +564,15 @@ impl Ri3 {
                     let pango = self.config.config.mode(&name).is_some_and(|m| m.pango_markup);
                     if name == "default" || self.config.config.mode(&name).is_some() {
                         self.binding_mode = name.clone();
-                        self.broadcast(ri3_ipc::EventType::Mode, &serde_json::json!({ "change": name, "pango_markup": pango }));
+                        #[derive(serde::Serialize)]
+                        struct ModeEvent<'a> {
+                            change: &'a str,
+                            pango_markup: bool,
+                        }
+                        self.broadcast_with(ri3_ipc::EventType::Mode, || ModeEvent {
+                            change: &name,
+                            pango_markup: pango,
+                        });
                     } else {
                         tracing::warn!(%name, "no such binding mode");
                     }
@@ -572,7 +581,7 @@ impl Ri3 {
                 Effect::Exit => {
                     self.sync_xdg_sessions();
                     self.session_management.save_if_dirty();
-                    self.broadcast(ri3_ipc::EventType::Shutdown, &serde_json::json!({ "change": "exit" }));
+                    self.broadcast_json(ri3_ipc::EventType::Shutdown, br#"{"change":"exit"}"#);
                     self.sessions.stop_all();
                     self.loop_signal.stop();
                 }
