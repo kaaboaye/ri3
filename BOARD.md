@@ -24,6 +24,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | A standing efficiency suite, so that ri3 stays optimised everywhere, not fixed once: everyday workloads in the VM on the real `udev` backend (idle, moving the mouse at 1000 Hz over a terminal and Chromium, typing, scrolling, a video windowed and fullscreen, dragging and resizing a floating window, switching workspaces, 50 windows, sharing the screen) for ri3 and for i3 on Xorg, counting CPU, instructions, cache misses, wakeups, frames drawn, memory growth; limits against i3 and against the last baseline, a `--check` that fails on a regression, run after changes to rendering or input and every day on `main` | subagent "benchmarki wydajności" (Opus), with the CPU counters | asked by the developer 2026-12-18 |
 | MCP and `ri3-agent` quicker (the developer: "should work much faster"): time each tool call inside ri3-agent (action, settling, screenshot encoding, transport) and bring it down; `settled: true` came with a picture from before the action (settling counted idle time from before it); conditions inside `batch` (wait for a window by title, check that a window still has the focus) so batches can be longer | subagent "MCP szybciej" (Neon) | feedback of an agent using it, 2026-12-18: 9/10. Once in, that agent tests again, and so on until the MCP is the best there is |
 | MCP: the accessibility tree (AT-SPI): list and click elements by name and role; `type` with `from_command` checks the page's domain before typing a secret | subagent "AT-SPI" (Neon) | same feedback |
+| A full security scan of ri3: every place where something outside ri3 reaches it (Wayland clients, i3 IPC, agent sessions and MCP, portals and D-Bus, Xwayland, ri3-session and its files, screen casting, clipboard, the smithay fork) | subagent "skan bezpieczeństwa" (GPT-6 Sol, Daybreak) | allowed by the developer 2026-12-18 |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -131,7 +132,7 @@ tell the developer what to try, remove the worktree.
 
 - 2026-12-18 Subagents: whichever model fits the task, freely. So far Gemini 4 Neon finds the most (its changes need a
   careful review for shortcuts), Opus for merging, reviews and what must work the first time, GPT Astra for precise
-  measurements and diagnosis.
+  measurements and diagnosis, GPT-6 Sol with Daybreak access for full security scans.
 - 2026-12-18 `fullscreen` (mod+f) as on i3: a Wayland window gets the whole monitor but is not told it is fullscreen,
   so Chromium keeps its tabs; an app's own fullscreen (F11, a video) is the real one.
 - 2026-12-18 Speed against i3 without a compositor (the developer's i3): single changes (a key, a command, a click after
