@@ -231,6 +231,7 @@ impl XdgShellHandler for Ri3 {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.agent_window_closed(&surface);
         self.remove_toplevel(&surface);
     }
 

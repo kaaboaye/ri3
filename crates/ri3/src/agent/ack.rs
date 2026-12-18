@@ -11,9 +11,10 @@
 //! Replies to the agent's actions wait while an app that got their input has more than [`LIMIT`] input events it has
 //! not confirmed, so the agent never runs ahead of the app by more than that. What is typed waits the same way.
 //!
-//! An app that ends (crashes, loses its connection) before it confirmed what it got, or with its windows still open
-//! within [`RECENT`] of the agent's input, leaves a note, `window_gone`: the agent hears that instead of success. GTK
-//! can answer before it handles the key it crashes on. An app that quits because of a key closes its windows first.
+//! An app that ends (crashes, loses its connection) before it confirmed what it got, or within [`RECENT`] of the
+//! agent's input without closing a window of its own since, leaves a note, `window_gone`: the agent hears that instead
+//! of success, at the latest with its next input. GTK can answer before it handles the key it crashes on. An app that
+//! quits because of a key closes its windows first.
 //!
 //! X11: Xwayland reads ri3's Wayland events and the window manager's requests on two connections, so a `_NET_WM_PING`
 //! may overtake the keys before it. An answer only confirms what came before the question before it, so X11 windows
@@ -100,6 +101,8 @@ struct Recipient {
     /// The agent action it got input from last, and when.
     touched: u64,
     touched_at: Instant,
+    /// When it closed a window of its own last.
+    closed_at: Option<Instant>,
 }
 
 struct Asked {
@@ -111,7 +114,8 @@ struct Asked {
 
 impl Recipient {
     fn new(peer: Peer, name: String) -> Recipient {
-        Recipient { peer, name, fresh: 0, asked: None, owing_since: None, quiet_rounds: 0, touched: 0, touched_at: Instant::now() }
+        let touched_at = Instant::now();
+        Recipient { peer, name, fresh: 0, asked: None, owing_since: None, quiet_rounds: 0, touched: 0, touched_at, closed_at: None }
     }
 
     /// Whether it got input in the last [`RECENT`]: an app that has not answered for longer hangs, and is not waited for.
@@ -374,17 +378,29 @@ impl Ri3 {
     /// first; one that still has some crashed or lost its connection, and if that was right after the agent's input, the
     /// input may have been why.
     pub(super) fn agent_shell_gone(&mut self, client: &ShellClient) {
-        let Some(peer) = self.agent.acks.recipients.iter().map(|r| &r.peer).find(|p| p.is(client)).cloned() else { return };
-        let windows = self.xdg_shell_state.toplevel_surfaces().iter().any(|t| t.client() == *client);
-        let recipient = self.agent.acks.recipients.iter().find(|r| r.peer == peer).expect("found above");
-        let crashed = windows && recipient.touched_at.elapsed() < RECENT;
-        self.peer_gone(&peer, crashed);
+        if let Some(peer) = self.agent.acks.recipients.iter().map(|r| &r.peer).find(|p| p.is(client)).cloned() {
+            self.peer_gone(&peer);
+        }
     }
 
-    fn peer_gone(&mut self, peer: &Peer, crashed: bool) {
+    /// A window went away. If its app is still there, it closed it itself, as apps that quit do before they go.
+    pub fn agent_window_closed(&mut self, toplevel: &ToplevelSurface) {
+        if self.agent_name.is_none() || toplevel.wl_surface().client().is_none() {
+            return;
+        }
+        let client = toplevel.client();
+        if let Some(recipient) = self.agent.acks.recipients.iter_mut().find(|r| r.peer.is(&client)) {
+            recipient.closed_at = Some(Instant::now());
+        }
+    }
+
+    fn peer_gone(&mut self, peer: &Peer) {
+        let Some(i) = self.agent.acks.recipients.iter().position(|r| r.peer == *peer) else { return };
         let acks = &mut self.agent.acks;
-        let Some(i) = acks.recipients.iter().position(|r| r.peer == *peer) else { return };
         let recipient = acks.recipients.remove(i);
+        // It ended right after input without closing a window since: it crashed (GTK may answer before it handles the
+        // key it crashes on), or quit without closing its windows.
+        let crashed = recipient.recent() && recipient.closed_at.is_none_or(|closed| closed < recipient.touched_at);
         // X11 windows close without their app ending; only a Wayland app that ends is a loss.
         if (recipient.unconfirmed() > 0 || crashed) && matches!(peer, Peer::Wayland(_)) {
             acks.gone = Some(format!(
@@ -401,7 +417,7 @@ impl Ri3 {
         let dead: Vec<Peer> =
             self.agent.acks.recipients.iter().filter(|r| !r.peer.alive()).map(|r| r.peer.clone()).collect();
         for peer in dead {
-            self.peer_gone(&peer, false);
+            self.peer_gone(&peer);
         }
     }
 

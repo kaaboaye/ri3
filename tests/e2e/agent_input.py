@@ -62,7 +62,8 @@ def wait_for(condition, seconds=10):
 def gtk_app(name, code):
     path = os.path.join(WORK, name + ".py")
     with open(path, "w") as f:
-        f.write("import gi, os, sys\ngi.require_version('Gtk', '3.0')\nfrom gi.repository import Gdk, GLib, Gtk\n" + code)
+        f.write("import gi, os, sys\ngi.require_version('Gdk', '3.0')\ngi.require_version('Gtk', '3.0')\n"
+                "from gi.repository import Gdk, GLib, Gtk\n" + code)
     return path
 
 
@@ -103,7 +104,8 @@ def pressed(_, event):
     if count == crash:
         os._exit(1)
     return False
-view.connect("key-press-event", pressed)
+# The window sees every key first, whichever of its widgets has the focus.
+win.connect("key-press-event", pressed)
 win.connect("destroy", Gtk.main_quit)
 win.show_all()
 Gtk.main()
@@ -125,14 +127,16 @@ print("== a window that goes away")
 launch(f"python3 {EDITOR} fragile 50", "fragile")
 reply = batch(keys(300), "-o", f"{E2E}/agent-input-gone.png", screenshot=True)
 check("a batch stops where the window went away", (reply.get("success"), reply.get("code")), (False, "window_gone"))
+if reply.get("code") != "window_gone":
+    print(f"     {({k: v for k, v in reply.items() if k != 'results'})} windows: {titles()}")
 check("  after the key that crashed it", 50 <= (reply.get("failed_at") or 0) < 300, True)
 check("  with a picture of what is left", "file" in reply, True)
 check("  and says which window", "fragile" in (reply.get("error") or ""), True)
 check("the next batch goes on", batch(keys(2)).get("success"), True)
 launch(f"python3 {EDITOR} fragile 30", "fragile")
-reply = batch(keys(60))
-check("without a picture too", (reply.get("success"), reply.get("code"), reply.get("error")), (False, "window_gone", reply.get("error")))
-check("  after the key that crashed it", 30 <= (reply.get("failed_at") or 0) < 60, True)
+reply = batch(keys(300))
+check("without a picture too", (reply.get("success"), reply.get("code")), (False, "window_gone"))
+check("  after the key that crashed it", 30 <= (reply.get("failed_at") or 0) < 300, True)
 
 print("== submitting in a file dialog")
 docs = os.path.join(WORK, "docs")
