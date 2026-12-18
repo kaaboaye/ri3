@@ -37,6 +37,7 @@ use ri3_tree::WindowId;
 use ri3_tree::snapshot::{Item, Placement, Snapshot};
 use ri3_tree::transaction::{Expect, Transactions};
 use smithay::desktop::Window;
+use smithay::reexports::calloop::LoopHandle;
 use smithay::wayland::compositor::{
     Barrier, BufferAssignment, CompositorHandler, SurfaceAttributes, add_blocker, with_states,
 };
@@ -72,7 +73,7 @@ pub struct Layouts {
     /// Commits of windows that drew their new size before the others, in the order they came.
     held: Vec<HeldCommit>,
     /// Fires when the transaction in flight stops waiting.
-    timer: Alarm,
+    timer: Option<Alarm>,
     /// The transaction completes at the end of this event loop iteration.
     finishing: bool,
     timeout: Duration,
@@ -97,7 +98,7 @@ pub struct Layouts {
     /// X11 windows without `_NET_WM_SYNC_REQUEST` whose commits are held back (`_XWAYLAND_ALLOW_COMMITS = 0`) while
     /// they redraw a resize or initial map, and the timer that releases them.
     x11_held_commits: Vec<WindowId>,
-    x11_commit_timer: Alarm,
+    x11_commit_timer: Option<Alarm>,
     /// See [`X11_HOLD_MAX`].
     x11_hold: Duration,
 }
@@ -136,13 +137,13 @@ struct HeldCommit {
     client: Client,
 }
 
-impl Default for Layouts {
-    fn default() -> Layouts {
+impl Layouts {
+    pub fn new(loop_handle: &LoopHandle<'static, Ri3>) -> Layouts {
         let ms = |name| std::env::var(name).ok().and_then(|v| v.parse().ok()).map(Duration::from_millis);
         Layouts {
             transactions: Transactions::new(Rc::default()),
             held: Vec::new(),
-            timer: Alarm::default(),
+            timer: Alarm::new(loop_handle, Ri3::on_layout_timer),
             finishing: false,
             timeout: ms(TIMEOUT_ENV).unwrap_or(TIMEOUT),
             answer_time: ms(ANSWER_TIME_ENV),
@@ -153,13 +154,11 @@ impl Default for Layouts {
             held_outputs: Vec::new(),
             chained: false,
             x11_held_commits: Vec::new(),
-            x11_commit_timer: Alarm::default(),
+            x11_commit_timer: Alarm::new(loop_handle, Ri3::release_x11_commits),
             x11_hold: ms(X11_HOLD_ENV).unwrap_or(X11_HOLD_MAX),
         }
     }
-}
 
-impl Layouts {
     /// No layout waits for its windows.
     pub fn is_settled(&self) -> bool {
         !self.transactions.is_in_flight()
@@ -255,21 +254,22 @@ impl Ri3 {
     /// that were told about their focus are missing.
     fn arm_layout_timer(&mut self) {
         let Some(due) = self.layouts.transactions.due() else { return };
-        let armed = self.layouts.timer.set_earlier(&self.loop_handle, due, |state| {
-            if state.layouts.transactions.due().is_some_and(|due| due > Instant::now()) {
-                // Not before the deadline of a window that is still waited for: a timer may fire a little early.
-                state.arm_layout_timer();
-                return;
-            }
-            let missing = state.layouts.transactions.missing();
-            tracing::debug!(?missing, "layout shown without waiting any longer");
-            state.layouts.slow.extend(missing.into_iter().filter(|id| state.windows.has_content(*id)));
-            state.finish_layout();
-        });
-        if !armed {
+        if !self.layouts.timer.as_ref().is_some_and(|t| t.set_earlier(&self.loop_handle, due)) {
             // Without a timer a hung client could block the layout forever: do not wait at all.
             self.finish_layout_soon();
         }
+    }
+
+    fn on_layout_timer(&mut self) {
+        if self.layouts.transactions.due().is_some_and(|due| due > Instant::now()) {
+            // Not before the deadline of a window that is still waited for: a timer may fire a little early.
+            self.arm_layout_timer();
+            return;
+        }
+        let missing = self.layouts.transactions.missing();
+        tracing::debug!(?missing, "layout shown without waiting any longer");
+        self.layouts.slow.extend(missing.into_iter().filter(|id| self.windows.has_content(*id)));
+        self.finish_layout();
     }
 
     /// Runs before a toplevel's commit is applied: holds it back while other windows of the layout are still
@@ -357,14 +357,16 @@ impl Ri3 {
         if !self.layouts.x11_held_commits.contains(&window) {
             self.layouts.x11_held_commits.push(window);
         }
-        if !self.layouts.x11_commit_timer.set_earlier(&self.loop_handle, until, |state| state.release_x11_commits()) {
+        if !self.layouts.x11_commit_timer.as_ref().is_some_and(|t| t.set_earlier(&self.loop_handle, until)) {
             self.release_x11_commits();
         }
     }
 
     /// Allows Xwayland commits again for every X11 window that was held back.
     pub(crate) fn release_x11_commits(&mut self) {
-        self.layouts.x11_commit_timer.cancel(&self.loop_handle);
+        if let Some(timer) = &self.layouts.x11_commit_timer {
+            timer.cancel(&self.loop_handle);
+        }
         for id in std::mem::take(&mut self.layouts.x11_held_commits) {
             if let Some(x11) = self.windows.get(id).and_then(|w| w.x11_surface()) {
                 let _ = x11.set_commits_allowed(true);
@@ -438,8 +440,10 @@ impl Ri3 {
         self.layouts.focus_told.remove(&window);
         self.layouts.slow_answers.retain(|(id, _), _| *id != window);
         self.layouts.x11_held_commits.retain(|id| *id != window);
-        if self.layouts.x11_held_commits.is_empty() {
-            self.layouts.x11_commit_timer.cancel(&self.loop_handle);
+        if self.layouts.x11_held_commits.is_empty()
+            && let Some(timer) = &self.layouts.x11_commit_timer
+        {
+            timer.cancel(&self.loop_handle);
         }
         if self.layouts.transactions.forget(window, Instant::now()) {
             self.finish_layout_soon();
@@ -459,7 +463,9 @@ impl Ri3 {
     fn finish_layout(&mut self) {
         self.layouts.finishing = false;
         self.release_x11_commits();
-        self.layouts.timer.cancel(&self.loop_handle);
+        if let Some(timer) = &self.layouts.timer {
+            timer.cancel(&self.loop_handle);
+        }
         let unanswered = self.layouts.transactions.unanswered();
         if !unanswered.is_empty() {
             tracing::debug!(?unanswered, "layout shown without the focus drawn");

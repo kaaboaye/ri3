@@ -14,83 +14,62 @@ use smithay::reexports::calloop::{
     EventSource, LoopHandle, Poll, PostAction, Readiness, RegistrationToken, Token, TokenFactory,
 };
 
-struct AlarmInner {
+/// A reusable one-shot timer registered once on the event loop with a fixed callback.
+pub struct Alarm {
     due: Rc<Cell<Option<Instant>>>,
     token: RegistrationToken,
 }
 
-/// A reusable one-shot timer registered once on the event loop.
-///
-/// The callback given to the first [`Alarm::set`] (or [`Alarm::set_earlier`]) is kept for the lifetime
-/// of the alarm; subsequent calls only update the deadline.
-#[derive(Default)]
-pub struct Alarm {
-    inner: Option<AlarmInner>,
-}
-
 impl Alarm {
+    /// Registers an unarmed alarm on `handle` that invokes `on_fire` whenever its deadline is reached.
+    pub fn new<D: 'static>(
+        handle: &LoopHandle<'static, D>,
+        mut on_fire: impl FnMut(&mut D) + 'static,
+    ) -> Option<Alarm> {
+        let shared = Rc::new(Cell::new(None));
+        let source = AlarmSource { timer: Timer::from_deadline(Instant::now()), due: shared.clone() };
+        handle
+            .insert_source(source, move |(), &mut (), data| on_fire(data))
+            .ok()
+            .map(|token| Alarm { due: shared, token })
+    }
+
     /// When the alarm is currently due to fire, if armed.
     pub fn deadline(&self) -> Option<Instant> {
-        self.inner.as_ref().and_then(|inner| inner.due.get())
+        self.due.get()
     }
 
     /// Whether the alarm is currently armed.
     pub fn is_armed(&self) -> bool {
-        self.deadline().is_some()
+        self.due.get().is_some()
     }
 
-    /// Arms or reschedules the alarm for `due`. Returns `false` only if inserting the source on the
-    /// first call fails.
-    pub fn set<D: 'static>(
-        &mut self,
-        handle: &LoopHandle<'static, D>,
-        due: Instant,
-        mut on_fire: impl FnMut(&mut D) + 'static,
-    ) -> bool {
-        if let Some(inner) = &self.inner {
-            inner.due.set(Some(due));
-            return handle.update(&inner.token).is_ok();
-        }
-        let shared = Rc::new(Cell::new(Some(due)));
-        let source = AlarmSource { timer: Timer::from_deadline(due), due: shared.clone() };
-        match handle.insert_source(source, move |(), &mut (), data| on_fire(data)) {
-            Ok(token) => {
-                self.inner = Some(AlarmInner { due: shared, token });
-                true
-            }
-            Err(_) => false,
-        }
+    /// Arms or reschedules the alarm for `due`.
+    pub fn set<D>(&self, handle: &LoopHandle<'static, D>, due: Instant) -> bool {
+        self.due.set(Some(due));
+        handle.update(&self.token).is_ok()
     }
 
     /// Arms or pulls the alarm earlier to `due`, leaving an already-earlier deadline alone.
-    pub fn set_earlier<D: 'static>(
-        &mut self,
-        handle: &LoopHandle<'static, D>,
-        due: Instant,
-        on_fire: impl FnMut(&mut D) + 'static,
-    ) -> bool {
+    pub fn set_earlier<D>(&self, handle: &LoopHandle<'static, D>, due: Instant) -> bool {
         if self.deadline().is_some_and(|at| at <= due) {
             return true;
         }
-        self.set(handle, due, on_fire)
+        self.set(handle, due)
     }
 
     /// Disarms the alarm without removing its source from the event loop.
-    pub fn cancel<D>(&mut self, handle: &LoopHandle<'static, D>) {
-        if let Some(inner) = &self.inner
-            && inner.due.take().is_some()
-        {
-            let _ = handle.update(&inner.token);
+    pub fn cancel<D>(&self, handle: &LoopHandle<'static, D>) {
+        if self.due.take().is_some() {
+            let _ = handle.update(&self.token);
         }
     }
 
     /// Permanently removes the source from the event loop (for owners that are going away, such as a
     /// disconnected monitor).
-    pub fn remove<D>(&mut self, handle: &LoopHandle<'static, D>) {
-        if let Some(inner) = self.inner.take() {
-            inner.due.set(None);
-            handle.remove(inner.token);
-        }
+    pub fn remove<D>(self, handle: &LoopHandle<'static, D>) {
+        self.due.set(None);
+        handle.remove(self.token);
     }
 }
 
@@ -189,7 +168,9 @@ mod tests {
                 EventLoop::try_new().unwrap();
             let handle = event_loop.handle();
             let now = Instant::now();
-            let second = handle.insert_source(Timer::from_deadline(now - Duration::from_millis(1)), |_, _, _| TimeoutAction::Drop).unwrap();
+            let second = handle
+                .insert_source(Timer::from_deadline(now - Duration::from_millis(1)), |_, _, _| TimeoutAction::Drop)
+                .unwrap();
             let h = handle.clone();
             handle
                 .insert_source(Timer::from_deadline(now - Duration::from_millis(2)), move |_, _, token| {
@@ -217,8 +198,9 @@ mod tests {
             let mut event_loop: EventLoop<'static, State> = EventLoop::try_new().unwrap();
             let handle = event_loop.handle();
             let now = Instant::now();
-            let mut state = State { alarm: Alarm::default(), fired: 0 };
-            assert!(state.alarm.set(&handle, now - Duration::from_millis(1), |s| s.fired += 1));
+            let alarm = Alarm::new(&handle, |s: &mut State| s.fired += 1).unwrap();
+            let mut state = State { alarm, fired: 0 };
+            assert!(state.alarm.set(&handle, now - Duration::from_millis(1)));
             let h = handle.clone();
             handle
                 .insert_source(Timer::from_deadline(now - Duration::from_millis(2)), move |_, _, s| {
@@ -249,13 +231,14 @@ mod tests {
             let mut event_loop: EventLoop<'static, State> = EventLoop::try_new().unwrap();
             let handle = event_loop.handle();
             let now = Instant::now();
-            let mut state = State { alarm: Alarm::default(), fired: 0 };
-            assert!(state.alarm.set(&handle, now - Duration::from_millis(1), |s| s.fired += 1));
+            let alarm = Alarm::new(&handle, |s: &mut State| s.fired += 1).unwrap();
+            let mut state = State { alarm, fired: 0 };
+            assert!(state.alarm.set(&handle, now - Duration::from_millis(1)));
             let h = handle.clone();
             let moved_at = Instant::now();
             handle
                 .insert_source(Timer::from_deadline(now - Duration::from_millis(2)), move |_, _, s| {
-                    s.alarm.set(&h, Instant::now() + Duration::from_millis(25), |s| s.fired += 1);
+                    s.alarm.set(&h, Instant::now() + Duration::from_millis(25));
                     TimeoutAction::Drop
                 })
                 .unwrap();
@@ -286,15 +269,15 @@ mod tests {
         let logs = capture_logs(|| {
             let mut event_loop: EventLoop<'static, State> = EventLoop::try_new().unwrap();
             let handle = event_loop.handle();
-            let mut state = State { alarm: Alarm::default(), handle: handle.clone(), fired: 0 };
-            fn on_fire(s: &mut State) {
+            let alarm = Alarm::new(&handle, |s: &mut State| {
                 s.fired += 1;
                 if s.fired < 3 {
-                    let h = s.handle.clone();
-                    s.alarm.set(&h, Instant::now() + Duration::from_millis(5), on_fire);
+                    s.alarm.set(&s.handle, Instant::now() + Duration::from_millis(5));
                 }
-            }
-            assert!(state.alarm.set(&handle, Instant::now(), on_fire));
+            })
+            .unwrap();
+            let mut state = State { alarm, handle: handle.clone(), fired: 0 };
+            assert!(state.alarm.set(&handle, Instant::now()));
             let start = Instant::now();
             while state.fired < 3 && start.elapsed() < Duration::from_millis(300) {
                 event_loop.dispatch(Duration::from_millis(50), &mut state).unwrap();

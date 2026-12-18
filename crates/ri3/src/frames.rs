@@ -7,6 +7,7 @@ use smithay::backend::renderer::element::RenderElementStates;
 use smithay::desktop::utils::send_frames_surface_tree;
 use smithay::desktop::{Window, layer_map_for_output};
 use smithay::output::Output;
+use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Clock, Monotonic};
@@ -22,11 +23,10 @@ const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// How often hidden windows get frame callbacks.
 pub const HIDDEN_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
-#[derive(Default)]
 pub struct FrameClock {
     pub last_action: Option<Duration>,
     /// A render of headless or nested outputs is scheduled.
-    scheduled: Alarm,
+    scheduled: Option<Alarm>,
     last_render: Option<Instant>,
     /// The last render that changed the picture.
     last_change: Option<Instant>,
@@ -35,8 +35,22 @@ pub struct FrameClock {
 }
 
 impl FrameClock {
+    pub fn new(loop_handle: &LoopHandle<'static, Ri3>) -> FrameClock {
+        FrameClock {
+            last_action: None,
+            scheduled: Alarm::new(loop_handle, |state| {
+                if !state.layouts.holds_frames() {
+                    state.render();
+                }
+            }),
+            last_render: None,
+            last_change: None,
+            hidden_armed: false,
+        }
+    }
+
     pub fn is_scheduled(&self) -> bool {
-        self.scheduled.is_some()
+        self.scheduled.as_ref().is_some_and(Alarm::is_armed)
     }
 }
 
@@ -59,15 +73,15 @@ impl Ri3 {
         let now = Instant::now();
         let due = last.map_or(now, |at| (at + FRAME_INTERVAL).max(now));
         if due <= now {
-            clock.scheduled.cancel(&self.loop_handle);
+            if let Some(scheduled) = &clock.scheduled {
+                scheduled.cancel(&self.loop_handle);
+            }
             self.render();
             return;
         }
-        clock.scheduled.set_earlier(&self.loop_handle, due, |state| {
-            if !state.layouts.holds_frames() {
-                state.render();
-            }
-        });
+        if let Some(scheduled) = &clock.scheduled {
+            scheduled.set_earlier(&self.loop_handle, due);
+        }
     }
 
     /// How long a new layout may wait for windows on the monitor named `output` to draw a new focus (see

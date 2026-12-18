@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use smithay::desktop::layer_map_for_output;
 use smithay::desktop::utils::with_surfaces_surface_tree;
 use smithay::output::Output;
+use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource, Weak};
 use smithay::utils::{Monotonic, Time};
@@ -37,17 +38,20 @@ pub struct Pacing {
     /// Surfaces with pictures that wait for their time.
     timed: Vec<Weak<WlSurface>>,
     /// The timer for the earliest of those, and when it fires on the monotonic clock.
-    wake: Alarm,
+    wake: Option<Alarm>,
     wake_at: Option<Duration>,
 }
 
 impl Pacing {
-    pub fn new(dh: &DisplayHandle) -> Pacing {
+    pub fn new(dh: &DisplayHandle, loop_handle: &LoopHandle<'static, Ri3>) -> Pacing {
         Pacing {
             _fifo: FifoManagerState::new::<Ri3>(dh),
             _commit_timing: CommitTimingManagerState::new::<Ri3>(dh),
             timed: Vec::new(),
-            wake: Alarm::default(),
+            wake: Alarm::new(loop_handle, |state| {
+                state.pacing.wake_at = None;
+                state.let_timed_pictures_in();
+            }),
             wake_at: None,
         }
     }
@@ -132,15 +136,12 @@ impl Ri3 {
     /// Makes sure ri3 wakes up a frame before `time`.
     fn wake_for(&mut self, time: Duration) {
         let at = time.saturating_sub(self.frame_period());
-        if self.pacing.wake.is_armed() && self.pacing.wake_at.is_some_and(|scheduled| scheduled <= at) {
+        if self.pacing.wake.as_ref().is_some_and(Alarm::is_armed) && self.pacing.wake_at.is_some_and(|scheduled| scheduled <= at) {
             return;
         }
         let now = Duration::from(self.protocols.clock.now());
         let due = Instant::now() + at.saturating_sub(now);
-        if self.pacing.wake.set(&self.loop_handle, due, |state| {
-            state.pacing.wake_at = None;
-            state.let_timed_pictures_in();
-        }) {
+        if self.pacing.wake.as_ref().is_some_and(|wake| wake.set(&self.loop_handle, due)) {
             self.pacing.wake_at = Some(at);
         }
     }

@@ -153,11 +153,10 @@ struct Connector {
     /// The monitor is enabled, but still shows what the previous ri3 drew. The mode to go on with.
     kept: Option<Mode>,
     hints: Option<BufferHints>,
-    frame: FrameState,
-    frame_timer: Alarm,
+    frame: frame_schedule::FrameSchedule,
     /// Deferred frame callbacks after a no-damage render, so invisible commits throttle to the refresh rate without
     /// blocking real redraws on this monitor.
-    no_damage_callbacks: Alarm,
+    no_damage_callbacks: Option<Alarm>,
     pace: Pace,
     changes: super::tearing::Changes,
     asynchronous: bool,
@@ -173,13 +172,90 @@ struct Connector {
     pipe: Option<u32>,
 }
 
-#[derive(Debug)]
-enum FrameState {
-    Idle,
-    /// A frame is queued; the next one can render after its vblank.
-    Queued,
-    /// The next frame is rendered when `frame_timer` fires.
-    Waiting(Wait),
+mod frame_schedule {
+    use std::time::Instant;
+
+    use smithay::reexports::calloop::LoopHandle;
+
+    use super::{OutputId, Wait};
+    use crate::state::Ri3;
+    use crate::timer::Alarm;
+
+    #[derive(Debug)]
+    enum State {
+        Idle,
+        /// A frame is queued; the next one can render after its vblank.
+        Queued,
+        /// The next frame is rendered when `timer` fires.
+        Waiting(Wait),
+    }
+
+    /// Frame state coupled with its wake-up alarm so `Waiting` can only be entered when the alarm is armed.
+    pub(super) struct FrameSchedule {
+        state: State,
+        timer: Option<Alarm>,
+    }
+
+    impl FrameSchedule {
+        pub(super) fn new(handle: &LoopHandle<'static, Ri3>, id: OutputId) -> FrameSchedule {
+            FrameSchedule { state: State::Idle, timer: Alarm::new(handle, move |state| state.on_wait_done(id)) }
+        }
+
+        pub(super) fn is_idle(&self) -> bool {
+            matches!(self.state, State::Idle)
+        }
+
+        pub(super) fn is_queued(&self) -> bool {
+            matches!(self.state, State::Queued)
+        }
+
+        pub(super) fn is_retrying(&self) -> bool {
+            matches!(self.state, State::Waiting(Wait::Retry))
+        }
+
+        pub(super) fn set_idle(&mut self, handle: &LoopHandle<'static, Ri3>) {
+            if let Some(timer) = &self.timer {
+                timer.cancel(handle);
+            }
+            self.state = State::Idle;
+        }
+
+        pub(super) fn set_queued(&mut self, handle: &LoopHandle<'static, Ri3>) {
+            if let Some(timer) = &self.timer {
+                timer.cancel(handle);
+            }
+            self.state = State::Queued;
+        }
+
+        /// Arms the alarm for `due` and enters `Waiting(wait)`. Leaves the schedule `Idle` if the alarm could not
+        /// be armed, so a monitor is never left waiting for a timer that will not fire.
+        pub(super) fn wait(&mut self, handle: &LoopHandle<'static, Ri3>, due: Instant, wait: Wait) -> bool {
+            if let Some(timer) = &self.timer
+                && timer.set(handle, due)
+            {
+                self.state = State::Waiting(wait);
+                return true;
+            }
+            self.state = State::Idle;
+            false
+        }
+
+        pub(super) fn take_wait(&mut self) -> Option<Wait> {
+            match self.state {
+                State::Waiting(wait) => {
+                    self.state = State::Idle;
+                    Some(wait)
+                }
+                _ => None,
+            }
+        }
+
+        pub(super) fn remove(self, handle: &LoopHandle<'static, Ri3>) {
+            if let Some(timer) = self.timer {
+                timer.remove(handle);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,9 +425,10 @@ impl Udev {
             if let Some(global) = conn.global.take() {
                 remove_global_later(&self.dh, &self.loop_handle, global);
             }
-            conn.frame = FrameState::Idle;
-            conn.frame_timer.cancel(&self.loop_handle);
-            conn.no_damage_callbacks.cancel(&self.loop_handle);
+            conn.frame.set_idle(&self.loop_handle);
+            if let Some(alarm) = &conn.no_damage_callbacks {
+                alarm.cancel(&self.loop_handle);
+            }
             conn.kept = None;
             if conn.surface.take().is_some() {
                 tracing::info!(output = %name, "disabled");
@@ -465,8 +542,7 @@ impl Udev {
                     .ok();
                 conn.surface = Some(surface);
                 conn.global.get_or_insert_with(|| output.create_global::<Ri3>(dh));
-                conn.frame = FrameState::Idle;
-                conn.frame_timer.cancel(&self.loop_handle);
+                conn.frame.set_idle(&self.loop_handle);
                 conn.redraw = true;
                 conn.pace = Pace::default();
                 true
@@ -510,9 +586,10 @@ impl Udev {
         } else if let Err(err) = surface.with_compositor(|c| c.clear()) {
             tracing::warn!(output = %output.name(), ?err, "could not turn the monitor off");
         }
-        conn.frame = FrameState::Idle;
-        conn.frame_timer.cancel(&loop_handle);
-        conn.no_damage_callbacks.cancel(&loop_handle);
+        conn.frame.set_idle(&loop_handle);
+        if let Some(alarm) = &conn.no_damage_callbacks {
+            alarm.cancel(&loop_handle);
+        }
         false
     }
 
@@ -609,7 +686,7 @@ impl Udev {
         if conn.powered_off {
             return RenderOutcome::Skipped;
         }
-        if !matches!(conn.frame, FrameState::Idle) {
+        if !conn.frame.is_idle() {
             conn.redraw = true;
             return RenderOutcome::Skipped;
         }
@@ -683,7 +760,7 @@ impl Udev {
             }
         };
         match &outcome {
-            RenderOutcome::Queued(_) => conn.frame = FrameState::Queued,
+            RenderOutcome::Queued(_) => conn.frame.set_queued(&self.loop_handle),
             // Try again after the throttle period, damage or not.
             RenderOutcome::Failed => conn.redraw = true,
             _ => {}
@@ -1174,6 +1251,7 @@ impl Ri3 {
         let pipe = drm.resource_handles().ok().and_then(|r| r.crtcs().iter().position(|c| *c == crtc));
         tracing::info!(output = %name, identifier = %identifier(&output), "monitor connected");
         let asleep = self.output_power.was_asleep(&name);
+        let id = OutputId { node, crtc };
         let conn = Connector {
             info,
             output: output.clone(),
@@ -1181,9 +1259,8 @@ impl Ri3 {
             surface: None,
             kept: None,
             hints: None,
-            frame: FrameState::Idle,
-            frame_timer: Alarm::default(),
-            no_damage_callbacks: Alarm::default(),
+            frame: frame_schedule::FrameSchedule::new(&self.loop_handle, id),
+            no_damage_callbacks: Alarm::new(&self.loop_handle, move |state| state.on_no_damage_callbacks(id)),
             pace: Pace::default(),
             changes: Default::default(),
             asynchronous: false,
@@ -1204,13 +1281,15 @@ impl Ri3 {
     fn connector_disconnected(&mut self, node: DrmNode, info: &connector::Info, crtc: crtc::Handle) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let Some(device) = udev.devices.get_mut(&node) else { return };
-        let Some(mut conn) = device.connectors.remove(&crtc) else { return };
+        let Some(conn) = device.connectors.remove(&crtc) else { return };
         tracing::info!(output = %conn.output.name(), connector = ?info.handle(), "monitor disconnected");
         if let Some(global) = conn.global {
             remove_global_later(&udev.dh, &self.loop_handle, global);
         }
-        conn.frame_timer.remove(&self.loop_handle);
-        conn.no_damage_callbacks.remove(&self.loop_handle);
+        conn.frame.remove(&self.loop_handle);
+        if let Some(alarm) = conn.no_damage_callbacks {
+            alarm.remove(&self.loop_handle);
+        }
         udev.outputs.retain(|o| o != &conn.output);
         udev.rendered_since_cleanup.remove(&OutputId { node, crtc });
         if let Some(keeper) = &mut self.keeper {
@@ -1362,9 +1441,10 @@ impl Ri3 {
                 for device in udev.devices.values_mut() {
                     device.drm.pause();
                     for conn in device.connectors.values_mut() {
-                        conn.frame = FrameState::Idle;
-                        conn.frame_timer.cancel(&self.loop_handle);
-                        conn.no_damage_callbacks.cancel(&self.loop_handle);
+                        conn.frame.set_idle(&self.loop_handle);
+                        if let Some(alarm) = &conn.no_damage_callbacks {
+                            alarm.cancel(&self.loop_handle);
+                        }
                     }
                 }
                 self.release_shortcuts();
@@ -1388,8 +1468,7 @@ impl Ri3 {
                         }
                     }
                     for conn in device.connectors.values_mut() {
-                        conn.frame = FrameState::Idle;
-                        conn.frame_timer.cancel(&self.loop_handle);
+                        conn.frame.set_idle(&self.loop_handle);
                         conn.redraw = true;
                         conn.pace = Pace::default();
                         if let Some(surface) = &conn.surface {
@@ -1429,13 +1508,12 @@ impl Ri3 {
         for (&node, device) in &mut udev.devices {
             for (&crtc, conn) in &mut device.connectors {
                 conn.redraw |= mark_all || damaged.contains(&conn.output);
-                if at_once && matches!(conn.frame, FrameState::Waiting(Wait::Retry)) {
-                    conn.frame_timer.cancel(&self.loop_handle);
-                    conn.frame = FrameState::Idle;
+                if at_once && conn.frame.is_retrying() {
+                    conn.frame.set_idle(&self.loop_handle);
                 }
                 // A monitor whose frame waits for the layout is drawn when the layout is shown.
                 let held = self.layouts.holds_frames_on(&conn.output.name());
-                if conn.redraw && conn.surface.is_some() && !conn.powered_off && matches!(conn.frame, FrameState::Idle) && !held {
+                if conn.redraw && conn.surface.is_some() && !conn.powered_off && conn.frame.is_idle() && !held {
                     ready.push(OutputId { node, crtc });
                 }
             }
@@ -1474,13 +1552,11 @@ impl Ri3 {
             tracing::debug!(target: "ri3::frames", output = conn.output.name(), ?now, ?last, ?start, pace = ?conn.pace, "pace");
             start
         };
-        let armed = start.is_some_and(|start| {
+        let waiting = start.is_some_and(|start| {
             let due = Instant::now() + start.saturating_sub(now);
-            conn.frame_timer.set(&self.loop_handle, due, move |state| state.on_wait_done(id))
+            conn.frame.wait(&self.loop_handle, due, Wait::Pace)
         });
-        if armed {
-            conn.frame = FrameState::Waiting(Wait::Pace);
-        } else {
+        if !waiting {
             self.render_connector(id, false);
         }
     }
@@ -1527,7 +1603,9 @@ impl Ri3 {
                 if let Backend::Udev(udev) = &mut self.backend
                     && let Some(conn) = udev.connector(id)
                 {
-                    conn.no_damage_callbacks.cancel(&self.loop_handle);
+                    if let Some(alarm) = &conn.no_damage_callbacks {
+                        alarm.cancel(&self.loop_handle);
+                    }
                     conn.feedback = Some(feedback);
                     conn.locked_frame = locked;
                 }
@@ -1543,10 +1621,11 @@ impl Ri3 {
                 }
                 if let Backend::Udev(udev) = &mut self.backend
                     && let Some(conn) = udev.connector(id)
-                    && !conn.no_damage_callbacks.is_armed()
+                    && let Some(alarm) = &conn.no_damage_callbacks
+                    && !alarm.is_armed()
                 {
                     let due = Instant::now() + refresh_period(&output);
-                    conn.no_damage_callbacks.set(&self.loop_handle, due, move |state| state.on_no_damage_callbacks(id));
+                    alarm.set(&self.loop_handle, due);
                 }
             }
             RenderOutcome::Failed => {
@@ -1557,10 +1636,8 @@ impl Ri3 {
                 self.send_frame_callbacks(&output);
                 let due = Instant::now() + refresh_period(&output);
                 let Backend::Udev(udev) = &mut self.backend else { return };
-                if let Some(conn) = udev.connector(id)
-                    && conn.frame_timer.set(&self.loop_handle, due, move |state| state.on_wait_done(id))
-                {
-                    conn.frame = FrameState::Waiting(Wait::Retry);
+                if let Some(conn) = udev.connector(id) {
+                    conn.frame.wait(&self.loop_handle, due, Wait::Retry);
                 }
             }
         }
@@ -1600,7 +1677,7 @@ impl Ri3 {
             tracing::warn!(output = %conn.output.name(), ?err, "frame was not presented");
             conn.redraw = true;
         }
-        conn.frame = FrameState::Idle;
+        conn.frame.set_idle(&self.loop_handle);
         // An asynchronous completion is not a refresh boundary. Do not predict the next
         // refresh from it, subtract its timestamp from timings or advertise vsync.
         let vblank = metadata.filter(|_| !conn.asynchronous).and_then(|m| match m.time {
@@ -1628,10 +1705,7 @@ impl Ri3 {
     fn on_wait_done(&mut self, id: OutputId) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let Some(conn) = udev.connector(id) else { return };
-        let paced = matches!(conn.frame, FrameState::Waiting(Wait::Pace));
-        if matches!(conn.frame, FrameState::Waiting(..)) {
-            conn.frame = FrameState::Idle;
-        }
+        let paced = conn.frame.take_wait() == Some(Wait::Pace);
         if conn.redraw && !self.layouts.holds_frames_on(&conn.output.name()) {
             self.render_connector(id, paced);
         }
@@ -1664,7 +1738,7 @@ impl Ri3 {
                     at_once = true;
                     continue;
                 }
-                let queued = matches!(conn.frame, FrameState::Queued);
+                let queued = conn.frame.is_queued();
                 let deadline = conn.pace.deadline(last, timing, now, queued)?;
                 earliest = Some(earliest.map_or(deadline, |e| e.min(deadline)));
             }

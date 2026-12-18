@@ -204,7 +204,7 @@ impl Ri3 {
         let lock = crate::lock::Lock::new(&dh, loop_handle.clone());
         let advertise_tablet = keeper.as_ref().is_none_or(|k| k.tablet_farewells);
         let protocols = crate::protocols::Protocols::new(&dh, &primary_selection_state, advertise_tablet);
-        let pacing = crate::pacing::Pacing::new(&dh);
+        let pacing = crate::pacing::Pacing::new(&dh, &loop_handle);
         crate::ext_workspace::create_global(&dh);
         crate::tearing_control::create_global(&dh);
         crate::toplevel_drag::create_global(&dh);
@@ -284,6 +284,9 @@ impl Ri3 {
             "ri3 is running"
         );
 
+        let layouts = crate::layout::Layouts::new(&loop_handle);
+        let frame_clock = FrameClock::new(&loop_handle);
+
         Ok(Ri3 {
             display_handle: dh,
             loop_handle,
@@ -303,7 +306,7 @@ impl Ri3 {
             colors,
             text,
             icons: Default::default(),
-            layouts: Default::default(),
+            layouts,
             timings: Default::default(),
             keeper,
             watchdog: None,
@@ -316,7 +319,7 @@ impl Ri3 {
             damaged_outputs: Vec::new(),
             layout_changed: false,
             overlays: Vec::new(),
-            frame_clock: FrameClock::default(),
+            frame_clock,
             config,
             config_path_override: options.config.clone(),
             binding_mode: "default".into(),
