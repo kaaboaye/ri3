@@ -91,6 +91,11 @@ impl Pace {
         last.is_some() || self.last_vblank.is_some_and(|vblank| now.saturating_sub(vblank) < TRUSTED)
     }
 
+    /// Whether the last vblank reported by the kernel is recent enough that another `wait_vblank` ioctl is unnecessary.
+    pub fn has_fresh_vblank(&self, now: Duration) -> bool {
+        self.last_vblank.is_some_and(|vblank| now.saturating_sub(vblank) < Duration::from_millis(100))
+    }
+
     /// The first vblank after `now` a frame drawn now can reach, by the kernel's `last` vblank or the last one this
     /// monitor reported. With a frame `queued`, the one after the vblank that frame waits for.
     fn next_vblank(&self, last: Option<Duration>, timing: Timing, now: Duration, queued: bool) -> Option<Duration> {

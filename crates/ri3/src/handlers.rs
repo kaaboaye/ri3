@@ -22,7 +22,7 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
 use smithay::wayland::output::OutputHandler;
-use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::seat::{CURSOR_IMAGE_ROLE, WaylandFocus};
 use smithay::wayland::selection::data_device::{DataDeviceHandler, DataDeviceState, set_data_device_focus};
 use smithay::wayland::selection::primary_selection::{
     PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
@@ -62,6 +62,25 @@ impl CompositorHandler for Ri3 {
                 if let Some(window) = state.windows.find_by_surface(surface) {
                     state.keep_contents(&window);
                 }
+                return;
+            }
+            let mut root = surface.clone();
+            while let Some(parent) = get_parent(&root) {
+                root = parent;
+            }
+            let role = get_role(&root);
+            if role == Some(CURSOR_IMAGE_ROLE) {
+                let active_cursor = matches!(
+                    &state.backend,
+                    crate::backend::Backend::Udev(u)
+                        if matches!(&u.cursor_status, CursorImageStatus::Surface(s) if *s == root)
+                ) || matches!(&state.screencast.cursor_image, CursorImageStatus::Surface(s) if *s == root);
+                if active_cursor {
+                    state.cursor_image_dirty |= state.draws_pointer();
+                }
+                return;
+            }
+            if role.is_none() {
                 return;
             }
             let showed = with_renderer_surface_state(surface, |contents| contents.buffer().is_some()).unwrap_or(false);
@@ -111,14 +130,17 @@ impl CompositorHandler for Ri3 {
                     }
                 }
             } else if !crate::xwayland::is_managed_x11(&root) {
-                let is_cursor = matches!(
-                    &self.backend,
-                    crate::backend::Backend::Udev(u)
-                        if matches!(&u.cursor_status, CursorImageStatus::Surface(s) if *s == root)
-                );
-                if is_cursor {
-                    self.cursor_image_dirty = true;
-                } else {
+                let role = get_role(&root);
+                if role == Some(CURSOR_IMAGE_ROLE) {
+                    let active_cursor = matches!(
+                        &self.backend,
+                        crate::backend::Backend::Udev(u)
+                            if matches!(&u.cursor_status, CursorImageStatus::Surface(s) if *s == root)
+                    ) || matches!(&self.screencast.cursor_image, CursorImageStatus::Surface(s) if *s == root);
+                    if active_cursor {
+                        self.cursor_image_dirty |= self.draws_pointer();
+                    }
+                } else if role.is_some() {
                     self.needs_redraw = true;
                 }
             }

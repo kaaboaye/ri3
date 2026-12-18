@@ -135,6 +135,15 @@ impl Ri3 {
             .tablet
             .active_tool_cursor()
             .unwrap_or_else(|| self.mouse.pointer_cursor.clone());
+        // The same named cursor again (every motion over a window sets it) changes nothing on the screen.
+        let same = match (&self.screencast.cursor_image, &image) {
+            (CursorImageStatus::Hidden, CursorImageStatus::Hidden) => true,
+            (CursorImageStatus::Named(a), CursorImageStatus::Named(b)) => a == b,
+            _ => false,
+        };
+        if same {
+            return;
+        }
         self.screencast.cursor_image = image.clone();
         self.backend.set_cursor(image);
         // Called from inside smithay's pointer lock, so do not lock `PointerHandle` here.
