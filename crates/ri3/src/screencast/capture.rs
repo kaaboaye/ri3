@@ -226,7 +226,7 @@ where
         Source::Output(output) => elements.extend(scene.output_elements(renderer, output)),
         Source::Windows(windows) => {
             for (window, place) in windows {
-                push_window(renderer, window, *place, origin, false, &mut elements);
+                push_window(renderer, window, *place, origin, false, scene.release_shm, &mut elements);
             }
         }
     }

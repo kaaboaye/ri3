@@ -65,7 +65,7 @@ impl RendererJob for WindowsPicture<'_> {
         let origin = Origin { x: rect.x, y: rect.y, scale };
         let mut elements = Vec::new();
         for (window, place) in self.windows {
-            push_window(renderer, window, *place, origin, false, &mut elements);
+            push_window(renderer, window, *place, origin, false, false, &mut elements);
         }
         render_to_image::<R, T, _>(renderer, &elements, size.into(), scale)
     }

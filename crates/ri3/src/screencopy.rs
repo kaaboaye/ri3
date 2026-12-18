@@ -235,7 +235,7 @@ impl Ri3 {
             fn run<R: AnyRenderer<T>, T: 'static>(self, renderer: &mut R) -> Self::Output {
                 let Job(window, place, scale, (w, h)) = self;
                 let mut elements: Vec<OutputElements<R>> = Vec::new();
-                push_window(renderer, &window, place, Origin { x: 0, y: 0, scale }, false, &mut elements);
+                push_window(renderer, &window, place, Origin { x: 0, y: 0, scale }, false, false, &mut elements);
                 crate::backend::render_to_image(renderer, &elements, (w, h).into(), scale)
             }
         }

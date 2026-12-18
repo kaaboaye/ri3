@@ -185,6 +185,9 @@ pub struct Scene<'a> {
     pub above: Vec<crate::above::Above<'a>>,
     /// The question on the screen, above everything. Not part of screen casts.
     pub prompts: Option<&'a mut crate::prompt::Prompts>,
+    /// Windows give back the shared memory buffers ri3 could not at their commit once they are drawn
+    /// ([`crate::backend::Backend::releases_shm_early`]).
+    pub release_shm: bool,
 }
 
 /// Horizontal space at both ends of a titlebar, like in i3.
@@ -319,7 +322,7 @@ impl Scene<'_> {
                         let contents = closed.elements::<R>(at, origin.scale);
                         elements.extend(contents.into_iter().map(OutputElements::Closing));
                     } else if let Some(window) = self.windows.get(*window) {
-                        push_window(renderer, window, *rect, origin, shown.fullscreen, &mut elements);
+                        push_window(renderer, window, *rect, origin, shown.fullscreen, self.release_shm, &mut elements);
                     }
                 }
                 Item::Border { con, side, rect, role } => {
@@ -367,13 +370,17 @@ pub fn is_cut_off(window: &Window, rect: Rect) -> bool {
 }
 
 /// A window with its popups, `rect` being its place. A fullscreen window is offered for direct scanout: when nothing is
-/// in front of it, the display shows its buffer as it is, without the GPU copying it first.
+/// in front of it, the display shows its buffer as it is, without the GPU copying it first. With `release`, shared memory
+/// buffers ri3 could not give back at their commit (after a restart, while a second GPU was still to draw its first
+/// picture) go back to the client now that the renderer has them ([`crate::backend::release_shm`]).
+#[allow(clippy::too_many_arguments, reason = "a window, its place and how to draw it")]
 pub fn push_window<R>(
     renderer: &mut R,
     window: &Window,
     rect: Rect,
     origin: Origin,
     fullscreen: bool,
+    release: bool,
     elements: &mut Vec<OutputElements<R>>,
 ) where
     R: Renderer + ImportAll + ImportMem,
@@ -388,7 +395,13 @@ pub fn push_window<R>(
             let offset = window.geometry().loc + offset - popup.geometry().loc;
             let at = location + offset.to_physical_precise_round(scale);
             elements.extend(render_elements_from_surface_tree(renderer, popup.wl_surface(), at, scale, 1.0, Kind::Unspecified));
+            if release {
+                crate::backend::release_shm(renderer, popup.wl_surface());
+            }
         }
+    }
+    if release {
+        crate::backend::release_shm(renderer, &surface);
     }
     if !is_cut_off(window, rect) {
         elements.extend(render_elements_from_surface_tree(renderer, &surface, location, scale, 1.0, kind));

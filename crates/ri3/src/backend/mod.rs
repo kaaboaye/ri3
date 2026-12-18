@@ -31,6 +31,7 @@ use smithay::backend::renderer::element::RenderElement;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::utils::{Buffer, Physical, Point, Rectangle, Size, Transform};
 use smithay::backend::renderer::utils::{RendererSurfaceStateUserData, import_surface};
+use smithay::backend::renderer::{BufferType, buffer_type};
 use smithay::wayland::compositor::{TraversalAction, get_role, is_sync_subsurface, with_surface_tree_upward};
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::seat::CURSOR_IMAGE_ROLE;
@@ -201,47 +202,39 @@ impl Backend {
         }
     }
 
+    /// Whether clients may get their shared memory buffers back as soon as ri3 has a copy of them (see
+    /// [`release_shm`]). Not after a restart while a GPU that renders for its own monitors is still to draw their first
+    /// picture ([`Ri3::show_first_picture`]): it reads the clients' buffers itself, the primary GPU's copy is of no use
+    /// to it.
+    pub fn releases_shm_early(&self) -> bool {
+        match self {
+            Backend::Udev(b) => !b.keep_pictures || b.primary_draws_all(),
+            _ => true,
+        }
+    }
+
     /// Copies what a surface and its synchronized subsurfaces just committed in shared memory into the renderer's
     /// textures (only the damage), and gives the client those buffers back at once instead of when it commits the
-    /// next ones. A client then draws its next frame into the same buffer, as an X11 client draws into its window,
-    /// instead of taking another one: GTK 3 makes a new buffer for every frame it cannot draw into the last, foot
-    /// one for every second. Each new buffer costs the client a page fault for each 4 KiB it draws (a window of
-    /// 1920x1080 about 2000), ri3 the mapping of the new pool, and both the freeing of the old one.
+    /// next ones (see [`release_shm`]). Hidden windows too: weston and wlroots copy only what they draw, but a window
+    /// that draws while hidden (a terminal with output on another workspace) then takes a new buffer for each picture.
+    /// Two such terminals printing five lines a second cost the whole desktop twice as much that way (in 10 s 275 M
+    /// instructions against 140 M, 19800 page faults against 70), ri3 itself too (38 M against 18 M: it maps and
+    /// unmaps their new pools); the copies take ri3 0.2 ms a second more.
     ///
-    /// Not pointer images and drag icons: a monitor may show those from the client's buffer (cursor plane). Nor
-    /// where a second GPU draws pictures from the buffers itself (see [`udev::Udev::primary_draws_all`]).
+    /// Not surfaces without a role yet (a client attaches and commits a pointer image before `wl_pointer.set_cursor`
+    /// names it), nor pointer images and drag icons: a monitor may show those from the client's buffer (cursor plane).
     pub fn release_shm_buffers(&mut self, surface: &WlSurface) {
-        if is_sync_subsurface(surface) || matches!(get_role(surface), Some(CURSOR_IMAGE_ROLE | DND_ICON_ROLE)) {
+        if is_sync_subsurface(surface) || !self.releases_shm_early() {
             return;
         }
-        if let Backend::Udev(b) = self
-            && !b.primary_draws_all()
-        {
+        if get_role(surface).is_none_or(|role| role == CURSOR_IMAGE_ROLE || role == DND_ICON_ROLE) {
             return;
         }
         struct Job<'a>(&'a WlSurface);
         impl RendererJob for Job<'_> {
             type Output = ();
             fn run<R: AnyRenderer<T>, T: 'static>(self, renderer: &mut R) {
-                let context = renderer.context_id();
-                with_surface_tree_upward(
-                    self.0,
-                    (),
-                    |_, _, _| TraversalAction::DoChildren(()),
-                    |_, states, _| {
-                        if let Err(err) = import_surface(renderer, states) {
-                            tracing::debug!(?err, "could not import a buffer at its commit");
-                            return;
-                        }
-                        let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
-                        let mut data = data.lock().unwrap();
-                        // Only what the renderer has a copy of.
-                        if data.texture(context.clone()).is_some() {
-                            data.release_shm_buffer();
-                        }
-                    },
-                    |_, _, _| true,
-                );
+                release_shm(renderer, self.0);
             }
         }
         let _ = self.with_renderer(Job(surface));
@@ -277,6 +270,45 @@ impl Backend {
             _ => self.gpus().is_some_and(|gpus| gpus.import_dmabuf(dmabuf)),
         }
     }
+}
+
+/// Imports what `surface` and its subsurfaces show in shared memory into `renderer`, where it has not yet, and gives
+/// the client those buffers back (`wl_buffer.release`): from then on ri3 reads only the renderer's copy (GLES uploads
+/// it, pixman copies it). The client then draws its next frame into the same buffer, as an X11 client draws into its
+/// window, instead of taking another one: GTK 3 takes a new buffer and pool for every frame it cannot draw into the
+/// last, foot a second one. Each new buffer costs the client a page fault for each 4 KiB it draws (a window of
+/// 1920x1080 about 2000), ri3 the mapping of the new pool, and both the freeing of the old one.
+///
+/// Only with the renderer that draws everything ([`Backend::with_renderer`]) and where
+/// [`Backend::releases_shm_early`]: a renderer that has no copy yet cannot import a buffer that went back.
+pub fn release_shm<R>(renderer: &mut R, surface: &WlSurface)
+where
+    R: Renderer + ImportAll,
+    R::TextureId: 'static,
+{
+    let context = renderer.context_id();
+    with_surface_tree_upward(
+        surface,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |_, states, _| {
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
+            let held = data.lock().unwrap().buffer().is_some_and(|b| !b.is_released() && matches!(buffer_type(b), Some(BufferType::Shm)));
+            if !held {
+                return;
+            }
+            if let Err(err) = import_surface(renderer, states) {
+                tracing::debug!(?err, "could not import a shared memory buffer");
+                return;
+            }
+            let mut data = data.lock().unwrap();
+            // Only what the renderer has a copy of.
+            if data.texture(context.clone()).is_some() {
+                data.release_shm_buffer();
+            }
+        },
+        |_, _, _| true,
+    );
 }
 
 impl Ri3 {

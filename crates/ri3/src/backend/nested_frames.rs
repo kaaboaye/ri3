@@ -11,7 +11,8 @@ use wayland_client::{Dispatch, QueueHandle};
 
 type Rect = Rectangle<i32, Physical>;
 
-/// The parent holds on to the buffer it shows, and to the one before for a moment.
+/// A parent ri3 gives a buffer back once it has a copy, so one is usually enough; it holds on to them while the window
+/// is hidden, as other compositors do with the buffer they show until the next one comes.
 const MAX_BUFFERS: usize = 3;
 /// More separate changes than this are handled as one area around them.
 const MAX_RECTS: usize = 16;

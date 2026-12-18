@@ -526,6 +526,7 @@ impl Ri3 {
     pub fn scene(&mut self) -> (Scene<'_>, &mut Backend) {
         self.sync_portal_indicators();
         let pointer = self.seat.get_pointer().unwrap().current_location();
+        let release_shm = self.backend.releases_shm_early();
         (
             Scene {
                 layout: self.layouts.current(),
@@ -540,6 +541,7 @@ impl Ri3 {
                 overlays: &self.overlays,
                 above: crate::above::surfaces(&self.drag, &self.input_method, pointer),
                 prompts: Some(&mut self.prompts),
+                release_shm,
             },
             &mut self.backend,
         )

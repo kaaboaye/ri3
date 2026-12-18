@@ -674,6 +674,7 @@ impl Ri3 {
             overlays,
             above: crate::above::surfaces(drag, input_method, location),
             prompts: None,
+            release_shm: backend.releases_shm_early(),
         };
         let outcomes = match backend.with_renderer(CastJob { scene, pointer, casts: renders }) {
             Ok(outcomes) => outcomes,

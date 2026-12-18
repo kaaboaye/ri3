@@ -91,7 +91,6 @@ impl CompositorHandler for Ri3 {
     fn commit(&mut self, surface: &WlSurface) {
         self.backend.early_import(surface);
         on_commit_buffer_handler::<Self>(surface);
-        self.backend.release_shm_buffers(surface);
         // Before a commit that takes a window off the screen is handled: only the one after it announces it again.
         self.toplevel_announced(surface);
         let mut root = surface.clone();
@@ -99,6 +98,9 @@ impl CompositorHandler for Ri3 {
             root = parent;
         }
         let window = self.windows.find_by_surface(&root);
+        // Also where nobody sees the window: kept until a frame draws it, a buffer the window drew into while hidden
+        // would make it take another one for its next picture (GTK a new pool, foot a stale buffer it draws anew).
+        self.backend.release_shm_buffers(surface);
         let synced = is_sync_subsurface(surface);
         if let Some(window) = window.as_ref().filter(|_| !synced) {
             window.on_commit();
