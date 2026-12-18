@@ -171,6 +171,21 @@ fn is_urgent(surface: &X11Surface) -> bool {
 /// has. Until then its old contents stay, cut off or continued at the edge (see `crate::render::push_window`).
 const SYNC_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Marks the `wl_surface` of a managed X11 window (as opposed to an override-redirect menu or tooltip), so
+/// destroying or clearing it does not trigger a redraw before the layout without it is ready.
+struct ManagedX11;
+
+fn mark_managed_x11(surface: &WlSurface) {
+    with_states(surface, |states| {
+        states.data_map.insert_if_missing(|| ManagedX11);
+    });
+}
+
+/// Whether `surface` belongs (or belonged) to a managed X11 window.
+pub fn is_managed_x11(surface: &WlSurface) -> bool {
+    with_states(surface, |states| states.data_map.get::<ManagedX11>().is_some())
+}
+
 /// The sizes a managed X11 window was asked for, numbered like the configures of Wayland windows, so that layouts can
 /// wait for it (see `crate::layout`).
 #[derive(Default)]
@@ -401,14 +416,28 @@ impl Ri3 {
     fn before_x11_commit(&mut self, surface: &WlSurface) {
         let Some(window) = self.windows.find_by_surface(surface) else { return };
         let (Some(id), Some(x11)) = (Windows::id_of(&window), window.x11_surface()) else { return };
-        let asked = asked(x11);
-        let Some(size) = asked.size.get() else { return };
-        let drawn = with_states(surface, |states| {
+        let (drawn, removed) = with_states(surface, |states| {
             let mut attributes = states.cached_state.get::<SurfaceAttributes>();
             let pending = attributes.pending();
-            let Some(BufferAssignment::NewBuffer(buffer)) = &pending.buffer else { return None };
-            Some(buffer_dimensions(buffer)?.to_logical(pending.buffer_scale, pending.buffer_transform.into()))
+            match &pending.buffer {
+                Some(BufferAssignment::Removed) => (None, true),
+                Some(BufferAssignment::NewBuffer(buffer)) => {
+                    let size = buffer_dimensions(buffer)
+                        .map(|d| d.to_logical(pending.buffer_scale, pending.buffer_transform.into()));
+                    (size, false)
+                }
+                None => (None, false),
+            }
         });
+        if removed {
+            self.keep_contents(&window);
+            return;
+        }
+        if drawn.is_some() {
+            self.closing.remove(id);
+        }
+        let asked = asked(x11);
+        let Some(size) = asked.size.get() else { return };
         let serial = asked.serial.get();
         // Only the first answer says how quick the window is, but while a layout waits all are held back.
         if drawn == Some(size) && (asked.answered.replace(Some(serial)) != Some(serial) || !self.layouts.is_settled()) {
@@ -482,6 +511,9 @@ impl Ri3 {
         }
         if self.windows.find_x11(&surface).is_some() {
             return;
+        }
+        if let Some(wl) = surface.wl_surface() {
+            mark_managed_x11(&wl);
         }
         self.manage_window(Window::new_x11_window(surface), info);
     }
@@ -691,7 +723,10 @@ impl XWaylandShellHandler for Ri3 {
     }
 
     /// Xwayland gives an X11 window its surface with a commit of its own, before the first buffer.
-    fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, _surface: X11Surface) {
+    fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
+        if !surface.is_override_redirect() {
+            mark_managed_x11(&wl_surface);
+        }
         add_pre_commit_hook::<Ri3, _>(&wl_surface, |state, _, surface| state.before_x11_commit(surface));
     }
 }

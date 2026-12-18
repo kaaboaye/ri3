@@ -58,6 +58,12 @@ impl CompositorHandler for Ri3 {
         // Menus, pointer images and lock screens may go away without any other commit. The end of a window is a new
         // layout, which is drawn when the others have filled its place.
         add_destruction_hook::<Ri3, _>(surface, |state, surface| {
+            if crate::xwayland::is_managed_x11(surface) {
+                if let Some(window) = state.windows.find_by_surface(surface) {
+                    state.keep_contents(&window);
+                }
+                return;
+            }
             let showed = with_renderer_surface_state(surface, |contents| contents.buffer().is_some()).unwrap_or(false);
             state.needs_redraw |= showed && get_role(surface) != Some(XDG_TOPLEVEL_ROLE);
         });
@@ -104,7 +110,7 @@ impl CompositorHandler for Ri3 {
                         self.damage_casts();
                     }
                 }
-            } else {
+            } else if !crate::xwayland::is_managed_x11(&root) {
                 self.needs_redraw = true;
             }
         }

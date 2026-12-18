@@ -575,10 +575,13 @@ impl Ri3 {
         if self.space.element_location(window).is_none() {
             return false;
         }
+        let Some(id) = Windows::id_of(window) else { return true };
+        if self.closing.get(id).is_some() {
+            return false;
+        }
         if !self.layouts.transactions.is_in_flight() {
             return true;
         }
-        let Some(id) = Windows::id_of(window) else { return true };
         !self.layouts.transactions.is_waiting(id)
             && self.layouts.transactions.latest().placement(id).is_some_and(|p| p.visible)
     }

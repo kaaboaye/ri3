@@ -289,12 +289,12 @@ impl Scene<'_> {
             }
             match item {
                 Item::Window { window, rect, .. } => {
-                    if let Some(window) = self.windows.get(*window) {
-                        push_window(renderer, window, *rect, origin, shown.fullscreen, &mut elements);
-                    } else if let Some(closed) = self.closing.get(*window) {
+                    if let Some(closed) = self.closing.get(*window) {
                         let at = origin.point(rect.x - closed.offset.x, rect.y - closed.offset.y);
                         let contents = closed.elements::<R>(at, origin.scale);
                         elements.extend(contents.into_iter().map(OutputElements::Closing));
+                    } else if let Some(window) = self.windows.get(*window) {
+                        push_window(renderer, window, *rect, origin, shown.fullscreen, &mut elements);
                     }
                 }
                 Item::Border { con, side, rect, role } => {

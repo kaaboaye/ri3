@@ -54,6 +54,10 @@ impl ClosingWindows {
         self.windows.get(&id)
     }
 
+    pub fn remove(&mut self, id: WindowId) {
+        self.windows.remove(&id);
+    }
+
     /// Forgets the windows that are not on screen anymore.
     pub fn retain(&mut self, on_screen: impl Fn(WindowId) -> bool) {
         self.windows.retain(|id, _| on_screen(*id));
