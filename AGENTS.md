@@ -15,6 +15,12 @@ work (subagents leave it to whoever merges their branch).
 - After changing anything about rendering or about when ri3 answers, also record `./dev tests/visual/record.py` and look
   at its sheets ([tests/visual/README.md](tests/visual/README.md)): no flashes, flicker or half-drawn windows that were
   not there before.
+- After changing anything about drawing, input or frame timing, also `tests/perf/suite.sh --quick --check` (about 3
+  minutes, in the VM): it fails when ri3 does more work than before, than i3, or than everyday things need (moving the
+  mouse, typing, scrolling, switching workspaces; [tests/perf/README.md](tests/perf/README.md)). A scheduled agent runs
+  the whole suite on `main` every day (`tests/perf/suite.sh --check`, about 25 minutes) and reports here what broke.
+  What ri3 still does too much is in `known` of `tests/perf/suite-baseline.json`; a fix that saves work takes its line
+  out there and writes a new baseline (`--update-baseline`).
 - The developer may be working inside ri3. `./update` builds a release, replaces the programs in `dist/` and makes the
   running ri3 switch to them without closing any app. Do that after every fix that is on `main` and passed the checks,
   without asking (the developer wants fixes live at once), but only from the main checkout and only with such code.

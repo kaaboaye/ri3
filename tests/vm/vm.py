@@ -214,13 +214,14 @@ class Vm:
         self.monitors = [Monitor(0), Monitor(1)]
 
     @staticmethod
-    def start(gpu="virtio-gpu-gl-pci", extra=()):
-        """Boots a VM. Its sockets and logs are in /tmp/vm."""
+    def start(gpu="virtio-gpu-gl-pci", extra=(), nice=10):
+        """Boots a VM. Its sockets and logs are in /tmp/vm. `nice`: QEMU's niceness; benchmarks want 0, so that the
+        host's other work takes less of the guest's processors away."""
         os.makedirs(DIR, exist_ok=True)
         share = "local,readonly=on,security_model=none,multidevs=remap"
         display = ["-display", "egl-headless,rendernode=/dev/dri/renderD128"] if "-gl" in gpu else ["-display", "none"]
         return subprocess.Popen(
-            ["nice", "qemu-system-x86_64", "-nodefaults", "-no-user-config",
+            ["nice", "-n", str(nice), "qemu-system-x86_64", "-nodefaults", "-no-user-config",
              "-machine", "q35,i8042=off", "-accel", "kvm", "-cpu", "host", "-smp", "4", "-m", "3G",
              "-kernel", "/vm/vmlinuz", "-initrd", "/vm/initramfs",
              # No boot messages on the consoles, the tests look at them.

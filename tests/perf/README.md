@@ -238,3 +238,106 @@ It opens a GTK 3 text window inside a 1280×800 nested session so screenshots ha
 real redraws. With `RI3_AGENT_TIMINGS_FILE` (a path set by the script, unset in normal runs), `ri3` and `ri3-agent`
 record each phase: request receive (`recv`), session connect (`conn`), action execution (`act`), settling (`settl`),
 capture (`capt`), image encoding (`enc`), base64 (`b64`), IPC transfer (`ipc`) and MCP response send (`send`).
+
+## The efficiency suite
+
+What everyday work costs ri3, next to i3 on Xorg, so that ri3 stays efficient everywhere and not only where something was
+fixed once. In the virtual machine of `tests/vm`, on the real `udev` backend, with monitors that have planes and a vblank:
+
+    tests/perf/suite.sh --quick --check     after a change to drawing, input or frame timing: ri3 only (about 3 minutes)
+    tests/perf/suite.sh --check             every day on main: ri3 and i3, three rounds (about 25 minutes)
+    tests/perf/suite.sh --update-baseline   this run becomes tests/perf/suite-baseline.json
+    tests/perf/suite.sh --only pointer-across-1000,idle --desktops ri3,i3 --repeat 2
+    tests/perf/suite.sh --help
+
+It prints a table and what broke a limit, writes all numbers to `target/vm/suite.json` and its output to
+`target/vm/suite.log`, and with `--check` exits with 1 if ri3 broke a limit that is not a known one. It waits for any
+other benchmark on this machine to end first (`flock /tmp/claude-1000/ri3-perf.lock`, which `latency.py` users take too).
+
+### The workloads
+
+Each runs for a few seconds (`--seconds`, `--runs`) on a desktop set up the same way on both sides, as on the
+developer's: icons in the titlebars (`title_window_icon on`, `padding 2px`), normal borders and focus that follows the
+mouse (both the default), a bar with a clock, xfce4-terminal and Chromium (`--disable-gpu`: on both it draws with the
+processor and sends ordinary buffers). Workspace 1 has a terminal, 2 a long page, 3 five windows side by side
+(terminal, page, terminal, page, terminal), 4 nothing, 5 a floating terminal.
+
+| workload | what happens | quick |
+| --- | --- | --- |
+| `idle` | five windows on the screen, nothing happens | yes |
+| `pointer-terminal-1000`, `-125` | the mouse moves in circles within a terminal, a mouse of 1000 or 125 Hz | 1000 |
+| `pointer-chromium-1000` | the same over the page in Chromium, across its text and links | |
+| `pointer-desktop-1000` | the same over an empty workspace | yes |
+| `pointer-across-1000`, `-125` | the mouse sweeps across the five windows of workspace 3: about 12 changes of focus a second | 1000 |
+| `typing` | 10 characters a second into a terminal | yes |
+| `cast-typing` | the same while the whole monitor is shared: on ri3 through the ScreenCast portal and PipeWire into shared memory (`examples/screencast_client`), on X by a program that reads the screen 30 times a second (`ffmpeg -f x11grab`) | |
+| `terminal-flood` | a terminal shows `yes` as fast as it can | |
+| `scroll-chromium` | the wheel scrolls the page, 20 notches a second, a second down and a second up | yes |
+| `drag-floating`, `resize-floating` | Mod4 and the left or right button drag or resize the floating terminal, 1000 Hz | drag |
+| `switch-workspaces` | Mod4+3 and Mod4+1 in turn, 10 times a second | yes |
+| `switch-focus` | Mod4+k four times, Mod4+j four times, 10 a second | |
+| `video-window`, `video-fullscreen` | mpv plays a video of 30 frames a second in half of the monitor (next to a terminal) and fullscreen; `wlshm` on ri3, `x11` (XShm) on X, both scaled by mpv on the processor | |
+| `many-idle`, `many-switch` | 45 more terminals on workspaces 8, 9 and 10; nothing happens, then switching between those three | |
+| `dual-idle`, `dual-pointer` | two monitors side by side; nothing happens, then the mouse sweeps across both and their windows | |
+
+The mouse and the keyboard are uinput devices of `suite_probe.py` in the guest, written on a fixed schedule by a process
+of their own. Both desktops move the pointer without acceleration (`accel_profile flat`, Xorg's libinput
+`AccelProfile flat`), so it passes the same pixels on both. Monitors: the kernel's vkms, 1920x1080 at 60 Hz
+(`--size`), each with a primary and a cursor plane. ri3 runs under `ri3-session` as from a console login and draws with
+llvmpipe into the monitor's buffers; Xorg (modesetting, which refuses glamor on llvmpipe) draws with pixman. vkms puts no
+picture together while nobody reads its checksums, so the monitors themselves cost nothing.
+
+### What is counted
+
+Per second of a workload (memory: MB), for each side: `wm` the display server and the window manager (ri3, ri3-session
+and Xwayland if it runs; Xorg and i3), `bar` the bar (ri3-bar; i3bar), `clients` the programs on the screen, apart,
+because their work is not the window manager's fault, and `system` the whole guest. The names are those of `cpu.py`.
+
+- `wm.cpu_ms`: CPU time of all threads (`/proc/PID/task/*/schedstat`, the scheduler's nanoseconds; the time the host
+  takes the processor away is not in it). ri3's is split into `wm.render_cpu_ms`, the threads of Mesa's software
+  renderer, which does what a GPU does on real hardware, and `wm.own_cpu_ms`, the rest: what ri3 itself does, and what
+  would still cost the processor with a GPU. Xorg draws with pixman in its main thread, so its number includes its drawing.
+- `wm.wakeups`: context switches, voluntary or not (as `./health` and `cpu.py` count them); `wm.faults`: page faults;
+  `wm.anon_mb` and `wm.anon_growth_mb`: memory the side allocated itself (`Anonymous`), and how much that grew within
+  the window (leaks).
+- `wm.instructions`, `wm.cycles`, `wm.cache_misses`: `perf stat` in the guest, only if the host gives the guest a PMU.
+  This machine's KVM does not (`/sys/module/kvm/parameters/enable_pmu` is `N`; `kvm.enable_pmu=1` on the kernel's
+  command line changes that), so they are empty.
+- What ri3 sent the monitors, from `ri3-msg -t frames` (counters in the udev backend since ri3 started): `frames`,
+  `primary_redraws` (frames for which ri3 drew the picture on the primary plane anew, not only moved the cursor plane or
+  showed a window's own buffer), `redrawn_mpx` (megapixels drawn there), `cursor_plane`, `scanouts`, `render_ms` (how
+  long putting frames together took) and `pointer_motions` (events from the mouse).
+- `system.steal_ms`: time the host gave the guest's processors to others. With much of it, CPU times get noisy.
+
+### Limits
+
+`--check` judges ri3's medians three ways; the third one also with `--quick`, the first one then against i3's numbers
+in the baseline.
+
+1. Against i3 and Xorg: `wm.own_cpu_ms` at most 1.25 times i3's and Xorg's whole `wm.cpu_ms`, plus 5 ms a second.
+   ri3's own work against all of theirs, their drawing included: generous to ri3, so what fails is clearly worse.
+2. Against what the work needs (budgets in `workloads()` in `suite.py`): i3 is the floor, not the target. Each workload
+   has limits of what it has to cost, whatever i3 does; see below.
+3. Against the baseline, the last good run of ri3: `wm.own_cpu_ms` 1.35 times plus 3 ms/s, `wm.render_cpu_ms` 1.5 times
+   plus 10, `wm.wakeups` 1.3 times plus 30, `frames` 1.15 times plus 3, `primary_redraws` 1.2 times plus 2,
+   `redrawn_mpx` 1.25 times plus 1, memory growth 4 MB more, the bar's CPU and wakeups 1.5 times plus a little. CPU times
+   count only if they are also over the limit scaled by how much busier i3 was than in its baseline, when i3 ran too (as
+   `baseline.py` does): a busy host slows both down, a change in ri3 only ri3.
+
+Limits 1 and 2 that today's ri3 breaks are listed in the baseline's `known`, with the reason: `--check` reports them as
+`known` and does not fail on them, but still on anything against the baseline, so they cannot get worse unnoticed. Whoever
+fixes one takes it out of `known` and writes a new baseline.
+
+How noisy it is, and why the factors are what they are: see "Noise" below.
+
+### What it does not see
+
+- A GPU: llvmpipe composites what a GPU would, and Chromium and mpv draw with the processor. `wm.own_cpu_ms` is the
+  part that a GPU would not take over, but how long a GPU takes and what uploading buffers to it costs is not measured.
+  Nor is the GPU's own scanout of a window's buffer: the windows here send shared memory, which no monitor can show
+  directly, so `scanouts` stays 0 and a fullscreen video is composited.
+- Instructions and cache misses, without a PMU in the guest (see above).
+- The developer's 4K monitor: pixels cost in proportion (`--size 3840x2160` works, and takes longer).
+- Input latency and when frames reach the monitor: `latency.py` and `monitor.sh` measure those.
+- On the running desktop, `./health` looks at idle and, if the mouse happens to move while it looks, at what that costs
+  ri3 and ri3-session (from `ri3-msg -t frames`' `pointer_motions`, nothing injected).
