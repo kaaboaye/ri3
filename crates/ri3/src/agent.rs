@@ -336,10 +336,14 @@ impl Ri3 {
             ));
         }
         let result: Result<Value, Failure> = match action {
-            "screenshot" => self.capture().map(|shot| {
-                let scaled = scale_image(&shot, self.scale_to_screenshot(&shot));
-                image_reply(&scaled)
-            }),
+            "screenshot" => {
+                let t = timings_enabled().then(Instant::now);
+                self.capture().map(|shot| {
+                    let scaled = scale_image(&shot, self.scale_to_screenshot(&shot));
+                    let capture_us = t.map(|s| s.elapsed().as_micros() as u64);
+                    image_reply(&scaled, capture_us)
+                })
+            }
             "zoom" => {
                 let region = r["region"].as_array().and_then(|a| {
                     let v: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
@@ -352,10 +356,15 @@ impl Ri3 {
                         let (w, h) = self.screenshot_size();
                         Err(Failure::new("out_of_screen", format!("the region is not on the screen, which is {w}x{h} pixels")))
                     }
-                    Some((x0, y0, x1, y1)) => self.capture().map(|shot| {
-                        let s = self.scale_to_screenshot(&shot);
-                        image_reply(&crop(&shot, x0 / s, y0 / s, x1 / s, y1 / s))
-                    }),
+                    Some((x0, y0, x1, y1)) => {
+                        let t = timings_enabled().then(Instant::now);
+                        self.capture().map(|shot| {
+                            let s = self.scale_to_screenshot(&shot);
+                            let cropped = crop(&shot, x0 / s, y0 / s, x1 / s, y1 / s);
+                            let capture_us = t.map(|s| s.elapsed().as_micros() as u64);
+                            image_reply(&cropped, capture_us)
+                        })
+                    }
                 }
             }
             "mouse_move" => match self.place(r, "coordinate") {
@@ -624,13 +633,32 @@ impl Ri3 {
     }
 }
 
-fn image_reply(shot: &Screenshot) -> Value {
-    json!({
+fn timings_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RI3_AGENT_TIMINGS").is_some_and(|v| !v.is_empty()))
+}
+
+fn image_reply(shot: &Screenshot, capture_us: Option<u64>) -> Value {
+    let t_enc = capture_us.map(|_| Instant::now());
+    let png = shot.to_png();
+    let encode_us = t_enc.map(|s| s.elapsed().as_micros() as u64);
+    let t_b64 = capture_us.map(|_| Instant::now());
+    let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+    let base64_us = t_b64.map(|s| s.elapsed().as_micros() as u64);
+    let mut reply = json!({
         "success": true,
         "width": shot.width,
         "height": shot.height,
-        "png": base64::engine::general_purpose::STANDARD.encode(shot.to_png()),
-    })
+        "png": encoded,
+    });
+    if let (Some(capture_us), Some(encode_us), Some(base64_us)) = (capture_us, encode_us, base64_us) {
+        reply["_timings"] = json!({
+            "capture_us": capture_us,
+            "encode_us": encode_us,
+            "base64_us": base64_us,
+        });
+    }
+    reply
 }
 
 /// Box-filter downscale (good enough for UI screenshots).

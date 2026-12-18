@@ -95,3 +95,15 @@ on the CPU (pixman), so "animating" numbers measure pixman, not what the GPU doe
 
     ./dev cargo build --release --workspace --bins --examples
     ./dev tests/e2e/with-portal.sh release 1920x1080 /src/tests/perf/cast.sh
+
+`agent.py` measures `ri3-agent mcp` tool calls over stdio against a real nested agent session (no model in between):
+
+    ./dev cargo build --release --workspace --bins
+    ./dev tests/perf/agent.py                          p50 and p95 per call, with phase breakdown
+    ./dev tests/perf/agent.py --rounds 30 --big-batch  also a 500-action batch
+    ./dev tests/perf/agent.py --json target/agent.json
+
+It opens a GTK 3 text window inside a 1280×800 nested session so screenshots have realistic content and actions cause
+real redraws. With `RI3_AGENT_TIMINGS` (enabled by default in the script, off in normal runs), `ri3` and `ri3-agent`
+record each phase: request receive (`recv`), session connect (`conn`), action execution (`act`), settling (`settl`),
+capture (`capt`), image encoding (`enc`), base64 (`b64`), IPC transfer (`ipc`) and MCP response send (`send`).

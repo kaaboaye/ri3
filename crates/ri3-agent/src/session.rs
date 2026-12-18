@@ -48,8 +48,14 @@ impl std::fmt::Display for Failure {
 pub type Reply = Result<Value, Failure>;
 
 fn send(client: &mut Client, request: &Value) -> Reply {
+    let started = crate::timings::enabled().then(Instant::now);
     let reply = client.request_json::<Value>(MessageType::Ri3Agent, request.to_string().as_bytes());
     let mut reply = reply.map_err(|e| Failure::new("no_ri3", format!("ri3 did not answer: {e}")))?;
+    let compositor_timings = reply.as_object_mut().and_then(|o| o.remove("_timings"));
+    if let Some(started) = started {
+        let is_image = matches!(request["action"].as_str(), Some("screenshot" | "zoom"));
+        crate::timings::add_ipc(started.elapsed(), compositor_timings.as_ref(), is_image);
+    }
     // ri3 from before codes.
     if reply["success"] == false && reply.get("code").is_none() {
         reply["code"] = json!("failed");
@@ -59,16 +65,24 @@ fn send(client: &mut Client, request: &Value) -> Reply {
 
 /// A request to the user's ri3 (found through `RI3SOCK`/`I3SOCK`).
 pub fn to_main(request: Value) -> Reply {
+    let connect_started = crate::timings::enabled().then(Instant::now);
     let mut client = Client::connect_env().map_err(|e| Failure::new("no_ri3", format!("cannot reach ri3: {e}")))?;
+    if let Some(started) = connect_started {
+        crate::timings::add_connect(started.elapsed());
+    }
     send(&mut client, &request)
 }
 
 /// A Computer Use request to the session `name`.
 pub fn to_session(name: &str, request: Value) -> Reply {
+    let connect_started = crate::timings::enabled().then(Instant::now);
     // Inside a session this is a link, whose own path may be too long for a socket.
     let path = session_socket(name);
     let client = path.canonicalize().and_then(Client::connect);
     let mut client = client.map_err(|e| Failure::new("no_session", format!("no agent session {name:?} runs ({e})")))?;
+    if let Some(started) = connect_started {
+        crate::timings::add_connect(started.elapsed());
+    }
     send(&mut client, &request)
 }
 

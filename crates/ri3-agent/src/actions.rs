@@ -222,7 +222,10 @@ pub fn run(session: &str, name: &str, params: &Value) -> Reply {
         }
         "screenshot" | "zoom" => {
             // Give apps a moment to redraw after the previous action, so the image shows its result.
-            std::thread::sleep(Duration::from_millis(SETTLE_MS));
+            {
+                let _guard = crate::timings::enter_settle();
+                std::thread::sleep(Duration::from_millis(SETTLE_MS));
+            }
             request["action"] = json!(name);
             to_session(session, request)
         }
@@ -301,6 +304,7 @@ fn wait_for_control(session: &str, timeout: f64) -> Reply {
 
 /// Waits until the picture has not changed for a moment. Returns whether it got that still.
 fn settle(session: &str) -> Result<bool, Failure> {
+    let _guard = crate::timings::enter_settle();
     let started = Instant::now();
     loop {
         let status = to_session(session, json!({ "action": "status" }))?;

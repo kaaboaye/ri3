@@ -114,13 +114,16 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
         if line.trim().is_empty() {
             continue;
         }
+        crate::timings::begin();
         let Ok(request) = serde_json::from_str::<Value>(&line) else {
             let err = json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "parse error" } });
             let _ = writeln!(stdout, "{err}");
             continue;
         };
+        crate::timings::parsed();
         let id = request.get("id").cloned();
         let method = request["method"].as_str().unwrap_or("");
+        let mut called_tool: Option<String> = None;
         let result = match method {
             "initialize" => Some(Ok(json!({
                 "protocolVersion": request["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
@@ -141,18 +144,23 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
             "tools/call" => {
                 let name = request["params"]["name"].as_str().unwrap_or("");
                 let args = request["params"].get("arguments").cloned().unwrap_or(json!({}));
+                called_tool = Some(name.to_string());
                 Some(Ok(call(name, &args, &mut current)))
             }
             _ if id.is_none() => None, // notifications
             _ => Some(Err(json!({ "code": -32601, "message": format!("unknown method {method}") }))),
         };
         if let (Some(id), Some(result)) = (id, result) {
+            let send_started = crate::timings::enabled().then(std::time::Instant::now);
             let response = match result {
                 Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
                 Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e }),
             };
             if writeln!(stdout, "{response}").and_then(|_| stdout.flush()).is_err() {
                 break;
+            }
+            if let (Some(tool), Some(started)) = (called_tool, send_started) {
+                crate::timings::finish(&tool, started.elapsed());
             }
         }
     }

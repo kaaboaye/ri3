@@ -11,6 +11,7 @@ mod actions;
 mod mcp;
 mod secret;
 mod session;
+mod timings;
 
 use std::io::Read;
 use std::process::ExitCode;
