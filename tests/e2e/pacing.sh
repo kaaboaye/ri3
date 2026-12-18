@@ -24,16 +24,20 @@ if command -v vkcube >/dev/null && [ -f "$VK_ICD_FILENAMES" ]; then
     check "and says when its pictures are due" "$(grep -c 'wp_commit_timer_v1#[0-9]*\.set_timestamp' "$DIR/wayland" | sed 's/^[1-9][0-9]*$/yes/')" yes
     within "120 frames at the monitor's 60 Hz (ms, with Vulkan's start)" "$took" 1900 3500
 
+    # Hidden: pictures counted over three seconds once the workspace is away (and what Mesa sent ahead is in).
     $M 'workspace hidden-cube' >/dev/null
-    start=$(ms)
-    # Mesa sends five pictures ahead; some may be shown before the workspace is away.
-    timeout 40 vkcube --wsi wayland --c 14 >/dev/null 2>&1 &
+    WAYLAND_DEBUG=1 timeout 60 vkcube --wsi wayland >/dev/null 2>"$DIR/hidden" &
     cube=$!
     for _ in $(seq 100); do on_screen vkcube && break; sleep 0.05; done
+    sleep 0.5
     $M 'workspace cube' >/dev/null
-    wait $cube
-    check "a hidden one goes on" "$?" 0
-    within "slowly, about one picture a second (ms)" "$(($(ms) - start))" 3000 25000
+    sleep 1.5
+    before=$(grep -c 'wp_fifo_v1#[0-9]*\.wait_barrier' "$DIR/hidden")
+    sleep 3
+    after=$(grep -c 'wp_fifo_v1#[0-9]*\.wait_barrier' "$DIR/hidden")
+    check "a hidden one goes on" "$(kill -0 $cube 2>/dev/null && echo running)" running
+    within "slowly, about one picture a second (barrier waits in 3 s, two per picture)" "$((after - before))" 1 8
+    kill $cube
 fi
 
 $M 'workspace timed' >/dev/null

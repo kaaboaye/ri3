@@ -58,12 +58,14 @@ if command -v waybar >/dev/null; then
  "ext/workspaces": {"format": "{name}", "on-click": "activate"}}
 J
     waybar -c "$DIR/waybar.json" >"$DIR/waybar.log" 2>&1 &
-    sleep 3
-    grim -g "0,0 200x24" "$DIR/bar.png"
-    check "waybar shows them" "$(python3 /src/tests/e2e/png.py "$DIR/bar.png" | awk '{print $1}')" 200x24
+    waybar=$!
+    # Its bar takes the top of the output once it is there.
+    for _ in $(seq 100); do $M -t get_workspaces | grep -q '"y":24' && break; sleep 0.1; done
+    check "waybar takes its place" "$($M -t get_workspaces | grep -c '"y":24')" 1
     $P vpointer abs-on HEADLESS-1 5 15 click >/dev/null
     for _ in $(seq 30); do [ "$(focused)" = 1 ] && break; sleep 0.1; done
     check "a click on waybar's first button shows that workspace" "$(focused)" 1
+    kill $waybar
 fi
 
 exec 3>&-

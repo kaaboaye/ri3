@@ -21,13 +21,15 @@ def walk(n):
 walk(json.load(sys.stdin))' "$1"
 }
 wait_for() { for _ in $(seq 50); do [ -n "$(rect "$1")" ] && return; sleep 0.1; done; }
-drag() { # x y dx dy: press, move in steps, release
+drag() { # x y dx dy: press, move in steps, release; slowly, as a busy app may take its time to start a move
     $A left_mouse_down "$1" "$2" >/dev/null
-    sleep 0.2
-    $A mouse_move $(($1 + $3 / 2)) $(($2 + $4 / 2)) >/dev/null
-    $A mouse_move $(($1 + $3)) $(($2 + $4)) >/dev/null
-    $A left_mouse_up >/dev/null
     sleep 0.4
+    $A mouse_move $(($1 + $3 / 2)) $(($2 + $4 / 2)) >/dev/null
+    sleep 0.4
+    $A mouse_move $(($1 + $3)) $(($2 + $4)) >/dev/null
+    sleep 0.4
+    $A left_mouse_up >/dev/null
+    sleep 0.6
 }
 moved() { # before after: how far the container moved, and whether its size stayed
     set -- $1 $2
@@ -39,7 +41,7 @@ for backend in wayland x11; do
     GDK_BACKEND=$backend python3 /src/tests/e2e/headerbar_gtk.py "$title" &
     wait_for "$title"
     $M "[title=\"^$title\$\"] floating enable, move position 200 150" >/dev/null
-    sleep 0.6
+    sleep 1
     before=$(rect "$title")
     set -- $before
     # The middle of the header bar, a little below the window's top edge (titlebar and shadow come first).
@@ -56,7 +58,8 @@ for backend in wayland x11; do
 done
 
 # An X11 window that asks to be resized at its bottom right corner while the button is down in it.
-id=$($W resize-me --geometry 300x200+0+0 | head -1) &
+$W resize-me --geometry 300x200+0+0 >/dev/null &
+helper=$!
 wait_for resize-me
 $M '[title="^resize-me$"] floating enable, move position 300 200' >/dev/null
 sleep 0.4
@@ -73,6 +76,6 @@ $A left_mouse_up >/dev/null
 sleep 0.4
 set -- $before $(rect resize-me)
 check "an X11 window resizes itself by its corner" "$(($7 - $3))x$(($8 - $4)) at $(($5 - $1)),$(($6 - $2))" "60x40 at 0,0"
-pkill -f x11_window.py
+kill $helper
 [ $fails = 0 ] && echo "all checks passed"
 $M exit >/dev/null
