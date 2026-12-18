@@ -14,7 +14,7 @@ Goal for speed: no action slower than on i3 without a compositor, every operatio
 | what | where | notes |
 | --- | --- | --- |
 | The rest of Next 1 (layouts that resize windows, xfce4-terminal tabs, opening windows), each of three models on its own, the best measured and recorded one goes in; showing a layout at once with the new part in the window's background (as on X) is tried as an option and judged on recordings | subagents "dogonić i3" (Astra, Neon, Opus) | |
-| X11 apps as quick as on i3 (the X11 rows of Next 1), each of three models on its own | subagents "X11 jak i3" (Astra, Neon, Opus) | |
+| X11 apps as quick as on i3: what is left after Neon's part went in (resize, tabs and split 2–3 ms behind, GTK on X11 draws a new focus a frame late) | subagent "X11 jak i3" (Opus) | Astra's was the same idea as Neon's, stopped |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -31,8 +31,8 @@ tell the developer what to try, remove the worktree.
    5–9 ms | 6–8 ms (i3 1 | 4–5: ri3 shows it once the windows drew their new size); xfce4-terminal finishes a tab switch
    in 18.5 ms (i3 10); opening a terminal 33 ms (foot; xterm on i3 18), xfce4-terminal 70 (61). On the monitor the first
    change waits for the refresh: measured on the real GPU once the developer has tried tearing. X11 apps (xterm through
-   Xwayland) are further behind: finished picture after focus 17 ms (i3 1.4), workspace 18 (2.7), tab 12 (3.8),
-   split and float 22 (4.6), close 35 (5.8), open 51 (18): what they draw in answer comes a frame later.
+   Xwayland), finished picture: resize, split, float and tabs 6–10 ms (i3 4–7); GTK on X11 draws a new focus a frame
+   late (its own clock).
 2. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
 3. xdg-toplevel-drag (browser tabs dragged out as windows), portals RemoteDesktop and InputCapture, tablets,
    xdg-session-management.
@@ -120,6 +120,11 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 X11 apps answer about as quick as on i3 (xterm, finished picture): focus 17.5 → 1.9 ms (i3 1.4), workspace
+  17.5 → 4 (2.6), tab 11.5 → 3.6 (3.6), split and float 22 → 8 (4.5), close 35 → 9 (5.4), open 50 → 20 (18). ri3 waits
+  for X11 windows to draw a new focus like for Wayland ones, configures a new X11 window to its place before it is
+  mapped (like i3), and holds back what an app without `_NET_WM_SYNC_REQUEST` commits while it redraws, a few ms at
+  most (smithay fork). A closing X11 window no longer costs a frame. tests/e2e/ewmh waits for i3 to take a window.
 - 2026-12-18 A change of focus, tab or workspace shows complete in its first frame: ri3 waits for the windows' new
   state until the last moment before the monitor's refresh (half a refresh at most where the frame tears). Finished
   picture headless 17 → 2–4 ms (i3 1.4–3.5), on a monitor in the VM 37 → 22–27 ms. Frames are drawn just before the
