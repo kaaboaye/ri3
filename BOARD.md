@@ -17,9 +17,10 @@ Goal of the three latency agents: no action slower than on i3, every operation, 
 | As quick as i3, A: from a command to the finished picture (first change 5–10 ms vs 1 ms; focus, tab, workspace finished after 17 ms vs 2–5 ms) | subagent (Opus); Astra and Gemini done | Gemini (branch perf/layout-latency-i3-parity, nothing merged yet): windows that leave the screen no longer use up a frame, windows get their frame callback and messages before ri3 draws (send away 14.8 → 7.9 ms), titles kept between frames (focus 1.1 → 0.4 ms); the same fix as Gemini on C, so merged together after Opus and recordings. The i3-like layout (RI3_IMMEDIATE_LAYOUT) gives the first change at once, but with vsync costs the finished picture one refresh, and growing windows look bad: not the default; it comes back with tearing |
 | As quick as i3, B: opening windows (GTK terminal 54 ms vs 22 ms) | subagent (Opus); Astra and Gemini done | ri3's own share is 0.09 ms; exec without a shell is live (1.5–2.5 ms). The rest is the apps on Wayland: GTK 3 loads the cursor theme itself (5–7 ms) and waits a fixed 16 ms after its first configure, foot spends 4.4 ms on the keymap. The benchmark gives i3 8.5 ms with GTK (no XSETTINGS on its Xvfb). Waiting for a recording: new windows learn their monitor before their first frame (branch perf/faster-window-open-latency) |
 | As quick as i3, C: real monitors and keyboard (key press to picture, vblank, udev), a fair comparison with i3 | subagents (Opus), (Gemini) | |
+| Chromium can be disconnected after a restart: it acks a configure serial the new ri3 never sent (`wrong configure serial` from ri3-session, e2e `app-shortcuts-chromium` on the GPU backend, now and then) | subagent "configure serial" | |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
-Also running: tearing for single changes (async page flips, smithay patch; GPT-6.3 Astra), and a recorder that keeps
+Also running: a recorder that keeps
 every frame ri3 draws and finds flashes, flicker and half-drawn frames (Sonnet): nothing about speed is merged before
 its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
 a real monitor, against i3 on Xorg without a compositor (the developer had no picom): it draws into the buffer on the
@@ -92,6 +93,10 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 Tearing for single changes (`tearing_on_input`, on by default): the first change after a key or mouse
+  button press on a quiet monitor flips without waiting for vblank, like i3 without a compositor; anything that keeps
+  changing stays in step. smithay's fork got the asynchronous flip (docs/smithay.md). Needs the developer's eyes: the
+  VM's GPUs cannot flip asynchronously. Commands start without a shell when they need none (1.5–2.5 ms per window).
 - 2026-12-18 README for people who see ri3 for the first time: what it is, screenshots, how it compares with i3, how to
   try it, honest limits. The rest of the docs split into running, configuring, troubleshooting and development
   (docs/development.md holds what README.md held for agents). Written by Gemini, checked against the code.
