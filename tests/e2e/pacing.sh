@@ -61,6 +61,16 @@ $M 'workspace timed' >/dev/null
 set -- $($P timed later 500)
 within "a picture for half a second later comes then (ms)" "$3" 450 700
 
+# The callback becomes current after the workspace has gone quiet. No visible frame or FIFO
+# barrier will wake the client, and it asks for just this one callback.
+timeout 8 "$P" timed hidden-frame 1500 >"$DIR/frame" &
+client=$!
+for _ in $(seq 100); do on_screen hidden-frame && break; sleep 0.05; done
+$M 'workspace visible' >/dev/null
+wait "$client"
+set -- $(cat "$DIR/frame")
+within "a callback committed while hidden arrives (ms)" "${3:-0}" 1450 5000
+
 rm -rf "$DIR"
 [ $fails = 0 ] && echo "all checks passed"
 $M exit >/dev/null

@@ -8,10 +8,10 @@ use smithay::desktop::utils::send_frames_surface_tree;
 use smithay::desktop::{Window, layer_map_for_output};
 use smithay::output::Output;
 use smithay::reexports::calloop::LoopHandle;
-use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Clock, Monotonic};
-use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::compositor::{SurfaceAttributes, SurfaceData};
+use smithay::wayland::fifo::FifoBarrierCachedState;
 
 use crate::backend::Backend;
 use crate::layout::AnswerWait;
@@ -30,8 +30,8 @@ pub struct FrameClock {
     last_render: Option<Instant>,
     /// The last render that changed the picture.
     last_change: Option<Instant>,
-    /// The 1 Hz timer that sends frame callbacks to hidden windows is running.
-    hidden_armed: bool,
+    /// One shot for hidden clients waiting for a frame or FIFO barrier.
+    hidden: Option<Alarm>,
 }
 
 impl FrameClock {
@@ -45,7 +45,10 @@ impl FrameClock {
             }),
             last_render: None,
             last_change: None,
-            hidden_armed: false,
+            hidden: Alarm::new(loop_handle, |state| {
+                state.send_hidden_frames();
+                state.release_hidden_fifo();
+            }),
         }
     }
 
@@ -134,7 +137,6 @@ impl Ri3 {
             self.screencopy_frame_done(&output);
             self.send_output_frames(&output);
         }
-        self.send_hidden_frames();
     }
 
     /// Frame callbacks after `output` drew a frame, for everything visible on it: the lock surface while locked,
@@ -177,10 +179,10 @@ impl Ri3 {
 
     /// What is not on screen gets frame callbacks at most once per [`HIDDEN_FRAME_INTERVAL`]: often enough that
     /// clients waiting for one never hang, rarely enough that hidden animations cost (almost) nothing.
-    pub fn send_hidden_frames(&self) {
+    fn send_hidden_frames(&self) {
         let Some(output) = self.space.outputs().next() else { return };
         let elapsed = frame_time();
-        let throttle = Some(HIDDEN_FRAME_INTERVAL);
+        let throttle = Some(Duration::ZERO);
         for window in self.windows.all().filter(|w| self.is_hidden(w)) {
             window.send_frame(output, elapsed, throttle, |_, _| None);
         }
@@ -191,37 +193,41 @@ impl Ri3 {
         }
     }
 
-    /// The surfaces of what nobody can see.
-    fn hidden_surfaces(&self) -> Vec<WlSurface> {
-        let windows = self.windows.all().filter(|w| self.is_hidden(w)).filter_map(|w| w.wl_surface().map(|s| s.into_owned()));
-        let dark = self.space.outputs().filter(|o| self.is_dark(o));
-        let layers = dark.flat_map(|o| layer_map_for_output(o).layers().map(|l| l.wl_surface().clone()).collect::<Vec<_>>());
-        windows.chain(layers).collect()
+    pub fn with_hidden_surfaces(&self, mut each: impl FnMut(&WlSurface, &SurfaceData)) {
+        for window in self.windows.all().filter(|w| self.is_hidden(w)) {
+            window.with_surfaces(&mut each);
+        }
+        for output in self.space.outputs().filter(|o| self.is_dark(o)) {
+            for layer in layer_map_for_output(output).layers() {
+                layer.with_surfaces(&mut each);
+            }
+        }
     }
 
-    fn has_hidden_surfaces(&self) -> bool {
-        self.windows.all().any(|w| self.is_hidden(w))
-            || self.space.outputs().any(|o| self.is_dark(o) && layer_map_for_output(o).layers().next().is_some())
-    }
-
-    /// Keeps a 1 Hz timer for hidden surfaces' frame callbacks, only while there are any.
-    pub fn arm_hidden_frames(&mut self) {
-        if self.frame_clock.hidden_armed || !self.has_hidden_surfaces() {
+    /// A client may start drawing long after it became hidden. Visible windows get their frames
+    /// from the output. A popup or layer surface has no Window of its own.
+    pub fn hidden_commit(&self, window: Option<&Window>) {
+        if self.frame_clock.hidden.as_ref().is_some_and(Alarm::is_armed) {
             return;
         }
-        self.frame_clock.hidden_armed = true;
-        let armed = self.loop_handle.insert_source(Timer::from_duration(HIDDEN_FRAME_INTERVAL), |_, _, state| {
-            state.send_hidden_frames();
-            state.release_hidden_fifo(state.hidden_surfaces().into_iter());
-            if state.has_hidden_surfaces() {
-                TimeoutAction::ToDuration(HIDDEN_FRAME_INTERVAL)
-            } else {
-                state.frame_clock.hidden_armed = false;
-                TimeoutAction::Drop
-            }
+        if window.is_none_or(|w| self.is_hidden(w)) {
+            self.arm_hidden_frames();
+        }
+    }
+
+    /// Recheck on visibility changes. The alarm itself never repeats: another frame or FIFO
+    /// barrier needs another commit (including commits unblocked by releasing the last barrier).
+    pub fn arm_hidden_frames(&self) {
+        let Some(alarm) = &self.frame_clock.hidden else { return };
+        let mut waiting = false;
+        self.with_hidden_surfaces(|_, states| {
+            waiting = waiting || !states.cached_state.get::<SurfaceAttributes>().current().frame_callbacks.is_empty()
+                || states.cached_state.get::<FifoBarrierCachedState>().current().barrier.is_some();
         });
-        if armed.is_err() {
-            self.frame_clock.hidden_armed = false;
+        if waiting {
+            alarm.set_earlier(&self.loop_handle, Instant::now() + HIDDEN_FRAME_INTERVAL);
+        } else {
+            alarm.cancel(&self.loop_handle);
         }
     }
 }

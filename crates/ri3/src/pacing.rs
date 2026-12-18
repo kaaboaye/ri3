@@ -88,15 +88,13 @@ impl Ri3 {
     }
 
     /// The same for what nobody can see, once in a while (see [`crate::frames`]).
-    pub fn release_hidden_fifo(&self, hidden: impl Iterator<Item = WlSurface>) {
+    pub fn release_hidden_fifo(&self) {
         let mut clients = Vec::new();
-        for surface in hidden {
-            with_surfaces_surface_tree(&surface, |surface, states| {
-                if release_fifo(states) {
-                    clients.extend(surface.client());
-                }
-            });
-        }
+        self.with_hidden_surfaces(|surface, states| {
+            if release_fifo(states) {
+                clients.extend(surface.client());
+            }
+        });
         self.clear_blockers(clients);
     }
 

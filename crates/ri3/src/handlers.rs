@@ -109,6 +109,7 @@ impl CompositorHandler for Ri3 {
         handle_xdg_commit(&mut self.popups, surface);
         let is_layer = self.layer_surface_commit(surface);
         self.drag_icon_committed(surface);
+        self.hidden_commit(window.as_ref());
         // Only mark the output(s) that actually show this surface, so activity on one monitor never wakes or stalls
         // another. The commit of a synchronized subsurface is part of its parent's, which follows.
         if !synced && !is_layer {

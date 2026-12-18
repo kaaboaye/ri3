@@ -2002,9 +2002,6 @@ impl Ri3 {
         let time = frame_time();
         let throttle = Some(Duration::ZERO);
         self.send_output_frames(output);
-        if self.space.outputs().next() == Some(output) {
-            self.send_hidden_frames();
-        }
         if let Backend::Udev(udev) = &self.backend
             && let CursorImageStatus::Surface(surface) = &udev.cursor_status
             && surface.is_alive()

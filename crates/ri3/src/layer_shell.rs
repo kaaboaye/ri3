@@ -194,9 +194,6 @@ impl Ri3 {
         if appeared && layer.can_receive_keyboard_focus() && matches!(layer.layer(), Layer::Top | Layer::Overlay) {
             self.layer_shell.focus = Some((surface.clone(), self.tree.focused(&Owner::User)));
         }
-        if appeared {
-            self.arm_hidden_frames();
-        }
         if zone_changed {
             self.apply_layout();
         } else {
