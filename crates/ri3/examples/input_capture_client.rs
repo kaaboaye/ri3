@@ -10,7 +10,7 @@
 //! `ei_scroll`, `ei_disconnected`).
 //!
 //! Besides the portal calls, stdin takes `eis_stall` (stop reading the EIS socket, prints `stalled`), `eis_resume`
-//! (read it again) and `eis_sync N` (send N `ei_connection.sync` requests as fast as the socket takes them, prints
+//! (read it again), `eis_rebind N` (bind the seat N times, with and without the keyboard by turns) and `eis_sync N` (send N `ei_connection.sync` requests as fast as the socket takes them, prints
 //! `eis_sync_sent K`, those that went out before ri3 hung up).
 
 #[path = "common/portal.rs"]
@@ -34,7 +34,7 @@ use reis::ei::handshake::ContextType;
 use reis::ei::keyboard::KeyState;
 use reis::enumflags2::BitFlags;
 use reis::PendingRequestResult;
-use reis::event::{Connection as EiConnection, DeviceCapability, EiEvent, EiEventConverter};
+use reis::event::{Connection as EiConnection, DeviceCapability, EiEvent, EiEventConverter, Seat};
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
 const IC: &str = "org.freedesktop.portal.InputCapture";
@@ -78,6 +78,7 @@ struct EisReceiver {
     /// While set, the thread reads nothing from the socket: what ri3 sends piles up.
     stall: Arc<AtomicBool>,
     connection: Arc<Mutex<Option<EiConnection>>>,
+    seat: Arc<Mutex<Option<Seat>>>,
 }
 
 fn connect_eis_receiver(fd: std::os::fd::OwnedFd, bind_caps: BitFlags<DeviceCapability>, expected_devices: u32) -> EisReceiver {
@@ -85,8 +86,9 @@ fn connect_eis_receiver(fd: std::os::fd::OwnedFd, bind_caps: BitFlags<DeviceCapa
     let handle = stream.try_clone().expect("clone EIS stream");
     let stall = Arc::new(AtomicBool::new(false));
     let connection = Arc::new(Mutex::new(None));
+    let seat = Arc::new(Mutex::new(None));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (stall_bg, connection_bg) = (Arc::clone(&stall), Arc::clone(&connection));
+    let (stall_bg, connection_bg, seat_bg) = (Arc::clone(&stall), Arc::clone(&connection), Arc::clone(&seat));
     std::thread::spawn(move || {
         let context = ei::Context::new(stream).expect("ei context");
         let resp = reis::handshake::ei_handshake_blocking(&context, "ri3-ic-test", ContextType::Receiver).expect("ei handshake");
@@ -122,6 +124,7 @@ fn connect_eis_receiver(fd: std::os::fd::OwnedFd, bind_caps: BitFlags<DeviceCapa
                     EiEvent::SeatAdded(ev) => {
                         ev.seat.bind_capabilities(bind_caps);
                         let _ = conn.flush();
+                        *seat_bg.lock().unwrap() = Some(ev.seat);
                     }
                     EiEvent::DeviceAdded(ev) => {
                         if let Some(km) = ev.device.keymap() {
@@ -176,7 +179,7 @@ fn connect_eis_receiver(fd: std::os::fd::OwnedFd, bind_caps: BitFlags<DeviceCapa
     });
     let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(5));
     say("eis_ready");
-    EisReceiver { stream: handle, stall, connection }
+    EisReceiver { stream: handle, stall, connection, seat }
 }
 
 /// Sends `n` `ei_connection.sync` requests, each of which ri3 answers, as fast as the socket takes them.
@@ -410,6 +413,21 @@ async fn run(o: Options) -> zbus::Result<u32> {
                     receiver.stall.store(false, Ordering::Relaxed);
                 }
                 say("resumed");
+            }
+            ["eis_rebind", n] => {
+                // Binds the seat N times, with and without the keyboard by turns.
+                let n: usize = n.parse().unwrap();
+                if let Some(receiver) = &eis_handle
+                    && let (Some(seat), Some(conn)) =
+                        (receiver.seat.lock().unwrap().clone(), receiver.connection.lock().unwrap().clone())
+                {
+                    let pointer = BitFlags::from(DeviceCapability::Pointer) | DeviceCapability::Button | DeviceCapability::Scroll;
+                    for i in 0..n {
+                        seat.bind_capabilities(if i % 2 == 0 { pointer } else { pointer | DeviceCapability::Keyboard });
+                        let _ = conn.flush();
+                    }
+                }
+                say("rebound");
             }
             ["eis_sync", n] => {
                 let n: usize = n.parse().unwrap();

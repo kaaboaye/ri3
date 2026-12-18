@@ -33,12 +33,15 @@ const SERVER_MAX_READS: usize = 16;
 // More, and the server drops it, stops sending to the client and makes its next `read()` fail, which disconnects it.
 const SERVER_MAX_UNSENT: usize = 4 * 1024 * 1024;
 
+// ri3 patch: the same for file descriptors (a server sends one with each keymap), checked before one is duplicated.
+const SERVER_MAX_UNSENT_FDS: usize = 8;
+
 #[derive(Debug, Default)]
 struct Buffer {
     buf: VecDeque<u8>,
     fds: VecDeque<OwnedFd>,
-    // ri3 patch: the write buffer of a server went over `SERVER_MAX_UNSENT`.
-    overflowed: bool,
+    // ri3 patch: why the write buffer gave up (see `Backend::give_up`); `read()` returns it.
+    failed: Option<&'static str>,
 }
 
 impl Buffer {
@@ -156,14 +159,11 @@ impl Backend {
     /// Returns `UnexpectedEof` if end-of-file is reached.
     ///
     /// ri3 patch: a server returns `InvalidData` if the client sent file descriptors (none of them is kept), and
-    /// reads at most `SERVER_MAX_READS` times per call. It returns an error of kind `Other` once the client has left
-    /// more than `SERVER_MAX_UNSENT` unread.
+    /// reads at most `SERVER_MAX_READS` times per call. It returns an error of kind `Other` once the write buffer
+    /// gave up (see `give_up`).
     pub fn read(&self) -> io::Result<usize> {
-        if !self.0.client && self.0.write.lock().unwrap().overflowed {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "ei client does not read what it is sent",
-            ));
+        if let Some(reason) = self.0.write.lock().unwrap().failed {
+            return Err(io::Error::new(io::ErrorKind::Other, reason));
         }
         let mut read = self.0.read.lock().unwrap();
 
@@ -339,8 +339,13 @@ impl Backend {
         }
 
         let mut write = self.0.write.lock().unwrap();
-        if write.overflowed {
+        if write.failed.is_some() {
             return;
+        }
+        // ri3 patch: see `SERVER_MAX_UNSENT_FDS`.
+        let fds = args.iter().filter(|arg| matches!(arg, Arg::Fd(_))).count();
+        if !self.0.client && write.fds.len() + fds > SERVER_MAX_UNSENT_FDS {
+            return self.give_up(write, "ei client does not read the file descriptors it is sent");
         }
 
         let start_len = write.buf.len();
@@ -350,8 +355,11 @@ impl Backend {
 
         // Write arguments
         for arg in args {
-            let write = &mut *write;
-            arg.write(&mut write.buf, &mut write.fds);
+            let buffer = &mut *write;
+            if arg.write(&mut buffer.buf, &mut buffer.fds).is_err() {
+                // ri3 patch: the message cannot go out whole.
+                return self.give_up(write, "cannot duplicate a file descriptor for the ei peer");
+            }
         }
 
         // Write header now we know the length
@@ -364,14 +372,20 @@ impl Backend {
             write.buf[start_len + i] = b;
         }
 
-        // ri3 patch: see `SERVER_MAX_UNSENT`. Shutting the socket for reading wakes whoever polls it.
+        // ri3 patch: see `SERVER_MAX_UNSENT`.
         if !self.0.client && write.buf.len() > SERVER_MAX_UNSENT {
-            write.buf = VecDeque::new();
-            write.fds.clear();
-            write.overflowed = true;
-            drop(write);
-            self.shutdown_read();
+            self.give_up(write, "ei client does not read what it is sent");
         }
+    }
+
+    // ri3 patch: drops what waits to be sent, sends nothing more and makes `read()` fail with `reason`. Shutting the
+    // socket for reading wakes whoever polls it.
+    fn give_up(&self, mut write: std::sync::MutexGuard<'_, Buffer>, reason: &'static str) {
+        write.buf = VecDeque::new();
+        write.fds.clear();
+        write.failed = Some(reason);
+        drop(write);
+        self.shutdown_read();
     }
 
     /// Sends buffered messages.

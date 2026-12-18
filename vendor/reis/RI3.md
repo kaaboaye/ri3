@@ -21,9 +21,11 @@ memory, or stop its event loop. Upstream, a server lets a client do all three:
   without a limit: a client that never sends a frame makes the queue grow for as long as it is connected.
 - What the server sends waits in the write buffer for as long as the client does not read it, without a limit (an
   `InputCapture` receiver gets every captured input event; any client can ask for answers with `ei_connection.sync`).
+- The descriptors it sends (one with each keymap) wait in a queue of their own beside those bytes, also without a
+  limit, each a duplicate the server holds; and when a duplicate cannot be made (`EMFILE`), `Arg::write` panics.
 
-The patch changes only the server side (`client == false`); the client side (`ei`, used by ri3's test clients, which
-get the keymap as a descriptor) is unchanged:
+The patch changes only the server side (`client == false`), but for the panic, which it removes on both sides; the
+client side (`ei`, used by ri3's test clients, which get the keymap as a descriptor) is otherwise unchanged:
 
 - `read()` reads with `util::recv_without_fds`: a `recvmsg` with no room for control messages, so the kernel closes any
   descriptors the client attached instead of giving them to ri3, and sets `MSG_CTRUNC`. `read()` then returns
@@ -33,9 +35,14 @@ get the keymap as a descriptor) is unchanged:
   `calloop::EisRequestSource` polls level-triggered, so it is called again for it in the next round of the event loop.
 - `EisRequestConverter` takes at most `MAX_PENDING_REQUESTS` (512) requests per device that wait for a frame. One more,
   and `handle_request()` returns `RequestError::TooManyPendingRequests` (a new variant).
-- `Backend::request()` keeps at most `SERVER_MAX_UNSENT` (4 MiB) unsent. One byte more, and the server drops what it
-  had, sends nothing more to the client and shuts the socket for reading, which wakes whoever polls it; the next
-  `read()` returns an error of kind `Other` ("ei client does not read what it is sent").
+- `Backend::request()` keeps at most `SERVER_MAX_UNSENT` (4 MiB) unsent. One byte more, and the server gives up on
+  the client (`Backend::give_up`): it drops what it had, sends nothing more and shuts the socket for reading, which
+  wakes whoever polls it; the next `read()` returns an error of kind `Other` ("ei client does not read what it is
+  sent").
+- It keeps at most `SERVER_MAX_UNSENT_FDS` (8) descriptors unsent, checked before it duplicates one; a message that
+  would need more makes it give up the same way ("ei client does not read the file descriptors it is sent").
+- `Arg::write` returns an error instead of panicking when it cannot duplicate a descriptor; `request()` then gives up
+  too ("cannot duplicate a file descriptor for the ei peer"), on either side, as the message cannot go out whole.
 
 Each of these errors makes `EisRequestSource` disconnect the client, as for any read or protocol error, and ri3 then
 forgets it (and ends an `InputCapture` capture it was receiving).
@@ -45,5 +52,6 @@ forgets it (and ends an `InputCapture` capture it was receiving).
 Unpack the new release over this directory (keeping this file, `ri3.patch` and the header of `Cargo.toml`), apply
 `ri3.patch` (`patch -p1 < ri3.patch`, fixing by hand what moved), remove what is listed above as left out, write the new
 `ri3.patch` (a diff against the unpacked release), and run all checks. Drop a part of the patch once upstream does the
-same (refuses a client's descriptors, bounds reads per call, the requests waiting for a frame and the unsent bytes), and
-this directory with the `[patch.crates-io]` entry once nothing is left.
+same (refuses a client's descriptors, bounds reads per call, the requests waiting for a frame, the unsent bytes and
+descriptors, does not panic on a failed duplicate), and this directory with the `[patch.crates-io]` entry once nothing
+is left.

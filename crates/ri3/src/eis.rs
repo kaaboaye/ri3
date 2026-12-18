@@ -35,6 +35,10 @@ pub const DEV_KEYBOARD: u32 = 1;
 pub const DEV_POINTER: u32 = 2;
 pub const DEV_TOUCHSCREEN: u32 = 4;
 
+/// How often one EIS client may bind its seat. Each bind that adds a keyboard sends it a keymap file descriptor, which
+/// counts against the user's limit of descriptors in flight until the client reads it; apps bind once or twice.
+const MAX_BINDS_PER_CLIENT: u32 = 8;
+
 /// Signed logical rectangle before normalization to unsigned EIS region offsets.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawEisRegion {
@@ -140,6 +144,8 @@ struct EisClient {
     scroll: PendingScroll,
     /// Pending touch frame on a sender client.
     touch_dirty: bool,
+    /// Seat binds so far (see [`MAX_BINDS_PER_CLIENT`]).
+    binds: u32,
 }
 
 #[derive(Default)]
@@ -278,6 +284,7 @@ impl Ri3 {
             receiver_buttons: Vec::new(),
             scroll: PendingScroll::default(),
             touch_dirty: false,
+            binds: 0,
         });
         Ok(client.into())
     }
@@ -383,6 +390,15 @@ impl Ri3 {
                 return PostAction::Remove;
             }
             EisRequest::Bind(bind) => {
+                let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) else { return PostAction::Remove };
+                client.binds += 1;
+                if client.binds > MAX_BINDS_PER_CLIENT {
+                    tracing::warn!(id, "disconnecting EIS client that binds its seat too often");
+                    connection.disconnected(DisconnectReason::Protocol, Some("too many seat binds"));
+                    let _ = connection.flush();
+                    self.eis_drop_client(id, false);
+                    return PostAction::Remove;
+                }
                 self.eis_bind(id, bind.seat, bind.capabilities, connection);
             }
             EisRequest::DeviceClosed(closed) => {
@@ -1126,37 +1142,51 @@ mod tests {
     struct Seen {
         events: Vec<String>,
         devices: Vec<Device>,
+        seats: Vec<Seat>,
+        connection: Option<Connection>,
     }
 
     /// Runs `event_loop` until the source has ended, or for at most 10 s.
     fn dispatch_until_ended(event_loop: &mut smithay::reexports::calloop::EventLoop<Seen>, seen: &mut Seen) {
+        dispatch_until(event_loop, seen, |seen| seen.events.iter().any(|e| e == "ended"));
+    }
+
+    /// Runs `event_loop` until `done`, or for at most 10 s.
+    fn dispatch_until(
+        event_loop: &mut smithay::reexports::calloop::EventLoop<Seen>,
+        seen: &mut Seen,
+        done: impl Fn(&Seen) -> bool,
+    ) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !seen.events.iter().any(|e| e == "ended") && std::time::Instant::now() < deadline {
+        while !done(seen) && std::time::Instant::now() < deadline {
             event_loop.dispatch(Some(std::time::Duration::from_millis(100)), seen).unwrap();
         }
     }
 
-    /// Inserts an [`EisSource`] that gives a connecting sender a seat with a pointer, and records what happens.
-    fn insert_test_source(event_loop: &smithay::reexports::calloop::EventLoop<Seen>, server: UnixStream) {
+    /// Inserts an [`EisSource`] that gives a connecting client a seat with `caps` and, when it binds, the device
+    /// `add_device` makes, and records what happens.
+    fn insert_test_source(
+        event_loop: &smithay::reexports::calloop::EventLoop<Seen>,
+        server: UnixStream,
+        caps: BitFlags<DeviceCapability>,
+        add_device: impl Fn(&Seat) -> Device + 'static,
+    ) {
         let source = EisSource(EisRequestSource::new(eis::Context::new(server).unwrap(), 1));
         event_loop
             .handle()
-            .insert_source(source, |event, connection, seen: &mut Seen| {
+            .insert_source(source, move |event, connection, seen: &mut Seen| {
                 match (event, connection.as_mut()) {
                     (Some(Ok(EisRequestSourceEvent::Connected)), Some(conn)) => {
-                        let _ = conn.add_seat(Some("default"), BitFlags::from(DeviceCapability::Pointer));
+                        let _ = conn.add_seat(Some("default"), caps);
                         let _ = conn.flush();
+                        seen.connection = Some(conn.clone());
                     }
                     (Some(Ok(EisRequestSourceEvent::Request(EisRequest::Bind(bind)))), Some(conn)) => {
-                        let device = bind.seat.add_device(
-                            Some("pointer"),
-                            DeviceType::Virtual,
-                            BitFlags::from(DeviceCapability::Pointer),
-                            |_| {},
-                        );
+                        let device = add_device(&bind.seat);
                         device.resumed();
                         let _ = conn.flush();
                         seen.devices.push(device);
+                        seen.seats.push(bind.seat);
                     }
                     (Some(Ok(_)), _) => {}
                     (Some(Err(err)), _) => seen.events.push(err.to_string()),
@@ -1165,6 +1195,72 @@ mod tests {
                 Ok(PostAction::Continue)
             })
             .unwrap();
+    }
+
+    fn add_pointer(seat: &Seat) -> Device {
+        seat.add_device(Some("pointer"), DeviceType::Virtual, BitFlags::from(DeviceCapability::Pointer), |_| {})
+    }
+
+    fn add_keyboard(seat: &Seat, keymap: std::os::fd::BorrowedFd<'_>) -> Device {
+        seat.add_device(Some("keyboard"), DeviceType::Virtual, BitFlags::from(DeviceCapability::Keyboard), |dev| {
+            if let Some(keyboard) = dev.interface::<eis::Keyboard>() {
+                keyboard.keymap(KeymapType::Xkb, 1, keymap);
+            }
+        })
+    }
+
+    /// A sender in a thread of its own that binds `caps` when it gets the seat, then reads on, or stops reading if
+    /// `read_on` is false.
+    struct BindingClient {
+        thread: std::thread::JoinHandle<()>,
+        stop: std::sync::mpsc::Sender<()>,
+        socket: UnixStream,
+    }
+
+    impl BindingClient {
+        /// Ends the client (also while it waits for the server) and its thread.
+        fn end(self) {
+            drop(self.stop);
+            let _ = self.socket.shutdown(std::net::Shutdown::Both);
+            self.thread.join().unwrap();
+        }
+    }
+
+    fn spawn_binding_client(client: UnixStream, caps: BitFlags<DeviceCapability>, read_on: bool) -> BindingClient {
+        use reis::ei::handshake::ContextType;
+        use reis::event::EiEvent;
+
+        let socket = client.try_clone().unwrap();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let context = reis::ei::Context::new(client).unwrap();
+            let (conn, events) = context.handshake_blocking("test", ContextType::Sender).unwrap();
+            for event in events {
+                match event {
+                    Ok(EiEvent::SeatAdded(ev)) => {
+                        ev.seat.bind_capabilities(caps);
+                        let _ = conn.flush();
+                        if !read_on {
+                            break;
+                        }
+                    }
+                    Ok(EiEvent::Disconnected(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = stopped.recv();
+        });
+        BindingClient { thread, stop, socket }
+    }
+
+    /// How many descriptors of this process are the memfd `name`.
+    fn memfds(name: &str) -> usize {
+        let target = format!("/memfd:{name} (deleted)");
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|link| link.as_os_str() == target.as_str()))
+            .count()
     }
 
     #[test]
@@ -1212,7 +1308,7 @@ mod tests {
 
         let mut event_loop: EventLoop<Seen> = EventLoop::try_new().unwrap();
         let (server, client) = UnixStream::pair().unwrap();
-        insert_test_source(&event_loop, server);
+        insert_test_source(&event_loop, server, BitFlags::from(DeviceCapability::Pointer), add_pointer);
         let sender = std::thread::spawn(move || {
             let context = reis::ei::Context::new(client).unwrap();
             let (conn, events) = context.handshake_blocking("test", ContextType::Sender).unwrap();
@@ -1244,5 +1340,96 @@ mod tests {
         assert!(seen.events.first().is_some_and(|e| e.contains("Too many requests without a frame")), "{:?}", seen.events);
         drop(event_loop);
         sender.join().unwrap();
+    }
+
+    #[test]
+    fn eis_server_drops_a_client_that_leaves_file_descriptors_unread() {
+        use smithay::reexports::calloop::EventLoop;
+        use std::io::Write;
+        use std::os::fd::AsFd;
+
+        const KEYMAP: &str = "ri3-test-keymap-unread";
+        let keymap = rustix::fs::memfd_create(KEYMAP, rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let mut event_loop: EventLoop<Seen> = EventLoop::try_new().unwrap();
+        let (server, client) = UnixStream::pair().unwrap();
+        let mut fill = server.try_clone().unwrap();
+        let keymap_fd = keymap.try_clone().unwrap();
+        insert_test_source(&event_loop, server, BitFlags::from(DeviceCapability::Keyboard), move |seat| {
+            add_keyboard(seat, keymap_fd.as_fd())
+        });
+        let client = spawn_binding_client(client, BitFlags::from(DeviceCapability::Keyboard), false);
+        let mut seen = Seen::default();
+        dispatch_until(&mut event_loop, &mut seen, |seen| !seen.devices.is_empty());
+        assert_eq!(seen.devices.len(), 1);
+        // The client reads nothing more: fill its socket, then send it keymaps, as a keyboard layout change would.
+        fill.set_nonblocking(true).unwrap();
+        while fill.write(&[0; 4096]).is_ok() {}
+        let (seat, conn) = (seen.seats[0].clone(), seen.connection.clone().unwrap());
+        for _ in 0..32 {
+            add_keyboard(&seat, keymap.as_fd()).resumed();
+            let _ = conn.flush();
+        }
+        assert!(memfds(KEYMAP) <= 1 + 8, "the server keeps {} copies of the keymap", memfds(KEYMAP) - 1);
+        dispatch_until_ended(&mut event_loop, &mut seen);
+        assert!(
+            seen.events.first().is_some_and(|e| e.contains("does not read the file descriptors")),
+            "{:?}",
+            seen.events
+        );
+        drop((seat, conn, seen, event_loop));
+        client.end();
+        assert_eq!(memfds(KEYMAP), 1, "the server keeps copies of the keymap");
+    }
+
+    #[test]
+    fn eis_server_survives_a_descriptor_it_cannot_duplicate() {
+        use smithay::reexports::calloop::EventLoop;
+        use std::os::fd::AsFd;
+
+        // Running out of descriptors would break the tests running beside this one: it runs in a process of its own.
+        const CHILD: &str = "RI3_EIS_TEST_NO_DESCRIPTORS";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "eis::tests::eis_server_survives_a_descriptor_it_cannot_duplicate";
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=1"])
+                .env(CHILD, "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while child.try_wait().unwrap().is_none() {
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let out = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
+            return;
+        }
+        let keymap = rustix::fs::memfd_create("ri3-test-keymap", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let mut event_loop: EventLoop<Seen> = EventLoop::try_new().unwrap();
+        let (server, client) = UnixStream::pair().unwrap();
+        insert_test_source(&event_loop, server, BitFlags::from(DeviceCapability::Keyboard), move |seat| {
+            // Not one descriptor left for the copy of the keymap.
+            let mut taken = Vec::new();
+            while let Ok(file) = std::fs::File::open("/dev/null") {
+                taken.push(file);
+            }
+            add_keyboard(seat, keymap.as_fd())
+        });
+        let client = spawn_binding_client(client, BitFlags::from(DeviceCapability::Keyboard), true);
+        let mut seen = Seen::default();
+        dispatch_until_ended(&mut event_loop, &mut seen);
+        assert_eq!(seen.devices.len(), 1);
+        assert!(
+            seen.events.first().is_some_and(|e| e.contains("cannot duplicate a file descriptor")),
+            "{:?}",
+            seen.events
+        );
+        client.end();
     }
 }

@@ -393,4 +393,50 @@ wait "$pid_stall" 2>/dev/null
 rm -f "$work/cmd_stall"
 kill "$ptr_win" 2>/dev/null
 
+
+# ----- 9. A receiver that keeps binding its seat (each keyboard a keymap descriptor) is disconnected -----
+mkfifo "$work/cmd_rebind"
+"$IC" --app org.ri3.CaptureTest --capabilities 3 <"$work/cmd_rebind" >"$work/ic_rebind.out" 2>"$OUT/input-capture-rebind.log" &
+pid_rebind=$!
+exec 3>"$work/cmd_rebind"
+wait_for "ic_status | jq -e '.prompt.kind == \"consent\"'" || { fail "consent for the rebinding receiver did not open"; finish; }
+$M -t input-capture '{"action":"allow"}' | jq -e '.success' >/dev/null
+wait_for "grep -q '^started capabilities=3' $work/ic_rebind.out" || { fail "rebinding receiver session did not start"; finish; }
+echo "zones" >&3
+wait_for "grep -q '^zones set=' $work/ic_rebind.out"
+zs_rebind=$(grep '^zones ' "$work/ic_rebind.out" | tail -n1 | sed -n 's/zones set=\([0-9]*\) .*/\1/p')
+echo "barriers $zs_rebind 1:1280,0,1280,719" >&3
+wait_for "grep -q '^barriers failed=' $work/ic_rebind.out"
+echo "eis_connect" >&3
+wait_for "grep -q '^eis_ready' $work/ic_rebind.out" || { fail "EIS connect failed: $(cat "$work/ic_rebind.out")"; finish; }
+echo "enable" >&3
+wait_for "grep -q '^enabled' $work/ic_rebind.out"
+"$PC" vpointer abs 980 500 rel 50 0 >/dev/null
+wait_for "grep -q '^activated id=' $work/ic_rebind.out" || { fail "capture for the rebinding receiver did not activate"; finish; }
+# It reads nothing and binds 20 times, with and without the keyboard by turns.
+echo "eis_stall" >&3
+wait_for "grep -q '^stalled' $work/ic_rebind.out"
+echo "eis_rebind 20" >&3
+wait_for "grep -q '^deactivated id=' $work/ic_rebind.out && ic_status | jq -e '.capturing == false and .sessions[0].eis == false'" \
+    && pass "a receiver that keeps binding its seat is disconnected: the capture ends with Deactivated" \
+    || fail "a receiver that keeps binding its seat stays: $(ic_status | jq -c '{capturing, sessions}')"
+grep -q 'disconnecting EIS client that binds its seat too often' "$OUT/input-capture-ri3.log" \
+    && pass "ri3 logs why it disconnected the rebinding receiver" \
+    || fail "no log line about the rebinding receiver"
+$M -q '[title="^local-win$"] focus'
+clear_keys
+wtype -k d
+wait_for "grep -q '^key d' $work/keys" \
+    && pass "local keyboard works after the rebinding receiver was disconnected" \
+    || fail "local keyboard stuck after the rebinding receiver was disconnected: $(keys_seen)"
+echo "eis_resume" >&3
+wait_for "grep -q '^ei_disconnected' $work/ic_rebind.out" \
+    && pass "the rebinding receiver learns it was disconnected" \
+    || fail "the rebinding receiver does not see that it was disconnected"
+$M -t input-capture '{"action":"stop","all":true}' | jq -e '.success' >/dev/null || fail "IPC stop failed"
+echo quit >&3
+exec 3>&-
+wait "$pid_rebind" 2>/dev/null
+rm -f "$work/cmd_rebind"
+
 finish
