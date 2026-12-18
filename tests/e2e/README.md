@@ -68,7 +68,9 @@ not installed. `nagbar.sh` gets `nagbar-editor.sh` as `$VISUAL` and `$PAGER` and
 `agent.sh` plays the user as well as the agent: the outer ri3 runs as an agent session too, so `ri3-agent` can click and
 type in it. `agent-typing.sh` types into a page in Chromium (`agent_typing.py`). `agent-input.sh` (`agent_input.py`):
 the agent's input at the pace of the apps, big batches to GTK, windows that go away in a batch, Return in GTK's file
-dialog, text beyond U+FFFF right after a click, settling and `wait_for_idle`. `session.sh` (what an agent session starts,
+dialog, text beyond U+FFFF right after a click, settling and `wait_for_idle`. `agent-timers.sh` (`agent_timers.py`)
+waits in every way, in its ri3 and in a session started from it, and fails if calloop complains about an event for a
+timer that is gone. `session.sh` (what an agent session starts,
 shares and leaves behind) runs on a session bus whose `$XDG_DATA_HOME` has services that must not be started; run-all.sh
 sets both up.
 

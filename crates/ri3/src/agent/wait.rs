@@ -16,13 +16,12 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use ri3_tree::Owner;
 use serde_json::{Value, json};
-use smithay::reexports::calloop::RegistrationToken;
-use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::utils::{Physical, Rectangle};
 use smithay::wayland::shell::xdg::ShellClient;
 
 use super::Failure;
 use crate::state::Ri3;
+use crate::timer::Alarm;
 
 /// Minimum window after the app took the input of a mutating action during which settling stays open for delayed
 /// reactions (e.g. a fast `:active`/menu-close frame followed by a SPA re-render or GTK dialog).
@@ -45,7 +44,8 @@ const DEFAULT_WAIT_TIMEOUT: f64 = 5.0;
 #[derive(Default)]
 pub struct Waits {
     pending: Vec<PendingWait>,
-    timer: Option<(RegistrationToken, Instant)>,
+    /// Registered with the first wait and kept: moved and disarmed, never taken out (see [`crate::timer`]).
+    timer: Option<Alarm>,
 }
 
 impl Waits {
@@ -661,9 +661,9 @@ impl Ri3 {
     pub fn cancel_agent_waits(&mut self, client_id: u64) {
         self.agent.waits.pending.retain(|w| w.client_id != client_id);
         if self.agent.waits.pending.is_empty()
-            && let Some((token, _)) = self.agent.waits.timer.take()
+            && let Some(timer) = &self.agent.waits.timer
         {
-            self.loop_handle.remove(token);
+            timer.cancel(&self.loop_handle);
         }
     }
 
@@ -768,25 +768,16 @@ impl Ri3 {
             })
             .min();
         let Some(due) = next else {
-            if let Some((token, _)) = self.agent.waits.timer.take() {
-                self.loop_handle.remove(token);
+            if let Some(timer) = &self.agent.waits.timer {
+                timer.cancel(&self.loop_handle);
             }
             return;
         };
-        if let Some((token, at)) = self.agent.waits.timer.take() {
-            if at <= due {
-                self.agent.waits.timer = Some((token, at));
-                return;
-            }
-            self.loop_handle.remove(token);
+        if self.agent.waits.timer.is_none() {
+            self.agent.waits.timer = Alarm::new(&self.loop_handle, Ri3::poll_agent_waits);
         }
-        let timer = Timer::from_deadline(due);
-        if let Ok(token) = self.loop_handle.insert_source(timer, |_, _, state| {
-            state.agent.waits.timer = None;
-            state.poll_agent_waits();
-            TimeoutAction::Drop
-        }) {
-            self.agent.waits.timer = Some((token, due));
+        if let Some(timer) = &self.agent.waits.timer {
+            timer.set_earlier(&self.loop_handle, due);
         }
     }
 }

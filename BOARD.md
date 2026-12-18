@@ -59,6 +59,9 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
+- While `wait_for_idle` waits for an app to say it took the input, its timer is due at once and the event loop turns
+  without pause until the answer comes (46 turns in 2.6 ms for a GTK window, longer for a busy app). Found 2026-12-18
+  while the waits' timer was made to move instead of being taken out; its deadlines were left as they were.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
   `display_manager` watches for it.
 - `Failed to render texture …, import for wrong devices` in the log now and then: a window's contents were not drawn for a
