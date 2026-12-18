@@ -784,6 +784,101 @@ def gamma(run):
     run.sh(f"echo 0 >{gpu}/enabled", root=True)
 
 
+def cursor_motion(run):
+    """Moving the pointer on a monitor with a cursor plane updates only the cursor plane and stays cheap."""
+    gpu = add_vkms(run)
+    config = (
+        "default_border normal 2\n"
+        "focus_follows_mouse yes\n"
+        "for_window [all] title_window_icon on\n"
+        "for_window [all] title_window_icon padding 2px\n"
+        "output Virtual-1 disable\n"
+        "output Virtual-3 mode 1280x720\n"
+    )
+    run.start(config=config)
+    run.eventually("vkms monitor is active", lambda: list(run.outputs()), ["Virtual-3"])
+    run.color_window("left", "112233")
+    run.color_window("right", "332211")
+    run.eventually("two terminals are open", lambda: len(run.windows()), 2)
+    time.sleep(0.5)
+
+    dri = run.sh("for c in /sys/class/drm/card[0-9]; do readlink -f $c | grep -q /gpu/ && echo ${c#/sys/class/drm/card}; done")
+
+    def cursor_pos():
+        state = run.sh(f"cat /sys/kernel/debug/dri/{dri}/state", root=True)
+        match = re.search(r"plane-1\n\tcrtc=crtc-0\n(?:.*\n)*?\tcrtc-pos=\d+x\d+\+(-?\d+)\+(-?\d+)", state)
+        return match and tuple(map(int, match.groups()))
+
+    def proc_totals(pid):
+        out = run.sh(
+            f"""python3 -c '
+import glob, json, os, re
+clk = os.sysconf("SC_CLK_TCK")
+cpu_ms, wakeups = 0.0, 0
+for t in glob.glob("/proc/{pid}/task/*"):
+    try:
+        s = re.match(r"\\d+ \\(.*\\) (.*)", open(f"{{t}}/stat").read()).group(1).split()
+        cpu_ms += (int(s[11]) + int(s[12])) * 1000.0 / clk
+        st = open(f"{{t}}/status").read()
+        wakeups += int(re.search(r"voluntary_ctxt_switches:\\s*(\\d+)", st).group(1))
+        wakeups += int(re.search(r"nonvoluntary_ctxt_switches:\\s*(\\d+)", st).group(1))
+    except FileNotFoundError:
+        pass
+print(json.dumps({{"cpu_ms": cpu_ms, "wakeups": wakeups}}))
+'""",
+            root=True,
+        )
+        return json.loads(out)
+
+    def frame_stats():
+        return json.loads(run.msg("-t timings frames"))
+
+    ri3_pid = int(run.sh("pgrep -x ri3"))
+    results = {}
+
+    def measure(name, mode, hz, secs, x, y, radius, rps):
+        run.sh(f"python3 tests/vm/mouse.py warp {x} {y} 1280 720", root=True)
+        time.sleep(0.3)
+        p0, f0, t0 = proc_totals(ri3_pid), frame_stats(), time.monotonic()
+        run.sh(f"python3 tests/vm/mouse.py {mode} {hz} {secs} {radius} {rps}", root=True, timeout=20)
+        p1, f1, t1 = proc_totals(ri3_pid), frame_stats(), time.monotonic()
+        entry = {
+            "wall_s": round(t1 - t0, 3),
+            "cpu_ms": round(p1["cpu_ms"] - p0["cpu_ms"], 1),
+            "wakeups": p1["wakeups"] - p0["wakeups"],
+            "frames": f1["frames"] - f0["frames"],
+            "primary_redraws": f1["primary_redraws"] - f0["primary_redraws"],
+            "cursor_only": f1["cursor_only"] - f0["cursor_only"],
+        }
+        results[name] = entry
+        return entry
+
+    run.sh("python3 tests/vm/mouse.py warp 320 360 1280 720", root=True)
+    run.eventually("cursor plane is active", lambda: cursor_pos() is not None)
+    before_pos = cursor_pos()
+
+    m125 = measure("inside_125hz", "circle", 125, 2.0, 320, 360, 120, 2.0)
+    m1000 = measure("inside_1000hz", "circle", 1000, 2.0, 320, 360, 120, 2.0)
+    mcross = measure("cross_1000hz", "cross", 1000, 2.0, 640, 360, 160, 3.0)
+
+    with open(f"{OUT}/cursor_motion.json", "w") as file:
+        json.dump(results, file, indent=2)
+    print(f"      cursor_motion metrics: {json.dumps(results)}", flush=True)
+
+    run.check("cursor plane moved", cursor_pos() is not None and cursor_pos() != before_pos, str(cursor_pos()))
+    run.check("125 Hz motion presented frames", m125["frames"] >= 60, str(m125))
+    run.check("125 Hz motion did not redraw primary plane", m125["primary_redraws"] <= 1, str(m125))
+    run.check("1000 Hz motion presented frames", m1000["frames"] >= 60, str(m1000))
+    run.check("1000 Hz motion did not redraw primary plane", m1000["primary_redraws"] <= 1, str(m1000))
+    # Generous limits for debug builds while still catching per-event or full-scene regressions.
+    run.check("1000 Hz motion inside window stays cheap", m1000["cpu_ms"] < 600.0, str(m1000))
+    run.check("crossing between windows redraws titles and stays cheap",
+              mcross["primary_redraws"] >= 2 and mcross["cpu_ms"] < 1200.0, str(mcross))
+
+    run.stop()
+    run.sh(f"echo 0 >{gpu}/enabled", root=True)
+
+
 def gestures(run):
     """Swipes, pinches and holds on a touchpad reach the window under the pointer."""
     run.start()
@@ -1562,9 +1657,9 @@ def accessibility_bus(run):
 
 
 SCENARIOS = [xwayland_stuck, hung, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch,
-             lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, gestures, tablet, crash, restart, restart_apps,
-             restart_apps_old, restart_input, restart_plain, restart_away, restart_never, app_shortcuts, screenshots,
-             accessibility_bus, display_manager, start_errors]
+             lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, cursor_motion, gestures, tablet, crash,
+             restart, restart_apps, restart_apps_old, restart_input, restart_plain, restart_away, restart_never,
+             app_shortcuts, screenshots, accessibility_bus, display_manager, start_errors]
 
 
 def main():
