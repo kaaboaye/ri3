@@ -67,10 +67,22 @@ impl std::fmt::Display for Failure {
 
 pub type Reply = Result<Value, Failure>;
 
-fn send(client: &mut Client, request: &Value) -> Reply {
+enum SendError {
+    /// Writing to the socket failed before the server received the request; safe to reconnect and retry.
+    Write(std::io::Error),
+    /// Reading or parsing the reply failed after the request was written; must not retry mutating actions.
+    Read(Failure),
+}
+
+fn send(client: &mut Client, request: &Value) -> Result<Value, SendError> {
     let started = crate::timings::enabled().then(Instant::now);
-    let reply = client.request_json::<Value>(MessageType::Ri3Agent, request.to_string().as_bytes());
-    let mut reply = reply.map_err(|e| Failure::new("no_ri3", format!("ri3 did not answer: {e}")))?;
+    let payload = request.to_string();
+    client.send(MessageType::Ri3Agent as u32, payload.as_bytes()).map_err(SendError::Write)?;
+    let raw = client
+        .recv()
+        .map_err(|e| SendError::Read(Failure::new("no_ri3", format!("ri3 did not answer: {e}"))))?;
+    let mut reply: Value = serde_json::from_slice(&raw)
+        .map_err(|e| SendError::Read(Failure::new("no_ri3", format!("ri3 sent invalid JSON: {e}"))))?;
     let compositor_timings = reply.as_object_mut().and_then(|o| o.remove("_timings"));
     if let Some(started) = started {
         let is_image = matches!(request["action"].as_str(), Some("screenshot" | "zoom"));
@@ -81,6 +93,13 @@ fn send(client: &mut Client, request: &Value) -> Reply {
         reply["code"] = json!("failed");
     }
     Ok(reply)
+}
+
+fn send_fresh(client: &mut Client, request: &Value) -> Reply {
+    send(client, request).map_err(|err| match err {
+        SendError::Write(e) => Failure::new("no_ri3", format!("ri3 did not answer: {e}")),
+        SendError::Read(f) => f,
+    })
 }
 
 fn connect_main() -> Result<Client, Failure> {
@@ -107,14 +126,18 @@ fn connect_session(name: &str) -> Result<Client, Failure> {
 /// A request to the user's ri3 (found through `RI3SOCK`/`I3SOCK`).
 pub fn to_main(request: Value) -> Reply {
     let cached = POOL.with(|pool| pool.borrow_mut().main.take());
-    if let Some(mut client) = cached
-        && let Ok(reply) = send(&mut client, &request)
-    {
-        POOL.with(|pool| pool.borrow_mut().main = Some(client));
-        return Ok(reply);
+    if let Some(mut client) = cached {
+        match send(&mut client, &request) {
+            Ok(reply) => {
+                POOL.with(|pool| pool.borrow_mut().main = Some(client));
+                return Ok(reply);
+            }
+            Err(SendError::Write(_)) => {} // dead pooled socket: reconnect once
+            Err(SendError::Read(f)) => return Err(f),
+        }
     }
     let mut client = connect_main()?;
-    let reply = send(&mut client, &request)?;
+    let reply = send_fresh(&mut client, &request)?;
     POOL.with(|pool| pool.borrow_mut().main = Some(client));
     Ok(reply)
 }
@@ -122,14 +145,18 @@ pub fn to_main(request: Value) -> Reply {
 /// A Computer Use request to the session `name`.
 pub fn to_session(name: &str, request: Value) -> Reply {
     let cached = POOL.with(|pool| pool.borrow_mut().sessions.remove(name));
-    if let Some(mut client) = cached
-        && let Ok(reply) = send(&mut client, &request)
-    {
-        POOL.with(|pool| pool.borrow_mut().sessions.insert(name.to_string(), client));
-        return Ok(reply);
+    if let Some(mut client) = cached {
+        match send(&mut client, &request) {
+            Ok(reply) => {
+                POOL.with(|pool| pool.borrow_mut().sessions.insert(name.to_string(), client));
+                return Ok(reply);
+            }
+            Err(SendError::Write(_)) => {} // dead pooled socket: reconnect once
+            Err(SendError::Read(f)) => return Err(f),
+        }
     }
     let mut client = connect_session(name)?;
-    let reply = send(&mut client, &request)?;
+    let reply = send_fresh(&mut client, &request)?;
     POOL.with(|pool| pool.borrow_mut().sessions.insert(name.to_string(), client));
     Ok(reply)
 }

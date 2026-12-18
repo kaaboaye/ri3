@@ -34,15 +34,25 @@ impl Client {
         self.stream.set_write_timeout(Some(timeout))
     }
 
-    /// Sends a request and waits for its reply, skipping any events in between.
-    pub fn request(&mut self, message_type: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
-        write_message(&mut self.stream, message_type, payload)?;
+    /// Writes a request without waiting for its reply.
+    pub fn send(&mut self, message_type: u32, payload: &[u8]) -> io::Result<()> {
+        write_message(&mut self.stream, message_type, payload)
+    }
+
+    /// Waits for the next reply, skipping any events in between.
+    pub fn recv(&mut self) -> io::Result<Vec<u8>> {
         loop {
             let (reply_type, reply) = read_message(&mut self.stream)?;
             if reply_type & crate::EVENT_MASK == 0 {
                 return Ok(reply);
             }
         }
+    }
+
+    /// Sends a request and waits for its reply, skipping any events in between.
+    pub fn request(&mut self, message_type: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
+        self.send(message_type, payload)?;
+        self.recv()
     }
 
     pub fn request_json<T: serde::de::DeserializeOwned>(&mut self, t: MessageType, payload: &[u8]) -> io::Result<T> {
