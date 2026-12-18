@@ -95,6 +95,11 @@ pub struct Layouts {
     /// The layout starts right after the one before was shown, with no frame drawn in between: it does not wait for a
     /// new focus, so that a stream of changes cannot hold back the picture for longer than one wait.
     chained: bool,
+    /// Do not wait for clients to redraw a focus change (used for `focus_follows_mouse`, which would
+    /// immediately cancel the wait on the next pointer event anyway).
+    skip_answer_wait: bool,
+    /// Visible windows and their rects in stacking order as last mapped into `space`.
+    last_shown_windows: Vec<(WindowId, ri3_tree::Rect)>,
     /// X11 windows without `_NET_WM_SYNC_REQUEST` whose commits are held back (`_XWAYLAND_ALLOW_COMMITS = 0`) while
     /// they redraw a resize or initial map, and the timer that releases them.
     x11_held_commits: Vec<WindowId>,
@@ -153,6 +158,8 @@ impl Layouts {
             slow_answers: HashMap::new(),
             held_outputs: Vec::new(),
             chained: false,
+            skip_answer_wait: false,
+            last_shown_windows: Vec::new(),
             x11_held_commits: Vec::new(),
             x11_commit_timer: Alarm::new(loop_handle, Ri3::release_x11_commits),
             x11_hold: ms(X11_HOLD_ENV).unwrap_or(X11_HOLD_MAX),
@@ -182,6 +189,24 @@ impl Layouts {
 }
 
 impl Ri3 {
+    /// Lightweight layout update for `focus_follows_mouse`: no window moved or resized, so skip full tree
+    /// re-layout, surface scale walks, and focus-answer waits (which the next motion event would cancel anyway).
+    pub fn apply_pointer_focus(&mut self) {
+        self.update_keyboard_focus();
+        self.save_soon();
+        let layout = self.tree.snapshot(&self.screencast.groups());
+        if layout != **self.layouts.transactions.latest() {
+            self.timings.queued();
+            self.layouts.transactions.queue(Rc::new(layout));
+            self.layouts.skip_answer_wait = true;
+            self.start_layouts();
+            self.layouts.skip_answer_wait = false;
+        }
+        self.update_foreign_toplevel_focus();
+        self.update_ewmh();
+        self.update_ext_workspaces();
+    }
+
     /// Computes the layout after a change of the tree and shows it as soon as its windows are ready.
     pub fn apply_layout(&mut self) {
         let usable = self.usable_areas();
@@ -498,32 +523,46 @@ impl Ri3 {
         let placements: HashMap<WindowId, &Placement> = layout.windows.iter().map(|p| (p.window, p)).collect();
         // Back to front, floating windows above the tiling ones of every output.
         let mut shown = HashSet::new();
+        let mut next_shown = Vec::with_capacity(placements.len());
         for floating in [false, true] {
             for item in layout.outputs.iter().flat_map(|o| o.items.iter().rev()) {
                 let Item::Window { window: id, rect, .. } = item else { continue };
                 if placements.get(id).is_none_or(|p| p.floating != floating) || !shown.insert(*id) {
                     continue;
                 }
-                if let Some(window) = self.windows.get(*id).cloned() {
+                if self.windows.get(*id).is_some() {
+                    next_shown.push((*id, *rect));
+                }
+            }
+        }
+        let geometry_changed = next_shown != self.layouts.last_shown_windows
+            || !self.closing.is_empty()
+            || self.space.elements().count() != next_shown.len();
+        if geometry_changed {
+            for &(id, rect) in &next_shown {
+                if let Some(window) = self.windows.get(id).cloned() {
                     // Where the window itself starts. The space knows that a margin for its shadow is around it.
                     self.space.map_element(window, (rect.x, rect.y), false);
                 }
             }
-        }
-        for id in placements.keys().filter(|id| !shown.contains(id)) {
-            if let Some(window) = self.windows.get(*id).cloned() {
-                self.space.unmap_elem(&window);
+            for id in placements.keys().filter(|id| !shown.contains(id)) {
+                if let Some(window) = self.windows.get(*id).cloned() {
+                    self.space.unmap_elem(&window);
+                }
             }
+            self.closing.retain(|id| shown.contains(&id));
+            let wants_icons = |item: &Item| {
+                matches!(item, Item::Title(title) if title.icon.as_ref().is_some_and(|i| i.app.is_some() || i.x11_id.is_some()))
+            };
+            if layout.outputs.iter().any(|o| o.items.iter().any(wants_icons)) {
+                self.icons.start(&self.loop_handle);
+            }
+            self.layouts.last_shown_windows = next_shown;
+            self.arm_hidden_frames();
         }
-        self.closing.retain(|id| shown.contains(&id));
-        let wants_icons = |item: &Item| {
-            matches!(item, Item::Title(title) if title.icon.as_ref().is_some_and(|i| i.app.is_some() || i.x11_id.is_some()))
-        };
-        if layout.outputs.iter().any(|o| o.items.iter().any(wants_icons)) {
-            self.icons.start(&self.loop_handle);
-        }
+        // Also when nothing moved: a window that has just drawn its first picture (one coming back after a restart) is
+        // under the pointer now.
         self.refresh_pointer_focus();
-        self.arm_hidden_frames();
         self.needs_redraw = true;
         self.layout_changed = true;
     }
@@ -593,7 +632,11 @@ impl Ri3 {
                 let wait = match answer_waits.iter().find(|(o, _)| *o == output) {
                     Some(&(_, wait)) => wait,
                     None => {
-                        let wait = if self.layouts.chained { None } else { self.answer_wait(now, output) };
+                        let wait = if self.layouts.chained || self.layouts.skip_answer_wait {
+                            None
+                        } else {
+                            self.answer_wait(now, output)
+                        };
                         answer_waits.push((output, wait));
                         wait
                     }

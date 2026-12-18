@@ -314,7 +314,7 @@ impl Ri3 {
         }
         if !self.prompts.is_open() && self.tree.focus_follows_mouse(x, y) {
             self.mouse.hover_rect = None;
-            self.apply_layout();
+            self.apply_pointer_focus();
         }
     }
 

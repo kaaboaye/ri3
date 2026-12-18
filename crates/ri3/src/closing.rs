@@ -46,6 +46,10 @@ struct SurfaceContents<T> {
 }
 
 impl ClosingWindows {
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
     pub fn insert(&mut self, id: WindowId, window: ClosingWindow) {
         self.windows.insert(id, window);
     }

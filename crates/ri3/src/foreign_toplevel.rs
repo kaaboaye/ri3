@@ -87,6 +87,24 @@ impl Ri3 {
         self.foreign_toplevels.toplevels.iter().find(|(_, t)| t.list_handle.identifier() == id).map(|(&w, _)| w)
     }
 
+    /// Fast path when only focus changed: updates the `activated` flag of affected handles without walking the tree.
+    pub fn update_foreign_toplevel_focus(&mut self) {
+        if self.foreign_toplevels.managers.is_empty() {
+            return;
+        }
+        let focused = self.tree.focused(&Owner::User).and_then(|con| self.user_window(con));
+        for (&id, toplevel) in &mut self.foreign_toplevels.toplevels {
+            let activated = focused == Some(id);
+            if toplevel.state.activated != activated {
+                toplevel.state.activated = activated;
+                for (_, handle) in &toplevel.handles {
+                    handle.state(toplevel.state.to_array(handle.version()));
+                    handle.done();
+                }
+            }
+        }
+    }
+
     /// Tells clients what changed about the windows since the last call. Called whenever the tree changed.
     pub fn update_foreign_toplevels(&mut self) {
         let focused = self.tree.focused(&Owner::User);
