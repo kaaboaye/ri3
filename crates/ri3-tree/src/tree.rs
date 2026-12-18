@@ -139,6 +139,21 @@ impl Tree {
         self.ancestor_of_kind(id, ConKind::Output)
     }
 
+    /// Whether `id` is a dock client (direct child of a `Dockarea`).
+    pub fn is_dock(&self, id: ConId) -> bool {
+        self.get(id).parent.is_some_and(|p| self.get(p).kind == ConKind::Dockarea)
+    }
+
+    /// The top or bottom `Dockarea` container of `output`.
+    pub fn output_dockarea(&self, output: ConId, dock: Dock) -> Option<ConId> {
+        let wanted = match dock {
+            Dock::Top => "topdock",
+            Dock::Bottom => "bottomdock",
+            Dock::None => return None,
+        };
+        self.get(output).nodes.iter().copied().find(|&c| self.get(c).kind == ConKind::Dockarea && self.get(c).name() == wanted)
+    }
+
     /// The `content` container of an output, which holds its workspaces.
     pub fn output_content(&self, output: ConId) -> ConId {
         *self
@@ -341,6 +356,9 @@ impl Tree {
     /// it separately), so the workspace order of an output's content container is left alone; see
     /// [`Tree::show_workspace`].
     pub fn focus(&mut self, con: ConId, owner: &Owner) {
+        if self.get(con).kind == ConKind::Dockarea || self.is_dock(con) {
+            return;
+        }
         let mut child = con;
         while let Some(parent) = self.get(child).parent {
             if self.get(child).kind != ConKind::Workspace {
@@ -462,6 +480,11 @@ impl Tree {
             con.owner = owner.clone();
             self.attach(c, output, true);
         }
+        // Focus content ahead of the dock areas, like i3's output_init_con.
+        let content = self.output_content(output);
+        let focus = &mut self.get_mut(output).focus;
+        focus.retain(|&c| c != content);
+        focus.insert(0, content);
         output
     }
 
@@ -596,6 +619,20 @@ impl Tree {
             let displaced = self.get_mut(ws).displaced.take().unwrap_or(here);
             self.transfer_workspace(ws, target);
             self.get_mut(ws).displaced = Some(displaced);
+        }
+        // Move dock clients to the surviving output's matching dockarea, like i3's move_content.
+        for child in self.get(output).nodes.clone() {
+            if self.get(child).kind != ConKind::Dockarea {
+                continue;
+            }
+            for dock in self.get(child).nodes.clone() {
+                let side = self.get(dock).window.as_ref().map_or(Dock::Top, |w| w.dock);
+                let side = if side == Dock::None { Dock::Top } else { side };
+                if let Some(dest) = self.output_dockarea(target, side) {
+                    self.detach(dock);
+                    self.attach(dock, dest, true);
+                }
+            }
         }
         self.close_recursive(output);
         if let Some(ws) = focused_ws.filter(|&ws| self.output_of(ws) == Some(target)) {
@@ -837,8 +874,9 @@ impl Tree {
             self.push_event(Event::window("close", con));
         }
         let floating = self.get(con).kind == ConKind::FloatingCon;
+        let in_dock = parent.is_some_and(|p| self.get(p).kind == ConKind::Dockarea);
         self.close_recursive(con);
-        if let Some(p) = parent.filter(|_| !floating) {
+        if let Some(p) = parent.filter(|_| !floating && !in_dock) {
             self.fix_percent(p);
         }
 

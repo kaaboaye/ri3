@@ -17,15 +17,33 @@ use crate::tree::Tree;
 const FLOATING_TYPES: &[&str] =
     &["dialog", "utility", "toolbar", "splash", "notification", "menu", "dropdown_menu", "popup_menu"];
 
+/// Decides whether a dock window goes in the top or bottom dock area (i3's `manage_window` / `handle_strut_partial_change`).
+fn dock_side(reserved: ReservedEdges, y: i32, reference_rect: Rect) -> Dock {
+    if reserved.top > 0 && reserved.bottom == 0 {
+        Dock::Top
+    } else if reserved.top == 0 && reserved.bottom > 0 {
+        Dock::Bottom
+    } else if y < reference_rect.y + reference_rect.height / 2 {
+        Dock::Top
+    } else {
+        Dock::Bottom
+    }
+}
+
 impl Tree {
-    /// Places a new window like i3's `manage_window`: on the workspace an `assign` rule names (marking it
-    /// urgent if that workspace is hidden), on the EWMH desktop it asks for, on its transient parent's workspace, in
-    /// the focused empty container left by `open`, or next to the owner's focused container. `assign … output`
-    /// rules then move it, dialogs (modal ones too), transient and fixed-size windows float, so does one that asks
-    /// to be on all desktops (and sticks), `for_window` rules run (their effects are queued for
-    /// [`Tree::take_effects`]), and it is focused if it opened on the owner's focused output and neither a
-    /// fullscreen window nor `no_focus` prevent it. One that wants to be fullscreen replaces another one that is.
+    /// Places a new window like i3's `manage_window`: dock windows go into their output's top or bottom dock
+    /// area (never focused, never floating, never matched by rules); normal windows go on the workspace an
+    /// `assign` rule names (marking it urgent if that workspace is hidden), on the EWMH desktop it asks for, on
+    /// its transient parent's workspace, in the focused empty container left by `open`, or next to the owner's
+    /// focused container. `assign … output` rules then move it, dialogs (modal ones too), transient and
+    /// fixed-size windows float, so does one that asks to be on all desktops (and sticks), `for_window` rules
+    /// run (their effects are queued for [`Tree::take_effects`]), and it is focused if it opened on the owner's
+    /// focused output and neither a fullscreen window nor `no_focus` prevent it. One that wants to be fullscreen
+    /// replaces another one that is.
     pub fn manage(&mut self, mut info: WindowInfo) -> ConId {
+        if info.window_type.as_deref() == Some("dock") || info.dock != Dock::None {
+            return self.manage_dock(info);
+        }
         let wants_fullscreen = std::mem::take(&mut info.fullscreen);
         let fullscreen_output = info.fullscreen_output.take();
         let opens_unfocused = std::mem::take(&mut info.opens_unfocused);
@@ -273,8 +291,105 @@ impl Tree {
         }
         self.attach(nc, parent, false);
         let actual_parent = self.get(nc).parent.unwrap();
-        self.fix_percent(actual_parent);
+        if self.get(actual_parent).kind != ConKind::Dockarea {
+            self.fix_percent(actual_parent);
+        }
         nc
+    }
+
+    /// Places an X11 dock window (`_NET_WM_WINDOW_TYPE_DOCK`) into its output's top or bottom dock area,
+    /// matching i3's `manage_window`: never focused, never floating, never matched by criteria or rules.
+    fn manage_dock(&mut self, mut info: WindowInfo) -> ConId {
+        let owner = info.owner.clone();
+        let urgency_hint = info.urgent;
+        let (gx, gy) = info.requested_pos.unwrap_or((0, 0));
+        let (gw, gh) = info.requested_size.unwrap_or((0, 0));
+        let containing = self.output_containing(gx, gy, &owner);
+        let Some(output) = containing.or_else(|| self.outputs_of(&owner).first().copied()) else {
+            panic!("manage() without an output for {owner:?}");
+        };
+        let root_rect = self.get(self.root).rect;
+        let reference_rect = if containing.is_some() || root_rect.height == 0 {
+            self.get(output).rect
+        } else {
+            root_rect
+        };
+        let dock = dock_side(info.reserved, gy, reference_rect);
+        info.dock = dock;
+        info.fullscreen = false;
+        info.fullscreen_output = None;
+        info.opens_unfocused = false;
+        info.desktop = None;
+        info.sticky = false;
+        info.modal = false;
+
+        let dockarea = self.output_dockarea(output, dock).expect("output without dockarea");
+        let nc = self.open_con_in(dockarea, Some(info));
+        self.get_mut(nc).geometry = Rect::new(gx, gy, gw, gh);
+        if self.get(nc).border_width == -1 {
+            self.get_mut(nc).border_width = self.settings.default_border_width;
+        }
+        self.push_event(Event::window("new", nc));
+        self.set_urgent(nc, urgency_hint);
+        self.announce_focus();
+        nc
+    }
+
+    /// Updates a window's `_NET_WM_STRUT_PARTIAL` reserved edges; for a dock client, moves it between its
+    /// output's top and bottom dock areas if its side changed (i3's `handle_strut_partial_change`).
+    pub fn update_dock_strut(&mut self, con: ConId, reserved: ReservedEdges) {
+        if let Some(window) = self.get_mut(con).window.as_mut() {
+            window.reserved = reserved;
+        }
+        if !self.is_dock(con) {
+            return;
+        }
+        let Some(output) = self.output_of(con) else { return };
+        let y = self.get(con).geometry.y;
+        let side = dock_side(reserved, y, self.get(output).rect);
+        if let Some(window) = self.get_mut(con).window.as_mut() {
+            window.dock = side;
+        }
+        if let Some(dockarea) = self.output_dockarea(output, side)
+            && self.get(con).parent != Some(dockarea)
+        {
+            self.detach(con);
+            self.attach(con, dockarea, true);
+        }
+    }
+
+    /// Handles a dock client's ConfigureRequest: may change its height and move it to another output's matching
+    /// dock area (i3's `handle_configure_request`). Returns whether anything changed.
+    pub fn reconfigure_dock(&mut self, con: ConId, x: Option<i32>, y: Option<i32>, height: Option<i32>) -> bool {
+        if !self.is_dock(con) {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(h) = height
+            && h > 0
+            && self.get(con).geometry.height != h
+        {
+            self.get_mut(con).geometry.height = h;
+            changed = true;
+        }
+        if x.is_some() || y.is_some() {
+            let geom = self.get(con).geometry;
+            let (nx, ny) = (x.unwrap_or(geom.x), y.unwrap_or(geom.y));
+            let owner = self.get(con).owner.clone();
+            let current_output = self.output_of(con);
+            if let Some(target) = self.output_containing(nx, ny, &owner)
+                && Some(target) != current_output
+            {
+                let side = self.get(con).window.as_ref().map_or(Dock::Top, |w| w.dock);
+                let side = if side == Dock::None { Dock::Top } else { side };
+                if let Some(dockarea) = self.output_dockarea(target, side) {
+                    self.detach(con);
+                    self.attach(con, dockarea, true);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Creates an empty container next to `focused` (i3's `tree_open_con` with no explicit parent).

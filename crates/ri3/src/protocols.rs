@@ -206,7 +206,7 @@ impl Ri3 {
     /// A window asked to be activated (`xdg-activation` or X11's `_NET_ACTIVE_WINDOW`): i3's
     /// `focus_on_window_activation` decides between focusing it and marking it urgent.
     pub fn activation_request(&mut self, con: ConId) {
-        if self.tree.focused(&self.tree.get(con).owner) == Some(con) {
+        if self.tree.is_dock(con) || self.tree.focused(&self.tree.get(con).owner) == Some(con) {
             return;
         }
         let visible = self.tree.workspace_of(con).is_some_and(|ws| self.tree.is_visible_workspace(ws));

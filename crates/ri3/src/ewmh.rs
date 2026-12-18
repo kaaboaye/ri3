@@ -50,6 +50,7 @@ smithay::reexports::x11rb::atom_manager! {
         _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_NORMAL,
+        _NET_WM_WINDOW_TYPE_DOCK,
         _NET_WM_WINDOW_TYPE_DIALOG,
         _NET_WM_WINDOW_TYPE_UTILITY,
         _NET_WM_WINDOW_TYPE_TOOLBAR,
@@ -60,6 +61,7 @@ smithay::reexports::x11rb::atom_manager! {
         _NET_WM_WINDOW_TYPE_TOOLTIP,
         _NET_WM_WINDOW_TYPE_NOTIFICATION,
         _NET_WM_DESKTOP,
+        _NET_WM_STRUT_PARTIAL,
         _NET_CLIENT_LIST,
         _NET_CLIENT_LIST_STACKING,
         _NET_CURRENT_DESKTOP,
@@ -127,6 +129,7 @@ impl Ewmh {
             a._NET_WM_STATE,
             a._NET_WM_WINDOW_TYPE,
             a._NET_WM_WINDOW_TYPE_NORMAL,
+            a._NET_WM_WINDOW_TYPE_DOCK,
             a._NET_WM_WINDOW_TYPE_DIALOG,
             a._NET_WM_WINDOW_TYPE_UTILITY,
             a._NET_WM_WINDOW_TYPE_TOOLBAR,
@@ -137,6 +140,7 @@ impl Ewmh {
             a._NET_WM_WINDOW_TYPE_TOOLTIP,
             a._NET_WM_WINDOW_TYPE_NOTIFICATION,
             a._NET_WM_DESKTOP,
+            a._NET_WM_STRUT_PARTIAL,
             a._NET_CLIENT_LIST,
             a._NET_CLIENT_LIST_STACKING,
             a._NET_CURRENT_DESKTOP,
@@ -192,13 +196,19 @@ impl Ri3 {
             .flat_map(|o| [tree.get(o).rect.x.max(0) as u32, tree.get(o).rect.y.max(0) as u32])
             .collect();
         let current = tree.focused(&Owner::User).and_then(|f| tree.ewmh_desktop_of(f));
-        let windows: Vec<(X11Surface, Option<u32>, bool, Option<String>)> = self
+        let windows: Vec<(X11Surface, bool, Option<u32>, bool, Option<String>)> = self
             .windows
             .all()
             .filter_map(|w| {
                 let surface = w.x11_surface()?.clone();
                 let con = crate::windows::Windows::id_of(w).and_then(|id| tree.find_window(id))?;
-                Some((surface, tree.ewmh_wm_desktop(con), tree.get(con).sticky, tree.formatted_title(con)))
+                Some((
+                    surface,
+                    tree.is_dock(con),
+                    tree.ewmh_wm_desktop(con),
+                    tree.get(con).sticky,
+                    tree.formatted_title(con),
+                ))
             })
             .collect();
         let Some(x) = self.xwayland.conn.as_mut() else { return };
@@ -220,10 +230,10 @@ impl Ri3 {
             ewmh.current = Some(current);
         }
         let mut seen = Vec::with_capacity(windows.len());
-        for (surface, desktop, sticky, visible_name) in windows {
+        for (surface, is_dock, desktop, sticky, visible_name) in windows {
             let window = surface.window_id();
             seen.push(window);
-            if ewmh.desktops.get(&window) != Some(&desktop) {
+            if !is_dock && ewmh.desktops.get(&window) != Some(&desktop) {
                 let _ = match desktop {
                     Some(d) => conn.change_property32(PropMode::REPLACE, window, a._NET_WM_DESKTOP, AtomEnum::CARDINAL, &[d]),
                     None => conn.delete_property(window, a._NET_WM_DESKTOP),
@@ -332,7 +342,7 @@ impl Ri3 {
 
     /// `_NET_WM_DESKTOP` from a client: to another desktop, or onto all of them (floating and sticky).
     pub fn x11_desktop_request(&mut self, surface: &X11Surface, assignment: SpaceAssignment) {
-        let Some(con) = self.x11_con(surface) else { return };
+        let Some(con) = self.x11_con(surface).filter(|&c| !self.tree.is_dock(c)) else { return };
         match assignment {
             SpaceAssignment::All => {
                 self.tree.stick_to_all_desktops(con);
@@ -358,7 +368,7 @@ impl Ri3 {
 
     /// `_NET_WM_MOVERESIZE`: a floating window is moved or resized with the pointer, as if by `floating_modifier`.
     pub fn x11_drag_request(&mut self, surface: &X11Surface, edge: Option<ResizeEdge>) {
-        if let Some(con) = self.x11_con(surface) {
+        if let Some(con) = self.x11_con(surface).filter(|&c| !self.tree.is_dock(c)) {
             self.client_drag(con, edge.is_some(), None);
         }
     }

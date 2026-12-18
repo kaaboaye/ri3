@@ -375,7 +375,7 @@ impl Tree {
             return;
         }
         let output_rect = self.get(output).rect;
-        let area = usable.unwrap_or(output_rect);
+        let area = self.output_content_area(output, usable);
         let visible = self.visible_workspace(output);
         for ws in self.get(self.output_content(output)).nodes.clone() {
             if Some(ws) == visible {
@@ -387,6 +387,18 @@ impl Tree {
             }
             self.mark_unmapped(ws);
         }
+    }
+
+    fn dockarea_height(&self, dockarea: ConId) -> i32 {
+        self.get(dockarea).nodes.iter().map(|&c| self.get(c).geometry.height.max(0)).sum()
+    }
+
+    /// Usable area of `output` minus its top and bottom X11 dock areas.
+    fn output_content_area(&self, output: ConId, usable: Option<Rect>) -> Rect {
+        let area = usable.unwrap_or(self.get(output).rect);
+        let top = self.output_dockarea(output, Dock::Top).map_or(0, |d| self.dockarea_height(d));
+        let bottom = self.output_dockarea(output, Dock::Bottom).map_or(0, |d| self.dockarea_height(d));
+        Rect::new(area.x, area.y + top, area.width, (area.height - top - bottom).max(0))
     }
 
     fn mark_unmapped(&mut self, id: ConId) {
@@ -437,12 +449,47 @@ impl Tree {
         }
         let output_rect = self.get(output).rect;
         self.get_mut(output).mapped = true;
-        let content = self.output_content(output);
+        let ws = self.visible_workspace(output);
+        let content_area = self.output_content_area(output, usable);
+        if let Some(ws) = ws
+            && let Some(fs) = self.fullscreen_con(ws, FullscreenMode::Output)
+        {
+            // Like i3: a fullscreen window covers the entire output and hides its dockareas.
+            let content = self.output_content(output);
+            self.get_mut(content).rect = content_area;
+            self.get_mut(content).mapped = true;
+            self.get_mut(ws).rect = content_area;
+            self.get_mut(ws).mapped = true;
+            self.get_mut(fs).rect = output_rect;
+            self.render_con(fs);
+            return;
+        }
         let area = usable.unwrap_or(output_rect);
-        self.get_mut(content).rect = area;
-        self.get_mut(content).mapped = true;
-        let Some(ws) = self.visible_workspace(output) else { return };
-        self.render_workspace(ws, area, output_rect);
+        let children = self.get(output).nodes.clone();
+        let total_dock: i32 = children
+            .iter()
+            .filter(|&&c| self.get(c).kind == ConKind::Dockarea)
+            .map(|&c| self.dockarea_height(c))
+            .sum();
+        let content_height = (area.height - total_dock).max(0);
+        let mut y = area.y;
+        for child in children {
+            let kind = self.get(child).kind;
+            let height = if kind == ConKind::Dockarea { self.dockarea_height(child) } else { content_height };
+            let rect = Rect::new(area.x, y, area.width, height);
+            {
+                let c = self.get_mut(child);
+                c.rect = rect;
+                c.deco_rect = Rect::default();
+                c.mapped = true;
+            }
+            y += height;
+            if kind == ConKind::Dockarea {
+                self.render_con(child);
+            } else if let Some(ws) = ws {
+                self.render_workspace(ws, rect, output_rect);
+            }
+        }
     }
 
     /// Lays out a workspace in `area` (its output's usable area); a fullscreen container in it covers the whole
@@ -536,6 +583,7 @@ impl Tree {
                 Layout::SplitH | Layout::SplitV => self.render_split(id, child, &mut p, i),
                 Layout::Stacked => self.render_stacked(id, child, &p, i),
                 Layout::Tabbed => self.render_tabbed(id, child, &p, i),
+                Layout::Dockarea => self.render_dockarea(child, &mut p),
                 _ => {}
             }
             let r = self.get(child).rect.sanitize();
@@ -633,6 +681,13 @@ impl Tree {
         } else {
             c.deco_rect.height = if style == BorderStyle::Pixel { 1 } else { 0 };
         }
+    }
+
+    fn render_dockarea(&mut self, child: ConId, p: &mut Params) {
+        let c = self.get_mut(child);
+        c.rect = Rect::new(p.x, p.y, p.rect.width, c.geometry.height.max(0));
+        c.deco_rect = Rect::default();
+        p.y += c.rect.height;
     }
 
     /// Whether a window is actually visible: mapped, and the selected child of every tabbed/stacked

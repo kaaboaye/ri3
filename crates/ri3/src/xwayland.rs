@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use ri3_config::command::KillMode;
 use ri3_keeper::x11::{Impatient, connect};
-use ri3_tree::{ConId, Rect, WindowInfo};
+use ri3_tree::{ConId, Rect, ReservedEdges, WindowInfo};
 use smithay::backend::renderer::buffer_dimensions;
 use smithay::backend::renderer::element::AsRenderElements;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
@@ -78,6 +78,9 @@ impl XwaylandState {
 pub struct XConnection {
     pub conn: RustConnection<Impatient>,
     wm_window_role: Atom,
+    net_wm_strut_partial: Atom,
+    net_wm_window_type: Atom,
+    net_wm_window_type_dock: Atom,
     pub ewmh: Option<crate::ewmh::Ewmh>,
     /// Requests to the window manager that came in and wait for [`Ri3::x11_messages`].
     messages: std::cell::RefCell<Vec<smithay::reexports::x11rb::protocol::xproto::ClientMessageEvent>>,
@@ -89,9 +92,25 @@ impl XConnection {
     fn connect(display: u32) -> Result<XConnection, Box<dyn std::error::Error>> {
         static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let conn = connect(display)?;
-        let wm_window_role = conn.intern_atom(false, b"WM_WINDOW_ROLE")?.reply()?.atom;
+        let role = conn.intern_atom(false, b"WM_WINDOW_ROLE")?;
+        let strut = conn.intern_atom(false, b"_NET_WM_STRUT_PARTIAL")?;
+        let wtype = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE")?;
+        let dock = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DOCK")?;
+        let wm_window_role = role.reply()?.atom;
+        let net_wm_strut_partial = strut.reply()?.atom;
+        let net_wm_window_type = wtype.reply()?.atom;
+        let net_wm_window_type_dock = dock.reply()?.atom;
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(XConnection { conn, wm_window_role, ewmh: None, messages: Default::default(), generation })
+        Ok(XConnection {
+            conn,
+            wm_window_role,
+            net_wm_strut_partial,
+            net_wm_window_type,
+            net_wm_window_type_dock,
+            ewmh: None,
+            messages: Default::default(),
+            generation,
+        })
     }
 
     pub fn take_messages(&self) -> Vec<smithay::reexports::x11rb::protocol::xproto::ClientMessageEvent> {
@@ -114,14 +133,17 @@ impl XConnection {
         Ok(())
     }
 
-    /// Reads `_NET_WM_DESKTOP`, `WM_WINDOW_ROLE` and `WM_CLIENT_MACHINE` in one round trip.
-    fn window_properties(&self, window: u32) -> (Option<u32>, Option<String>, Option<String>) {
+    /// Reads `_NET_WM_DESKTOP`, `WM_WINDOW_ROLE`, `WM_CLIENT_MACHINE`, `_NET_WM_STRUT_PARTIAL` and whether
+    /// `_NET_WM_WINDOW_TYPE` contains `_NET_WM_WINDOW_TYPE_DOCK`, all in one round trip.
+    fn window_properties(&self, window: u32) -> (Option<u32>, Option<String>, Option<String>, ReservedEdges, bool) {
         let desktop = self
             .ewmh
             .as_ref()
             .and_then(|e| self.conn.get_property(false, window, e.atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL, 0, 1).ok());
         let role = self.conn.get_property(false, window, self.wm_window_role, AtomEnum::ANY, 0, 1024).ok();
         let machine = self.conn.get_property(false, window, AtomEnum::WM_CLIENT_MACHINE, AtomEnum::ANY, 0, 1024).ok();
+        let strut = self.conn.get_property(false, window, self.net_wm_strut_partial, AtomEnum::CARDINAL, 0, 12).ok();
+        let wtype = self.conn.get_property(false, window, self.net_wm_window_type, AtomEnum::ATOM, 0, 64).ok();
         let _ = self.conn.flush();
         let desktop = desktop.and_then(|c| c.reply().ok()).and_then(|r| r.value32()?.next());
         let decode = |reply: Option<smithay::reexports::x11rb::protocol::xproto::GetPropertyReply>| {
@@ -134,8 +156,21 @@ impl XConnection {
         };
         let role = decode(role.and_then(|c| c.reply().ok()));
         let machine = decode(machine.and_then(|c| c.reply().ok()));
+        let reserved = decode_strut(strut.and_then(|c| c.reply().ok()));
+        let has_dock = wtype
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|mut v| v.any(|a| a == self.net_wm_window_type_dock)))
+            .unwrap_or(false);
         self.drain();
-        (desktop, role, machine)
+        (desktop, role, machine, reserved, has_dock)
+    }
+
+    /// Reads `_NET_WM_STRUT_PARTIAL`.
+    fn strut_partial(&self, window: u32) -> ReservedEdges {
+        let cookie = self.conn.get_property(false, window, self.net_wm_strut_partial, AtomEnum::CARDINAL, 0, 12);
+        let reply = cookie.ok().and_then(|c| c.reply().ok());
+        self.drain();
+        decode_strut(reply)
     }
 
     /// A text property (`STRING` or `UTF8_STRING`); unset and empty are both `None`.
@@ -164,6 +199,15 @@ impl XConnection {
     }
 }
 
+fn decode_strut(reply: Option<smithay::reexports::x11rb::protocol::xproto::GetPropertyReply>) -> ReservedEdges {
+    let Some(reply) = reply else { return ReservedEdges::default() };
+    let Some(mut vals) = reply.value32() else { return ReservedEdges::default() };
+    let (Some(left), Some(right), Some(top), Some(bottom)) = (vals.next(), vals.next(), vals.next(), vals.next()) else {
+        return ReservedEdges::default();
+    };
+    ReservedEdges { left, right, top, bottom }
+}
+
 fn non_empty(s: String) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
@@ -172,6 +216,7 @@ fn non_empty(s: String) -> Option<String> {
 fn window_type_name(window_type: Option<WmWindowType>) -> &'static str {
     match window_type {
         Some(WmWindowType::Normal) => "normal",
+        Some(WmWindowType::Dock) => "dock",
         Some(WmWindowType::Dialog) => "dialog",
         Some(WmWindowType::Utility) => "utility",
         Some(WmWindowType::Toolbar) => "toolbar",
@@ -514,19 +559,24 @@ impl Ri3 {
     /// What the tree needs to know about an X11 window (i3's `manage_window` reads the same properties).
     fn x11_window_info(&self, surface: &X11Surface) -> WindowInfo {
         let geometry = surface.last_configure();
-        let (desktop, window_role, machine) =
-            self.xwayland.conn.as_ref().map(|x| x.window_properties(surface.window_id())).unwrap_or((None, None, None));
+        let (desktop, window_role, machine, reserved, has_dock) = self
+            .xwayland
+            .conn
+            .as_ref()
+            .map(|x| x.window_properties(surface.window_id()))
+            .unwrap_or((None, None, None, ReservedEdges::default(), false));
         // Like i3: on the monitor it covers, for presentations on a second monitor (LibreOffice Impress).
         let fullscreen_output = surface.is_fullscreen().then(|| {
             let outputs = self.space.outputs();
             outputs.filter(|o| self.space.output_geometry(o) == Some(geometry)).map(|o| o.name()).next()
         });
+        let window_type = if has_dock { "dock" } else { window_type_name(surface.window_type()) };
         WindowInfo {
             class: non_empty(surface.class()),
             instance: non_empty(surface.instance()),
             title: non_empty(surface.title()),
             window_role,
-            window_type: Some(window_type_name(surface.window_type()).into()),
+            window_type: Some(window_type.into()),
             machine,
             transient_for: self.x11_transient_for(surface),
             urgent: is_urgent(surface),
@@ -538,6 +588,8 @@ impl Ri3 {
             sticky: surface.is_sticky(),
             modal: surface.is_modal(),
             requested_size: size(Some(geometry.size)),
+            requested_pos: Some((geometry.loc.x, geometry.loc.y)),
+            reserved,
             pid: surface.pid(),
             x11_id: Some(surface.window_id()),
             ..Default::default()
@@ -571,7 +623,7 @@ impl Ri3 {
         let c = self.tree.get(con);
         let rect = Rect::new(c.rect.x + c.window_rect.x, c.rect.y + c.window_rect.y, c.window_rect.width, c.window_rect.height);
         let output = self.tree.output_of(con).map(|o| self.tree.get(o).name().to_owned());
-        let visible = self.tree.workspace_of(con).is_some_and(|ws| self.tree.is_visible_workspace(ws));
+        let visible = self.tree.is_window_visible(con);
         if hold_commits
             && visible
             && !x11.sync_request_supported()
@@ -640,6 +692,12 @@ impl Ri3 {
             }
             return;
         };
+        if self.tree.is_dock(con) {
+            if self.tree.reconfigure_dock(con, x, y, h.map(|h| h as i32)) {
+                self.apply_layout();
+            }
+            return;
+        }
         let tree = &self.tree;
         let Some(fc) = tree.floating_con_of(con) else { return };
         if tree.workspace_of(con).and_then(|ws| tree.fullscreen_covering(ws)) == Some(con) {
@@ -668,7 +726,12 @@ impl Ri3 {
     /// after class or type changes).
     fn x11_property_changed(&mut self, surface: &X11Surface, property: WmWindowProperty) {
         let Some(con) = self.x11_con(surface) else { return };
-        let role = self.xwayland.conn.as_ref().map(|c| c.wm_window_role);
+        let (role, strut) = self
+            .xwayland
+            .conn
+            .as_ref()
+            .map(|c| (Some(c.wm_window_role), Some(c.net_wm_strut_partial)))
+            .unwrap_or((None, None));
         match property {
             WmWindowProperty::Title => {
                 let title = non_empty(surface.title());
@@ -706,6 +769,12 @@ impl Ri3 {
                 let machine = self.x11_text(surface, |_| atom);
                 self.tree.update_window(con, |w| w.machine = machine);
             }
+            WmWindowProperty::Other(atom) if Some(atom) == strut => {
+                let Some(reserved) = self.xwayland.conn.as_ref().map(|c| c.strut_partial(surface.window_id())) else {
+                    return;
+                };
+                self.tree.update_dock_strut(con, reserved);
+            }
             _ => return,
         }
         self.apply_layout();
@@ -713,6 +782,7 @@ impl Ri3 {
 
     fn x11_fullscreen_request(&mut self, surface: &X11Surface, enable: bool) {
         match self.x11_con(surface) {
+            Some(con) if self.tree.is_dock(con) => {}
             Some(con) => self.fullscreen_request(con, enable, None),
             // Not managed yet: it goes fullscreen when it is mapped.
             None => {
@@ -896,13 +966,13 @@ impl XwmHandler for Ri3 {
     }
 
     fn stick_request(&mut self, _xwm: XwmId, surface: X11Surface) {
-        if let Some(con) = self.x11_con(&surface) {
+        if let Some(con) = self.x11_con(&surface).filter(|&c| !self.tree.is_dock(c)) {
             self.run_on_con(con, "sticky enable");
         }
     }
 
     fn unstick_request(&mut self, _xwm: XwmId, surface: X11Surface) {
-        if let Some(con) = self.x11_con(&surface) {
+        if let Some(con) = self.x11_con(&surface).filter(|&c| !self.tree.is_dock(c)) {
             self.run_on_con(con, "sticky disable");
         }
     }

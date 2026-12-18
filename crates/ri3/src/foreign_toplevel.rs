@@ -165,10 +165,10 @@ impl Ri3 {
         }
     }
 
-    /// The id of the window in `con`, if it is the user's.
+    /// The id of the window in `con`, if it is the user's (excluding dock panels).
     fn user_window(&self, con: ConId) -> Option<WindowId> {
         let c = self.tree.get(con);
-        c.window.as_ref().and_then(|w| w.id).filter(|_| c.owner == Owner::User)
+        c.window.as_ref().and_then(|w| w.id).filter(|_| c.owner == Owner::User && !self.tree.is_dock(con))
     }
 
     /// Creates the object for a window for one client.

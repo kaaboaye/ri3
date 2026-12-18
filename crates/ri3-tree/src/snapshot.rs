@@ -174,6 +174,14 @@ impl Tree {
         if let Some(con) = fullscreen.or(ws) {
             self.push_items(con, &mut items);
         }
+        if fullscreen.is_none() {
+            for &child in &self.get(output).nodes {
+                let c = self.get(child);
+                if c.kind == ConKind::Dockarea && c.mapped {
+                    self.push_items(child, &mut items);
+                }
+            }
+        }
         let name = self.get(output).name().to_string();
         OutputLayout { output, name, rect, fullscreen: fullscreen.is_some(), items }
     }

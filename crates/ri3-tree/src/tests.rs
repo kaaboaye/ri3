@@ -190,3 +190,159 @@ fn ipc_tree_has_i3_shape() {
     let scratch = &t["nodes"][0]["nodes"][1]["nodes"][0];
     assert_eq!(scratch["name"], "__i3_scratch");
 }
+
+fn dock_window(id: u64, pos: (i32, i32), size: (i32, i32), reserved: ReservedEdges) -> WindowInfo {
+    WindowInfo {
+        id: Some(WindowId(id)),
+        class: Some(format!("dock{id}")),
+        title: Some(format!("d{id}")),
+        window_type: Some("dock".into()),
+        requested_pos: Some(pos),
+        requested_size: Some(size),
+        reserved,
+        x11_id: Some(id as u32),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn dock_windows_reserve_space_and_never_take_focus() {
+    let (mut tree, out) = tree_with_output();
+    let app = tree.manage(window(1));
+    assert_eq!(tree.focused(&Owner::User), Some(app));
+
+    let top = tree.manage(dock_window(2, (0, 0), (30, 30), ReservedEdges::default()));
+    assert!(tree.is_dock(top));
+    assert_eq!(tree.focused(&Owner::User), Some(app), "dock must not steal focus");
+    assert!(!tree.is_floating(top));
+
+    tree.render(&[]);
+    assert_eq!(tree.get(top).rect, Rect::new(0, 0, 1000, 30));
+    assert_eq!(tree.get(top).window_rect, Rect::new(0, 0, 1000, 30));
+    assert_eq!(tree.get(app).rect, Rect::new(0, 30, 1000, 570));
+
+    // Bottom dock via coordinates (y >= height / 2) and strut_partial override to top.
+    let bottom = tree.manage(dock_window(3, (0, 1000), (30, 25), ReservedEdges::default()));
+    tree.render(&[]);
+    assert_eq!(tree.get(bottom).rect, Rect::new(0, 575, 1000, 25));
+    assert_eq!(tree.get(app).rect, Rect::new(0, 30, 1000, 545));
+
+    // Dynamic _NET_WM_STRUT_PARTIAL change moves bottom dock to topdock.
+    tree.update_dock_strut(bottom, ReservedEdges { top: 25, ..Default::default() });
+    tree.render(&[]);
+    assert_eq!(tree.get(top).rect, Rect::new(0, 0, 1000, 30));
+    assert_eq!(tree.get(bottom).rect, Rect::new(0, 30, 1000, 25));
+    assert_eq!(tree.get(app).rect, Rect::new(0, 55, 1000, 545));
+
+    // Reconfiguring dock height updates both dock and workspace.
+    assert!(tree.reconfigure_dock(top, None, None, Some(40)));
+    tree.render(&[]);
+    assert_eq!(tree.get(top).rect, Rect::new(0, 0, 1000, 40));
+    assert_eq!(tree.get(bottom).rect, Rect::new(0, 40, 1000, 25));
+    assert_eq!(tree.get(app).rect, Rect::new(0, 65, 1000, 535));
+
+    // Layer-shell usable area coexists with X11 docks without overlap.
+    tree.render(&[(out, Rect::new(0, 20, 1000, 560))]);
+    assert_eq!(tree.get(top).rect, Rect::new(0, 20, 1000, 40));
+    assert_eq!(tree.get(bottom).rect, Rect::new(0, 60, 1000, 25));
+    assert_eq!(tree.get(app).rect, Rect::new(0, 85, 1000, 495));
+
+    // Clicks pass through to the dock without focusing it; hover does not focus it.
+    tree.render(&[]);
+    let click = tree.click_at(100, 10).expect("hit dock");
+    assert_eq!(click.con, top);
+    assert_eq!(click.dest, crate::mouse::ClickDest::Inside);
+    let outcome = tree.route_click(click, &crate::mouse::ClickInput { button: 1, ..Default::default() }, None, 100, 10);
+    assert_eq!(outcome, crate::mouse::ClickOutcome::PassThrough);
+    assert_eq!(tree.focused(&Owner::User), Some(app));
+    assert_eq!(tree.hover_target(100, 10), tree.workspace_of(app));
+
+    // Fullscreen hides docks and covers the whole output.
+    tree.run_command_str("fullscreen enable", &Owner::User);
+    tree.render(&[]);
+    assert_eq!(tree.get(app).rect, Rect::new(0, 0, 1000, 600));
+    assert!(!tree.is_window_visible(top));
+    assert!(!tree.is_window_visible(bottom));
+    let snap = tree.snapshot(&[]);
+    assert!(!snap.outputs[0].items.iter().any(|i| matches!(i, crate::snapshot::Item::Window { con, .. } if *con == top)));
+
+    // Leaving fullscreen brings docks back.
+    tree.run_command_str("fullscreen disable", &Owner::User);
+    tree.render(&[]);
+    assert!(tree.is_window_visible(top));
+    assert!(tree.is_window_visible(bottom));
+
+    // Closing one of multiple docks leaves the other intact.
+    tree.close(bottom);
+    tree.render(&[]);
+    assert!(tree.exists(top));
+    assert_eq!(tree.get(app).rect, Rect::new(0, 40, 1000, 560));
+
+    // IPC get_tree shows dock windows inside dockarea.
+    let dump = tree.dump_tree();
+    let topdock = &dump["nodes"][1]["nodes"][0];
+    assert_eq!(topdock["type"], "dockarea");
+    assert_eq!(topdock["layout"], "dockarea");
+    assert_eq!(topdock["name"], "topdock");
+    assert_eq!(topdock["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(topdock["nodes"][0]["window_type"], "dock");
+    assert_eq!(topdock["nodes"][0]["focused"], false);
+}
+
+#[test]
+fn dock_criteria_reconfigure_output_and_remove_output() {
+    use ri3_config::criteria::{Criteria, Pattern};
+    let settings = Settings {
+        for_window: vec![(
+            Criteria { class: Some(Pattern::Regex("dock2".into())), ..Criteria::default() },
+            "move workspace current".into(),
+        )],
+        ..Settings::default()
+    };
+    let mut tree = Tree::new(settings);
+    let out1 = tree.add_output("OUT-1", Rect::new(0, 0, 1000, 600), Owner::User);
+    let out2 = tree.add_output("OUT-2", Rect::new(1000, 0, 1000, 600), Owner::User);
+    let app = tree.manage(window(1));
+    let mut info = dock_window(2, (0, 0), (1000, 30), ReservedEdges::default());
+    info.transient_for = Some(WindowId(1)); // regression 102-dock.t: transient dock must not float
+    let dock = tree.manage(info);
+    assert!(tree.is_dock(dock));
+    assert!(!tree.is_floating(dock));
+    assert_eq!(tree.output_of(dock), Some(out1));
+
+    // Command criteria must never match dock clients (264-dock-criteria.t).
+    tree.run_command_str("[class=\"^dock2$\"] move workspace current", &Owner::User);
+    tree.run_command_str("[class=\"^dock2$\"] fullscreen", &Owner::User);
+    tree.run_command_str("[class=\"^dock2$\"] kill", &Owner::User);
+    tree.run_command_str("[class=\"^dock2$\"] focus", &Owner::User);
+    tree.run_command_str("[class=\"^dock2$\"] resize grow height 160 px", &Owner::User);
+    assert!(tree.exists(dock));
+    assert!(tree.is_dock(dock));
+    assert_eq!(tree.focused(&Owner::User), Some(app));
+
+    // Urgency on a dock does not crash (162-regress-dock-urgent.t).
+    tree.set_urgent(dock, true);
+    assert!(tree.get(dock).urgent);
+
+    // Reconfiguring dock onto second output moves it there (526-reconfigure-dock.t).
+    assert!(tree.reconfigure_dock(dock, Some(1000), Some(0), Some(30)));
+    tree.render(&[]);
+    assert_eq!(tree.output_of(dock), Some(out2));
+    assert_eq!(tree.get(dock).rect, Rect::new(1000, 0, 1000, 30));
+
+    // Removing the dock's output moves the dock to the surviving output.
+    tree.remove_output(out2);
+    tree.render(&[]);
+    assert!(tree.exists(dock));
+    assert_eq!(tree.output_of(dock), Some(out1));
+    assert_eq!(tree.get(dock).rect, Rect::new(0, 0, 1000, 30));
+
+    // Save and restore preserves the dock in its dockarea.
+    let saved = tree.save();
+    let mut restored = Tree::new(Settings::default());
+    restored.restore(saved).unwrap();
+    let r_dock = restored.find_window(WindowId(2)).unwrap();
+    assert!(restored.is_dock(r_dock));
+    restored.render(&[]);
+    assert_eq!(restored.get(r_dock).rect, Rect::new(0, 0, 1000, 30));
+}

@@ -149,8 +149,14 @@ impl Tree {
             }
         }
 
-        // Wayland has no dock clients in the tree: windows are never docks.
-        if !matches!(m.dock, DockMatch::NotDock | DockMatch::DontCheck) {
+        let dock_ok = match m.dock {
+            DockMatch::DontCheck => true,
+            DockMatch::NotDock => window.dock == Dock::None,
+            DockMatch::Any => window.dock != Dock::None,
+            DockMatch::Top => window.dock == Dock::Top,
+            DockMatch::Bottom => window.dock == Dock::Bottom,
+        };
+        if !dock_ok {
             return false;
         }
 

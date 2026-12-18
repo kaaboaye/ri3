@@ -216,6 +216,24 @@ impl ScratchpadState {
     }
 }
 
+/// Which dock area an X11 dock window (`_NET_WM_WINDOW_TYPE_DOCK`) sits in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Dock {
+    #[default]
+    None,
+    Top,
+    Bottom,
+}
+
+/// Reserved screen edges from an X11 window's `_NET_WM_STRUT_PARTIAL`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReservedEdges {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+}
+
 /// What the tree knows about a window. The compositor keeps it up to date.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -236,8 +254,14 @@ pub struct WindowInfo {
     /// Fixed-size windows (min == max) float by default, like dialogs.
     pub min_size: Option<(i32, i32)>,
     pub max_size: Option<(i32, i32)>,
-    /// The size the window asked for, used when it floats.
+    /// The size the window asked for, used when it floats or docks.
     pub requested_size: Option<(i32, i32)>,
+    /// The initial position the window asked for (X11 geometry), used to place docks on an output.
+    pub requested_pos: Option<(i32, i32)>,
+    /// Whether this window is an X11 dock and which edge it docks to.
+    pub dock: Dock,
+    /// Reserved edges from `_NET_WM_STRUT_PARTIAL` (for X11 dock placement).
+    pub reserved: ReservedEdges,
     /// It wants to open fullscreen, on the output with this name if it says so. Only matters for [`Tree::manage`].
     ///
     /// [`Tree::manage`]: crate::tree::Tree::manage

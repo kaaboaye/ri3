@@ -24,7 +24,7 @@ pub mod transaction;
 pub mod tree;
 
 pub use commands::{CommandOutcome, Effect};
-pub use con::{ConId, ConKind, Layout, Owner, WindowId, WindowInfo};
+pub use con::{ConId, ConKind, Dock, Layout, Owner, ReservedEdges, WindowId, WindowInfo};
 pub use event::IpcEvent;
 pub use rect::Rect;
 pub use settings::Settings;

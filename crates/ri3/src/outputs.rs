@@ -143,7 +143,7 @@ impl Ri3 {
             let Some(window) = self.windows.get(id) else { continue };
             let Some(output) = self.output_of_con(con) else { continue };
             let pre_enter = !self.windows.has_content(id) && self.space.element_location(window).is_none();
-            let visible = pre_enter && self.tree.workspace_of(con).is_some_and(|ws| self.tree.is_visible_workspace(ws));
+            let visible = pre_enter && self.tree.is_window_visible(con);
             window.with_surfaces(|surface, states| {
                 tell_scale(&output, surface, states);
                 if pre_enter {

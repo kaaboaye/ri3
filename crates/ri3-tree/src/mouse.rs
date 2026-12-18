@@ -163,7 +163,12 @@ impl Tree {
         let fullscreen = self.fullscreen_covering(ws);
         // Layout marks the floating containers it draws as mapped (with fullscreen, only popups for it).
         let floating = self.get(ws).floating_nodes.iter().rev().filter(|&&f| self.get(f).mapped);
-        floating.chain(&[fullscreen.unwrap_or(ws)]).find_map(|&con| self.hit(con, x, y))
+        let docks = self
+            .get(output)
+            .nodes
+            .iter()
+            .filter(|&&c| fullscreen.is_none() && self.get(c).kind == ConKind::Dockarea && self.get(c).mapped);
+        floating.chain(&[fullscreen.unwrap_or(ws)]).chain(docks).find_map(|&con| self.hit(con, x, y))
     }
 
     /// The window container whose window area contains (x, y), with the stacking of [`Tree::click_at`]: the
