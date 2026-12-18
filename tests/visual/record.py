@@ -82,7 +82,7 @@ def record(options, programs, scenario, directory):
     os.makedirs(directory)
     runtime = latency.tempfile.mkdtemp(prefix="ri3-visual-")
     settings = argparse.Namespace(backend="headless", size=options.size, config=options.config, programs=programs,
-                                  program=options.program, timings=False)
+                                  program=options.program, timings=False, counters="off")
     desktop = latency.Desktop("ri3", settings, runtime)
     # A blinking cursor would be a change of the picture that no command made.
     with open(f"{runtime}/config.d/gtk-3.0/settings.ini", "a") as file:
