@@ -186,9 +186,7 @@ impl Ri3 {
         let app = if request.app_id.is_empty() { "An app" } else { &request.app_id };
         let title = format!("{app} wants to capture your keyboard and mouse at screen edges");
         let detail = format!("Capabilities: {}", describe_devices(request.capabilities & SUPPORTED_CAPABILITIES, false));
-        let warning =
-            "When you move the pointer past a screen edge, your input goes to this app. Press Super+Escape to take it back."
-                .into();
+        let warning = "Moving past a screen edge sends input to this app. Press Super+Escape to take it back.".into();
         let output = self.focused_output().map(|o| o.name()).unwrap_or_default();
         Consent::new(title, detail, warning, request.persist_mode != 0, output, Instant::now())
     }

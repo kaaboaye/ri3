@@ -238,7 +238,9 @@ impl Ri3 {
         if pointer.is_grabbed() {
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), smithay::backend::input::InputTime::now());
         }
-        self.touch_cancel();
+        if self.seat.get_touch().is_some_and(|t| t.is_grabbed()) {
+            self.touch_cancel();
+        }
         self.update_keyboard_focus();
         self.refresh_pointer_focus();
     }

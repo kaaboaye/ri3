@@ -129,6 +129,8 @@ portal() { # name [config [outputs]]
 : >target/e2e/app-shortcuts-extra.config # included by app-shortcuts.config
 portal screencast
 portal screenshot screenshot.config 1920x1080,1280x720
+portal remote-desktop
+portal input-capture
 export RI3_E2E_PROGRAM=ri3-session
 portal app-shortcuts app-shortcuts.config
 portal app-shortcuts-chromium
