@@ -13,6 +13,7 @@ mod settings;
 mod shared;
 pub mod supervisor;
 mod typing;
+mod wait;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -55,11 +56,21 @@ pub struct AgentState {
     typing: typing::Typing,
     /// When the picture changed last, as far as ri3 knows: something was drawn or moved.
     changed: Instant,
+    /// Incremented every time a rendered frame actually changed the picture.
+    frame_seq: u64,
+    /// When the last mutating agent action ran, and `frame_seq` at that moment.
+    last_action: Option<(Instant, u64)>,
+    /// Asynchronous agent waits (settle, window/change conditions).
+    waits: wait::Waits,
 }
 
 impl AgentState {
     pub fn new(supervisor: Option<i32>) -> AgentState {
         AgentState { supervisor, ..AgentState::default() }
+    }
+
+    pub fn record_action(&mut self) {
+        self.last_action = Some((Instant::now(), self.frame_seq));
     }
 }
 
@@ -71,6 +82,9 @@ impl Default for AgentState {
             launches: Default::default(),
             typing: Default::default(),
             changed: Instant::now(),
+            frame_seq: 0,
+            last_action: None,
+            waits: Default::default(),
         }
     }
 }
@@ -201,23 +215,23 @@ fn key_keysym(name: &str) -> Option<Keysym> {
 }
 
 impl Ri3 {
-    /// Handles an `Ri3Agent` IPC request.
-    pub fn handle_agent_request(&mut self, payload: &[u8]) -> Value {
+    /// Handles an `Ri3Agent` IPC request. Returns `None` if the reply is deferred asynchronously.
+    pub fn handle_agent_request(&mut self, client_id: u64, message_type: u32, payload: &[u8]) -> Option<Value> {
         let request: Value = match serde_json::from_slice(payload) {
             Ok(v) => v,
-            Err(err) => return error("invalid_params", format!("invalid JSON: {err}")),
+            Err(err) => return Some(error("invalid_params", format!("invalid JSON: {err}"))),
         };
         let action = request["action"].as_str().unwrap_or("");
         match action {
             // A session's ri3 has no sessions of its own. One that only plays the agent in tests has.
             "session_start" | "session_stop" | "session_list" if matches!(self.backend, Backend::Nested(_)) => {
-                error("not_here", "this is an agent session; manage sessions through the user's ri3")
+                Some(error("not_here", "this is an agent session; manage sessions through the user's ri3"))
             }
-            "session_start" | "session_stop" | "session_list" => self.handle_session_request(action, &request),
+            "session_start" | "session_stop" | "session_list" => Some(self.handle_session_request(action, &request)),
             _ if self.agent_name.is_none() && action != "screenshot" => {
-                error("not_here", "not an agent session: start one with `ri3-agent session start NAME`")
+                Some(error("not_here", "not an agent session: start one with `ri3-agent session start NAME`"))
             }
-            _ => self.computer_use(action, &request),
+            _ => self.computer_use(client_id, message_type, action, &request),
         }
     }
 
@@ -302,6 +316,20 @@ impl Ri3 {
             self.agent.changed = Instant::now();
         }
         self.type_queued(false);
+        if !self.agent.waits.is_empty() {
+            self.poll_agent_waits();
+        }
+    }
+
+    /// Called right after `render()` finishes on a session output.
+    pub fn agent_frame_rendered(&mut self, changed: bool) {
+        if changed {
+            self.agent.frame_seq += 1;
+            self.agent.changed = Instant::now();
+        }
+        if !self.agent.waits.is_empty() {
+            self.poll_agent_waits();
+        }
     }
 
     fn capture(&mut self) -> Result<Screenshot, Failure> {
@@ -310,7 +338,46 @@ impl Ri3 {
         backend.screenshot(&mut scene, &output).map_err(|err| Failure::new("failed", err))
     }
 
-    fn computer_use(&mut self, action: &str, r: &Value) -> Value {
+    pub(super) fn agent_screenshot(&mut self) -> Result<Value, Failure> {
+        let t = timings_enabled().then(Instant::now);
+        self.capture().map(|shot| {
+            let scaled = scale_image(&shot, self.scale_to_screenshot(&shot));
+            let capture_us = t.map(|s| s.elapsed().as_micros() as u64);
+            image_reply(&scaled, capture_us)
+        })
+    }
+
+    pub(super) fn agent_zoom(&mut self, [x0, y0, x1, y1]: [f64; 4]) -> Result<Value, Failure> {
+        let t = timings_enabled().then(Instant::now);
+        self.capture().map(|shot| {
+            let s = self.scale_to_screenshot(&shot);
+            let cropped = crop(&shot, x0 / s, y0 / s, x1 / s, y1 / s);
+            let capture_us = t.map(|s| s.elapsed().as_micros() as u64);
+            image_reply(&cropped, capture_us)
+        })
+    }
+
+    fn parse_region(&self, v: &Value, name: &str) -> Result<[f64; 4], Failure> {
+        let region = v.as_array().and_then(|a| {
+            let vals: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
+            (vals.len() == 4).then(|| [vals[0], vals[1], vals[2], vals[3]])
+        });
+        match region {
+            None => Err(format!("{name} needs region: [x0, y0, x1, y1]").into()),
+            Some([x0, y0, x1, y1])
+                if x0.min(x1) < 0.0
+                    || y0.min(y1) < 0.0
+                    || x0.max(x1) > self.screenshot_size().0
+                    || y0.max(y1) > self.screenshot_size().1 =>
+            {
+                let (w, h) = self.screenshot_size();
+                Err(Failure::new("out_of_screen", format!("the region is not on the screen, which is {w}x{h} pixels")))
+            }
+            Some(r) => Ok(r),
+        }
+    }
+
+    fn computer_use(&mut self, client_id: u64, message_type: u32, action: &str, r: &Value) -> Option<Value> {
         // Letting go of a key is allowed as well, or it would stay down for the user.
         let mutating = !matches!(
             action,
@@ -328,45 +395,25 @@ impl Ri3 {
         self.type_queued(mutating && action != "type");
         if mutating && self.agent.control.is_active() {
             let idle = self.agent.control.idle(Instant::now()).as_secs();
-            return error("user_in_control", format!(
+            return Some(error("user_in_control", format!(
                 "user_in_control: the user clicked or typed in this session, last {idle} s ago, and is working in it. Wait \
                  and try again: you get control back when they leave its window, or after {} s without input. Take a new \
                  screenshot then.",
                 control::idle_limit().as_secs()
-            ));
+            )));
+        }
+        if action == "screenshot" && r["settle"] == true {
+            return self.start_settled_shot(client_id, message_type, wait::ShotKind::Screenshot);
+        }
+        if action == "zoom" && r["settle"] == true {
+            return match self.parse_region(&r["region"], "zoom") {
+                Ok(region) => self.start_settled_shot(client_id, message_type, wait::ShotKind::Zoom(region)),
+                Err(failure) => Some(failure.reply()),
+            };
         }
         let result: Result<Value, Failure> = match action {
-            "screenshot" => {
-                let t = timings_enabled().then(Instant::now);
-                self.capture().map(|shot| {
-                    let scaled = scale_image(&shot, self.scale_to_screenshot(&shot));
-                    let capture_us = t.map(|s| s.elapsed().as_micros() as u64);
-                    image_reply(&scaled, capture_us)
-                })
-            }
-            "zoom" => {
-                let region = r["region"].as_array().and_then(|a| {
-                    let v: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
-                    (v.len() == 4).then(|| (v[0], v[1], v[2], v[3]))
-                });
-                match region {
-                    None => Err("zoom needs region: [x0, y0, x1, y1]".into()),
-                    Some((x0, y0, x1, y1)) if x0.max(x1) > self.screenshot_size().0 || y0.max(y1) > self.screenshot_size().1 => {
-                        // Screenshots only show the first monitor.
-                        let (w, h) = self.screenshot_size();
-                        Err(Failure::new("out_of_screen", format!("the region is not on the screen, which is {w}x{h} pixels")))
-                    }
-                    Some((x0, y0, x1, y1)) => {
-                        let t = timings_enabled().then(Instant::now);
-                        self.capture().map(|shot| {
-                            let s = self.scale_to_screenshot(&shot);
-                            let cropped = crop(&shot, x0 / s, y0 / s, x1 / s, y1 / s);
-                            let capture_us = t.map(|s| s.elapsed().as_micros() as u64);
-                            image_reply(&cropped, capture_us)
-                        })
-                    }
-                }
-            }
+            "screenshot" => self.agent_screenshot(),
+            "zoom" => self.parse_region(&r["region"], "zoom").and_then(|region| self.agent_zoom(region)),
             "mouse_move" => match self.place(r, "coordinate") {
                 Ok(Some(p)) => {
                     self.pointer_to(p);
@@ -378,7 +425,7 @@ impl Ri3 {
             "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" => {
                 match self.place(r, "coordinate") {
                     Ok(p) => p.into_iter().for_each(|p| self.pointer_to(p)),
-                    Err(failure) => return failure.reply(),
+                    Err(failure) => return Some(failure.reply()),
                 }
                 let button = match action {
                     "right_click" => BTN_RIGHT,
@@ -404,7 +451,7 @@ impl Ri3 {
             "left_mouse_down" | "left_mouse_up" => {
                 match self.place(r, "coordinate") {
                     Ok(p) => p.into_iter().for_each(|p| self.pointer_to(p)),
-                    Err(failure) => return failure.reply(),
+                    Err(failure) => return Some(failure.reply()),
                 }
                 // Modifiers are held around the press or release only, e.g. for a `floating_modifier` drag.
                 let mods: Vec<Keysym> =
@@ -434,7 +481,7 @@ impl Ri3 {
             "scroll" => {
                 match self.place(r, "coordinate") {
                     Ok(p) => p.into_iter().for_each(|p| self.pointer_to(p)),
-                    Err(failure) => return failure.reply(),
+                    Err(failure) => return Some(failure.reply()),
                 }
                 let amount = r["scroll_amount"].as_f64().unwrap_or(3.0);
                 let (h, v) = match r["scroll_direction"].as_str().unwrap_or("down") {
@@ -442,7 +489,7 @@ impl Ri3 {
                     "down" => (0.0, amount),
                     "left" => (-amount, 0.0),
                     "right" => (amount, 0.0),
-                    other => return error("invalid_params", format!("unknown scroll_direction {other:?}")),
+                    other => return Some(error("invalid_params", format!("unknown scroll_direction {other:?}"))),
                 };
                 self.scroll(h, v);
                 Ok(json!({ "success": true }))
@@ -488,7 +535,11 @@ impl Ri3 {
             other => Err(Failure::new("unknown_action", format!("unknown action {other:?}"))),
         };
         self.apply_layout();
-        result.unwrap_or_else(Failure::reply)
+        let reply = result.unwrap_or_else(Failure::reply);
+        if (mutating || action == "key_up") && reply["success"] == true {
+            self.agent.record_action();
+        }
+        Some(reply)
     }
 
     // Agent input goes through the same paths as the user's devices: bindings, drags, the session lock.

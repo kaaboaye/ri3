@@ -221,13 +221,21 @@ pub fn run(session: &str, name: &str, params: &Value) -> Reply {
             }
         }
         "screenshot" | "zoom" => {
-            // Give apps a moment to redraw after the previous action, so the image shows its result.
-            {
+            request["action"] = json!(name);
+            request["settle"] = json!(true);
+            let reply = to_session(session, request)?;
+            // Older ri3 versions ignore `settle` and omit `"settled"` in the reply.
+            if reply["success"] == true && reply.get("settled").is_none() {
                 let _guard = crate::timings::enter_settle();
                 std::thread::sleep(Duration::from_millis(SETTLE_MS));
+                let mut retry = params.clone();
+                if !retry.is_object() {
+                    retry = json!({});
+                }
+                retry["action"] = json!(name);
+                return to_session(session, retry);
             }
-            request["action"] = json!(name);
-            to_session(session, request)
+            Ok(reply)
         }
         "session_status" => {
             let mut status = to_session(session, json!({ "action": "status" }))?;
@@ -363,12 +371,24 @@ fn batch(session: &str, params: &Value) -> Reply {
         (_, true) => Some(json!({ "action": "screenshot" })),
         _ => None,
     };
-    if let Some(picture) = picture.filter(|_| reply["code"] != "no_session") {
-        reply["settled"] = json!(settle(session)?);
-        let shot = to_session(session, picture)?;
-        if shot["success"] == true {
+    if let Some(mut picture) = picture.filter(|_| reply["code"] != "no_session") {
+        picture["settle"] = json!(true);
+        let shot = to_session(session, picture.clone())?;
+        if shot["success"] == true && shot.get("settled").is_some() {
+            reply["settled"] = shot["settled"].clone();
             for key in ["width", "height", "png"] {
                 reply[key] = shot[key].clone();
+            }
+        } else if shot["success"] == true {
+            // Older ri3 that does not settle on its own.
+            reply["settled"] = json!(settle(session)?);
+            let shot = to_session(session, picture)?;
+            if shot["success"] == true {
+                for key in ["width", "height", "png"] {
+                    reply[key] = shot[key].clone();
+                }
+            } else {
+                reply["picture_error"] = shot["error"].clone();
             }
         } else {
             reply["picture_error"] = shot["error"].clone();

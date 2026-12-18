@@ -78,11 +78,15 @@ pub fn add_ipc(d: Duration, compositor: Option<&Value>, is_image: bool) {
         let mut r = cell.borrow_mut();
         let dur_us = us(d);
         if is_image {
-            r.shot_ipc_us += dur_us;
             if let Some(t) = compositor {
+                let s_us = t["settle_us"].as_u64().unwrap_or(0);
+                r.settle_us += s_us;
+                r.shot_ipc_us += dur_us.saturating_sub(s_us);
                 r.capture_us += t["capture_us"].as_u64().unwrap_or(0);
                 r.encode_us += t["encode_us"].as_u64().unwrap_or(0);
                 r.base64_us += t["base64_us"].as_u64().unwrap_or(0);
+            } else {
+                r.shot_ipc_us += dur_us;
             }
         } else if !r.in_settle {
             r.action_us += dur_us;

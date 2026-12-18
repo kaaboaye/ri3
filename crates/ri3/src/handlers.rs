@@ -209,6 +209,19 @@ impl XdgShellHandler for Ri3 {
         &mut self.xdg_shell_state
     }
 
+    fn client_pong(&mut self, client: ShellClient) {
+        self.toplevel_drag_pong(&client);
+        if self.agent_name.is_some() {
+            self.agent_client_pong(&client);
+        }
+    }
+
+    fn client_destroyed(&mut self, client: ShellClient) {
+        if self.agent_name.is_some() {
+            self.agent_client_pong(&client);
+        }
+    }
+
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         surface.with_pending_state(|state| {
             state.decoration_mode = Some(DecorationMode::ServerSide);
@@ -276,10 +289,6 @@ impl XdgShellHandler for Ri3 {
 
     fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, serial: Serial) {
         self.grab_popup(surface, serial);
-    }
-
-    fn client_pong(&mut self, client: ShellClient) {
-        self.toplevel_drag_pong(&client);
     }
 }
 

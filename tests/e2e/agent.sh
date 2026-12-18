@@ -109,6 +109,67 @@ check "no screenshot in the middle" "$(echo '[{"action": "screenshot"}, {"action
 $A key Return >/dev/null; sleep 0.3
 check "what was typed" "$(tail -3 "$E/agent-typed.txt" | tr '\n' '|')" "six |b1 |b2 b3 |"
 
+echo "== settle"
+settle_work=$(mktemp -d /tmp/ri3-settle.XXXXXX)
+cat >"$settle_work/delayed.py" <<'PY'
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+css = Gtk.CssProvider()
+Gtk.StyleContext.add_provider_for_screen(
+    Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+)
+
+def set_color(hex_color):
+    css.load_from_data(f"window {{ background: {hex_color}; }}".encode())
+    return False
+
+def on_key(_, ev):
+    name = Gdk.keyval_name(ev.keyval)
+    if name == "Return":
+        # Delayed redraw after a key press (like Mousepad searching and highlighting).
+        GLib.timeout_add(60, set_color, "#1edc1e")  # green
+    elif name == "space":
+        # Two consecutive frames: intermediate blue, then final yellow.
+        GLib.timeout_add(25, set_color, "#1e1edc")  # blue
+        GLib.timeout_add(50, set_color, "#dcdc1e")  # yellow
+    elif name == "a":
+        # Standalone key followed by standalone screenshot.
+        GLib.timeout_add(60, set_color, "#1e1edc")  # blue
+    return False
+
+set_color("#dc1e1e")  # red
+win = Gtk.Window(title="delayed-redraw")
+win.connect("key-press-event", on_key)
+win.connect("destroy", Gtk.main_quit)
+win.show_all()
+Gtk.main()
+PY
+$A launch "python3 $settle_work/delayed.py" >/dev/null
+pixel_name() { python3 -c "
+from PIL import Image
+r, g, b = Image.open('$1').convert('RGB').getpixel((640, 400))
+if g > 180 and r < 80: print('green')
+elif r > 180 and g > 180 and b < 80: print('yellow')
+elif r > 180 and g < 80: print('red')
+elif b > 180 and r < 80: print('blue')
+else: print(f'other({r},{g},{b})')
+"; }
+# Wait until idle >300ms so the old settle bug (counting idle time from before the action) triggers.
+sleep 0.4
+check "delayed redraw after key is captured" "$(echo '{"actions": [{"action": "key", "text": "Return"}], "screenshot": true}' \
+    | $A batch -o "$E/agent-settle-1.png" | field "r['success'], r.get('settled')") $(pixel_name "$E/agent-settle-1.png")" "True True green"
+sleep 0.4
+check "multi-frame redraw settles on final frame" "$(echo '{"actions": [{"action": "key", "text": "space"}], "screenshot": true}' \
+    | $A batch -o "$E/agent-settle-2.png" | field "r['success'], r.get('settled')") $(pixel_name "$E/agent-settle-2.png")" "True True yellow"
+sleep 0.4
+$A key a >/dev/null
+check "standalone screenshot waits for delayed redraw" "$($A screenshot -o "$E/agent-settle-3.png" | field "r['success'], r.get('settled')") $(pixel_name "$E/agent-settle-3.png")" "True True blue"
+$A i3_command '[title="delayed-redraw"] kill' >/dev/null
+$A i3_command '[title="inside"] focus' >/dev/null
+rm -rf "$settle_work"
+
 echo "== secrets"
 # Not in /dev/shm, from where nothing may run in some containers.
 work=$(mktemp -d /tmp/ri3-agent.XXXXXX)

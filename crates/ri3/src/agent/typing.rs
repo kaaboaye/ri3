@@ -288,6 +288,7 @@ impl Ri3 {
             let now = Instant::now();
             self.agent.typing.sent = Some((commits, now));
             self.agent.typing.seen = Some((commits, now));
+            self.agent.record_action();
             if let Err(err) = result {
                 tracing::warn!(err, "cannot type");
             }

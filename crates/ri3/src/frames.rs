@@ -34,6 +34,12 @@ pub struct FrameClock {
     hidden_armed: bool,
 }
 
+impl FrameClock {
+    pub fn is_scheduled(&self) -> bool {
+        self.scheduled.is_some()
+    }
+}
+
 /// The time in frame callbacks: the system's monotonic clock, like in other compositors, so it also goes on over
 /// a restart.
 pub fn frame_time() -> Duration {
@@ -113,6 +119,9 @@ impl Ri3 {
         self.needs_redraw = false;
         if changed {
             self.frame_clock.last_change = self.frame_clock.last_render;
+        }
+        if self.agent_name.is_some() {
+            self.agent_frame_rendered(changed);
         }
         self.timings.rendered(changed);
         self.timings.presented(Duration::ZERO);

@@ -177,6 +177,7 @@ impl Ri3 {
     }
 
     fn remove_ipc_client(&mut self, id: u64) {
+        self.cancel_agent_waits(id);
         let Some(client) = self.ipc_clients.clients.remove(&id) else { return };
         // Tells the client, and wakes the event loop. Its sources go once all events of this turn are handled, as there may
         // be more for them.
@@ -249,8 +250,9 @@ impl Ri3 {
                 Err(err) => return self.disconnect_ipc_client(id, &err.to_string()),
             };
             self.ipc_clients.turn.get_or_insert_with(Instant::now);
-            let reply = self.handle_ipc(id, message_type, &payload);
-            self.send_to_ipc_client(id, encode(message_type, &reply).into());
+            if let Some(reply) = self.handle_ipc(id, message_type, &payload) {
+                self.send_to_ipc_client(id, encode(message_type, &reply).into());
+            }
             // i3 sends the first tick event right after a successful tick subscription.
             if message_type == MessageType::Subscribe as u32 && self.ipc_clients.is_subscribed(id, EventType::Tick) {
                 let tick = encode(EventType::Tick as u32, br#"{"first":true,"payload":""}"#);
@@ -283,7 +285,7 @@ impl Ri3 {
     }
 
     /// Queues a message for a client and sends what can be sent now.
-    fn send_to_ipc_client(&mut self, id: u64, message: Rc<[u8]>) {
+    pub(super) fn send_to_ipc_client(&mut self, id: u64, message: Rc<[u8]>) {
         let Some(client) = self.ipc_clients.clients.get_mut(&id) else { return };
         client.outbox.push(message);
         if client.waiting.is_some() {

@@ -88,9 +88,10 @@ impl Ri3 {
         self.broadcast_json(event, &json(payload));
     }
 
-    /// Handles one request and returns the reply payload (the reply type equals the request type).
-    pub fn handle_ipc(&mut self, client: u64, message_type: u32, payload: &[u8]) -> Vec<u8> {
-        match MessageType::from_u32(message_type) {
+    /// Handles one request and returns the reply payload (the reply type equals the request type),
+    /// or `None` when the reply will be sent asynchronously later.
+    pub fn handle_ipc(&mut self, client: u64, message_type: u32, payload: &[u8]) -> Option<Vec<u8>> {
+        let reply = match MessageType::from_u32(message_type) {
             Some(MessageType::RunCommand) => json(&self.run_user_command(&String::from_utf8_lossy(payload))),
             Some(MessageType::GetTree) => json(&self.tree.dump_tree()),
             Some(MessageType::GetWorkspaces) => json(&self.tree.workspaces_reply()),
@@ -140,13 +141,19 @@ impl Ri3 {
                 json(&reply::Success { success: true })
             }
             Some(MessageType::GetBarConfig) => self.bar_config_reply(&String::from_utf8_lossy(payload)),
-            Some(MessageType::Ri3Agent) => json(&self.handle_agent_request(payload)),
+            Some(MessageType::Ri3Agent) => return self.handle_agent_request(client, message_type, payload).map(|v| json(&v)),
             Some(MessageType::Ri3ScreenCast) => json(&self.handle_screencast_ipc(payload)),
             Some(MessageType::Ri3Screenshot) => json(&self.handle_screenshot_ipc(payload)),
             Some(MessageType::Ri3Shortcuts) => json(&self.handle_shortcuts_ipc(payload)),
             Some(MessageType::Ri3Timings) => self.timings_reply(payload),
             // SYNC is an X11 mechanism.
             Some(MessageType::Sync) | None => json(&reply::Success { success: false }),
-        }
+        };
+        Some(reply)
+    }
+
+    /// Sends an asynchronous JSON reply to an IPC client if it is still connected.
+    pub fn reply_ipc(&mut self, client: u64, message_type: u32, reply: &serde_json::Value) {
+        self.send_to_ipc_client(client, ri3_ipc::encode(message_type, &json(reply)).into());
     }
 }
