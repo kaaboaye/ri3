@@ -6,12 +6,13 @@
 //! Adapted from smithay's anvil compositor (`anvil/src/udev.rs`, MIT, Copyright (c) 2017 Victor Berger and
 //! Victoria Brekenfeld).
 //!
-//! Frame scheduling, per connector: when something changed (`Ri3::needs_redraw`) every idle connector renders
-//! at once. An isolated response to input may flip asynchronously (see [`super::tearing`]). Otherwise a frame with
-//! damage is queued and the connector waits for its vblank, and then for the last moment at which
-//! the next frame can be drawn in time (see [`super::pace`]); a frame without damage
-//! waits one refresh period on a timer instead, so clients that keep committing invisible frames are throttled
-//! to the refresh rate; a new layout is drawn without waiting for that. Frame callbacks go out whenever a connector renders.
+//! Frame scheduling, per connector: when something changed (`Ri3::needs_redraw`), an idle connector renders at the last
+//! moment at which the frame can still reach its next vblank (see [`super::pace`]), so that what else changes until then
+//! is in it too. An isolated response to input renders at once and may flip asynchronously (see [`super::tearing`]),
+//! like video and games that keep their own pace. A queued frame waits for its vblank, and the next one for that last
+//! moment again; a frame without damage waits one refresh period on a timer instead, so clients that keep committing
+//! invisible frames are throttled to the refresh rate; a new layout is drawn without waiting for that. Frame callbacks
+//! go out whenever a connector renders.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
@@ -47,8 +48,8 @@ use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
 use smithay::output::{Mode as WlMode, Output, PhysicalProperties};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
-use smithay::reexports::drm::Device as _;
 use smithay::reexports::drm::control::atomic::AtomicModeReq;
+use smithay::reexports::drm::{Device as _, DriverCapability, VblankWaitFlags, VblankWaitTarget};
 use smithay::reexports::drm::control::{AtomicCommitFlags, Device as _, Mode, ModeFlags, ModeTypeFlags, connector, crtc};
 use smithay::reexports::input::{self as libinput, DeviceCapability, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
@@ -63,7 +64,7 @@ use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use ri3_config::config::{AvailableMode, OutputConfig, select_mode};
 
 use super::cursor::CursorTheme;
-use super::pace::Pace;
+use super::pace::{Pace, Timing};
 use super::gpu::{BufferHints, GpuRenderer, Gpus};
 use super::seat::Seat;
 use super::{Backend, CLEAR_COLOR, takeover};
@@ -136,6 +137,8 @@ struct Device {
     connectors: HashMap<crtc::Handle, Connector>,
     /// What the monitors did before ri3 has not been looked at yet, see [`Ri3::take_over`].
     untouched: bool,
+    /// The kernel can flip this device's monitors without waiting for vblank (see [`super::tearing`]).
+    async_flip: bool,
 }
 
 /// A connected monitor.
@@ -161,6 +164,8 @@ struct Connector {
     feedback: Option<smithay::desktop::utils::OutputPresentationFeedback>,
     /// The queued frame was drawn with the session locked: once it is on screen, this monitor is locked.
     locked_frame: bool,
+    /// The CRTC's index, by which the kernel tells when it had its last vblank.
+    pipe: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -381,6 +386,7 @@ impl Udev {
                             tracing::info!(output = %name, mode = ?drm_mode, "mode changed");
                             output.change_current_state(Some(wl_mode), None, None, None);
                             conn.redraw = true;
+                            conn.pace = Pace::default();
                         }
                         Err(err) => tracing::error!(output = %name, mode = ?drm_mode, ?err, "could not change mode"),
                     }
@@ -455,6 +461,7 @@ impl Udev {
                 conn.global.get_or_insert_with(|| output.create_global::<Ri3>(dh));
                 conn.frame = FrameState::Idle;
                 conn.redraw = true;
+                conn.pace = Pace::default();
                 true
             }
             Err(err) => {
@@ -741,6 +748,23 @@ fn refresh_period(output: &Output) -> Duration {
     Duration::from_nanos(1_000_000_000_000 / refresh as u64)
 }
 
+/// The rhythm of the mode a monitor runs in.
+fn timing(conn: &Connector) -> Timing {
+    let mode = conn.surface.as_ref().map(|surface| surface.with_compositor(|c| c.surface().pending_mode()));
+    let timing = mode.and_then(|mode| {
+        let ((_, vdisplay), (_, _, htotal), (_, _, vtotal)) = (mode.size(), mode.hsync(), mode.vsync());
+        Timing::of_mode(mode.clock(), htotal, vtotal, vdisplay)
+    });
+    timing.unwrap_or(Timing { refresh: refresh_period(&conn.output), blanking: Duration::ZERO })
+}
+
+/// When the monitor had its last vblank, by the kernel's monotonic clock, without waiting for one. The kernel keeps
+/// counting while ri3 draws nothing; `None` where it cannot tell (no vblank, as in most virtual machines).
+fn last_vblank(drm: &DrmDevice, conn: &Connector) -> Option<Duration> {
+    let reply = drm.wait_vblank(VblankWaitTarget::Relative(0), VblankWaitFlags::empty(), conn.pipe?, 0).ok()?;
+    reply.time()
+}
+
 /// Whether a frame failed because the kernel rejected the display state.
 fn test_failed(err: &SwapBuffersError) -> bool {
     matches!(err, SwapBuffersError::ContextLost(err) if matches!(err.downcast_ref::<DrmError>(), Some(DrmError::TestFailed(_))))
@@ -963,7 +987,9 @@ impl Ri3 {
                 DrmEvent::Error(err) => tracing::error!(%node, ?err, "DRM error"),
             })
             .map_err(|err| err.error.to_string())?;
-        let device = Device { drm, scanner: DrmScanner::new(), render_node, token, connectors: HashMap::new(), untouched: true };
+        let async_flip = matches!(drm.device().get_driver_capability(DriverCapability::AtomicASyncPageFlip), Ok(1));
+        let device =
+            Device { drm, scanner: DrmScanner::new(), render_node, token, connectors: HashMap::new(), untouched: true, async_flip };
         udev.devices.insert(node, device);
         tracing::info!(%node, path = %path.display(), ?render_node, "GPU added");
         self.device_changed(node);
@@ -1135,6 +1161,7 @@ impl Ri3 {
             output.set_preferred(WlMode::from(*preferred));
         }
         output.user_data().insert_if_missing(|| OutputId { node, crtc });
+        let pipe = drm.resource_handles().ok().and_then(|r| r.crtcs().iter().position(|c| *c == crtc));
         tracing::info!(output = %name, identifier = %identifier(&output), "monitor connected");
         let asleep = self.output_power.was_asleep(&name);
         let conn = Connector {
@@ -1152,6 +1179,7 @@ impl Ri3 {
             powered_off: asleep,
             feedback: None,
             locked_frame: false,
+            pipe: pipe.and_then(|pipe| u32::try_from(pipe).ok()),
         };
         device.connectors.insert(crtc, conn);
         udev.outputs.push(output.clone());
@@ -1339,6 +1367,7 @@ impl Ri3 {
                     for conn in device.connectors.values_mut() {
                         conn.frame = FrameState::Idle;
                         conn.redraw = true;
+                        conn.pace = Pace::default();
                         if let Some(surface) = &conn.surface {
                             surface.reset_buffers();
                         }
@@ -1385,11 +1414,55 @@ impl Ri3 {
             }
         }
         for id in ready {
-            self.render_connector(id);
+            self.render_when_due(id, None);
         }
     }
 
-    fn render_connector(&mut self, id: OutputId) {
+    /// Renders an idle connector at the last moment at which its frame can still reach the next vblank, or at once: when
+    /// nobody knows when that is, when the frame may flip without waiting for it, and for video and games, which keep
+    /// their own pace. `vblank`: the one that just was, if known.
+    fn render_when_due(&mut self, id: OutputId, vblank: Option<Duration>) {
+        let Backend::Udev(udev) = &self.backend else { return };
+        let Some(output) = udev.devices.get(&id.node).and_then(|d| d.connectors.get(&id.crtc)).map(|c| c.output.clone())
+        else {
+            return;
+        };
+        let own_pace = self.shows_moving_pictures(&output) || self.tearing_window_on(&output).is_some();
+        let action = self.frame_clock.last_action.filter(|_| self.config.config.tearing_on_input);
+        let Backend::Udev(udev) = &mut self.backend else { return };
+        let late_frames = udev.late_frames;
+        let Some(device) = udev.devices.get_mut(&id.node) else { return };
+        let Some(conn) = device.connectors.get_mut(&id.crtc) else { return };
+        let now = frame_time();
+        let at_once = !late_frames || own_pace || (device.async_flip && conn.changes.isolated(action, now));
+        let start = if at_once {
+            None
+        } else {
+            let last = vblank.or_else(|| last_vblank(device.drm.device(), conn));
+            let start = conn.pace.start(last, timing(conn), now);
+            tracing::debug!(target: "ri3::frames", output = conn.output.name(), ?now, ?last, ?start, pace = ?conn.pace, "pace");
+            start
+        };
+        let timer = start.and_then(|start| {
+            let timer = Timer::from_duration(start.saturating_sub(now));
+            self.loop_handle.insert_source(timer, move |_, _, state| {
+                state.on_wait_done(id);
+                TimeoutAction::Drop
+            })
+            .ok()
+        });
+        match (timer, &mut self.backend) {
+            (Some(timer), Backend::Udev(udev)) => {
+                if let Some(conn) = udev.connector(id) {
+                    conn.frame = FrameState::Waiting(timer, Wait::Pace);
+                }
+            }
+            _ => self.render_connector(id, false),
+        }
+    }
+
+    /// `paced`: the frame waited for the time [`Pace::start`] gave.
+    fn render_connector(&mut self, id: OutputId, paced: bool) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let Some(output) = udev.connector(id).map(|c| c.output.clone()) else { return };
         let Some(geometry) = self.space.output_geometry(&output) else { return };
@@ -1404,7 +1477,7 @@ impl Ri3 {
         if matches!(outcome, RenderOutcome::Queued(_))
             && let Some(conn) = udev.connector(id)
         {
-            conn.pace.queued(started, frame_time());
+            conn.pace.queued(started, frame_time(), paced);
         }
         if !matches!(outcome, RenderOutcome::Skipped) {
             // Decoration and text buffers not used for a while are dropped once every lit monitor drew a frame.
@@ -1477,11 +1550,6 @@ impl Ri3 {
     /// A frame reached the monitor at `time` (the kernel's timestamp of the vblank).
     fn on_vblank(&mut self, id: OutputId, metadata: Option<DrmEventMetadata>) {
         let Backend::Udev(udev) = &mut self.backend else { return };
-        let Some(output) = udev.connector(id).map(|c| c.output.clone()) else { return };
-        // Video and games keep an even pace when each frame is drawn right after the previous one (`content-type`).
-        let moving = self.shows_moving_pictures(&output);
-        let Backend::Udev(udev) = &mut self.backend else { return };
-        let pace_wanted = udev.late_frames && !moving;
         let Some(conn) = udev.connector(id) else { return };
         if let Some(surface) = conn.surface.as_mut()
             && let Err(err) = surface.frame_submitted()
@@ -1497,6 +1565,10 @@ impl Ri3 {
             DrmEventTime::Realtime(_) => None,
         });
         self.timings.presented(vblank.map_or(Duration::ZERO, |(time, _)| frame_time().saturating_sub(time)));
+        if let Some((time, _)) = vblank {
+            let timing = timing(conn);
+            conn.pace.presented(time, timing);
+        }
         let (feedback, output, redraw) = (conn.feedback.take(), conn.output.clone(), conn.redraw);
         let locked = std::mem::take(&mut conn.locked_frame);
         if let Some(feedback) = feedback {
@@ -1505,40 +1577,20 @@ impl Ri3 {
         if locked {
             self.lock_frame_done(&output);
         }
-        let start = vblank.filter(|_| pace_wanted).and_then(|(time, _)| {
-            let Backend::Udev(udev) = &mut self.backend else { return None };
-            let (now, pace) = (frame_time(), &mut udev.connector(id)?.pace);
-            let start = pace.presented(time, refresh_period(&output), now);
-            tracing::debug!(target: "ri3::frames", output = output.name(), ?now, ?start, ?pace, "vblank");
-            Some(start?.saturating_sub(now))
-        });
-        let timer = start.and_then(|delay| {
-            let timer = Timer::from_duration(delay);
-            let wait = self.loop_handle.insert_source(timer, move |_, _, state| {
-                state.on_wait_done(id);
-                TimeoutAction::Drop
-            });
-            wait.ok()
-        });
-        match (timer, &mut self.backend) {
-            (Some(timer), Backend::Udev(udev)) => {
-                if let Some(conn) = udev.connector(id) {
-                    conn.frame = FrameState::Waiting(timer, Wait::Pace);
-                }
-            }
-            _ if redraw => self.render_connector(id),
-            _ => {}
+        if redraw {
+            self.render_when_due(id, vblank.map(|(time, _)| time));
         }
     }
 
     fn on_wait_done(&mut self, id: OutputId) {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let Some(conn) = udev.connector(id) else { return };
+        let paced = matches!(conn.frame, FrameState::Waiting(_, Wait::Pace));
         if matches!(conn.frame, FrameState::Waiting(..)) {
             conn.frame = FrameState::Idle;
         }
         if conn.redraw {
-            self.render_connector(id);
+            self.render_connector(id, paced);
         }
     }
 

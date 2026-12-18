@@ -1,56 +1,125 @@
-//! When to draw the next frame after one reached the monitor.
+//! When to draw the next frame for a monitor.
 //!
-//! Drawing at once would be the safe choice, but whatever happens after that has to wait for the frame after it: while
-//! something moves on the screen, the answer to a key press would come a whole refresh later than it could. So the next
-//! frame is drawn as late as possible, with time in reserve for drawing it. Nobody can tell how much the GPU needs, so
-//! a frame that came too late makes the reserve larger, if need be until frames are drawn at once again.
+//! A frame drawn at once is queued long before the monitor takes it, and whatever happens after that has to wait for
+//! the refresh after it: what windows draw in answer to a change of focus or workspace, the next key, a key right after
+//! the pointer moved. So frames are drawn as late as possible, also after a pause, with time in reserve for drawing
+//! them. Nobody can tell how much the GPU needs, so a frame that came too late makes the reserve larger, if need be
+//! until frames are drawn at once again.
+//!
+//! When the monitor refreshes comes from the kernel: the time of the last vblank, see `udev::last_vblank`.
 
 use std::time::Duration;
 
-/// The reserve on top of what drawing takes the processor: for the GPU, the kernel, and timers that fire late.
-const RESERVE: Duration = Duration::from_millis(5);
-/// How much more there is after a frame came too late…
-const STEP: Duration = Duration::from_millis(3);
+/// The reserve on top of what drawing takes the processor: for the GPU, the kernel, and timers that fire late. At most
+/// a third of the refresh, so that monitors at 144 Hz or more still have time to wait.
+const RESERVE: Duration = Duration::from_micros(2_500);
+/// How much more there is after a frame came too late (at most a fifth of the refresh)…
+const STEP: Duration = Duration::from_millis(2);
 /// … until none did for this long.
-const FORGIVEN: Duration = Duration::from_secs(120);
+const FORGIVEN: Duration = Duration::from_secs(30);
 /// Less than this is not worth waiting for.
-const SHORTEST: Duration = Duration::from_millis(1);
+const SHORTEST: Duration = Duration::from_micros(500);
+/// How many of the last frames tell how long drawing takes.
+const RECENT: usize = 8;
+/// How long the time of a vblank tells when the next ones come, where the kernel cannot be asked. The monitor's clock
+/// is not the processor's.
+const TRUSTED: Duration = Duration::from_secs(1);
+
+/// The rhythm of a monitor's mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// From one vblank to the next.
+    pub refresh: Duration,
+    /// The blanking interval. The kernel tells the time of a vblank as when the monitor starts showing the new picture,
+    /// at its end, but a frame has to be there at its start.
+    pub blanking: Duration,
+}
+
+impl Timing {
+    /// From a mode's pixel clock in kHz and its lines.
+    pub fn of_mode(clock: u32, htotal: u16, vtotal: u16, vdisplay: u16) -> Option<Timing> {
+        let lines = |count: u16| Duration::from_nanos(u64::from(htotal) * u64::from(count) * 1_000_000 / u64::from(clock.max(1)));
+        let refresh = lines(vtotal);
+        (!refresh.is_zero()).then(|| Timing { refresh, blanking: lines(vtotal.saturating_sub(vdisplay)) })
+    }
+
+    fn reserve(&self) -> Duration {
+        RESERVE.min(self.refresh / 3)
+    }
+
+    fn step(&self) -> Duration {
+        STEP.min(self.refresh / 5)
+    }
+}
 
 /// The pace of one monitor. Times are those of the kernel's monotonic clock.
 #[derive(Debug, Default)]
 pub struct Pace {
-    /// How long the slowest of the last frames took to draw.
-    slowest: Duration,
+    /// How long the last frames took to draw on the processor.
+    recent: [Duration; RECENT],
+    slot: usize,
     /// The extra reserve, and since when it has not been touched.
     extra: Duration,
     since: Duration,
-    /// When the monitor shows the next picture.
-    next: Option<Duration>,
+    /// The last vblank the monitor reported.
+    last_vblank: Option<Duration>,
+    /// The vblank the frame that waits for its time to be drawn is meant for.
+    aim: Option<Duration>,
     /// When the frame on its way should be on the monitor, if it was drawn in time for that.
     expected: Option<Duration>,
 }
 
 impl Pace {
-    /// A frame was on the monitor at `vblank`. Returns when to start drawing the next one, if that is not now.
-    pub fn presented(&mut self, vblank: Duration, refresh: Duration, now: Duration) -> Option<Duration> {
-        if self.expected.take().is_some_and(|expected| vblank > expected + refresh / 2) {
-            self.extra = (self.extra + STEP).min(refresh);
+    fn slowest(&self) -> Duration {
+        self.recent.iter().copied().max().unwrap_or_default()
+    }
+
+    /// A frame was on the monitor at `vblank`: if it came a refresh later than it was meant to, the reserve grows.
+    pub fn presented(&mut self, vblank: Duration, timing: Timing) {
+        self.last_vblank = Some(vblank);
+        if self.expected.take().is_some_and(|expected| vblank > expected + timing.refresh / 2) {
+            self.extra = (self.extra + timing.step()).min(timing.refresh);
             self.since = vblank;
         } else if vblank.saturating_sub(self.since) > FORGIVEN {
-            self.extra = self.extra.saturating_sub(STEP);
+            self.extra = self.extra.saturating_sub(timing.step());
             self.since = vblank;
         }
-        let next = vblank + refresh;
-        self.next = Some(next);
-        let start = next.checked_sub(RESERVE + self.slowest + self.extra)?;
+    }
+
+    /// The first vblank after `now` a frame drawn now can reach, by the kernel's `last` vblank or the last one this
+    /// monitor reported. With a frame `queued`, the one after the vblank that frame waits for.
+    fn next_vblank(&self, last: Option<Duration>, timing: Timing, now: Duration, queued: bool) -> Option<Duration> {
+        let last = last.or(self.last_vblank.filter(|vblank| now.saturating_sub(*vblank) < TRUSTED))?;
+        // Inside the blanking interval the kernel already tells the end of it, which may still be to come.
+        let refreshes = now.saturating_sub(last).as_nanos() / timing.refresh.as_nanos() + 1 + u128::from(queued);
+        Some(last + timing.refresh * u32::try_from(refreshes).ok()?)
+    }
+
+    /// The last moment drawing a frame can start so that it is on the monitor at the next vblank it can still reach.
+    /// `None` if that has passed, or nobody knows when the monitor refreshes.
+    pub fn deadline(&self, last: Option<Duration>, timing: Timing, now: Duration, queued: bool) -> Option<Duration> {
+        let next = self.next_vblank(last, timing, now, queued)?;
+        let start = next.checked_sub(timing.blanking + timing.reserve() + self.slowest() + self.extra)?;
         (start >= now + SHORTEST).then_some(start)
     }
 
-    /// A frame was drawn and is on its way to the monitor.
-    pub fn queued(&mut self, started: Duration, finished: Duration) {
+    /// When to start drawing the next frame, if that is not now.
+    pub fn start(&mut self, last: Option<Duration>, timing: Timing, now: Duration) -> Option<Duration> {
+        let start = self.deadline(last, timing, now, false);
+        self.aim = start.and_then(|_| self.next_vblank(last, timing, now, false));
+        start
+    }
+
+    /// A frame was drawn and is on its way to the monitor. `paced`: it waited for the time [`Pace::start`] gave.
+    pub fn queued(&mut self, started: Duration, finished: Duration, paced: bool) {
+        let before = self.slowest();
         let took = finished.saturating_sub(started);
-        self.slowest = took.max(self.slowest.mul_f64(0.98));
-        self.expected = self.next.take().filter(|next| finished < *next);
+        self.recent[self.slot] = took;
+        self.slot = (self.slot + 1) % RECENT;
+        let aim = self.aim.take();
+        // Only a frame that waited, and was drawn as quickly as the ones before, says anything about the reserve: a
+        // frame that took longer already makes drawing count longer for the next ones.
+        self.expected = aim.filter(|next| paced && took <= before + SHORTEST && finished < *next);
     }
 }
 
@@ -58,52 +127,122 @@ impl Pace {
 mod tests {
     use super::*;
 
-    const REFRESH: Duration = Duration::from_micros(16_667);
+    const HZ_60: Timing = Timing { refresh: Duration::from_micros(16_667), blanking: Duration::ZERO };
+    const HZ_144: Timing = Timing { refresh: Duration::from_micros(6_944), blanking: Duration::ZERO };
+    const HZ_240: Timing = Timing { refresh: Duration::from_micros(4_167), blanking: Duration::ZERO };
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
     }
 
     #[test]
-    fn a_frame_is_drawn_late() {
-        let mut pace = Pace::default();
-        assert_eq!(pace.presented(ms(1000), REFRESH, ms(1000)), Some(ms(1000) + REFRESH - RESERVE));
-        pace.queued(ms(1011), ms(1013));
-        let start = pace.presented(ms(1000) + REFRESH, REFRESH, ms(1017)).unwrap();
-        assert_eq!(start, ms(1000) + REFRESH * 2 - RESERVE - ms(2), "drawing took 2 ms");
+    fn the_timing_of_a_mode() {
+        // 1024x768 at 60 Hz (VESA): 1344 × 806 pixels at 65 MHz.
+        let timing = Timing::of_mode(65_000, 1344, 806, 768).unwrap();
+        assert_eq!(timing.refresh.as_micros(), 16_665);
+        assert_eq!(timing.blanking.as_micros(), 785);
+        assert_eq!(Timing::of_mode(65_000, 0, 806, 768), None);
     }
 
     #[test]
-    fn a_fast_monitor_leaves_no_time_to_wait() {
+    fn a_frame_is_drawn_late() {
         let mut pace = Pace::default();
-        assert_eq!(pace.presented(ms(1000), Duration::from_micros(5500), ms(1000)), None);
+        pace.presented(ms(1000), HZ_60);
+        let first = ms(1000) + HZ_60.refresh - RESERVE;
+        assert_eq!(pace.start(None, HZ_60, ms(1000)), Some(first));
+        pace.queued(first, first + ms(2), true);
+        pace.presented(ms(1000) + HZ_60.refresh, HZ_60);
+        let start = pace.start(None, HZ_60, ms(1017)).unwrap();
+        assert_eq!(start, ms(1000) + HZ_60.refresh * 2 - RESERVE - ms(2), "drawing took 2 ms");
+    }
+
+    #[test]
+    fn after_a_pause_by_the_kernels_vblank() {
+        let mut pace = Pace::default();
+        assert_eq!(pace.start(None, HZ_60, ms(1002)), None, "nobody knows when the monitor refreshes");
+        let start = pace.start(Some(ms(1000) - HZ_60.refresh * 30), HZ_60, ms(1002)).unwrap();
+        assert_eq!(start, ms(1000) + HZ_60.refresh - RESERVE);
+        assert_eq!(pace.start(Some(ms(1000)), HZ_60, ms(1015)), None, "too late to wait");
+        pace.presented(ms(1000), HZ_60);
+        assert!(pace.start(None, HZ_60, ms(1002)).is_some(), "the last vblank the monitor reported");
+        assert_eq!(pace.start(None, HZ_60, ms(1002) + TRUSTED), None, "but not for long");
+    }
+
+    #[test]
+    fn the_frame_has_to_be_there_when_blanking_starts() {
+        let timing = Timing { blanking: ms(1), ..HZ_60 };
+        let pace = Pace::default();
+        assert_eq!(pace.deadline(Some(ms(1000)), timing, ms(1002), false), Some(ms(1000) + HZ_60.refresh - RESERVE - ms(1)));
+    }
+
+    #[test]
+    fn after_a_queued_frame_the_vblank_after() {
+        let pace = Pace::default();
+        let deadline = pace.deadline(Some(ms(1000)), HZ_60, ms(1003), false).unwrap();
+        assert_eq!(pace.deadline(Some(ms(1000)), HZ_60, ms(1003), true), Some(deadline + HZ_60.refresh));
+        let later = ms(1003) + HZ_60.refresh * 100;
+        assert_eq!(pace.deadline(Some(ms(1000)), HZ_60, later, false), Some(deadline + HZ_60.refresh * 100));
+    }
+
+    #[test]
+    fn fast_monitors_wait_too() {
+        let mut pace = Pace::default();
+        pace.queued(ms(100), ms(101), false);
+        let start = pace.start(Some(ms(1000)), HZ_144, ms(1000)).expect("144 Hz");
+        assert!(start > ms(1002) && start < ms(1004), "{start:?}");
+        let start = pace.start(Some(ms(1000)), HZ_240, ms(1000)).expect("240 Hz");
+        assert!(start > ms(1001) && start < ms(1003), "{start:?}");
+    }
+
+    #[test]
+    fn a_frame_drawn_at_once_cannot_be_late() {
+        let mut pace = Pace::default();
+        pace.presented(ms(1000), HZ_60);
+        assert_eq!(pace.start(None, HZ_60, ms(1016)), None);
+        pace.queued(ms(1016), ms(1016) + Duration::from_micros(500), false);
+        pace.presented(ms(1000) + HZ_60.refresh * 2, HZ_60);
+        assert_eq!(pace.extra, Duration::ZERO);
     }
 
     #[test]
     fn missed_frames_make_it_careful_for_a_while() {
         let mut pace = Pace::default();
         let mut vblank = ms(1000);
-        let mut start = pace.presented(vblank, REFRESH, vblank);
-        for _ in 0..5 {
+        pace.presented(vblank, HZ_60);
+        let mut start = pace.start(None, HZ_60, vblank);
+        for _ in 0..10 {
             let Some(at) = start else { break };
-            pace.queued(at, at);
-            vblank += REFRESH * 2;
-            start = pace.presented(vblank, REFRESH, vblank);
+            pace.queued(at, at, true);
+            vblank += HZ_60.refresh * 2;
+            pace.presented(vblank, HZ_60);
+            start = pace.start(None, HZ_60, vblank);
         }
         assert_eq!(start, None, "back to drawing at once");
-        for _ in 0..7 {
+        for _ in 0..10 {
             vblank += FORGIVEN + ms(1);
-            start = pace.presented(vblank, REFRESH, vblank);
+            pace.presented(vblank, HZ_60);
         }
-        assert!(start.is_some(), "tries again");
+        assert!(pace.start(None, HZ_60, vblank).is_some(), "tries again");
     }
 
     #[test]
-    fn a_frame_drawn_after_a_pause_cannot_be_late() {
+    fn slow_drawing_is_not_blamed_on_the_reserve() {
         let mut pace = Pace::default();
-        pace.presented(ms(1000), REFRESH, ms(1000));
-        pace.queued(ms(5000), ms(5001));
-        pace.presented(ms(5030), REFRESH, ms(5030));
+        pace.presented(ms(1000), HZ_60);
+        let start = pace.start(None, HZ_60, ms(1000)).unwrap();
+        pace.queued(start, start + ms(5), true);
+        pace.presented(ms(1000) + HZ_60.refresh * 2, HZ_60);
         assert_eq!(pace.extra, Duration::ZERO);
+        assert_eq!(pace.slowest(), ms(5));
+    }
+
+    #[test]
+    fn a_slow_frame_is_forgotten() {
+        let mut pace = Pace::default();
+        pace.queued(ms(100), ms(108), true);
+        for i in 0..RECENT as u64 {
+            pace.queued(ms(200 + i * 16), ms(201 + i * 16), true);
+        }
+        assert_eq!(pace.slowest(), ms(1));
     }
 }
