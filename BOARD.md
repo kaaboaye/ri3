@@ -14,11 +14,11 @@ Goal for speed: no action slower than on i3 without a compositor, every operatio
 | what | where | notes |
 | --- | --- | --- |
 | As quick as i3: the speed fixes of six agents put together into one (pacing to vblank also when idle, windows woken before ri3 draws, each monitor on its own, waiting for focus redraws until the last safe moment, titles cached, new windows know their monitor, the fair measurement tests/perf/monitor.sh), measured against i3 without a compositor | subagent "złożenie poprawek" (Opus) | branches perf-udev-vblank-input-latency, perf/layout-latency-i3-parity, perf/ri3-first-change-ready-frame-latency, perf/window-open-latency-parity, perf-udev-input-to-vblank-latency, perf/faster-window-open-latency. Focus, tab and workspace finished in one frame: 17 → 2–4 ms (i3 2–4). Recorded before it goes live |
+| X11 windows flash black for a frame when they grow (closing a neighbour, resize, tabs, opening: 3–5 of 5 rounds in tests/visual): Xwayland shows the larger buffer before the app painted it; i3 showed the window's background there | subagent "czarne okna X11" | found by the recorder |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
-Also running: a recorder that keeps
-every frame ri3 draws and finds flashes, flicker and half-drawn frames (Sonnet): nothing about speed is merged before
-its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
+tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
+speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
 a real monitor, against i3 on Xorg without a compositor (the developer had no picom): it draws into the buffer on the
 monitor at once, never waits for vblank and tears, so a tear-free ri3 loses about half a refresh on average (8 ms at 60 Hz).
 
@@ -83,6 +83,10 @@ tell the developer what to try, remove the worktree.
   (ri3-session never resets `committed`). Rare: GTK, Qt and Chromium destroy their hidden windows.
 - In the VM's `restart` scenario "crash: the picture is the same" failed once with tests running side by side;
   passes alone.
+- Seen in recordings, the apps' own: GTK 3 looks unfocused for one frame after a workspace switch (the focus wait of
+  the speed fixes should cover it); Chromium's scroll bar vanishes for a frame when it is resized, and a new Chromium
+  window is white in its first frame.
+- e2e `fullscreen-video` now and then gets a Chromium window "Profile error occurred" in a busy full run.
 - Chromium cuts emoji typed by key to 16 bits; text-input (see above) may be the way around it.
 - Custom modes, adaptive sync, the pointer in screenshots, dmabuf screencopy.
 
