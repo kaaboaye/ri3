@@ -9,7 +9,7 @@ mod missed_input;
 mod nested_frames;
 mod pace;
 mod record;
-mod tearing;
+pub(crate) mod tearing;
 pub mod seat;
 mod takeover;
 pub mod udev;

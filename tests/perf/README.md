@@ -17,7 +17,8 @@ operation has two times: until something changes at all, and until nothing chang
   else is busy, or compare only numbers from the same run. With three rounds, p95 is little more than the worst case;
   `--rounds 10` makes it meaningful.
 - Not in the numbers: the keyboard, the GPU, and the monitor, which shows a finished picture up to one refresh later
-  with either. ri3 draws at most 60 times a second here, as on a monitor; X11 draws at any time.
+  with either. ri3 draws at most 60 times a second here, as on a monitor, except for the first frames that answer a
+  command, which it shows at once, as it may tear for them on a monitor (`tearing_on_input`); X11 draws at any time.
 - The picture is looked at about every 0.5 ms, in every eighth row.
 - `fast` compares foot with xterm, because foot needs Wayland. The other programs are the same on both sides.
 

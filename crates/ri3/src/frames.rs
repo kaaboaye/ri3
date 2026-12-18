@@ -32,6 +32,8 @@ pub struct FrameClock {
     last_change: Option<Instant>,
     /// One shot for hidden clients waiting for a frame or FIFO barrier.
     hidden: Option<Alarm>,
+    /// Which frames answer an action, see [`crate::backend::tearing`].
+    changes: crate::backend::tearing::Changes,
 }
 
 impl FrameClock {
@@ -49,6 +51,7 @@ impl FrameClock {
                 state.send_hidden_frames();
                 state.release_hidden_fifo();
             }),
+            changes: Default::default(),
         }
     }
 
@@ -66,15 +69,17 @@ pub fn frame_time() -> Duration {
 impl Ri3 {
     /// Headless and nested outputs have no vblank: render once something changed, at most once per frame
     /// interval. Nothing changes → no wakeups. A new layout does not wait for a frame that showed nothing new, as it
-    /// does not on a monitor.
+    /// does not on a monitor, and neither do the frames that answer an action, as they would not on a monitor that may
+    /// tear for them.
     pub fn schedule_render(&mut self) {
         if self.layouts.holds_frames() {
             return; // Drawn when the layout is shown.
         }
+        let answers = self.answers_action().is_some();
         let clock = &mut self.frame_clock;
         let last = if std::mem::take(&mut self.layout_changed) { clock.last_change } else { clock.last_render };
         let now = Instant::now();
-        let due = last.map_or(now, |at| (at + FRAME_INTERVAL).max(now));
+        let due = if answers { now } else { last.map_or(now, |at| (at + FRAME_INTERVAL).max(now)) };
         if due <= now {
             if let Some(scheduled) = &clock.scheduled {
                 scheduled.cancel(&self.loop_handle);
@@ -113,17 +118,25 @@ impl Ri3 {
         }
     }
 
+    /// The action that a frame drawn now would answer, if it may be shown at once (see [`crate::backend::tearing`]).
+    fn answers_action(&self) -> Option<Duration> {
+        let action = self.frame_clock.last_action.filter(|_| self.config.config.tearing_on_input);
+        action.filter(|_| self.frame_clock.changes.isolated(action, frame_time()))
+    }
+
     /// Renders all outputs and sends frame callbacks.
     pub fn render(&mut self) {
         self.frame_clock.last_render = Some(Instant::now());
         if tracing::enabled!(target: "ri3::frames", tracing::Level::DEBUG) {
             tracing::debug!(target: "ri3::frames", torn = self.layout_is_torn(), "frame");
         }
+        let answers = self.answers_action();
         let (mut scene, backend) = self.scene();
         let (changed, damage) = backend.render(&mut scene);
         self.needs_redraw = false;
         if changed {
             self.frame_clock.last_change = self.frame_clock.last_render;
+            self.frame_clock.changes.queued(frame_time(), answers);
         }
         if self.agent_name.is_some() {
             self.agent_frame_rendered(changed, &damage);

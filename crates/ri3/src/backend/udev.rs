@@ -8,8 +8,8 @@
 //!
 //! Frame scheduling, per connector: when something changed (`Ri3::needs_redraw`), an idle connector renders at the last
 //! moment at which the frame can still reach its next vblank (see [`super::pace`]), so that what else changes until then
-//! is in it too. An isolated response to input renders at once and may flip asynchronously (see [`super::tearing`]),
-//! like video and games that keep their own pace. A queued frame waits for its vblank, and the next one for that last
+//! is in it too. The frames that answer an isolated action render at once and may flip asynchronously (see
+//! [`super::tearing`]), like video and games that keep their own pace. A queued frame waits for its vblank, and the next one for that last
 //! moment again; a frame without damage waits one refresh period on a timer instead, so clients that keep committing
 //! invisible frames are throttled to the refresh rate; a new layout is drawn without waiting for that. Frame callbacks
 //! go out whenever a connector renders.
@@ -868,7 +868,7 @@ impl Udev {
                     Ok(asynchronous) => {
                         counts.sent(&output.name(), drawn, asynchronous);
                         conn.asynchronous = asynchronous;
-                        conn.changes.queued(frame_time());
+                        conn.changes.queued(frame_time(), action.filter(|_| isolated));
                         if isolated {
                             tracing::debug!(target: "ri3::frames", output = output.name(), asynchronous, "isolated change");
                         }
