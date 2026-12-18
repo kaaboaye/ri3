@@ -246,7 +246,8 @@ PY
 chmod +x "$work/op"
 python3 "$work/app.py" & app=$!
 $A launch "foot -T secret sh -c 'stty -echo -icanon; cat >$work/typed'" >/dev/null
-secret_type() { $A type --command "$@" | tee -a "$work/replies" | field "r['success'], r.get('code')"; tail -1 "$work/replies" >&2; }
+# Only into the terminal called "secret".
+secret_type() { $A type --command --expect-title secret "$@" | tee -a "$work/replies" | field "r['success'], r.get('code')"; tail -1 "$work/replies" >&2; }
 (sleep 1; touch "$work/approved") &
 check "typed once the user approved" "$(secret_type "$work/op" read op://Private/stand-in/password)" "True None"
 wait_for '[ "$(cat "$work/typed")" = "$secret" ]'
@@ -260,6 +261,9 @@ sleep 0.3
 check "only the right window got it" "$(cat "$work/typed")|$(grep -c horse "$E/agent-typed.txt")" "$secret|0"
 check "the agent never saw it" "$(grep -c horse "$work/replies")" 0
 check "nor did a log" "$(grep -c horse "$E/agent.log")" 0
+# The terminal may show it: pictures cover it while it is open, until the agent says it does not.
+check "pictures cover it afterwards" "$($A screenshot | field "r['success'], len(r.get('redacted', [])) > 0")" "True True"
+check "until unlocked" "$($A unlock_screenshots | field "r['success'], r['unlocked']")" "True 1"
 kill $app
 rm -rf "$work"
 
@@ -313,7 +317,8 @@ assert structured("wait_for_window", title="^mc", regex=True, focused=True, time
 assert structured("screenshot", scale=0.5)["width"] == 640
 print("command:", *call("i3_command", command="floating enable"))
 print("codes:", structured("left_click", coordinate=[5000, 1])["code"], structured("key", text="no-such-key")["code"],
-      structured("type", from_command=["false"])["code"], structured("nonsense")["code"])
+      structured("type", from_command=["false"])["code"], structured("type", from_command=["false"], expect_window={"title": "mcp"})["code"],
+      structured("nonsense")["code"])
 print("status:", {k: v for k, v in structured("session_status").items() if k in ("user_in_control", "screen", "session")})
 # Time per call through MCP, without a model in between: five calls, then the same as one batch.
 import time
