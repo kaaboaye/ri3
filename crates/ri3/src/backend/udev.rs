@@ -1,13 +1,14 @@
 //! ri3 as the session on real hardware: a libseat session (logind or seatd) gives access to the GPUs and input
 //! devices of the seat; udev finds GPUs and reports hotplug; each GPU's monitors are driven through DRM/KMS
-//! (`DrmOutputManager`/`DrmCompositor`) and rendered with GLES on GBM buffers; frames are paced by vblank; input
+//! (`DrmOutputManager`/`DrmCompositor`) and rendered with GLES on GBM buffers; continuous frames are paced by vblank; input
 //! comes from libinput. Switching VTs pauses and resumes the session.
 //!
 //! Adapted from smithay's anvil compositor (`anvil/src/udev.rs`, MIT, Copyright (c) 2017 Victor Berger and
 //! Victoria Brekenfeld).
 //!
 //! Frame scheduling, per connector: when something changed (`Ri3::needs_redraw`) every idle connector renders
-//! at once. A frame with damage is queued and the connector waits for its vblank, and then for the last moment at which
+//! at once. An isolated response to input may flip asynchronously (see [`super::tearing`]). Otherwise a frame with
+//! damage is queued and the connector waits for its vblank, and then for the last moment at which
 //! the next frame can be drawn in time (see [`super::pace`]); a frame without damage
 //! waits one refresh period on a timer instead, so clients that keep committing invisible frames are throttled
 //! to the refresh rate; a new layout is drawn without waiting for that. Frame callbacks go out whenever a connector renders.
@@ -150,6 +151,8 @@ struct Connector {
     hints: Option<BufferHints>,
     frame: FrameState,
     pace: Pace,
+    changes: super::tearing::Changes,
+    asynchronous: bool,
     /// Something changed since the last frame.
     redraw: bool,
     /// Turned off through output power management: not drawn until it is turned on again.
@@ -529,6 +532,7 @@ impl Udev {
         id: OutputId,
         geometry: Rectangle<i32, Logical>,
         pointer: Point<f64, Logical>,
+        action: Option<Duration>,
     ) -> RenderOutcome {
         if !self.session.is_active() || self.interrupted {
             return RenderOutcome::Skipped;
@@ -570,8 +574,16 @@ impl Udev {
                 {
                     tracing::debug!(?err, "could not wait for the GPU");
                 }
-                match surface.queue_frame(()) {
-                    Ok(()) => RenderOutcome::Queued(result.states),
+                let allow = conn.changes.isolated(action, frame_time());
+                match surface.with_compositor(|c| c.queue_frame_with_tearing((), allow)) {
+                    Ok(asynchronous) => {
+                        conn.asynchronous = asynchronous;
+                        conn.changes.queued(frame_time());
+                        if allow {
+                            tracing::debug!(target: "ri3::frames", output = output.name(), asynchronous, "isolated change");
+                        }
+                        RenderOutcome::Queued(result.states)
+                    }
                     Err(err) => {
                         let err = SwapBuffersError::from(err);
                         (reset, failed) = (test_failed(&err), true);
@@ -1074,6 +1086,8 @@ impl Ri3 {
             hints: None,
             frame: FrameState::Idle,
             pace: Pace::default(),
+            changes: Default::default(),
+            asynchronous: false,
             redraw: true,
             powered_off: asleep,
             feedback: None,
@@ -1318,10 +1332,11 @@ impl Ri3 {
         let Some(geometry) = self.space.output_geometry(&output) else { return };
         let pointer = self.seat.get_pointer().map(|p| p.current_location()).unwrap_or_default();
 
+        let action = self.frame_clock.last_action.filter(|_| self.config.config.tearing_on_input);
         let (mut scene, backend) = self.scene();
         let Backend::Udev(udev) = backend else { return };
         let started = frame_time();
-        let outcome = udev.render(&mut scene, id, geometry, pointer);
+        let outcome = udev.render(&mut scene, id, geometry, pointer, action);
         if matches!(outcome, RenderOutcome::Queued(_))
             && let Some(conn) = udev.connector(id)
         {
@@ -1407,7 +1422,9 @@ impl Ri3 {
             conn.redraw = true;
         }
         conn.frame = FrameState::Idle;
-        let vblank = metadata.and_then(|m| match m.time {
+        // An asynchronous completion is not a refresh boundary. Do not predict the next
+        // refresh from it, subtract its timestamp from timings or advertise vsync.
+        let vblank = metadata.filter(|_| !conn.asynchronous).and_then(|m| match m.time {
             DrmEventTime::Monotonic(time) => Some((time, m.sequence)),
             DrmEventTime::Realtime(_) => None,
         });

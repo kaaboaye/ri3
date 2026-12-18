@@ -35,6 +35,12 @@ When a monitor is unplugged or disconnects on sleep (common with DisplayPort), i
 
 `wlr-randr` and `kanshi` work via `wlr-output-management`; runtime changes persist until the next `reload`.
 
+### Tearing on input
+
+On a physical display, ri3 can show the first change after a key or mouse button press without waiting for the next refresh. This reduces latency but can show parts of two frames at once. The display must have been quiet for 100 ms and the change must follow the action within 100 ms. The first frame of an animation can qualify. Continuous updates use vsync, as do displays that cannot flip asynchronously.
+
+To always wait for the next refresh, set `tearing_on_input disabled`. The default is `tearing_on_input enabled`.
+
 ## Keyboard, mouse and touchpad
 
 ri3 configures input devices directly with sway's `input` directive instead of X11 tools (`setxkbmap`, `xset r rate`, `xinput`, `/etc/X11/xorg.conf.d`):

@@ -42,10 +42,12 @@ impl Ri3 {
                 self.handle_key(event.key_code(), event.state(), Event::time(&event));
             }
             InputEvent::PointerMotion { event, .. } => {
+                self.frame_clock.last_action = None;
                 let delta = event.delta();
                 self.pointer_motion_relative(delta, event.delta_unaccel(), event.time());
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
+                self.frame_clock.last_action = None;
                 let Some(output) = self.space.outputs().next().cloned() else { return };
                 let Some(geo) = self.space.output_geometry(&output) else { return };
                 let pos = event.position_transformed(geo.size) + geo.loc.to_f64();
@@ -55,6 +57,7 @@ impl Ri3 {
                 self.pointer_button(event.button_code(), event.state(), event.time());
             }
             InputEvent::PointerAxis { event, .. } => {
+                self.frame_clock.last_action = None;
                 use smithay::backend::input::Device;
                 let factor = self.scroll_factor(&event.device().id());
                 let source = event.source();
@@ -83,6 +86,9 @@ impl Ri3 {
     /// A key press or release: bindings of the active mode (none while the session is locked), else the
     /// focused client.
     pub fn handle_key(&mut self, keycode: Keycode, key_state: KeyState, time: InputTime) {
+        if key_state == KeyState::Pressed {
+            self.frame_clock.last_action = Some(crate::frames::frame_time());
+        }
         let serial = SERIAL_COUNTER.next_serial();
         let release = key_state == KeyState::Released;
         self.user_activity(!release);

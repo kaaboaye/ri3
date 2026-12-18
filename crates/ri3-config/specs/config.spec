@@ -66,6 +66,7 @@ state INITIAL:
   'output'                                 -> OUTPUT
   'input'                                  -> INPUT
   'primary_selection'                      -> PRIMARY_SELECTION
+  'tearing_on_input'                       -> TEARING_ON_INPUT
 
 # We ignore comments and 'set' lines (variables).
 state IGNORE_LINE:
@@ -884,3 +885,7 @@ state INPUT_BLOCK_VALUE:
 state PRIMARY_SELECTION:
   value = word
       -> call cfg_primary_selection($value)
+
+state TEARING_ON_INPUT:
+  value = word
+      -> call cfg_tearing_on_input($value)

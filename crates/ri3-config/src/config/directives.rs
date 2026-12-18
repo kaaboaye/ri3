@@ -373,6 +373,13 @@ impl Loader {
                 let directive = call.func.trim_start_matches("cfg_");
                 problems.push(Problem::Warning(format!("{directive} only applies to X11, ignoring it")));
             }
+            "cfg_tearing_on_input" => match input::parse_flag(&text(0)) {
+                Some(on) => config.tearing_on_input = on,
+                None => problems.push(Problem::Error(format!(
+                    "invalid tearing_on_input \"{}\", expected enabled or disabled",
+                    text(0)
+                ))),
+            },
             "cfg_primary_selection" => match input::parse_flag(&text(0)) {
                 Some(on) => config.primary_selection = on,
                 None => problems.push(Problem::Error(format!(

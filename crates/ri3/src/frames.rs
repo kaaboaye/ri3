@@ -20,6 +20,7 @@ pub const HIDDEN_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub struct FrameClock {
+    pub last_action: Option<Duration>,
     /// A render of headless or nested outputs is scheduled for this time.
     scheduled: Option<(RegistrationToken, Instant)>,
     last_render: Option<Instant>,

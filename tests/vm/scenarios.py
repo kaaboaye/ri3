@@ -631,6 +631,25 @@ def fullscreen(run):
     vm.monitors[1].plug(0, 0)
 
 
+def tearing(run):
+    """An isolated change reaches the monitor even without asynchronous page flips."""
+    run.start(env="RUST_LOG=info,ri3::frames=debug,smithay::backend::drm::surface::atomic=debug")
+    run.color_window("green", "00ff00")
+    run.eventually("the terminal is visible", lambda: run.shows("00ff00"))
+    time.sleep(0.2)
+    before = run.log().count("isolated change")
+    run.msg("workspace 2")
+    run.eventually("the terminal disappears", lambda: not run.shows("00ff00"))
+    run.eventually("ri3 considered an asynchronous flip", lambda: run.log().count("isolated change") > before)
+    run.reload("tearing_on_input disabled")
+    time.sleep(0.2)
+    before = run.log().count("isolated change")
+    run.msg("workspace 1")
+    run.eventually("the terminal returns", lambda: run.shows("00ff00"))
+    run.check("reload disabled tearing", run.log().count("isolated change") == before, run.log())
+    run.stop()
+
+
 def second_gpu(run):
     """A GPU that can only display (the kernel's vkms): monitors drawn by the first GPU, a cursor plane, hotplug."""
     vm = run.vm
@@ -642,7 +661,7 @@ def second_gpu(run):
         ln -s $PWD/crtcs/crtc encoders/encoder/possible_crtcs/
         ln -s $PWD/encoders/encoder connectors/connector/possible_encoders/
         echo 1 >enabled""", root=True)
-    run.start(env="")
+    run.start(env="RUST_LOG=info,smithay::backend::drm::surface::atomic=debug")
     run.eventually("its monitor is used", lambda: list(run.outputs()), ["Virtual-1", "Virtual-3"])
 
     def cursor():
@@ -1315,7 +1334,7 @@ END""", root=True)
 
 
 SCENARIOS = [xwayland_stuck, hung, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch, lock,
-             scanout, fullscreen, second_gpu, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain,
+             scanout, fullscreen, tearing, second_gpu, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain,
              restart_away, restart_never, app_shortcuts, screenshots, display_manager, start_errors]
 
 

@@ -100,6 +100,7 @@ pub struct Config {
     pub bars: Vec<BarConfig>,
     /// `primary_selection` (ri3 extension, sway's syntax): selected text can be pasted with a middle click.
     pub primary_selection: bool,
+    pub tearing_on_input: bool,
     /// `output <name> …` (ri3 extension, sway's syntax), one entry per name in the order first seen.
     pub outputs: Vec<OutputConfig>,
     /// `input <identifier> …` (ri3 extension, sway's syntax), one entry per identifier in the order first seen.
@@ -144,6 +145,7 @@ impl Default for Config {
             ipc_kill_timeout: Duration::from_secs(10),
             bars: Vec::new(),
             primary_selection: true,
+            tearing_on_input: true,
             outputs: Vec::new(),
             inputs: Vec::new(),
         }

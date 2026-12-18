@@ -429,6 +429,7 @@ impl Ri3 {
 
     /// Runs an i3 command string for the user (key bindings, `i3-msg`) and returns i3's per-command results.
     pub fn run_user_command(&mut self, input: &str) -> Vec<ri3_ipc::reply::CommandResult> {
+        self.frame_clock.last_action = Some(crate::frames::frame_time());
         self.timings.cause(input);
         let outcome = self.tree.run_command_str(input, &Owner::User);
         self.apply_effects(outcome.effects);

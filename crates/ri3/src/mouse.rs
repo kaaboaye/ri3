@@ -234,6 +234,9 @@ impl Ri3 {
     /// A button press or release, routed like i3's `handle_button_press`.
     pub fn pointer_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
         let pressed = state == ButtonState::Pressed;
+        if pressed {
+            self.frame_clock.last_action = Some(crate::frames::frame_time());
+        }
         self.user_activity(pressed);
         if !pressed {
             self.release_shortcut_input(&Input::Button(i3_button(button)), time);
