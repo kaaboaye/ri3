@@ -11,7 +11,8 @@
 //!
 //! Keyboard focus does not wait. It follows the tree at once, so typing never goes to the wrong window.
 //!
-//! X11 windows take part without being waited for: X11 has no acknowledgement of a resize.
+//! X11 has no acknowledgement of a resize: an X11 window answers with the first buffer of its new size, or, if it
+//! supports `_NET_WM_SYNC_REQUEST`, with the first one after it said it drew that size (see `crate::xwayland`).
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -53,6 +54,9 @@ pub struct Layouts {
     /// Windows that took too long the last time: layouts do not wait for them.
     slow: HashSet<WindowId>,
 }
+
+/// A window that was asked for a new size, with the serial of that configure.
+type Configured = (WindowId, u32);
 
 struct HeldCommit {
     window: WindowId,
@@ -118,7 +122,7 @@ impl Ri3 {
     /// Starts the queued layout, unless another one is still waiting for its windows.
     fn start_layouts(&mut self) {
         while let Some(layout) = self.layouts.transactions.take_next() {
-            let resized = self.configure_windows(&layout);
+            let (resized, hidden) = self.configure_windows(&layout);
             self.let_draw(resized.iter().map(|(id, _)| *id));
             let names: Vec<_> = resized.iter().map(|(id, _)| (*id, self.name_in_timings(*id))).collect();
             self.timings.asked(&names);
@@ -126,8 +130,9 @@ impl Ri3 {
             // How long a window takes to open says nothing about how quick it is then.
             let open = resized.iter().map(|(id, _)| *id).filter(|id| self.windows.has_content(*id));
             self.layouts.asked.extend(open.map(|id| (id, now)));
-            let waited = resized.into_iter().filter(|(id, _)| !self.layouts.slow.contains(id)).collect::<Vec<_>>();
-            if !self.layouts.transactions.begin(layout, waited, now + self.layouts.timeout) {
+            let (waited, slow): (Vec<_>, Vec<_>) = resized.into_iter().partition(|(id, _)| !self.layouts.slow.contains(id));
+            let held = slow.into_iter().chain(hidden);
+            if !self.layouts.transactions.begin_holding(layout, waited, held, now + self.layouts.timeout) {
                 self.arm_layout_timer();
                 return;
             }
@@ -185,16 +190,29 @@ impl Ri3 {
         // A window that has nothing on screen yet is ready with its first buffer. Others may keep theirs, for
         // example at their minimum size: acknowledging is enough.
         let Some(serial) = serial.filter(|_| new_buffer || self.windows.has_content(id)) else { return };
-        let serial = serial.into();
-        if !self.layouts.transactions.includes(id, serial) {
-            return;
+        self.hold_for_layout(id, serial.into(), surface);
+    }
+
+    /// A commit of an X11 window has the size it was asked for with the configure `serial` (see `crate::xwayland`).
+    pub fn x11_window_answered(&mut self, window: WindowId, serial: u32, surface: &WlSurface) {
+        if !self.hold_for_layout(window, serial, surface) {
+            self.window_answered(window);
         }
-        let Some(client) = surface.client() else { return };
+    }
+
+    /// Holds back a commit that answers the configure `serial` of `window` if the layout in flight waits for it or
+    /// holds it back. Returns whether it did.
+    fn hold_for_layout(&mut self, window: WindowId, serial: u32, surface: &WlSurface) -> bool {
+        if !self.layouts.transactions.includes(window, serial) {
+            return false;
+        }
+        let Some(client) = surface.client() else { return false };
         let barrier = Barrier::new(false);
         add_blocker(surface, barrier.clone());
         let fences = self.fences.pending_for(surface);
-        self.layouts.held.push(HeldCommit { window: id, serial, fences, barrier, client });
-        self.window_ready(id);
+        self.layouts.held.push(HeldCommit { window, serial, fences, barrier, client });
+        self.window_ready(window);
+        true
     }
 
     /// Counts a window as ready for the layout once the GPU finished its first contents for it.
@@ -307,26 +325,26 @@ impl Ri3 {
         self.layout_changed = true;
     }
 
-    /// Tells every window its size and state. Returns the ones somebody sees that have to draw a new size first, with
-    /// the serial of the configure that asks for it.
-    fn configure_windows(&self, layout: &Snapshot) -> Vec<(WindowId, u32)> {
-        let mut resized = Vec::new();
+    /// Tells every window its size and state. Returns the ones that have to draw a new size first, with the serial of
+    /// the configure that asks for it: those somebody sees, and those nobody does.
+    fn configure_windows(&self, layout: &Snapshot) -> (Vec<Configured>, Vec<Configured>) {
+        let (mut resized, mut hidden) = (Vec::new(), Vec::new());
         for p in &layout.windows {
             let Some(window) = self.windows.get(p.window) else { continue };
-            if let Some(x11) = window.x11_surface() {
-                crate::xwayland::configure(x11, p.rect, p.visible, p.fullscreen, p.focused);
+            let serial = if let Some(x11) = window.x11_surface() {
+                crate::xwayland::configure(x11, p.rect, p.visible, p.fullscreen, p.focused)
             } else if let Some(toplevel) = window.toplevel() {
-                let serial = configure_toplevel(toplevel, p);
-                if let Some(serial) = serial
-                    && layout.is_seen(p)
-                    && !self.windows.is_unborn(p)
-                    && !(self.windows.has_content(p.window) && has_drawn(window, toplevel, p))
-                {
-                    resized.push((p.window, serial.into()));
-                }
+                configure_toplevel(toplevel, p).filter(|_| {
+                    !self.windows.is_unborn(p) && !(self.windows.has_content(p.window) && has_drawn(window, toplevel, p))
+                }).map(Into::into)
+            } else {
+                None
+            };
+            if let Some(serial) = serial {
+                if layout.is_seen(p) { &mut resized } else { &mut hidden }.push((p.window, serial));
             }
         }
-        resized
+        (resized, hidden)
     }
 
     /// Whether a window on screen has not drawn the size the layout gives it.

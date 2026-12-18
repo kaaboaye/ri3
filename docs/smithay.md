@@ -11,6 +11,9 @@ upstream. Cargo.toml names the commit.
 | `xwayland/xwm: Don't hold a surface's state while withdrawing it` | the compositor hung as soon as an X11 window was unmapped (from smithay af83268 on) | not reported yet |
 | `xwayland/xwm: Select PropertyChange on requestors of incremental transfers` | pasting 64 KiB or more from a Wayland app into an X11 GTK 3 app got nothing | not reported yet |
 | `drm: Allow isolated frames to reach the display without waiting for vblank` | optional asynchronous primary plane flips with synchronized fallback | not submitted |
+| `xwayland/xwm: Hold back commits while a window is resized` | X11 windows showed black for a frame where they grew: Xwayland could commit the frame between its resize and the window's | not reported yet |
+| `xwayland/xwm: Keep a sync request when answering a ConfigureRequest` | X11 apps that size themselves to their contents (GTK 3 with wrapping text) showed black where they grew: the answer to their request ended the wait for them to draw | not reported yet |
+| `xwayland/xwm: Set the sync request timeout without waiting for the X server` | each resize of an app with `_NET_WM_SYNC_REQUEST` waited twice for Xwayland's answer, and a stuck Xwayland stopped ri3 there | not reported yet |
 
 Other things ri3 does differently from smithay live in ri3 itself, for example text input and input methods
 (`crates/ri3/src/text_input.rs`, `input_method.rs`) and layout transactions.

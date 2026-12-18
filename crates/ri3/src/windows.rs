@@ -355,8 +355,14 @@ impl Ri3 {
     /// Called after a managed toplevel's commit was applied. A client takes a window off the screen by
     /// committing it without a buffer; it may show it again later, which starts like a new window.
     pub fn toplevel_committed(&mut self, window: &Window, surface: &WlSurface) {
-        let (Some(id), Some(toplevel)) = (Windows::id_of(window), window.toplevel()) else { return };
-        if with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false) {
+        let has_buffer = || with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false);
+        let Some(id) = Windows::id_of(window) else { return };
+        // X11 windows are taken off the screen by unmapping them, which ends them here.
+        if window.is_x11() && has_buffer() {
+            self.windows.with_content.insert(id);
+        }
+        let Some(toplevel) = window.toplevel() else { return };
+        if has_buffer() {
             if self.windows.with_content.insert(id) {
                 self.float_fixed_size(id, toplevel);
             }

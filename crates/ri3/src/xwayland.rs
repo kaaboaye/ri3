@@ -12,23 +12,28 @@
 //! themselves, and override-redirect windows (menus, tooltips) are not managed but drawn on top at their own
 //! position.
 
+use std::cell::Cell;
 use std::os::unix::io::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::Stdio;
+use std::time::Duration;
 
 use ri3_config::command::KillMode;
 use ri3_keeper::x11::{Impatient, connect};
 use ri3_tree::{ConId, Rect, WindowInfo};
+use smithay::backend::renderer::buffer_dimensions;
 use smithay::backend::renderer::element::AsRenderElements;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::{ImportAll, Renderer};
 use smithay::desktop::Window;
 use smithay::desktop::space::RenderZindex;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle};
 use smithay::reexports::x11rb::connection::Connection as _;
 use smithay::reexports::x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, PropMode};
 use smithay::reexports::x11rb::rust_connection::RustConnection;
-use smithay::utils::{Logical, Rectangle, Scale};
+use smithay::utils::{Logical, Rectangle, Scale, Size};
+use smithay::wayland::compositor::{BufferAssignment, SurfaceAttributes, add_pre_commit_hook, with_states};
 use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::selection::data_device::{
     clear_data_device_selection, current_data_device_selection_userdata, request_data_device_client_selection,
@@ -162,13 +167,55 @@ fn is_urgent(surface: &X11Surface) -> bool {
     surface.hints().is_some_and(|h| h.urgent) || surface.demands_attention()
 }
 
+/// How long a window that supports `_NET_WM_SYNC_REQUEST` may take to draw a new size before Xwayland shows what it
+/// has. Until then its old contents stay, cut off or continued at the edge (see `crate::render::push_window`).
+const SYNC_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The sizes a managed X11 window was asked for, numbered like the configures of Wayland windows, so that layouts can
+/// wait for it (see `crate::layout`).
+#[derive(Default)]
+struct Asked {
+    serial: Cell<u32>,
+    size: Cell<Option<Size<i32, Logical>>>,
+    /// The last serial the window answered.
+    answered: Cell<Option<u32>>,
+}
+
+fn asked(surface: &X11Surface) -> &Asked {
+    surface.user_data().insert_if_missing(Asked::default);
+    surface.user_data().get::<Asked>().expect("just inserted")
+}
+
+/// The geometry a window has or will have once it answered a sync request (smithay holds back the next one meanwhile).
+fn latest_configure(surface: &X11Surface) -> Rectangle<i32, Logical> {
+    surface.buffered_configure().or(surface.pending_configure()).unwrap_or(surface.last_configure())
+}
+
 /// Pushes the tree's layout to a managed X11 window. Configures are only sent when something changed: X11
-/// configures are not idempotent like Wayland's pending state.
-pub fn configure(surface: &X11Surface, rect: Rect, visible: bool, fullscreen: bool, activated: bool) {
+/// configures are not idempotent like Wayland's pending state. Returns the serial of the configure if it asks for a
+/// new size, which the window answers with a buffer of that size (see [`Ri3::before_x11_commit`]).
+///
+/// A window that supports `_NET_WM_SYNC_REQUEST` (GTK, Qt, Chromium, Firefox) is asked to say when it has drawn its
+/// new size, and Xwayland shows nothing of it before that: it would be the new part of the window without anything
+/// drawn in it yet, black or garbage for apps without a background of their own. Windows nobody sees are not asked,
+/// some apps do not draw then.
+pub fn configure(surface: &X11Surface, rect: Rect, visible: bool, fullscreen: bool, activated: bool) -> Option<u32> {
+    let mut serial = None;
     if rect.width > 0 && rect.height > 0 {
         let geometry = Rectangle::new((rect.x, rect.y).into(), (rect.width, rect.height).into());
-        if surface.last_configure() != geometry {
-            let _ = surface.configure(geometry);
+        let latest = latest_configure(surface);
+        if latest != geometry {
+            let _ = if visible && surface.sync_request_supported() {
+                surface.configure_with_sync(geometry, Some(SYNC_TIMEOUT))
+            } else {
+                surface.configure(geometry)
+            };
+        }
+        let asked = asked(surface);
+        if latest.size != geometry.size || asked.size.get().is_none() {
+            asked.size.set(Some(geometry.size));
+            serial = Some(asked.serial.get().wrapping_add(1));
+            asked.serial.set(serial.unwrap_or_default());
         }
     }
     if surface.is_fullscreen() != fullscreen {
@@ -181,6 +228,7 @@ pub fn configure(surface: &X11Surface, rect: Rect, visible: bool, fullscreen: bo
     if surface.is_hidden() == visible {
         let _ = surface.set_hidden(!visible);
     }
+    serial
 }
 
 /// Override-redirect windows that overlap `output` (in global coordinates), front to back, as the output at `origin`
@@ -344,6 +392,27 @@ impl Ri3 {
         });
         if let Err(err) = inserted {
             tracing::warn!(?err, "cannot hear X11 requests to the window manager");
+        }
+    }
+
+    /// Runs before a commit of an X11 window's surface is applied. A buffer of the size the window was asked for last
+    /// answers that configure, X11 has nothing else for it: Xwayland holds back commits while the window manager
+    /// resizes a window, and until it has drawn its new size if it supports sync requests.
+    fn before_x11_commit(&mut self, surface: &WlSurface) {
+        let Some(window) = self.windows.find_by_surface(surface) else { return };
+        let (Some(id), Some(x11)) = (Windows::id_of(&window), window.x11_surface()) else { return };
+        let asked = asked(x11);
+        let Some(size) = asked.size.get() else { return };
+        let drawn = with_states(surface, |states| {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            let pending = attributes.pending();
+            let Some(BufferAssignment::NewBuffer(buffer)) = &pending.buffer else { return None };
+            Some(buffer_dimensions(buffer)?.to_logical(pending.buffer_scale, pending.buffer_transform.into()))
+        });
+        let serial = asked.serial.get();
+        // Only the first answer says how quick the window is, but while a layout waits all are held back.
+        if drawn == Some(size) && (asked.answered.replace(Some(serial)) != Some(serial) || !self.layouts.is_settled()) {
+            self.x11_window_answered(id, serial, surface);
         }
     }
 
@@ -619,6 +688,11 @@ impl Ri3 {
 impl XWaylandShellHandler for Ri3 {
     fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
         &mut self.xwayland.shell_state
+    }
+
+    /// Xwayland gives an X11 window its surface with a commit of its own, before the first buffer.
+    fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, _surface: X11Surface) {
+        add_pre_commit_hook::<Ri3, _>(&wl_surface, |state, _, surface| state.before_x11_commit(surface));
     }
 }
 

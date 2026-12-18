@@ -40,6 +40,9 @@ restarts ri3), `app-shortcuts-chromium.sh` and `app-shortcuts-electron.sh` (the 
 `ipc-clients.sh` (IPC clients that stop, read slowly or ask for more than they read) needs `-c
 /src/tests/e2e/ipc-clients.config`, where ri3 loses patience sooner.
 
+`x11-frames.sh` records every frame (`RI3_HEADLESS_RECORD`) on a 3840x2160 output and looks for black where X11 windows
+(xterm, and GTK 3 with `_NET_WM_SYNC_REQUEST`) grow or open; `frames.py` reads the recording.
+
 `outputs.sh` (monitor setup: scale, rotation, wlr-output-management) needs two outputs and its own config:
 
     ./dev sh -c 'target/debug/ri3 --backend headless --headless-outputs 1920x1080,1280x720 \

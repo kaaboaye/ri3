@@ -16,11 +16,14 @@ check "three X11 windows" "$(windows)" 3
 xwayland=$(pgrep -x -P $RI3 Xwayland)
 kill -STOP $xwayland
 start=$(date +%s)
-answered=0
-for _ in $(seq 12); do
+# ri3 gets stuck once the requests it sends fill the socket to Xwayland, after a varying number of commands: layouts that
+# wait for windows replace each other, and only the last one is sent.
+sent=0 answered=0
+while [ $sent -lt 40 ] && [ "$(ps -o stat= -p $xwayland | grep -cv Z)" != 0 ]; do
+    sent=$((sent + 1))
     timeout 15 $M 'fullscreen toggle; focus left' >/dev/null && answered=$((answered + 1))
 done
-check "ri3 answers all commands" "$answered" 12
+check "ri3 answers all commands" "$answered" $sent
 check "within 20 seconds" "$(( $(date +%s) - start <= 20 ))" 1
 check "Xwayland is gone" "$(ps -o stat= -p $xwayland | grep -cv Z)" 0
 check "the log says why" "$(grep -c 'Xwayland does not answer' /src/target/e2e/xwayland-stuck.log)" 1

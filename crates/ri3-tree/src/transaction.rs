@@ -33,6 +33,8 @@ struct InFlight<L> {
 struct Wait {
     serial: u32,
     ready: bool,
+    /// Whether the layout waits for the window. Others only have their commits held back until it is shown.
+    waited: bool,
 }
 
 /// Whether `serial` is `wanted` or newer, with wrap-around.
@@ -74,10 +76,24 @@ impl<L> Transactions<L> {
     /// Starts a transaction that waits for `windows` (with their configure serials) until `deadline`. Without
     /// windows to wait for, the layout is current at once; returns whether that happened.
     pub fn begin(&mut self, layout: L, windows: impl IntoIterator<Item = (WindowId, u32)>, deadline: Instant) -> bool {
+        self.begin_holding(layout, windows, [], deadline)
+    }
+
+    /// Like [`Transactions::begin`], and holds back the commits that answer the configures of `held` too, without
+    /// waiting for them: windows the layout hides, or too slow to be waited for, would show their new size in the old
+    /// layout otherwise.
+    pub fn begin_holding(
+        &mut self,
+        layout: L,
+        waited: impl IntoIterator<Item = (WindowId, u32)>,
+        held: impl IntoIterator<Item = (WindowId, u32)>,
+        deadline: Instant,
+    ) -> bool {
         debug_assert!(self.in_flight.is_none(), "one transaction at a time");
-        let windows: HashMap<WindowId, Wait> =
-            windows.into_iter().map(|(id, serial)| (id, Wait { serial, ready: false })).collect();
-        if windows.is_empty() {
+        let wait = |waited| move |(id, serial)| (id, Wait { serial, ready: false, waited });
+        let mut windows: HashMap<WindowId, Wait> = held.into_iter().map(wait(false)).collect();
+        windows.extend(waited.into_iter().map(wait(true)));
+        if !windows.values().any(|w| w.waited) {
             self.current = layout;
             return true;
         }
@@ -119,7 +135,7 @@ impl<L> Transactions<L> {
     /// The windows that have not drawn their new size yet.
     pub fn missing(&self) -> Vec<WindowId> {
         let waiting = self.in_flight.iter().flat_map(|t| t.windows.iter());
-        waiting.filter(|(_, w)| !w.ready).map(|(id, _)| *id).collect()
+        waiting.filter(|(_, w)| w.waited && !w.ready).map(|(id, _)| *id).collect()
     }
 
     /// Makes the layout in flight current, complete or not. Returns whether there was one.
@@ -136,7 +152,7 @@ impl<L> Transactions<L> {
 
 impl<L> InFlight<L> {
     fn is_complete(&self) -> bool {
-        self.windows.values().all(|w| w.ready)
+        self.windows.values().all(|w| w.ready || !w.waited)
     }
 }
 
@@ -189,6 +205,30 @@ mod tests {
         assert!(!t.includes(A, 9));
         assert!(!t.includes(B, 10), "B is not resized");
         assert!(t.drew(A, 12), "a newer configure includes the older one");
+    }
+
+    #[test]
+    fn held_windows_are_held_but_not_waited_for() {
+        let mut t = Transactions::new("old");
+        t.queue("new");
+        let next = t.take_next().unwrap();
+        assert!(!t.begin_holding(next, [(A, 10)], [(B, 4)], soon()));
+        assert!(t.includes(B, 4), "B's commit for the new layout is held back");
+        assert_eq!(t.missing(), [A], "but not waited for");
+        assert!(!t.drew(B, 4));
+        assert!(t.drew(A, 10));
+        assert!(t.complete());
+        assert_eq!(*t.current(), "new");
+    }
+
+    #[test]
+    fn a_layout_that_only_holds_is_current_at_once() {
+        let mut t = Transactions::new("old");
+        t.queue("new");
+        let next = t.take_next().unwrap();
+        assert!(t.begin_holding(next, [], [(B, 4)], soon()));
+        assert_eq!(*t.current(), "new");
+        assert!(!t.includes(B, 4));
     }
 
     #[test]

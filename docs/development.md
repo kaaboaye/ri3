@@ -68,7 +68,9 @@ Each agent session is managed by a dedicated `ri3-supervisor` process (invoked t
 
 A command or new window updates the layout tree immediately and produces an immutable snapshot. Affected windows are asked to redraw at their new sizes, and the snapshot goes live atomically in one frame once they respond, preventing half-resized frames.
 
-Most clients respond within a few milliseconds. Transactions wait at most 30 ms, and do not wait at all for windows that missed the deadline previously; those windows are clipped to their tile (or edge-extended) until they commit a new buffer. Rendering reads only from the active snapshot and draws on demand when damage occurs. Use `ri3-msg -t timings` to inspect per-change latency, and see [tests/perf/README.md](../tests/perf/README.md) for the i3 latency comparison.
+Most clients respond within a few milliseconds. Transactions wait at most 30 ms, and do not wait at all for windows that missed the deadline previously; those windows are clipped to their tile (or edge-extended) until they commit a new buffer. Windows a layout hides, or does not wait for, have their new buffers held back until it is shown.
+
+X11 windows answer with their first buffer of the new size. Xwayland holds back their commits while ri3 resizes the frame and the window in it (otherwise the larger frame can show black where the window has not reached yet), and for apps that support `_NET_WM_SYNC_REQUEST` (GTK, Qt, Chromium, Firefox) until they say they have drawn it. Other X11 apps get the window's background in the new part first, as on i3. Rendering reads only from the active snapshot and draws on demand when damage occurs. Use `ri3-msg -t timings` to inspect per-change latency, and see [tests/perf/README.md](../tests/perf/README.md) for the i3 latency comparison.
 
 ### Restarting without closing apps
 
