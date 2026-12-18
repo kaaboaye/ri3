@@ -14,7 +14,6 @@ Goal for speed: no action slower than on i3 without a compositor, every operatio
 | what | where | notes |
 | --- | --- | --- |
 | The rest of Next 1 (layouts that resize windows, xfce4-terminal tabs, opening windows), each of three models on its own, the best measured and recorded one goes in; showing a layout at once with the new part in the window's background (as on X) is tried as an option and judged on recordings | subagents "dogonić i3" (Astra, Neon, Opus) | |
-| X11 apps as quick as on i3: what is left after Neon's part went in (resize, tabs and split 2–3 ms behind, GTK on X11 draws a new focus a frame late) | subagent "X11 jak i3" (Opus) | Astra's was the same idea as Neon's, stopped |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -31,8 +30,9 @@ tell the developer what to try, remove the worktree.
    5–9 ms | 6–8 ms (i3 1 | 4–5: ri3 shows it once the windows drew their new size); xfce4-terminal finishes a tab switch
    in 18.5 ms (i3 10); opening a terminal 33 ms (foot; xterm on i3 18), xfce4-terminal 70 (61). On the monitor the first
    change waits for the refresh: measured on the real GPU once the developer has tried tearing. X11 apps (xterm through
-   Xwayland), finished picture: resize, split, float and tabs 6–10 ms (i3 4–7); GTK on X11 draws a new focus a frame
-   late (its own clock).
+   Xwayland), finished picture: resize, split, float and tabs 6–10 ms (i3 4–7), the rest is the first change (see
+   showing a layout at once). GTK on X11 draws a new focus in 4–15 ms, which is GTK and XRender, not ri3 (measured);
+   with tearing it often misses half a refresh. XDamage instead of the fixed hold of at most 5 ms was measured: no gain.
 2. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
 3. xdg-toplevel-drag (browser tabs dragged out as windows), portals RemoteDesktop and InputCapture, tablets,
    xdg-session-management.
