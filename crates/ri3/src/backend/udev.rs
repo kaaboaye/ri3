@@ -581,6 +581,7 @@ impl Udev {
         geometry: Rectangle<i32, Logical>,
         pointer: Point<f64, Logical>,
         action: Option<Duration>,
+        tears: Option<smithay::backend::renderer::element::Id>,
     ) -> RenderOutcome {
         if !self.session.is_active() || self.interrupted {
             return RenderOutcome::Skipped;
@@ -622,13 +623,23 @@ impl Udev {
                 {
                     tracing::debug!(?err, "could not wait for the GPU");
                 }
-                let allow = conn.changes.isolated(action, frame_time());
+                // A fullscreen window that asked to tear, and whose own buffer is the picture (`tearing-control`).
+                let picture = match &result.primary_element {
+                    PrimaryPlaneElement::Element(e) => Some(smithay::backend::renderer::element::Element::id(*e)),
+                    PrimaryPlaneElement::Swapchain(_) => None,
+                };
+                let window_tears = picture.is_some_and(|id| Some(id) == tears.as_ref());
+                let isolated = conn.changes.isolated(action, frame_time());
+                let allow = isolated || window_tears;
                 match surface.with_compositor(|c| c.queue_frame_with_tearing((), allow)) {
                     Ok(asynchronous) => {
                         conn.asynchronous = asynchronous;
                         conn.changes.queued(frame_time());
-                        if allow {
+                        if isolated {
                             tracing::debug!(target: "ri3::frames", output = output.name(), asynchronous, "isolated change");
+                        }
+                        if window_tears {
+                            tracing::debug!(target: "ri3::frames", output = output.name(), asynchronous, "a window that asked to tear");
                         }
                         RenderOutcome::Queued(result.states)
                     }
@@ -1384,10 +1395,11 @@ impl Ri3 {
         let pointer = self.seat.get_pointer().map(|p| p.current_location()).unwrap_or_default();
 
         let action = self.frame_clock.last_action.filter(|_| self.config.config.tearing_on_input);
+        let tears = self.tearing_window_on(&output);
         let (mut scene, backend) = self.scene();
         let Backend::Udev(udev) = backend else { return };
         let started = frame_time();
-        let outcome = udev.render(&mut scene, id, geometry, pointer, action);
+        let outcome = udev.render(&mut scene, id, geometry, pointer, action, tears);
         if matches!(outcome, RenderOutcome::Queued(_))
             && let Some(conn) = udev.connector(id)
         {

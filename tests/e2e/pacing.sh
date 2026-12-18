@@ -1,6 +1,7 @@
 #!/bin/sh
 # When clients' pictures may come (fifo, commit-timing): Mesa's Vulkan on the CPU (lavapipe) keeps the monitor's pace
-# with them, goes on slowly where nobody sees it, and a picture for later comes when it is due.
+# with them, goes on slowly where nobody sees it, and a picture for later comes when it is due. Mesa asks to tear
+# (tearing-control) when the app wants its pictures at once; whether ri3 lets it is up to real monitors (tests/vm).
 M=/src/target/debug/ri3-msg
 P=/src/target/debug/examples/protocols_client
 DIR=$(mktemp -d /tmp/ri3-pacing.XXXXXX)
@@ -24,14 +25,18 @@ if command -v vkcube >/dev/null && [ -f "$VK_ICD_FILENAMES" ]; then
     check "and says when its pictures are due" "$(grep -c 'wp_commit_timer_v1#[0-9]*\.set_timestamp' "$DIR/wayland" | sed 's/^[1-9][0-9]*$/yes/')" yes
     within "120 frames at the monitor's 60 Hz (ms, with Vulkan's start)" "$took" 1900 3500
 
-    # Hidden: pictures counted over three seconds once the workspace is away (and what Mesa sent ahead is in).
+    WAYLAND_DEBUG=1 timeout 30 vkcube --wsi wayland --present_mode 0 --c 30 >/dev/null 2>"$DIR/immediate"
+    check "an app that wants its pictures at once asks to tear" "$?$(grep -c 'wp_tearing_control_v1#[0-9]*\.set_presentation_hint(1)' "$DIR/immediate" | sed 's/^[1-9][0-9]*$/ yes/')" "0 yes"
+
+    # Hidden: pictures counted over three seconds once the workspace is away and what Mesa sent ahead is in (that
+    # takes a few seconds, one picture a second).
     $M 'workspace hidden-cube' >/dev/null
     WAYLAND_DEBUG=1 timeout 60 vkcube --wsi wayland >/dev/null 2>"$DIR/hidden" &
     cube=$!
     for _ in $(seq 100); do on_screen vkcube && break; sleep 0.05; done
     sleep 0.5
     $M 'workspace cube' >/dev/null
-    sleep 1.5
+    sleep 6
     before=$(grep -c 'wp_fifo_v1#[0-9]*\.wait_barrier' "$DIR/hidden")
     sleep 3
     after=$(grep -c 'wp_fifo_v1#[0-9]*\.wait_barrier' "$DIR/hidden")

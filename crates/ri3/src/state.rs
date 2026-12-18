@@ -197,6 +197,7 @@ impl Ri3 {
         let protocols = crate::protocols::Protocols::new(&dh, &primary_selection_state);
         let pacing = crate::pacing::Pacing::new(&dh);
         crate::ext_workspace::create_global(&dh);
+        crate::tearing_control::create_global(&dh);
         let foreign_toplevels = crate::foreign_toplevel::ForeignToplevels::new(&dh);
         let screencopy = crate::screencopy::Screencopy::new(&dh);
         let output_power = crate::output_power::OutputPower::new(&dh);

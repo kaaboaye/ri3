@@ -8,7 +8,7 @@ The gap list below was audited in December 2026 against seven Wayland compositor
 
 - **Windows & surfaces:** `xdg-shell` (floating windows follow a header bar the app draws: `move` and `resize`), `xdg-decoration`, `kde-server-decoration`, `xdg-activation`, `xdg-foreign`, `xdg-toplevel-icon`, `xdg-dialog` (dialogs float, modal or not), `xdg-system-bell` (a window without the focus becomes urgent), `wlr-layer-shell`, `ext-session-lock`, `wlr-foreign-toplevel-management`, `ext-foreign-toplevel-list`, `ext-workspace` (other bars and pagers, i3's semantics), Xwayland.
 - **X11 (EWMH, ICCCM):** what i3 answers: desktops for pagers, `wmctrl` and `xdotool` (`_NET_CURRENT_DESKTOP`, `_NET_WM_DESKTOP`, `_NET_DESKTOP_NAMES`, …), sticky windows, `_NET_CLOSE_WINDOW`, `_NET_MOVERESIZE_WINDOW` and `_NET_WM_MOVERESIZE` for floating windows, activation from pagers, `_NET_REQUEST_FRAME_EXTENTS`, i3's `I3_SYNC`, iconic state refused (Wine), modal windows float, windows that open fullscreen go to the monitor they cover. `tests/e2e/ewmh.sh` compares this with the real i3.
-- **Buffers & rendering:** `linux-dmabuf`, `linux-drm-syncobj`, `viewporter`, `fractional-scale`, `presentation-time`, `single-pixel-buffer`, `alpha-modifier`, `content-type` (video and games make their monitor draw each frame right after the previous one), `fifo` and `commit-timing` (Mesa's Vulkan keeps the monitor's pace with them; pictures nobody sees come once a second).
+- **Buffers & rendering:** `linux-dmabuf`, `linux-drm-syncobj`, `viewporter`, `fractional-scale`, `presentation-time`, `single-pixel-buffer`, `alpha-modifier`, `content-type` (video and games make their monitor draw each frame right after the previous one), `fifo` and `commit-timing` (Mesa's Vulkan keeps the monitor's pace with them; pictures nobody sees come once a second), `tearing-control` (a fullscreen window whose own buffer is on the monitor may tear, where the driver can flip asynchronously).
 - **Input:** `cursor-shape`, `relative-pointer`, `pointer-constraints`, `pointer-warp`, `pointer-gestures`, `virtual-keyboard`, `virtual-pointer`, `text-input-v3`, `input-method-v2`, `keyboard-shortcuts-inhibit`, `xwayland-keyboard-grab`, `ext-idle-notify`, `idle-inhibit`.
 - **Clipboard & drag-and-drop:** core data device, primary selection, `wlr-data-control`, `ext-data-control`, drag-and-drop with drag icons including Wayland <-> X11 (XDND).
 - **Outputs & capture:** `xdg-output`, `wlr-output-management`, `wlr-output-power-management`, `wlr-gamma-control` (night light), `wlr-screencopy`, `ext-image-copy-capture` of outputs and of single windows (`ext-foreign-toplevel-image-capture-source`, `grim -T`).
@@ -21,9 +21,7 @@ The gap list below was audited in December 2026 against seven Wayland compositor
 
 | Protocol / feature | Compositors | Reason | Forwarded by `ri3-session` |
 | --- | --- | --- | --- |
-| **1. Small** | | | |
-| `tearing-control` | 5 of 7 | Games asking for tearing on fullscreen windows scanned out directly. Needs asynchronous page flips, which smithay's DRM compositor does not make (it always waits for the vblank); not offered until then, as ri3 would always ignore the hint. | yes |
-| **2. Larger features** | | | |
+| **Larger features** | | | |
 | `color-management`, `color-representation`, HDR output | 5 of 7 | Requested by 8 of the audited clients | no |
 | `xdg-toplevel-drag` | jay | Detaching browser tabs directly as windows | no |
 | Portals `RemoteDesktop`, `InputCapture` (`libei`) | Hyprland | Remote input sharing between machines | — |

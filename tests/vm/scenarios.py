@@ -589,6 +589,31 @@ def scanout(run):
     vm.monitors[1].plug(0, 0)
 
 
+def tearing_control(run):
+    """A fullscreen game that asks to tear (tearing-control) may, once its own buffer is on the monitor. virtio-gpu
+    cannot flip asynchronously, so ri3 only decides it here; it waits for the refresh anyway."""
+    vm = run.vm
+    vm.monitors[1].plug(1024, 768)
+    run.start(env="RUST_LOG=info,ri3::frames=debug")
+    asked = lambda: run.log().count("a window that asked to tear")
+    run.msg("'exec weston-simple-egl -t -b'")
+    run.eventually("a GPU window", lambda: len(run.windows()), 1)
+    time.sleep(0.5)
+    run.check("tiled, it does not tear", asked() == 0)
+    run.msg("layout tabbed")
+    run.msg("fullscreen enable")
+    # The pointer is part of the picture on this GPU (see scanout): off to the other monitor.
+    run.msg("focus output right")
+    run.eventually("fullscreen and scanned out, it may", lambda: asked() > 0)
+    run.msg("'[title=simple-egl] fullscreen disable'")
+    time.sleep(0.5)
+    before = asked()
+    time.sleep(0.5)
+    run.check("not after it left fullscreen", asked() == before, f"{asked() - before} more")
+    run.stop()
+    vm.monitors[1].plug(0, 0)
+
+
 def fullscreen(run):
     """Windows in tabs on a 4K monitor at scale 1.5 next to another one: by a binding, and a video in Chromium by a key."""
     vm = run.vm
@@ -1419,7 +1444,7 @@ END""", root=True)
 
 
 SCENARIOS = [xwayland_stuck, hung, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch,
-             lock, scanout, fullscreen, tearing, second_gpu, gamma, gestures, crash, restart, restart_apps,
+             lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, gestures, crash, restart, restart_apps,
              restart_apps_old, restart_input, restart_plain, restart_away, restart_never, app_shortcuts, screenshots,
              display_manager, start_errors]
 

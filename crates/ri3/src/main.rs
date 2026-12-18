@@ -50,6 +50,7 @@ mod shortcuts;
 mod stand_ins;
 mod state;
 mod text;
+mod tearing_control;
 mod text_input;
 mod timings;
 mod security;

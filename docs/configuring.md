@@ -43,6 +43,8 @@ On a physical display, ri3 can show the first change after a key or mouse button
 
 To always wait for the next refresh, set `tearing_on_input disabled`. The default is `tearing_on_input enabled`.
 
+Games and other apps can ask to tear themselves (`tearing-control`; Mesa does for Vulkan's immediate present mode, Xwayland for X11 games that present asynchronously). ri3 lets them only while the window is fullscreen and its own buffer is on the monitor, so nothing else is torn with it, and only on displays that can flip asynchronously. `tearing_on_input` does not affect this.
+
 ## Keyboard, mouse and touchpad
 
 ri3 configures input devices directly with sway's `input` directive instead of X11 tools (`setxkbmap`, `xset r rate`, `xinput`, `/etc/X11/xorg.conf.d`):
