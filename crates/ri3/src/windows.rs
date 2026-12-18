@@ -425,8 +425,8 @@ impl Ri3 {
     pub fn update_keyboard_focus(&mut self) {
         let target = match self.lock_keyboard_focus() {
             Some(lock_target) => lock_target,
-            // A question on the screen gets all keys.
-            None if self.prompts.is_open() => None,
+            // A question on the screen or an active keyboard InputCapture gets all keys.
+            None if self.prompts.is_open() || self.input_capture.is_capturing_capability(crate::eis::DEV_KEYBOARD) => None,
             None => self.tree_keyboard_focus(),
         };
         if target == self.windows.keyboard_focus {

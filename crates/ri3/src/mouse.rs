@@ -161,7 +161,10 @@ impl Ri3 {
         self.user_activity(true);
         self.restore_pointer_cursor_from_tablet();
         self.pointer_used();
-        if !self.remote_desktop.injecting && !self.lock.locked && self.input_capture.is_capturing() {
+        if !self.remote_desktop.injecting
+            && !self.lock.locked
+            && self.input_capture.is_capturing_capability(crate::eis::DEV_POINTER)
+        {
             self.input_capture_forward_motion(delta.x, delta.y);
             return;
         }
@@ -310,7 +313,10 @@ impl Ri3 {
         }
         self.user_activity(pressed);
         self.pointer_used();
-        if !self.remote_desktop.injecting && !self.lock.locked && self.input_capture.is_capturing() {
+        if !self.remote_desktop.injecting
+            && !self.lock.locked
+            && self.input_capture.is_capturing_capability(crate::eis::DEV_POINTER)
+        {
             self.input_capture_forward_button(button, pressed);
             return;
         }
@@ -476,7 +482,10 @@ impl Ri3 {
     pub fn pointer_axis(&mut self, frame: AxisFrame) {
         self.user_activity(true);
         self.pointer_used();
-        if !self.remote_desktop.injecting && !self.lock.locked && self.input_capture.is_capturing() {
+        if !self.remote_desktop.injecting
+            && !self.lock.locked
+            && self.input_capture.is_capturing_capability(crate::eis::DEV_POINTER)
+        {
             self.input_capture_forward_axis(&frame);
             return;
         }

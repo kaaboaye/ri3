@@ -53,6 +53,8 @@ pub struct KeyTable {
     keys: HashMap<u32, (u32, bool)>,
     /// What a key types alone and with Shift.
     levels: HashMap<u32, [u32; 2]>,
+    min_keycode: u32,
+    max_keycode: u32,
 }
 
 impl KeyTable {
@@ -60,8 +62,10 @@ impl KeyTable {
         let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let keymap =
             xkb::Keymap::new_from_string(&ctx, keymap_text.to_string(), xkb::KEYMAP_FORMAT_TEXT_V1, xkb::COMPILE_NO_FLAGS)?;
-        let mut table = KeyTable { keys: HashMap::new(), levels: HashMap::new() };
-        for code in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
+        let min_keycode = keymap.min_keycode().raw();
+        let max_keycode = keymap.max_keycode().raw();
+        let mut table = KeyTable { keys: HashMap::new(), levels: HashMap::new(), min_keycode, max_keycode };
+        for code in min_keycode..=max_keycode {
             for level in 0..2u32 {
                 let syms = keymap.key_get_syms_by_level(code.into(), 0, level);
                 for sym in syms {
@@ -73,6 +77,10 @@ impl KeyTable {
             }
         }
         Some(table)
+    }
+
+    pub fn contains_keycode(&self, xkb_code: u32) -> bool {
+        (self.min_keycode..=self.max_keycode).contains(&xkb_code)
     }
 
     pub fn find(&self, sym: Keysym) -> Option<(u32, bool)> {

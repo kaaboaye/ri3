@@ -189,9 +189,12 @@ impl Ri3 {
     /// ri3 ends. Apps whose sessions the next ri3 does not continue are told, so they can register again.
     pub fn end_portals(&mut self) {
         self.release_shortcuts();
+        // RemoteDesktop and InputCapture hold EIS sockets and active input grabs that end with this process,
+        // so always terminate them cleanly with `Closed` even across `./update` restarts.
+        let reason = if self.restarting { "ri3 restarts" } else { "ri3 exits" };
+        self.end_all_remote_desktop(reason);
+        self.end_all_input_capture(reason);
         if !self.restarting {
-            self.end_all_remote_desktop("ri3 exits");
-            self.end_all_input_capture("ri3 exits");
             self.end_casts("ri3 exits");
             self.end_shortcut_sessions();
             self.delete_screenshots();
@@ -392,7 +395,7 @@ impl Sessions {
         }
     }
 
-    async fn remove(&self, server: &ObjectServer, path: &str) {
+    pub async fn remove(&self, server: &ObjectServer, path: &str) {
         let _ = server.remove::<PortalSession, _>(path).await;
         self.open.lock().unwrap().remove(path);
     }

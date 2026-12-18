@@ -200,7 +200,8 @@ impl Ri3 {
         let serial = SERIAL_COUNTER.next_serial();
         let release = key_state == KeyState::Released;
         let from_remote = self.remote_desktop.injecting;
-        let capturing = !from_remote && !self.lock.locked && self.input_capture.is_capturing();
+        let capturing =
+            !from_remote && !self.lock.locked && self.input_capture.is_capturing_capability(crate::eis::DEV_KEYBOARD);
         self.user_activity(!release);
         if !from_remote && release {
             self.local_mods.release(keycode.raw());

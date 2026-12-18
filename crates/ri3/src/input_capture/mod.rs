@@ -26,6 +26,10 @@ use crate::prompt::{Action, Question, View};
 use crate::remote_desktop::describe_devices;
 use crate::state::Ri3;
 
+const MAX_SESSIONS_PER_APP: usize = 8;
+const MAX_SESSIONS_TOTAL: usize = 32;
+const MAX_BARRIERS_PER_SESSION: usize = 64;
+
 pub struct CaptureSession {
     pub id: u64,
     pub session: String,
@@ -68,6 +72,11 @@ impl InputCapture {
         self.active.is_some()
     }
 
+    pub fn is_capturing_capability(&self, cap: u32) -> bool {
+        let Some(active) = &self.active else { return false };
+        self.sessions.iter().any(|s| s.session == active.session && (s.capabilities & cap) != 0)
+    }
+
     pub fn has_enabled(&self) -> bool {
         self.sessions.iter().any(|s| s.started && s.enabled)
     }
@@ -96,7 +105,19 @@ fn parse_restore_data(data: &str) -> Option<u32> {
 impl Ri3 {
     pub fn input_capture_request(&mut self, request: InputCaptureRequest) {
         match request {
-            InputCaptureRequest::Create { session, app_id } => {
+            InputCaptureRequest::Create { session, app_id, reply } => {
+                let per_app = self
+                    .input_capture
+                    .sessions
+                    .iter()
+                    .filter(|s| s.session != session && s.app_id == app_id)
+                    .count();
+                let total = self.input_capture.sessions.iter().filter(|s| s.session != session).count();
+                if total >= MAX_SESSIONS_TOTAL || per_app >= MAX_SESSIONS_PER_APP {
+                    tracing::warn!(app = %app_id, total, per_app, "input capture session limit reached");
+                    let _ = reply.send(false);
+                    return;
+                }
                 self.input_capture.next_id += 1;
                 let id = self.input_capture.next_id;
                 self.input_capture.sessions.retain(|s| s.session != session);
@@ -109,6 +130,7 @@ impl Ri3 {
                     enabled: false,
                     barriers: Vec::new(),
                 });
+                let _ = reply.send(true);
             }
             InputCaptureRequest::Start(req) => self.input_capture_start(req),
             InputCaptureRequest::GetZones { session, reply } => {
@@ -228,7 +250,7 @@ impl Ri3 {
         let mut failed = Vec::new();
         let mut seen = HashSet::new();
         for raw in raw_barriers {
-            if zone_set != current_set || !seen.insert(raw.id) {
+            if zone_set != current_set || !seen.insert(raw.id) || accepted.len() >= MAX_BARRIERS_PER_SESSION {
                 if raw.id != 0 {
                     failed.push(raw.id);
                 }
@@ -252,8 +274,8 @@ impl Ri3 {
         let Some(s) = self.input_capture.sessions.iter_mut().find(|s| s.session == session && s.started) else {
             return false;
         };
-        if !self.eis.has_receiver(session) {
-            tracing::debug!(session, "InputCapture.Enable called before EIS connected");
+        if !self.eis.has_ready_receiver(session) {
+            tracing::debug!(session, "InputCapture.Enable called before EIS receiver bound devices");
         }
         s.enabled = true;
         self.needs_redraw = true;
@@ -314,6 +336,9 @@ impl Ri3 {
     pub fn deactivate_input_capture(&mut self, emit_signal: bool) {
         let Some(active) = self.input_capture.active.take() else { return };
         self.eis_stop_emulating(&active.session);
+        // Restore local keyboard/pointer focus that was taken away while capturing.
+        self.update_keyboard_focus();
+        self.refresh_pointer_focus();
         if emit_signal {
             let pos = self.seat.get_pointer().map(|p| p.current_location()).unwrap_or_default();
             self.tell_portal(ToPortal::InputCapture(Signal::Deactivated {
@@ -328,11 +353,16 @@ impl Ri3 {
     /// Checks whether a relative pointer move `from -> to` crosses any armed InputCapture barrier.
     /// Returns `true` if capture activated and took the event.
     pub fn input_capture_check_barrier(&mut self, from: Point<f64, Logical>, to: Point<f64, Logical>) -> bool {
-        if self.lock.locked || self.prompts.is_open() || self.mouse_dragging() || self.input_capture.is_capturing() {
+        if self.lock.locked
+            || self.prompts.is_open()
+            || self.mouse_dragging()
+            || self.input_capture.is_capturing()
+            || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
+        {
             return false;
         }
         let hit = self.input_capture.sessions.iter().find_map(|s| {
-            if !s.started || !s.enabled {
+            if !s.started || !s.enabled || !self.eis.has_ready_receiver(&s.session) {
                 return None;
             }
             let barrier_id = crossed_barrier(&s.barriers, from, to)?;
@@ -344,6 +374,9 @@ impl Ri3 {
         let activation_id = self.input_capture.next_activation_id;
         tracing::info!(session = %session, barrier_id, activation_id, "input capture activated");
         self.input_capture.active = Some(ActiveCapture { session: session.clone(), activation_id });
+        // Send wl_keyboard.leave / wl_pointer.leave to local windows so held keys stop repeating locally.
+        self.update_keyboard_focus();
+        self.refresh_pointer_focus();
         let mods = self.serialized_modifiers();
         self.eis_start_emulating(&session, activation_id, mods);
         self.tell_portal(ToPortal::InputCapture(Signal::Activated {

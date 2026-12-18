@@ -79,9 +79,13 @@ pub enum RemoteDesktopRequest {
     ConnectToEis { session: String, reply: oneshot::Sender<Result<OwnedFd, String>> },
 }
 
+const MAX_SESSIONS_PER_APP: usize = 8;
+const MAX_SESSIONS_TOTAL: usize = 32;
+
 pub struct RemoteDesktopPortal {
     sessions: Sessions,
-    devices: Mutex<HashMap<String, DeviceOptions>>,
+    /// Open sessions: `session_handle -> (app_id, DeviceOptions)`.
+    devices: Mutex<HashMap<String, (String, DeviceOptions)>>,
     /// Shared with [`crate::screencast::portal::ScreenCastPortal`] so `ScreenCast.SelectSources` on a
     /// RemoteDesktop session attaches to the same session handle.
     cast_sources: Arc<Mutex<HashMap<String, SourceOptions>>>,
@@ -107,12 +111,21 @@ impl RemoteDesktopPortal {
         self.sessions.require_frontend(&header).await?;
         let path = session_handle.to_string();
         tracing::info!(session = %path, app = %app_id, "remote desktop session");
+        {
+            let mut devices = self.devices.lock().unwrap();
+            devices.retain(|session, _| self.sessions.is_open(session));
+            let per_app = devices.values().filter(|(owner, _)| owner == &app_id).count();
+            if devices.len() >= MAX_SESSIONS_TOTAL || per_app >= MAX_SESSIONS_PER_APP {
+                tracing::warn!(app = %app_id, total = devices.len(), per_app, "remote desktop session limit reached");
+                return Ok((FAILED, Vardict::new()));
+            }
+        }
         if !self.sessions.add(server, &session_handle).await {
             return Ok((FAILED, Vardict::new()));
         }
         let mut devices = self.devices.lock().unwrap();
         devices.retain(|session, _| self.sessions.is_open(session));
-        devices.insert(path.clone(), DeviceOptions::default());
+        devices.insert(path.clone(), (app_id, DeviceOptions::default()));
         Ok((SUCCESS, HashMap::from([("session_id".to_string(), variant(path))])))
     }
 
@@ -126,7 +139,7 @@ impl RemoteDesktopPortal {
     ) -> zbus::fdo::Result<Response> {
         self.sessions.require_frontend(&header).await?;
         let mut devices = self.devices.lock().unwrap();
-        let Some(entry) = devices.get_mut(session_handle.as_str()) else {
+        let Some((_, entry)) = devices.get_mut(session_handle.as_str()) else {
             return Ok((FAILED, Vardict::new()));
         };
         *entry = parse_device_options(&options);
@@ -147,7 +160,7 @@ impl RemoteDesktopPortal {
     ) -> zbus::fdo::Result<Response> {
         self.sessions.require_frontend(&header).await?;
         let session = session_handle.to_string();
-        let mut devices = match self.devices.lock().unwrap().get(&session).cloned() {
+        let mut devices = match self.devices.lock().unwrap().get(&session).map(|(_, d)| d.clone()) {
             Some(d) if self.sessions.is_open(&session) => d,
             _ => return Ok((FAILED, Vardict::new())),
         };

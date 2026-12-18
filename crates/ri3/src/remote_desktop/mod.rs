@@ -12,16 +12,18 @@
 
 pub mod portal;
 
+use std::rc::Rc;
 use std::time::Instant;
 
 use serde_json::{Value, json};
 use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime, KeyState};
-use smithay::input::keyboard::{Keycode, Keysym, xkb};
+use smithay::input::keyboard::{Keycode, KeymapFileId, Keysym, xkb};
 use smithay::input::pointer::AxisFrame;
 use smithay::utils::{Logical, Point};
 
 use self::portal::{InputAction, RemoteDesktopRequest, StartOutcome, StartRequest};
-use crate::eis::{DEV_KEYBOARD, DEV_POINTER, DEV_TOUCHSCREEN, EisRegion, EisRole};
+use crate::agent::KeyTable;
+use crate::eis::{DEV_KEYBOARD, DEV_POINTER, DEV_TOUCHSCREEN, EisRole, RawEisRegion};
 use crate::portal::ToPortal;
 use crate::prompt::consent::Consent;
 use crate::prompt::{Action, Question, View};
@@ -32,6 +34,37 @@ use crate::state::Ri3;
 
 /// XKB keycode for Left Shift (evdev 42 + 8).
 const XKB_SHIFT_L: u32 = 50;
+/// Caps on simultaneously held synthetic inputs per RemoteDesktop session (keeps `wl_keyboard.enter` bounded).
+const MAX_HELD_KEYS: usize = 64;
+const MAX_HELD_KEYSYMS: usize = 64;
+const MAX_HELD_BUTTONS: usize = 32;
+const MAX_HELD_TOUCHES: usize = 16;
+/// Per-session token bucket for RemoteDesktop input events (releases bypass it so keys/buttons never stick).
+const RATE_LIMIT_PER_SEC: f64 = 2000.0;
+const RATE_LIMIT_BURST: f64 = 500.0;
+
+struct RateLimiter {
+    tokens: f64,
+    last: Instant,
+}
+
+impl RateLimiter {
+    fn new(now: Instant) -> RateLimiter {
+        RateLimiter { tokens: RATE_LIMIT_BURST, last: now }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * RATE_LIMIT_PER_SEC).min(RATE_LIMIT_BURST);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// A combined RemoteDesktop + ScreenCast request whose remote-control consent was approved and now waits for the user
 /// to pick a monitor, window or group.
@@ -54,6 +87,7 @@ pub struct RemoteSession {
     held_buttons: Vec<u32>,
     /// Active touch slots.
     held_touches: Vec<u32>,
+    rate: RateLimiter,
 }
 
 #[derive(Default)]
@@ -62,6 +96,8 @@ pub struct RemoteDesktop {
     next_id: u64,
     /// True while ri3 is dispatching an input event injected by a RemoteDesktop portal session.
     pub injecting: bool,
+    /// Cached keymap lookup table (invalidated automatically when `KeymapFileId` changes).
+    cached_keymap: Option<(KeymapFileId, Rc<KeyTable>)>,
 }
 
 impl RemoteDesktop {
@@ -225,6 +261,7 @@ impl Ri3 {
         cast_restore: Option<String>,
     ) {
         if self.lock.locked {
+            self.close_casts(&request.session);
             let _ = request.reply.send(StartOutcome::Failed("the session is locked".into()));
             return;
         }
@@ -232,10 +269,16 @@ impl Ri3 {
         let persist_mode = if remember { effective_persist_mode(&request) } else { 0 };
         let restore = (persist_mode != 0).then(|| build_restore_data(devices, cast_restore.as_deref()));
 
+        // If the same session handle calls Start again, release any held inputs and drop its old EIS socket first.
+        if let Some(pos) = self.remote_desktop.sessions.iter().position(|s| s.session == request.session) {
+            let old = self.remote_desktop.sessions.remove(pos);
+            self.release_remote_session_inputs(old.held_keys, old.held_keysyms, old.held_buttons, old.held_touches);
+            self.eis_disconnect_session(&old.session);
+        }
+
         self.remote_desktop.next_id += 1;
         let id = self.remote_desktop.next_id;
         tracing::info!(id, session = %request.session, app = %request.app_id, devices, "remote desktop session active");
-        self.remote_desktop.sessions.retain(|s| s.session != request.session);
         self.remote_desktop.sessions.push(RemoteSession {
             id,
             session: request.session,
@@ -245,10 +288,24 @@ impl Ri3 {
             held_keysyms: Vec::new(),
             held_buttons: Vec::new(),
             held_touches: Vec::new(),
+            rate: RateLimiter::new(Instant::now()),
         });
+        self.sync_touch_capability();
         self.needs_redraw = true;
         if request.reply.send(StartOutcome::Started { devices, streams, persist_mode, restore }).is_err() {
             self.end_remote_desktop_by_id(id, None);
+        }
+    }
+
+    /// Advertises `wl_touch` on the seat only while a RemoteDesktop session with touchscreen access is active,
+    /// so browsers and apps do not assume a touchscreen is present during normal desktop use.
+    pub fn sync_touch_capability(&mut self) {
+        let needed = self.remote_desktop.sessions.iter().any(|s| (s.devices & DEV_TOUCHSCREEN) != 0);
+        let has = self.seat.get_touch().is_some();
+        if needed && !has {
+            self.seat.add_touch();
+        } else if !needed && has {
+            self.seat.remove_touch();
         }
     }
 
@@ -275,6 +332,7 @@ impl Ri3 {
         self.release_remote_session_inputs(session.held_keys, session.held_keysyms, session.held_buttons, session.held_touches);
         self.eis_disconnect_session(&session.session);
         self.close_casts(&session.session);
+        self.sync_touch_capability();
         if reason.is_some() {
             self.tell_portal(ToPortal::SessionClosed(session.session));
         }
@@ -346,21 +404,32 @@ impl Ri3 {
     }
 
     /// EIS absolute regions for `session`: its screen-cast stream(s) if any, else all outputs.
-    pub fn remote_desktop_regions(&self, session: &str) -> Vec<EisRegion> {
+    pub fn remote_desktop_regions(&self, session: &str) -> Vec<RawEisRegion> {
         let cast_regions = self.cast_regions_for_session(session);
         if !cast_regions.is_empty() { cast_regions } else { self.eis_output_regions() }
     }
 
+    fn remote_desktop_key_table(&mut self) -> Result<&KeyTable, String> {
+        let id = self.seat.get_keyboard().unwrap().keymap_file().id();
+        if self.remote_desktop.cached_keymap.as_ref().is_none_or(|(cached, _)| *cached != id) {
+            let table = self.key_table()?;
+            self.remote_desktop.cached_keymap = Some((id, table));
+        }
+        Ok(&*self.remote_desktop.cached_keymap.as_ref().unwrap().1)
+    }
+
     // ----- Input injection (shared path with hardware & agent sessions) -----
 
-    fn may_inject(&self, session: &str, device_bit: u32) -> bool {
+    fn may_inject(&mut self, session: &str, device_bit: u32) -> bool {
         if self.lock.locked || self.prompts.is_open() {
             return false;
         }
+        let now = Instant::now();
         self.remote_desktop
             .sessions
-            .iter()
-            .any(|s| s.session == session && (s.devices & device_bit) != 0)
+            .iter_mut()
+            .find(|s| s.session == session && (s.devices & device_bit) != 0)
+            .is_some_and(|s| s.rate.allow(now))
     }
 
     /// Releasing a key/button/touch previously pressed by `session` is still allowed while a prompt is open
@@ -487,9 +556,10 @@ impl Ri3 {
             if !self.may_inject(session, DEV_POINTER) {
                 return;
             }
-            if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session)
-                && !s.held_buttons.contains(&button)
-            {
+            if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session) {
+                if s.held_buttons.contains(&button) || s.held_buttons.len() >= MAX_HELD_BUTTONS {
+                    return;
+                }
                 s.held_buttons.push(button);
             }
             self.remote_desktop.injecting = true;
@@ -536,13 +606,19 @@ impl Ri3 {
             if !self.may_inject(session, DEV_KEYBOARD) {
                 return;
             }
-            if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session)
-                && !s.held_keys.contains(&xkb_code)
-            {
+            self.use_real_keyboard();
+            let valid = self.remote_desktop_key_table().is_ok_and(|t| t.contains_keycode(xkb_code));
+            if !valid {
+                tracing::debug!(evdev_keycode, xkb_code, "ignoring out-of-range remote keycode");
+                return;
+            }
+            if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session) {
+                if s.held_keys.contains(&xkb_code) || s.held_keys.len() >= MAX_HELD_KEYS {
+                    return;
+                }
                 s.held_keys.push(xkb_code);
             }
             self.remote_desktop.injecting = true;
-            self.use_real_keyboard();
             self.handle_key(Keycode::new(xkb_code), KeyState::Pressed, InputTime::now());
             self.remote_desktop.injecting = false;
             return;
@@ -604,8 +680,13 @@ impl Ri3 {
             return;
         }
         self.use_real_keyboard();
-        if let Ok(table) = self.key_table()
-            && let Some((code, needs_shift)) = table.find(sym)
+        if let Some(s) = self.remote_desktop.sessions.iter().find(|s| s.session == session)
+            && (s.held_keysyms.iter().any(|(k, ..)| *k == keysym) || s.held_keysyms.len() >= MAX_HELD_KEYSYMS)
+        {
+            return;
+        }
+        if let Ok(found) = self.remote_desktop_key_table().map(|t| t.find(sym))
+            && let Some((code, needs_shift)) = found
         {
             let already_shift = self.seat.get_keyboard().is_some_and(|k| k.modifier_state().shift);
             let press_shift = needs_shift && !already_shift;
@@ -645,9 +726,10 @@ impl Ri3 {
         }
         let current = self.seat.get_pointer().map(|p| p.current_location()).unwrap_or_default();
         let pos = self.clamp_to_outputs(current, (x, y).into());
-        if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session)
-            && !s.held_touches.contains(&slot)
-        {
+        if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session) {
+            if s.held_touches.contains(&slot) || s.held_touches.len() >= MAX_HELD_TOUCHES {
+                return;
+            }
             s.held_touches.push(slot);
         }
         self.remote_desktop.injecting = true;
@@ -687,7 +769,7 @@ impl Ri3 {
     }
 
     pub fn remote_desktop_touch_cancel(&mut self, session: &str) {
-        if !self.may_inject(session, DEV_TOUCHSCREEN) {
+        if !self.may_release_held(session, DEV_TOUCHSCREEN) {
             return;
         }
         if let Some(s) = self.remote_desktop.sessions.iter_mut().find(|s| s.session == session) {
@@ -699,7 +781,7 @@ impl Ri3 {
     }
 
     pub fn remote_desktop_touch_frame(&mut self, session: &str) {
-        if !self.may_inject(session, DEV_TOUCHSCREEN) {
+        if !self.may_release_held(session, DEV_TOUCHSCREEN) {
             return;
         }
         self.remote_desktop.injecting = true;
@@ -829,5 +911,21 @@ mod tests {
         let no_cast = build_restore_data(DEV_KEYBOARD, None);
         assert_eq!(parse_restore_data(&no_cast), Some((DEV_KEYBOARD, None)));
         assert_eq!(parse_restore_data("{\"kind\":\"other\"}"), None);
+    }
+
+    #[test]
+    fn rate_limiter_caps_burst_and_refills() {
+        let t0 = Instant::now();
+        let mut limiter = RateLimiter::new(t0);
+        for _ in 0..RATE_LIMIT_BURST as usize {
+            assert!(limiter.allow(t0));
+        }
+        assert!(!limiter.allow(t0));
+        // After 10 ms at 2000 events/s, 20 tokens are refilled.
+        let t1 = t0 + std::time::Duration::from_millis(10);
+        for _ in 0..20 {
+            assert!(limiter.allow(t1));
+        }
+        assert!(!limiter.allow(t1));
     }
 }

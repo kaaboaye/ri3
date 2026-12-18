@@ -325,17 +325,17 @@ impl Ri3 {
         Some(self.cast_source(&cast.target).map_or(cast.geometry.rect, |(_, g)| g.rect))
     }
 
-    /// EIS absolute coordinate regions for the casts belonging to `session`.
-    pub fn cast_regions_for_session(&self, session: &str) -> Vec<crate::eis::EisRegion> {
+    /// EIS absolute coordinate regions for the casts belonging to `session` (signed logical coordinates).
+    pub fn cast_regions_for_session(&self, session: &str) -> Vec<crate::eis::RawEisRegion> {
         self.screencast
             .casts
             .iter()
             .filter(|c| c.session == session)
             .map(|c| {
                 let geo = self.cast_source(&c.target).map_or(c.geometry, |(_, g)| g);
-                crate::eis::EisRegion {
-                    offset_x: geo.rect.x.max(0) as u32,
-                    offset_y: geo.rect.y.max(0) as u32,
+                crate::eis::RawEisRegion {
+                    x: geo.rect.x,
+                    y: geo.rect.y,
                     width: geo.rect.width.max(1) as u32,
                     height: geo.rect.height.max(1) as u32,
                     scale: geo.scale as f32,

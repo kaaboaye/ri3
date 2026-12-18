@@ -14,6 +14,7 @@ mod shared;
 pub mod supervisor;
 mod typing;
 mod wait;
+pub use typing::KeyTable;
 
 use std::path::PathBuf;
 use std::rc::Rc;

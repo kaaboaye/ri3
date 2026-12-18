@@ -261,6 +261,7 @@ impl Ri3 {
                 if before.num_lock || before.caps_lock {
                     self.set_key_locks(Some(before.num_lock), Some(before.caps_lock));
                 }
+                self.eis_update_keymap();
             }
             Err(err) => tracing::error!(?xkb, ?err, "invalid keyboard layout, keeping the previous one"),
         }

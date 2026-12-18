@@ -38,7 +38,7 @@ pub type ZoneTuple = (u32, u32, i32, i32);
 pub type ZonesReply = (Vec<ZoneTuple>, u32);
 
 pub enum InputCaptureRequest {
-    Create { session: String, app_id: String },
+    Create { session: String, app_id: String, reply: oneshot::Sender<bool> },
     Start(StartRequest),
     GetZones { session: String, reply: oneshot::Sender<Option<ZonesReply>> },
     SetPointerBarriers {
@@ -96,10 +96,16 @@ impl InputCapturePortal {
         if !self.sessions.add(server, &session_handle).await {
             return Ok((FAILED, Vardict::new()));
         }
+        let (reply, created) = oneshot::channel();
         self.sessions.tell_compositor(ToCompositor::InputCapture(InputCaptureRequest::Create {
             session: path.clone(),
             app_id: app_id.clone(),
+            reply,
         }));
+        if !created.await.unwrap_or(false) {
+            self.sessions.remove(server, &path).await;
+            return Ok((FAILED, Vardict::new()));
+        }
         let capabilities = options.get("capabilities").and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
         if capabilities == 0 {
             return Ok((FAILED, Vardict::new()));
@@ -145,10 +151,16 @@ impl InputCapturePortal {
         if !self.sessions.add(server, &session_handle).await {
             return Err(zbus::fdo::Error::Failed("cannot export session".into()));
         }
+        let (reply, created) = oneshot::channel();
         self.sessions.tell_compositor(ToCompositor::InputCapture(InputCaptureRequest::Create {
-            session: path,
+            session: path.clone(),
             app_id,
+            reply,
         }));
+        if !created.await.unwrap_or(false) {
+            self.sessions.remove(server, &path).await;
+            return Err(zbus::fdo::Error::Failed("too many input capture sessions".into()));
+        }
         Ok(Vardict::new())
     }
 

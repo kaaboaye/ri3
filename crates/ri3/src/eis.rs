@@ -35,8 +35,19 @@ pub const DEV_KEYBOARD: u32 = 1;
 pub const DEV_POINTER: u32 = 2;
 pub const DEV_TOUCHSCREEN: u32 = 4;
 
+/// Signed logical rectangle before normalization to unsigned EIS region offsets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawEisRegion {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    pub mapping_id: Option<String>,
+}
+
 /// A logical coordinate region advertised on absolute EIS devices (outputs or screen-cast streams).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EisRegion {
     pub offset_x: u32,
     pub offset_y: u32,
@@ -44,6 +55,25 @@ pub struct EisRegion {
     pub height: u32,
     pub scale: f32,
     pub mapping_id: Option<String>,
+}
+
+/// Shifts signed logical rectangles so all offsets are non-negative for EIS, returning the `(origin_x, origin_y)`
+/// to add back to incoming absolute coordinates.
+pub fn normalize_regions(raw: &[RawEisRegion]) -> ((i32, i32), Vec<EisRegion>) {
+    let min_x = raw.iter().map(|r| r.x).min().unwrap_or(0).min(0);
+    let min_y = raw.iter().map(|r| r.y).min().unwrap_or(0).min(0);
+    let regions = raw
+        .iter()
+        .map(|r| EisRegion {
+            offset_x: (i64::from(r.x) - i64::from(min_x)).max(0) as u32,
+            offset_y: (i64::from(r.y) - i64::from(min_y)).max(0) as u32,
+            width: r.width.max(1),
+            height: r.height.max(1),
+            scale: r.scale,
+            mapping_id: r.mapping_id.clone(),
+        })
+        .collect();
+    ((min_x, min_y), regions)
 }
 
 /// Which portal owns an EIS connection and what device types were granted to it.
@@ -98,6 +128,10 @@ struct EisClient {
     touch: Option<Device>,
     /// True while a receiver client is receiving captured events (`start_emulating` sent).
     emulating: bool,
+    /// Last `start_emulating` sequence number (reused if keyboard device is recreated on layout change).
+    last_sequence: u32,
+    /// Signed logical origin added back to absolute coordinates from this client (supports negative monitor positions).
+    region_origin: (i32, i32),
     /// Evdev keys currently pressed on a receiver client, released on `stop_emulating`.
     receiver_keys: Vec<u32>,
     /// Evdev buttons currently pressed on a receiver client, released on `stop_emulating`.
@@ -115,8 +149,18 @@ pub struct EisServer {
 }
 
 impl EisServer {
-    pub fn has_receiver(&self, session: &str) -> bool {
-        self.clients.iter().any(|c| matches!(&c.role, EisRole::Receiver { session: s, .. } if s == session))
+    /// Whether `session` already has an active EIS connection (at most one per session).
+    pub fn has_session(&self, session: &str) -> bool {
+        self.clients.iter().any(|c| c.role.session() == session)
+    }
+
+    /// Whether `session` has a connected EIS receiver with at least one bound virtual device ready to receive events.
+    pub fn has_ready_receiver(&self, session: &str) -> bool {
+        self.clients.iter().any(|c| {
+            matches!(&c.role, EisRole::Receiver { session: s, .. } if s == session)
+                && c.connection.is_some()
+                && (c.keyboard.is_some() || c.pointer.is_some())
+        })
     }
 }
 
@@ -146,6 +190,9 @@ fn seat_capabilities(role: &EisRole) -> BitFlags<DeviceCapability> {
 impl Ri3 {
     /// Creates an EIS socketpair for a portal session, attaches the server end to calloop, and returns the client fd.
     pub fn eis_connect(&mut self, role: EisRole) -> Result<OwnedFd, String> {
+        if self.eis.has_session(role.session()) {
+            return Err("session already has an active EIS connection".into());
+        }
         let (server, client) = UnixStream::pair().map_err(|err| format!("socketpair failed: {err}"))?;
         server.set_nonblocking(true).map_err(|err| format!("nonblocking failed: {err}"))?;
         let context = eis::Context::new(server).map_err(|err| format!("EIS context failed: {err}"))?;
@@ -168,6 +215,8 @@ impl Ri3 {
             pointer_abs: None,
             touch: None,
             emulating: false,
+            last_sequence: 0,
+            region_origin: (0, 0),
             receiver_keys: Vec::new(),
             receiver_buttons: Vec::new(),
             scroll: PendingScroll::default(),
@@ -199,8 +248,16 @@ impl Ri3 {
             conn.disconnected(DisconnectReason::Disconnected, None);
             let _ = conn.flush();
         }
-        if let EisRole::Sender { session, .. } = &client.role {
-            self.remote_desktop_release_held(session);
+        match &client.role {
+            EisRole::Sender { session, .. } => {
+                self.remote_desktop_release_held(session);
+            }
+            EisRole::Receiver { session, .. } => {
+                if self.input_capture.active_session() == Some(session.as_str()) {
+                    tracing::info!(id, session = %session, "EIS receiver disconnected during active capture, releasing");
+                    self.deactivate_input_capture(true);
+                }
+            }
         }
     }
 
@@ -261,6 +318,7 @@ impl Ri3 {
             EisRequest::DeviceClosed(closed) => {
                 closed.device.remove();
                 let _ = connection.flush();
+                let mut receiver_session = None;
                 if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
                     if client.keyboard.as_ref() == Some(&closed.device) {
                         client.keyboard = None;
@@ -274,6 +332,15 @@ impl Ri3 {
                     if client.touch.as_ref() == Some(&closed.device) {
                         client.touch = None;
                     }
+                    if let EisRole::Receiver { session, .. } = &client.role {
+                        receiver_session = Some(session.clone());
+                    }
+                }
+                if let Some(session) = receiver_session
+                    && self.input_capture.active_session() == Some(session.as_str())
+                    && !self.eis.has_ready_receiver(&session)
+                {
+                    self.deactivate_input_capture(true);
                 }
             }
             EisRequest::DeviceStopEmulating(_) => {
@@ -289,11 +356,11 @@ impl Ri3 {
                 }
             }
             EisRequest::PointerMotionAbsolute(ev) => {
-                if let Some(session) = self.eis_sender_session(id) {
+                if let Some((session, origin)) = self.eis_sender_session_and_origin(id) {
                     self.remote_desktop_pointer_motion_absolute_logical(
                         &session,
-                        f64::from(ev.dx_absolute),
-                        f64::from(ev.dy_absolute),
+                        f64::from(ev.dx_absolute) + f64::from(origin.0),
+                        f64::from(ev.dy_absolute) + f64::from(origin.1),
                     );
                 }
             }
@@ -341,16 +408,26 @@ impl Ri3 {
                 }
             }
             EisRequest::TouchDown(ev) => {
-                if let Some(session) = self.eis_sender_session(id) {
-                    self.remote_desktop_touch_down_logical(&session, ev.touch_id, f64::from(ev.x), f64::from(ev.y));
+                if let Some((session, origin)) = self.eis_sender_session_and_origin(id) {
+                    self.remote_desktop_touch_down_logical(
+                        &session,
+                        ev.touch_id,
+                        f64::from(ev.x) + f64::from(origin.0),
+                        f64::from(ev.y) + f64::from(origin.1),
+                    );
                     if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
                         client.touch_dirty = true;
                     }
                 }
             }
             EisRequest::TouchMotion(ev) => {
-                if let Some(session) = self.eis_sender_session(id) {
-                    self.remote_desktop_touch_motion_logical(&session, ev.touch_id, f64::from(ev.x), f64::from(ev.y));
+                if let Some((session, origin)) = self.eis_sender_session_and_origin(id) {
+                    self.remote_desktop_touch_motion_logical(
+                        &session,
+                        ev.touch_id,
+                        f64::from(ev.x) + f64::from(origin.0),
+                        f64::from(ev.y) + f64::from(origin.1),
+                    );
                     if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
                         client.touch_dirty = true;
                     }
@@ -389,6 +466,13 @@ impl Ri3 {
     fn eis_sender_session(&self, id: u64) -> Option<String> {
         self.eis.clients.iter().find(|c| c.id == id).and_then(|c| match &c.role {
             EisRole::Sender { session, .. } => Some(session.clone()),
+            EisRole::Receiver { .. } => None,
+        })
+    }
+
+    fn eis_sender_session_and_origin(&self, id: u64) -> Option<(String, (i32, i32))> {
+        self.eis.clients.iter().find(|c| c.id == id).and_then(|c| match &c.role {
+            EisRole::Sender { session, .. } => Some((session.clone(), c.region_origin)),
             EisRole::Receiver { .. } => None,
         })
     }
@@ -442,13 +526,15 @@ impl Ri3 {
     fn eis_bind(&mut self, id: u64, seat: Seat, requested: BitFlags<DeviceCapability>, connection: &mut Connection) {
         let Some(role) = self.eis.clients.iter().find(|c| c.id == id).map(|c| c.role.clone()) else { return };
         let allowed = seat_capabilities(&role) & requested;
-        let regions = match &role {
+        let raw_regions = match &role {
             EisRole::Sender { session, .. } => self.remote_desktop_regions(session),
             EisRole::Receiver { .. } => self.eis_output_regions(),
         };
+        let (origin, regions) = normalize_regions(&raw_regions);
         let keymap = self.seat.get_keyboard().map(|k| k.keymap_file());
 
         let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) else { return };
+        client.region_origin = origin;
 
         // Keyboard device.
         let want_kbd = allowed.contains(DeviceCapability::Keyboard);
@@ -508,16 +594,74 @@ impl Ri3 {
         }
 
         let _ = connection.flush();
+        if let EisRole::Receiver { session, .. } = &role
+            && self.input_capture.active_session() == Some(session.as_str())
+            && !self.eis.has_ready_receiver(session)
+        {
+            self.deactivate_input_capture(true);
+        }
     }
 
-    pub fn eis_output_regions(&self) -> Vec<EisRegion> {
+    /// Recreates EIS keyboard devices with the current seat keymap after a layout change.
+    pub fn eis_update_keymap(&mut self) {
+        let Some(keymap) = self.seat.get_keyboard().map(|k| k.keymap_file()) else { return };
+        let modifiers = self.serialized_modifiers();
+        let time = now_micros();
+        for client in &mut self.eis.clients {
+            if client.keyboard.is_none() {
+                continue;
+            }
+            let (Some(seat), Some(conn)) = (&client.seat, &client.connection) else { continue };
+            if client.emulating {
+                if !client.receiver_keys.is_empty()
+                    && let Some(kbd) = &client.keyboard
+                    && let Some(iface) = kbd.interface::<eis::Keyboard>()
+                {
+                    for key in client.receiver_keys.drain(..) {
+                        iface.key(key, EisKeyState::Released);
+                    }
+                    kbd.frame(time);
+                }
+                if let Some(kbd) = &client.keyboard {
+                    kbd.stop_emulating();
+                }
+            }
+            if let Some(old) = client.keyboard.take() {
+                old.remove();
+            }
+            let device = seat.add_device(
+                Some("ri3-keyboard"),
+                DeviceType::Virtual,
+                BitFlags::from(DeviceCapability::Keyboard),
+                |dev| {
+                    if let Some(kbd) = dev.interface::<eis::Keyboard>()
+                        && let Err(err) = keymap.with_fd(false, |fd, size| kbd.keymap(KeymapType::Xkb, size as u32, fd))
+                    {
+                        tracing::warn!(%err, "cannot send updated keymap to EIS client");
+                    }
+                },
+            );
+            device.resumed();
+            if client.emulating {
+                device.start_emulating(client.last_sequence);
+                if let Some(iface) = device.interface::<eis::Keyboard>() {
+                    let (depressed, latched, locked, group) = modifiers;
+                    conn.with_next_serial(|serial| iface.modifiers(serial, depressed, locked, latched, group));
+                }
+            }
+            client.keyboard = Some(device);
+            let _ = conn.flush();
+        }
+    }
+
+    pub fn eis_output_regions(&self) -> Vec<RawEisRegion> {
         self.space
             .outputs()
             .filter_map(|o| {
                 let geo = self.space.output_geometry(o)?;
-                Some(EisRegion {
-                    offset_x: geo.loc.x.max(0) as u32,
-                    offset_y: geo.loc.y.max(0) as u32,
+                Some(RawEisRegion {
+                    x: geo.loc.x,
+                    y: geo.loc.y,
                     width: geo.size.w.max(1) as u32,
                     height: geo.size.h.max(1) as u32,
                     scale: o.current_scale().fractional_scale() as f32,
@@ -536,6 +680,7 @@ impl Ri3 {
                 continue;
             }
             client.emulating = true;
+            client.last_sequence = sequence;
             if let Some(kbd) = &client.keyboard {
                 kbd.start_emulating(sequence);
                 if let Some(iface) = kbd.interface::<eis::Keyboard>()
@@ -707,5 +852,38 @@ fn add_regions(device: &Device, regions: &[EisRegion]) {
             raw.region_mapping_id(mapping_id);
         }
         raw.region(region.offset_x, region.offset_y, region.width, region.height, region.scale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_regions_shifts_negative_monitor_positions() {
+        let raw = vec![
+            RawEisRegion { x: -1920, y: -100, width: 1920, height: 1080, scale: 1.0, mapping_id: None },
+            RawEisRegion { x: 0, y: 0, width: 1920, height: 1080, scale: 2.0, mapping_id: Some("1".into()) },
+        ];
+        let (origin, norm) = normalize_regions(&raw);
+        assert_eq!(origin, (-1920, -100));
+        assert_eq!(norm[0].offset_x, 0);
+        assert_eq!(norm[0].offset_y, 0);
+        assert_eq!(norm[1].offset_x, 1920);
+        assert_eq!(norm[1].offset_y, 100);
+        // Incoming absolute coordinate (2020, 200) + origin (-1920, -100) maps back to logical (100, 100).
+        assert_eq!((2020 + origin.0, 200 + origin.1), (100, 100));
+    }
+
+    #[test]
+    fn normalize_regions_keeps_non_negative_positions() {
+        let raw = vec![
+            RawEisRegion { x: 0, y: 0, width: 1280, height: 720, scale: 1.0, mapping_id: None },
+            RawEisRegion { x: 1280, y: 0, width: 1280, height: 720, scale: 1.0, mapping_id: None },
+        ];
+        let (origin, norm) = normalize_regions(&raw);
+        assert_eq!(origin, (0, 0));
+        assert_eq!(norm[0].offset_x, 0);
+        assert_eq!(norm[1].offset_x, 1280);
     }
 }

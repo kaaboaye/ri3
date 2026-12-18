@@ -239,7 +239,6 @@ impl Ri3 {
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(Default::default(), 600, 25)?;
         seat.add_pointer();
-        seat.add_touch();
 
         let display_name = options.supervisor.map(crate::agent::display_name);
         let socket_name = Self::listen_wayland(display, &loop_handle, keeper.as_ref(), display_name.as_deref())?;
@@ -660,7 +659,7 @@ impl Ri3 {
         if let Some(hit) = self.lock_surface_under(pos) {
             return hit;
         }
-        if self.prompts.is_open() {
+        if self.prompts.is_open() || self.input_capture.is_capturing_capability(crate::eis::DEV_POINTER) {
             return None;
         }
         if let Some(hit) = self.input_method.popup_under(pos) {
