@@ -24,8 +24,12 @@ usage: ri3-agent session start NAME | session stop NAME | session list
        ri3-agent [--session NAME] mcp
 
 actions (coordinates are pixels of the session's screenshots):
-  screenshot [-o FILE] [--scale S]     save a PNG and print its path and size (scale 0.25-1.0, default 1.0)
-  zoom X0 Y0 X1 Y1 [-o FILE]           full-resolution crop of a region
+  screenshot [-o FILE] [--scale S] [--settle MODE]
+                                       save a PNG and print its path and size (scale 0.25-1.0, default 1.0); it waits
+                                       for the app's reaction (MODE reaction, the default), only for what it drew for
+                                       the input (input), or not at all (none)
+  zoom X0 Y0 X1 Y1 [-o FILE] [--settle MODE]
+                                       full-resolution crop of a region
   left_click|right_click|middle_click|double_click|triple_click [X Y] [--mod ctrl+shift]
   left_click_drag X0 Y0 X1 Y1
   mouse_move X Y
@@ -49,10 +53,13 @@ actions (coordinates are pixels of the session's screenshots):
                                        wait until a matching window is open and drawn
   expect_focus [--title T] [--app-id A] [--regex]
                                        succeed only if the focused window matches (else code focus_changed)
-  wait_for_change [X0 Y0 X1 Y1] [--timeout S]
-                                       wait until pixels in the region (or whole screen) change
+  wait_for_change X0 Y0 X1 Y1 [--timeout S]
+                                       wait until pixels in the region change (without one: anything on the screen,
+                                       even a blinking text cursor)
+  wait_for_idle [--timeout S]          wait until the focused window took all input and drew nothing for 0.1 s
   batch [-o FILE]                      run the actions in the JSON on stdin, in one go; stops at the first that fails:
                                        {\"actions\": [{\"action\": \"key\", \"text\": \"ctrl+l\"}, …], \"screenshot\": true}
+                                       (\"settle\": \"input\" for a quicker picture after typing or scrolling)
 
   user-screenshot [-o FILE]            screenshot of the user's own screen (not a session; for tests)
 
@@ -151,6 +158,17 @@ fn main() -> ExitCode {
         rest.remove(i);
     }
 
+    let mut settle = None;
+    if matches!(action.as_str(), "screenshot" | "zoom")
+        && let Some(i) = rest.iter().position(|a| a == "--settle")
+    {
+        if i + 1 >= rest.len() {
+            return usage();
+        }
+        settle = Some(rest.remove(i + 1));
+        rest.remove(i);
+    }
+
     let params = match action.as_str() {
         "screenshot" => {
             if let Some(i) = rest.iter().position(|a| a == "--scale") {
@@ -165,6 +183,11 @@ fn main() -> ExitCode {
                 return usage();
             }
         }
+        "wait_for_idle" => match (rest.first().map(String::as_str), rest.get(1).and_then(|s| s.parse::<f64>().ok())) {
+            (Some("--timeout"), Some(secs)) if rest.len() == 2 => json!({ "timeout": secs }),
+            (None, _) => json!({}),
+            _ => return usage(),
+        },
         "cursor_position" | "windows" | "session_status" => json!({}),
         "wait_for_control" => match rest.first().map(|s| s.parse::<f64>()) {
             Some(Ok(secs)) => json!({ "timeout": secs }),
@@ -318,6 +341,10 @@ fn main() -> ExitCode {
         }
         _ => return usage(),
     };
+    let mut params = params;
+    if let Some(settle) = settle {
+        params["settle"] = json!(settle);
+    }
 
     match actions::run(&session, &action, &params) {
         Ok(reply) if matches!(action.as_str(), "screenshot" | "zoom" | "batch") => save_image(reply, output_file, &session),

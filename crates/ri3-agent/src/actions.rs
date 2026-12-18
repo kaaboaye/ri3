@@ -1,6 +1,7 @@
 //! The Computer Use actions, shared by the CLI and the MCP server. Names and parameters follow Anthropic's
 //! computer-use toolset so harnesses can map them one to one.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -24,10 +25,24 @@ const LAUNCH: Duration = Duration::from_secs(5);
 const HANDED_OVER: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(50);
 
-/// Long texts are typed in pieces of so many characters, with a pause between them: an app that does not keep up
-/// with its input loses its connection.
+/// Long texts are typed in pieces of so many characters. A session ri3 from before it waited for the app (`paced`) gets
+/// a pause between them: an app that does not keep up with its input loses its connection.
 const PIECE: usize = 200;
 const PIECE_PAUSE: Duration = Duration::from_millis(40);
+
+/// Return after typing waits until the app is ready for it (see [`submit_guard`]), at most so long.
+const SUBMIT_PATIENCE: f64 = 1.0;
+
+thread_local! {
+    /// Whether the last input was typed text.
+    static TYPED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Actions that give the apps input. A batch with some ends when the apps took it all (see `sync`).
+const INPUT: [&str; 14] = [
+    "mouse_move", "left_click", "right_click", "middle_click", "double_click", "triple_click", "left_mouse_down",
+    "left_mouse_up", "left_click_drag", "scroll", "type", "key", "hold_key", "key_down",
+];
 /// How long typing may take in ri3, and how often to ask whether it is done.
 const TYPING: Duration = Duration::from_secs(30);
 const TYPING_POLL: Duration = Duration::from_millis(5);
@@ -60,19 +75,34 @@ fn at() -> Value {
     json!({ "coordinate": coordinate("[x, y] in screenshot pixels") })
 }
 
+fn settle_param() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["reaction", "input", "none"],
+        "description": "how long the picture waits after the last action. \"reaction\" (default): until the app took \
+                        the input, drew, and showed no later reaction for ~0.25 s (dialogs, page updates, suggestions). \
+                        \"input\": only until it took the input and drew that (~0.05 s): for typing, scrolling, moving \
+                        the text cursor. \"none\": at once",
+    })
+}
+
 pub const ACTIONS: &[Action] = &[
     Action {
         name: "screenshot",
         description: "Take a settled screenshot of the session (default full 1280x800). Coordinates of all other actions are always in full 1280x800 pixels. Prefer ending a batch with screenshot: true instead of calling this separately after actions.",
         params: || json!({
             "scale": { "type": "number", "description": "optional scale factor 0.25-1.0 for a smaller preview image (default 1.0); action coordinates stay in 1280x800 pixels" },
+            "settle": settle_param(),
         }),
         required: &[],
     },
     Action {
         name: "zoom",
         description: "Settled screenshot of a region at full resolution, for reading small text. Can also be requested at the end of a batch.",
-        params: || json!({ "region": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "[x0, y0, x1, y1] in screenshot pixels" } }),
+        params: || json!({
+            "region": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "[x0, y0, x1, y1] in screenshot pixels" },
+            "settle": settle_param(),
+        }),
         required: &["region"],
     },
     Action { name: "left_click", description: "Click the left mouse button.", params: click, required: &[] },
@@ -193,20 +223,32 @@ pub const ACTIONS: &[Action] = &[
     },
     Action {
         name: "wait_for_change",
-        description: "Wait until pixels inside a rectangle (or the whole screen if region is omitted) change. Useful inside \
-                      batch after clicking a button or submitting a form.",
+        description: "Wait until pixels inside a region change, e.g. where a result, a message or a list will appear. \
+                      Always give the region: without one any change counts, also a blinking text cursor or a hover \
+                      effect, and it returns within milliseconds. Useful inside batch after clicking a button or \
+                      submitting a form.",
         params: || json!({
-            "region": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "[x0, y0, x1, y1] in screenshot pixels; defaults to the whole screen" },
+            "region": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "[x0, y0, x1, y1] in screenshot pixels: the part of the screen that will change. Without it, the whole screen (any change, even a blinking text cursor)" },
             "timeout": { "type": "number", "description": "seconds to wait, default 5" },
         }),
         required: &[],
     },
     Action {
+        name: "wait_for_idle",
+        description: "Wait until the window with the focus has taken all input and stopped changing (nothing drawn for \
+                      0.1 s). Use inside batch before a key that submits what was just typed (Return in a file dialog, \
+                      a form with suggestions), or after opening a dialog, so the app is ready for it.",
+        params: || json!({ "timeout": { "type": "number", "description": "seconds to wait, default 5" } }),
+        required: &[],
+    },
+    Action {
         name: "batch",
         description: "Run several actions in a row in one call — the fastest way to drive an app. Combine actions with \
-                      wait_for_window, expect_focus and wait_for_change to run multi-step flows without round trips, and end \
-                      with screenshot: true or zoom to get the settled picture after the last action. Stops at the first \
-                      failure (reporting failed_at, done and code) and still takes the final picture if requested.",
+                      wait_for_window, expect_focus, wait_for_change (with a region) and wait_for_idle to run multi-step \
+                      flows without round trips, and end with screenshot: true or zoom to get the settled picture after \
+                      the last action. Input goes at the pace of the app. Stops at the first failure (reporting \
+                      failed_at, done and code, e.g. window_gone if the window crashed) and still takes the final \
+                      picture if requested.",
         params: || json!({
             "actions": {
                 "type": "array",
@@ -218,6 +260,7 @@ pub const ACTIONS: &[Action] = &[
             "screenshot": { "type": "boolean", "description": "end with a screenshot once the picture settles after the last action" },
             "screenshot_scale": { "type": "number", "description": "optional scale factor 0.25-1.0 for the final screenshot (default 1.0)" },
             "zoom": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "end with this region at full resolution instead" },
+            "settle": settle_param(),
         }),
         required: &["actions"],
     },
@@ -233,6 +276,15 @@ pub fn find(name: &str) -> Option<&'static Action> {
 /// Runs an action against a session. What takes time (waiting, holding a key, typing long texts) is timed here, so ri3
 /// never blocks.
 pub fn run(session: &str, name: &str, params: &Value) -> Reply {
+    let reply = run_action(session, name, params);
+    if INPUT.contains(&name) {
+        let typed = name == "type" && reply.as_ref().is_ok_and(|r| r["success"] == true);
+        TYPED.set(typed);
+    }
+    reply
+}
+
+fn run_action(session: &str, name: &str, params: &Value) -> Reply {
     let mut request = params.clone();
     if !request.is_object() {
         request = json!({});
@@ -254,7 +306,15 @@ pub fn run(session: &str, name: &str, params: &Value) -> Reply {
             to_session(session, json!({ "action": "key_up", "text": text }))
         }
         "type" if params.get("from_command").is_some() => crate::secret::type_output(session, params),
-        "type" => type_text(session, params["text"].as_str().ok_or("type needs text or from_command")?, None),
+        "type" => type_submitting(session, params["text"].as_str().ok_or("type needs text or from_command")?),
+        "key" if is_submit(params["text"].as_str().unwrap_or("")) && TYPED.get() => {
+            let guard = submit_guard(session)?;
+            if guard["success"] != true {
+                return Ok(guard);
+            }
+            request["action"] = json!(name);
+            to_session(session, request)
+        }
         "launch" => {
             request["action"] = json!("launch");
             let reply = to_session(session, request)?;
@@ -266,10 +326,13 @@ pub fn run(session: &str, name: &str, params: &Value) -> Reply {
         }
         "screenshot" | "zoom" => {
             request["action"] = json!(name);
-            request["settle"] = json!(true);
+            let unsettled = params["settle"] == "none";
+            if !params["settle"].is_string() {
+                request["settle"] = json!(true);
+            }
             let reply = to_session(session, request)?;
             // Older ri3 versions ignore `settle` and omit `"settled"` in the reply.
-            if reply["success"] == true && reply.get("settled").is_none() {
+            if reply["success"] == true && reply.get("settled").is_none() && !unsettled {
                 let _guard = crate::timings::enter_settle();
                 std::thread::sleep(Duration::from_millis(SETTLE_MS));
                 let mut retry = params.clone();
@@ -287,6 +350,16 @@ pub fn run(session: &str, name: &str, params: &Value) -> Reply {
             Ok(status)
         }
         "wait_for_control" => wait_for_control(session, params["timeout"].as_f64().unwrap_or(CONTROL_WAIT)),
+        "wait_for_idle" => {
+            request["action"] = json!(name);
+            let reply = to_session(session, request)?;
+            // A session from before it knew: as long as a settled picture takes.
+            if reply["code"] == "unknown_action" {
+                std::thread::sleep(Duration::from_millis(SETTLE_MS));
+                return Ok(json!({ "success": true }));
+            }
+            Ok(reply)
+        }
         "batch" => batch(session, params),
         _ => {
             request["action"] = json!(name);
@@ -295,15 +368,50 @@ pub fn run(session: &str, name: &str, params: &Value) -> Reply {
     }
 }
 
+/// Whether a key combination submits what was typed.
+fn is_submit(combo: &str) -> bool {
+    matches!(combo.to_ascii_lowercase().as_str(), "return" | "enter" | "kp_enter")
+}
+
+/// Before Return after typing: the app has taken the text, and a dialog is done with it. GTK's file chooser, for one,
+/// checks a typed name in the background and ignores Return (and its Save button) until it is done, for ~0.2 s. Other
+/// windows only confirm they took the text, which takes a millisecond or two. Only a window that went away fails it.
+fn submit_guard(session: &str) -> Reply {
+    let reply = to_session(session, json!({ "action": "wait_for_idle", "submit": true, "timeout": SUBMIT_PATIENCE }))?;
+    match reply["code"].as_str() {
+        Some("window_gone" | "user_in_control") => Ok(reply),
+        _ => Ok(json!({ "success": true })),
+    }
+}
+
+/// Types text; a line end at its end submits it, so it waits for the app first (see [`submit_guard`]).
+fn type_submitting(session: &str, text: &str) -> Reply {
+    let text = text.replace("\r\n", "\n");
+    let Some(line) = text.strip_suffix('\n').filter(|line| !line.is_empty() && !line.ends_with('\n')) else {
+        return type_text(session, &text, None);
+    };
+    let reply = type_text(session, line, None)?;
+    if reply["success"] != true {
+        return Ok(reply);
+    }
+    let guard = submit_guard(session)?;
+    if guard["success"] != true {
+        return Ok(guard);
+    }
+    type_text(session, "\n", None)
+}
+
 /// Types text in pieces. `window`: only into the window with this id, which has to keep the focus.
 pub fn type_text(session: &str, text: &str, window: Option<u64>) -> Reply {
     let text: Vec<char> = text.replace("\r\n", "\n").chars().collect();
     let mut typed = 0;
+    let mut paced = false;
     for piece in text.chunks(PIECE) {
-        if typed > 0 {
+        if typed > 0 && !paced {
             std::thread::sleep(PIECE_PAUSE);
         }
-        let mut request = json!({ "action": "type", "text": piece.iter().collect::<String>() });
+        // `wait`: ri3 answers once it is typed.
+        let mut request = json!({ "action": "type", "text": piece.iter().collect::<String>(), "wait": true });
         if let Some(window) = window {
             request["window"] = json!(window);
         }
@@ -315,7 +423,8 @@ pub fn type_text(session: &str, text: &str, window: Option<u64>) -> Reply {
             return Ok(reply);
         }
         typed += piece.len();
-        if reply["typing"].as_u64() != Some(0) {
+        paced = reply["paced"] == true;
+        if !paced && reply["typing"].as_u64() != Some(0) {
             typed_out(session)?;
         }
     }
@@ -411,6 +520,7 @@ fn batch(session: &str, params: &Value) -> Reply {
     }
     reply["done"] = json!(results.iter().filter(|r| r["success"] == true).count());
     reply["results"] = json!(results);
+    let gave_input = actions.iter().any(|a| INPUT.contains(&a["action"].as_str().unwrap_or("")));
     // The picture shows how far it got, also after a failure.
     let picture = match (&params["zoom"], params["screenshot"] == true) {
         (region @ Value::Array(_), _) => Some(json!({ "action": "zoom", "region": region })),
@@ -423,11 +533,19 @@ fn batch(session: &str, params: &Value) -> Reply {
         }
         _ => None,
     };
+    let mode = match &params["settle"] {
+        mode @ Value::String(_) => mode.clone(),
+        _ => json!(true),
+    };
     if let Some(mut picture) = picture.filter(|_| reply["code"] != "no_session") {
-        picture["settle"] = json!(true);
+        picture["settle"] = mode.clone();
         let shot = to_session(session, picture.clone())?;
-        if shot["success"] == true && shot.get("settled").is_some() {
-            reply["settled"] = shot["settled"].clone();
+        // The app went away with input it never took: the batch did not do what it was for.
+        if let Some(note) = shot.get("window_gone").filter(|note| note.is_string()) {
+            gone_at_the_end(&mut reply, actions.len(), note);
+        }
+        if shot["success"] == true && (shot.get("settled").is_some() || mode == "none") {
+            reply["settled"] = shot.get("settled").cloned().unwrap_or(json!(false));
             for key in ["width", "height", "png"] {
                 reply[key] = shot[key].clone();
             }
@@ -445,8 +563,30 @@ fn batch(session: &str, params: &Value) -> Reply {
         } else {
             reply["picture_error"] = shot["error"].clone();
         }
+    } else if gave_input && reply["success"] == true {
+        // Without a picture: the apps took everything, or the batch says why not.
+        let sync = to_session(session, json!({ "action": "sync" }))?;
+        if sync["success"] != true && sync["code"] != "unknown_action" {
+            let note = sync["error"].clone();
+            gone_at_the_end(&mut reply, actions.len(), &note);
+            reply["code"] = sync["code"].clone();
+        }
     }
     Ok(reply)
+}
+
+/// The batch failed after its last action: the app did not take all of it.
+fn gone_at_the_end(reply: &mut Value, len: usize, note: &Value) {
+    if reply["success"] != true {
+        reply["window_gone"] = note.clone();
+        return;
+    }
+    let last = len.saturating_sub(1);
+    reply["success"] = json!(false);
+    reply["failed_at"] = json!(last);
+    reply["done"] = json!(last);
+    reply["code"] = json!("window_gone");
+    reply["error"] = note.clone();
 }
 
 /// Waits a moment for what becomes of a program: windows, or a failure.
