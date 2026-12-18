@@ -76,8 +76,9 @@ impl Ri3 {
         self.frame_clock.scheduled = token.ok().map(|token| (token, due));
     }
 
-    /// How long a new layout may wait for windows to draw a new focus (see `crate::layout`). `None`: not at all.
-    pub fn answer_wait(&self, now: Instant) -> Option<AnswerWait> {
+    /// How long a new layout may wait for windows on the monitor named `output` to draw a new focus (see
+    /// `crate::layout`). `None`: not at all.
+    pub fn answer_wait(&self, now: Instant, output: Option<&str>) -> Option<AnswerWait> {
         let configured = self.layouts.answer_time;
         if configured.is_some_and(|time| time.is_zero()) {
             return None;
@@ -92,7 +93,7 @@ impl Ri3 {
             Backend::Udev(_) => {
                 let action = self.frame_clock.last_action.filter(|_| self.config.config.tearing_on_input);
                 let clock = frame_time();
-                let (deadline, at_once, refresh) = self.udev_frame_deadline(action, clock)?;
+                let (deadline, at_once, refresh) = self.udev_frame_deadline(action, clock, output)?;
                 let worth = configured.unwrap_or(refresh / 2);
                 let deadline = deadline.map(|deadline| now + deadline.saturating_sub(clock));
                 let until = if at_once { deadline.map_or(now + worth, |d| d.min(now + worth)) } else { deadline? };

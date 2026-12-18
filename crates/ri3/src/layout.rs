@@ -82,6 +82,12 @@ pub struct Layouts {
     /// before they are waited for again: some are quick only now and then. Apart for when they were in view and when
     /// they come into view with it (another tab or workspace): some take much longer then.
     slow_answers: HashMap<(WindowId, bool), u8>,
+    /// The monitors that show the windows the layout in flight waits for to draw a new focus: their frames wait for it.
+    /// Others go on at their own pace (a video on another monitor).
+    held_outputs: Vec<String>,
+    /// The layout starts right after the one before was shown, with no frame drawn in between: it does not wait for a
+    /// new focus, so that a stream of changes cannot hold back the picture for longer than one wait.
+    chained: bool,
 }
 
 /// How many quick answers in a row make a slow window worth waiting for again.
@@ -132,6 +138,8 @@ impl Default for Layouts {
             slow: HashSet::new(),
             focus_told: HashMap::new(),
             slow_answers: HashMap::new(),
+            held_outputs: Vec::new(),
+            chained: false,
         }
     }
 }
@@ -151,6 +159,11 @@ impl Layouts {
     /// so that the next frame shows the change complete.
     pub fn holds_frames(&self) -> bool {
         self.transactions.is_in_flight() && self.transactions.missing().is_empty() && !self.transactions.unanswered().is_empty()
+    }
+
+    /// Like [`Layouts::holds_frames`], for the monitor named `output` only.
+    pub fn holds_frames_on(&self, output: &str) -> bool {
+        self.held_outputs.iter().any(|o| o == output) && self.holds_frames()
     }
 }
 
@@ -198,6 +211,9 @@ impl Ri3 {
                 .iter()
                 .map(|&(id, serial, expect)| (id, serial, if slow(&id, expect) { Expect::Nothing } else { expect }))
                 .collect();
+            let answered = included.iter().filter(|c| matches!(c.2, Expect::Answer(_)));
+            let held_outputs = answered.filter_map(|c| output_of(&layout, c.0)).map(str::to_owned).collect();
+            self.layouts.held_outputs = held_outputs;
             if !self.layouts.transactions.begin(layout, included, now, now + self.layouts.timeout) {
                 self.arm_layout_timer();
                 return;
@@ -415,7 +431,9 @@ impl Ri3 {
             self.client_compositor_state(&commit.client).blocker_cleared(self, &dh);
         }
         self.show_layout();
+        self.layouts.chained = true;
         self.start_layouts();
+        self.layouts.chained = false;
     }
 
     /// Puts the windows where the current layout has them.
@@ -465,7 +483,8 @@ impl Ri3 {
     ) -> (Vec<(WindowId, u32, Expect)>, Vec<WindowId>) {
         let mut configured = Vec::new();
         let mut woken = Vec::new();
-        let mut answer_wait = None;
+        // How long windows on each monitor may be waited for, asked once per monitor.
+        let mut answer_waits: Vec<(Option<&str>, Option<AnswerWait>)> = Vec::new();
         // A window gains or loses the focus that cannot be waited for (see below).
         let mut unwaited_focus = false;
         for p in &layout.windows {
@@ -501,7 +520,15 @@ impl Ri3 {
             // A window that has not drawn the last size it was asked for yet is busy with that first.
             } else if focus && seen && !self.layouts.asked.contains_key(&p.window) {
                 let in_view = self.space.element_location(window).is_some();
-                let wait = *answer_wait.get_or_insert_with(|| self.answer_wait(now));
+                let output = output_of(layout, p.window);
+                let wait = match answer_waits.iter().find(|(o, _)| *o == output) {
+                    Some(&(_, wait)) => wait,
+                    None => {
+                        let wait = if self.layouts.chained { None } else { self.answer_wait(now, output) };
+                        answer_waits.push((output, wait));
+                        wait
+                    }
+                };
                 match wait {
                     Some(wait) => {
                         self.layouts.focus_told.insert(p.window, FocusTold { serial, since: now, in_view, worth: wait.worth });
@@ -522,7 +549,7 @@ impl Ri3 {
             configured.push((p.window, serial, expect));
         }
         // Where waiting delays the picture, it is worth it only if the first frame has every new focus in it.
-        if unwaited_focus && answer_wait.flatten().is_some_and(|wait: AnswerWait| wait.costs) {
+        if unwaited_focus && answer_waits.iter().any(|(_, wait)| wait.is_some_and(|wait| wait.costs)) {
             for (_, _, expect) in &mut configured {
                 if matches!(expect, Expect::Answer(_)) {
                     *expect = Expect::Nothing;
@@ -633,4 +660,10 @@ fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<(Seri
         Some(toplevel.send_configure())
     };
     serial.map(|serial| (serial, focus))
+}
+
+/// The name of the monitor that shows `window` in `layout`.
+fn output_of(layout: &Snapshot, window: WindowId) -> Option<&str> {
+    let shows = |item: &Item| matches!(item, Item::Window { window: w, .. } if *w == window);
+    layout.outputs.iter().find(|o| o.items.iter().any(shows)).map(|o| o.name.as_str())
 }

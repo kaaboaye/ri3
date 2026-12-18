@@ -774,7 +774,9 @@ fn timing(conn: &Connector) -> Timing {
 /// counting while ri3 draws nothing; `None` where it cannot tell (no vblank, as in most virtual machines).
 fn last_vblank(drm: &DrmDevice, conn: &Connector) -> Option<Duration> {
     let reply = drm.wait_vblank(VblankWaitTarget::Relative(0), VblankWaitFlags::empty(), conn.pipe?, 0).ok()?;
-    reply.time()
+    // A time from another clock (the kernel's realtime one, with drm.timestamp_monotonic=0) would have ri3 wait for a
+    // refresh that never comes. amdgpu gives the end of the blanking, which may be a little ahead.
+    reply.time().filter(|&time| time <= frame_time() + timing(conn).refresh)
 }
 
 /// Whether a frame failed because the kernel rejected the display state.
@@ -1420,7 +1422,6 @@ impl Ri3 {
         if !udev.session.is_active() || udev.interrupted {
             return; // Resuming redraws everything.
         }
-        let held = self.layouts.holds_frames();
         let mut ready = Vec::new();
         for (&node, device) in &mut udev.devices {
             for (&crtc, conn) in &mut device.connectors {
@@ -1429,13 +1430,12 @@ impl Ri3 {
                     self.loop_handle.remove(token);
                     conn.frame = FrameState::Idle;
                 }
-                if conn.redraw && conn.surface.is_some() && !conn.powered_off && matches!(conn.frame, FrameState::Idle) {
+                // A monitor whose frame waits for the layout is drawn when the layout is shown.
+                let held = self.layouts.holds_frames_on(&conn.output.name());
+                if conn.redraw && conn.surface.is_some() && !conn.powered_off && matches!(conn.frame, FrameState::Idle) && !held {
                     ready.push(OutputId { node, crtc });
                 }
             }
-        }
-        if held {
-            return; // Drawn when the layout is shown.
         }
         for id in ready {
             self.render_when_due(id, None);
@@ -1446,14 +1446,15 @@ impl Ri3 {
     /// nobody knows when that is, when the frame may flip without waiting for it, and for video and games, which keep
     /// their own pace. `vblank`: the one that just was, if known.
     fn render_when_due(&mut self, id: OutputId, vblank: Option<Duration>) {
-        if self.layouts.holds_frames() {
-            return;
-        }
         let Backend::Udev(udev) = &self.backend else { return };
         let Some(output) = udev.devices.get(&id.node).and_then(|d| d.connectors.get(&id.crtc)).map(|c| c.output.clone())
         else {
             return;
         };
+        // Nothing to draw on a monitor that is not part of the desktop (it has no renderer): no timer that comes back.
+        if self.layouts.holds_frames_on(&output.name()) || self.space.output_geometry(&output).is_none() {
+            return;
+        }
         let own_pace = self.shows_moving_pictures(&output) || self.tearing_window_on(&output).is_some();
         let action = self.frame_clock.last_action.filter(|_| self.config.config.tearing_on_input);
         let Backend::Udev(udev) = &mut self.backend else { return };
@@ -1652,7 +1653,7 @@ impl Ri3 {
         if matches!(conn.frame, FrameState::Waiting(..)) {
             conn.frame = FrameState::Idle;
         }
-        if conn.redraw && !self.layouts.holds_frames() {
+        if conn.redraw && !self.layouts.holds_frames_on(&conn.output.name()) {
             self.render_connector(id, paced);
         }
     }
@@ -1660,12 +1661,18 @@ impl Ri3 {
     /// The last moment at which a frame can be started for every lit monitor to show it at its next refresh, by the
     /// kernel's last vblank (see `Ri3::answer_wait`), whether a monitor shows frames as soon as they are drawn (one
     /// that may flip without waiting for vblank, or that does not have one), and the shortest refresh of them all. `None`:
-    /// that moment has passed.
-    pub fn udev_frame_deadline(&self, action: Option<Duration>, now: Duration) -> Option<(Option<Duration>, bool, Duration)> {
+    /// that moment has passed. Only for the monitor named `output`, if given.
+    pub fn udev_frame_deadline(
+        &self,
+        action: Option<Duration>,
+        now: Duration,
+        output: Option<&str>,
+    ) -> Option<(Option<Duration>, bool, Duration)> {
         let Backend::Udev(udev) = &self.backend else { return None };
         let (mut earliest, mut at_once, mut refresh) = (None::<Duration>, false, None::<Duration>);
         for device in udev.devices.values() {
-            for conn in device.connectors.values().filter(|c| c.surface.is_some() && !c.powered_off) {
+            let wanted = |c: &&Connector| output.is_none_or(|name| c.output.name() == name);
+            for conn in device.connectors.values().filter(|c| c.surface.is_some() && !c.powered_off).filter(wanted) {
                 let timing = timing(conn);
                 refresh = Some(refresh.map_or(timing.refresh, |r| r.min(timing.refresh)));
                 let own_pace = self.shows_moving_pictures(&conn.output) || self.tearing_window_on(&conn.output).is_some();
