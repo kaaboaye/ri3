@@ -19,6 +19,7 @@ Goal for speed: no action slower than on i3 without a compositor, every operatio
 | xdg-toplevel-drag (browser tabs dragged out as windows), tablets (tablet-v2), xdg-session-management | subagent "protokoły 3" (Neon) | Next 3 |
 | Portals RemoteDesktop and InputCapture (libei) | subagent "portale" (Neon) | Next 3 |
 | Restarts and saving: the layout saved half a second late (a crash forgets the last change), a restart that sometimes holds the old picture for a second, a window hidden by an empty buffer that comes back empty, the accessibility bus after the first login, `surface missing from known popups` | subagent "restart i drobne" (Neon) | from Later |
+| Moving the mouse costs ri3 a fifth of a core (main thread 21–23 % in htop, another thread 5–8 %, idle 0.7 %; 4K, xfce4-terminal and Chromium): on i3 the X server moves the cursor for almost nothing. Find where it goes (per motion event or per frame), compare with i3 on Xorg moving the same mouse, bring it down | subagent "kursor CPU" (Neon) | reported by the developer with a video 2026-12-18 |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
