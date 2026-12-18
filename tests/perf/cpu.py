@@ -705,6 +705,10 @@ def report(results, desktops, titles, operations):
             print(f"\n  {titles.get(clients, clients)}: doing nothing, per second")
             print(f"  {'':18} {'CPU ms':>7} {'M inst':>7} {'wakeup':>7} {'faults':>7} {'cache':>7} {'L1':>7}")
             for r in idle:
+                if startup := r.get("startup"):
+                    wm = startup["work"].get("wm", {})
+                    print(f"  {r['desktop']} clients still active, sampled again"
+                          f" (first interval: wm {wm.get('wakeups', 0):.2f} wakeups/s, {wm.get('cpu_ms', 0):.2f} ms CPU/s)")
                 for group in GROUPS:
                     w = r["work"].get(group, {})
                     line = f"  {r['desktop'] + ' ' + group:18} {fmt(w.get('cpu_ms'), 7, 2)} {fmt(w.get('instructions'), 7, 2, 1e6)}"

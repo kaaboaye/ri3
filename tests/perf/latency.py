@@ -294,6 +294,13 @@ class Bench:
         idle_seconds = self.desktop.options.idle if self.work.enabled else 0
         time.sleep(3 if idle_seconds else 1.5)
         idle = self.work.idle(idle_seconds)
+        # xfce4-terminal sometimes finishes starting several seconds later. Decide on
+        # client activity alone, never on the result for the window manager. Count the
+        # second interval even if it is busier, so periodic work still fails the check.
+        if idle and clients == "xfce4" and idle["work"].get("clients", {}).get("wakeups"):
+            startup = idle
+            idle = self.work.idle(idle_seconds)
+            idle["startup"] = startup
         if idle:
             self.emit({"desktop": self.desktop.which, "clients": clients, **idle})
         held = self.work.memory()

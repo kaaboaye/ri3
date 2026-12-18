@@ -114,7 +114,9 @@ Run them like every benchmark here while the machine is quiet, and where other a
   `open` about 1 ms, as a new program inherits the counters. `--counters off` for times alone.
 - `doing nothing`: each desktop with its windows, `--idle` seconds (10) before the first round, per second, and which
   threads woke up (`woke`). The sample starts 3 s after the windows open so hidden clients have time to
-  receive a frame callback and finish drawing.
+  receive a frame callback and finish drawing. If xfce4-terminal still wakes up, the benchmark takes one more
+  full interval and always checks that second sample. The first is printed and kept under `startup` in the JSON.
+  Activity of the window manager alone never triggers a retry.
 - Memory: resident and Anonymous (what the programs allocated themselves, as `./health` counts) of each group before
   the first and after the last round. With a constant workload, Anonymous should not grow.
 - `--allocations` loads `allocations.c` into every program of both desktops (LD_PRELOAD: i3, Xvfb, ri3 and all
