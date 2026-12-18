@@ -16,7 +16,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | The rest of Next 1, put together from two agents: frames that answer a key tear at once for 100 ms (finished picture xfce4 resize 24 → 11 ms, foot open 33 → 19), hidden windows configured after the layout is shown (xfce4 tabs 18.6 → 9 ms), the window's background color where it has not drawn yet instead of stretched edges, one option to show layouts at once like X | subagent "dogonić i3" (Opus) | Neon's and Opus's branches; recorded before it goes live |
 | Optimising with the CPU counters (tests/perf/README.md: ri3 does about half the instructions of i3 with its X server and uses fewer cores, but the whole desktop does 10–30 % more, 57 % when a window opens: Wayland clients take new shared-memory buffers for nearly every frame, 2000–4000 page faults an operation, under i3 below 100). Next: release SHM buffers as soon as they are copied, keep pool mappings, SRC instead of OVER where windows are opaque (CPU rendering), no wakeups when idle (1 Hz timer for hidden windows, the session's ping every 5 s), IPC events built only when somebody listens | subagents (Opus, Astra, Neon) | `latency.py --check tests/perf/baseline.json` catches regressions |
-| Portals RemoteDesktop and InputCapture (libei): done, two rounds of security review fixed (Super+Escape and `[Stop]` reachable while capturing, no capture while a key is held, signed `restore_data`, durable revoking, and more). The third round found that an app with a granted EIS session could pass file descriptors that ri3 keeps, or fill ri3's memory; fixed in a patched copy of `reis` (vendor/reis), in the fourth review | subagent "portale" (Opus, after Neon) | the session bus check for all portals is on `main` |
 | Moving the mouse costs ri3 a fifth of a core (main thread 21–23 % in htop, another thread 5–8 %, idle 0.7 %; 4K, xfce4-terminal and Chromium): on i3 the X server moves the cursor for almost nothing. Most of it when the pointer crosses windows (focus follows the mouse: a focus change each time), less but still a lot inside one window. Find where it goes (per motion event or per frame), compare with i3 on Xorg moving the same mouse, bring it down | subagent "kursor CPU" (Neon, then Opus): the review found three things next to the fast path (focus can stick on an old window rectangle, a window opened on a hidden workspace gets no frames, titlebar texts pile up while only the cursor moves on a second monitor), being fixed. In the VM at 1000 Hz: inside a terminal 10.3 → 4.6 % (i3 + Xorg 5.1), crossing windows 23.5 → 8.4 % (6.6), over Chromium 14.4 → 6.4 % (3.8); a cursor move no longer redraws the picture, only the cursor plane (Xorg makes a DRM commit for each of 1000 events a second, ri3 one a refresh) | reported by the developer with a video 2026-12-18 |
 | A standing efficiency suite, so that ri3 stays optimised everywhere, not fixed once: everyday workloads in the VM on the real `udev` backend (idle, moving the mouse at 1000 Hz over a terminal and Chromium, typing, scrolling, a video windowed and fullscreen, dragging and resizing a floating window, switching workspaces, 50 windows, sharing the screen) for ri3 and for i3 on Xorg, counting CPU, instructions, cache misses, wakeups, frames drawn, memory growth; limits against i3 and against the last baseline, a `--check` that fails on a regression, run after changes to rendering or input and every day on `main` | subagent "benchmarki wydajności" (Opus), with the CPU counters | asked by the developer 2026-12-18 |
 | MCP, round 2 (the testing agent, GPT Astra: 8/10 after round 1): a batch of 500 keys can kill the app it types into (ri3 writes faster than the app reads) and then reports success; an emoji typed right after a click can arrive cut to 16 bits (U+1F680 → U+F680) without an error; a dialog ignores Enter that comes too soon (`wait_for_idle`); a batch with a screenshot still waits 260 ms for the picture to settle | subagent "MCP runda 2" (Opus) | after it Astra tests again, until the MCP is the best there is |
@@ -42,7 +41,6 @@ tell the developer what to try, remove the worktree.
    showing a layout at once). GTK on X11 draws a new focus in 4–15 ms, which is GTK and XRender, not ri3 (measured);
    with tearing it often misses half a refresh. XDamage instead of the fixed hold of at most 5 ms was measured: no gain.
 2. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
-3. Portals RemoteDesktop and InputCapture (see Now).
 
 ## Waiting for the developer
 
@@ -137,6 +135,13 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 Portals RemoteDesktop and InputCapture (libei, for remote desktop tools and sharing a mouse and keyboard
+  between machines), after six rounds of security review: a banner with `[Stop]` while a session runs, `Super+Escape`
+  ends it, nothing is captured while a key is held, remembered grants are signed and can be revoked, and a granted app
+  cannot bring the desktop down (ri3's copy of `reis` in vendor/reis takes no file descriptors from clients and bounds
+  what a client may queue). An app that keeps asking cannot take the desktop either, for every portal: one question at
+  a time, refusals silence it for longer each time, Escape always refuses, Shift+Escape blocks the app until ri3
+  restarts.
 - 2026-12-18 The benchmark counts work, not only time: CPU time over all threads, instructions, cycles, cache and TLB
   misses, page faults, context switches, wakeups, allocations and memory, per operation and when idle, for ri3 with
   ri3-session and for i3 with its X server (`RI3_PERF=1 ./dev`, `./health --counters`). ri3 is not quicker by using
