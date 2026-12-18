@@ -1,5 +1,10 @@
 //! Screen capture for clients: `wlr-screencopy-unstable-v1` (grim, slurp+grim, wf-recorder, older tools) and
-//! `ext-image-copy-capture-v1` with output sources (grim 1.5+ and newer tools).
+//! `ext-image-copy-capture-v1` with output sources (grim 1.5+ and newer tools) and window sources (`grim -T`, OBS;
+//! `ext-foreign-toplevel-image-capture-source`, for windows of the ext-foreign-toplevel-list).
+//!
+//! A window's picture is its contents and menus without ri3's border and title, at the scale of its monitor, also
+//! while it is on another workspace or in a background tab. Damage-driven frames of a window come when it drew
+//! something new. While the screen is locked, windows' frames wait.
 //!
 //! A capture draws the output offscreen through the same scene as the screen (so a locked session shows the
 //! lock screen, never the desktop) and copies the pixels into the client's shared-memory buffer. One-shot
@@ -22,9 +27,10 @@ use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::{
 use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm};
 use smithay::reexports::wayland_server::{Client, DataInit, DisplayHandle, New, Resource};
 use smithay::utils::{Physical, Rectangle, Transform};
+use smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle;
 use smithay::wayland::image_capture_source::{
     ImageCaptureSource, ImageCaptureSourceHandler, ImageCaptureSourceState, OutputCaptureSourceHandler,
-    OutputCaptureSourceState,
+    OutputCaptureSourceState, ToplevelCaptureSourceHandler, ToplevelCaptureSourceState,
 };
 use smithay::wayland::image_copy_capture::{
     BufferConstraints, CaptureFailureReason, Frame, FrameRef, ImageCopyCaptureHandler, ImageCopyCaptureState,
@@ -33,8 +39,10 @@ use smithay::wayland::image_copy_capture::{
 use smithay::wayland::shm::with_buffer_contents_mut;
 use smithay::wayland::{Dispatch2, GlobalDispatch2};
 
-use crate::backend::Screenshot;
+use crate::backend::{AnyRenderer, RendererJob, Screenshot};
+use crate::render::{Origin, OutputElements, push_window};
 use crate::state::Ri3;
+use ri3_tree::{Rect, WindowId};
 
 const WLR_VERSION: u32 = 3;
 /// Formats offered for shared-memory buffers; both are B, G, R, A/X in memory.
@@ -43,6 +51,7 @@ const SHM_FORMATS: [wl_shm::Format; 2] = [wl_shm::Format::Xrgb8888, wl_shm::Form
 pub struct Screencopy {
     _image_capture_source: ImageCaptureSourceState,
     output_capture_source: OutputCaptureSourceState,
+    toplevel_capture_source: ToplevelCaptureSourceState,
     image_copy_capture: ImageCopyCaptureState,
     /// Open image-copy-capture sessions (dropping one stops it), with the output frame each saw last.
     sessions: Vec<(Session, Option<u64>)>,
@@ -50,11 +59,14 @@ pub struct Screencopy {
     pending: Vec<Pending>,
     /// How many frames each output drew.
     frames: HashMap<Output, u64>,
+    /// How many times each captured window drew something.
+    windows: HashMap<WindowId, u64>,
 }
 
 enum Pending {
     Wlr(ZwlrScreencopyFrameV1, WlBuffer),
     Ext(SessionRef, Frame),
+    Window(SessionRef, Frame, WindowId),
 }
 
 impl Screencopy {
@@ -63,10 +75,12 @@ impl Screencopy {
         Screencopy {
             _image_capture_source: ImageCaptureSourceState::new(),
             output_capture_source: OutputCaptureSourceState::new::<Ri3>(dh),
+            toplevel_capture_source: ToplevelCaptureSourceState::new::<Ri3>(dh),
             image_copy_capture: ImageCopyCaptureState::new::<Ri3>(dh),
             sessions: Vec::new(),
             pending: Vec::new(),
             frames: HashMap::new(),
+            windows: HashMap::new(),
         }
     }
 }
@@ -122,7 +136,8 @@ impl Ri3 {
         self.screencopy.frames.get(output).copied().unwrap_or_default()
     }
 
-    /// `output` drew a frame: serves the captures waiting for it.
+    /// `output` drew a frame: serves the captures waiting for it, and those of windows that drew meanwhile (while the
+    /// screen was locked, for example).
     pub fn screencopy_frame_done(&mut self, output: &Output) {
         *self.screencopy.frames.entry(output.clone()).or_default() += 1;
         if self.screencopy.pending.is_empty() {
@@ -131,13 +146,118 @@ impl Ri3 {
         // Captures of outputs that are gone are served too: they fail.
         let (ready, waiting): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.screencopy.pending)
             .into_iter()
-            .partition(|p| self.pending_output(p).is_none_or(|o| o == *output));
+            .partition(|p| match p {
+                Pending::Window(session, _, id) => self.window_capture_due(session, *id),
+                _ => self.pending_output(p).is_none_or(|o| o == *output),
+            });
         self.screencopy.pending = waiting;
+        self.serve(ready);
+    }
+
+    fn serve(&mut self, ready: Vec<Pending>) {
         for pending in ready {
             match pending {
                 Pending::Wlr(frame, buffer) => self.wlr_copy(&frame, &buffer, true),
                 Pending::Ext(session, frame) => self.ext_copy(&session, frame),
+                Pending::Window(session, frame, id) => self.window_copy(&session, frame, id),
             }
+        }
+    }
+
+    /// A captured window drew something: frames waiting for that come right after this round of events.
+    pub fn window_capture_drew(&mut self, window: &smithay::desktop::Window) {
+        if self.screencopy.windows.is_empty() {
+            return;
+        }
+        let Some(id) = crate::windows::Windows::id_of(window) else { return };
+        let Some(version) = self.screencopy.windows.get_mut(&id) else { return };
+        *version += 1;
+        if self.screencopy.pending.iter().any(|p| matches!(p, Pending::Window(_, _, w) if *w == id)) {
+            self.loop_handle.insert_idle(move |state| {
+                let (ready, waiting) = std::mem::take(&mut state.screencopy.pending)
+                    .into_iter()
+                    .partition(|p| matches!(p, Pending::Window(s, _, w) if *w == id && state.window_capture_due(s, id)));
+                state.screencopy.pending = waiting;
+                state.serve(ready);
+            });
+        }
+    }
+
+    /// Whether a session of a window would see something new, or learn that the window is gone. Not while the screen
+    /// is locked.
+    fn window_capture_due(&self, session: &SessionRef, id: WindowId) -> bool {
+        if self.windows.get(id).is_none() {
+            return true;
+        }
+        let seen = self.screencopy.sessions.iter().find(|(s, _)| s == session).and_then(|(_, seen)| *seen);
+        !self.lock.locked && seen != self.screencopy.windows.get(&id).copied()
+    }
+
+    /// The scale of the monitor a window is on (the largest if several), for its picture.
+    fn window_scale(&self, window: &smithay::desktop::Window) -> f64 {
+        let outputs = self.space.outputs_for_element(window);
+        outputs.iter().map(|o| o.current_scale().fractional_scale()).fold(None, |a: Option<f64>, s| Some(a.map_or(s, |a| a.max(s)))).unwrap_or(1.0)
+    }
+
+    /// A window's picture size in pixels.
+    fn window_buffer_size(&self, id: WindowId) -> Option<(i32, i32)> {
+        let window = self.windows.get(id)?;
+        let size = window.geometry().size;
+        let scale = self.window_scale(window);
+        let px = |v: i32| ((v as f64 * scale).round() as i32).max(1);
+        (size.w > 0 && size.h > 0).then(|| (px(size.w), px(size.h)))
+    }
+
+    fn capture_window(&mut self, id: WindowId) -> Result<Screenshot, String> {
+        let window = self.windows.get(id).cloned().ok_or("the window is gone")?;
+        let size = window.geometry().size;
+        let scale = self.window_scale(&window);
+        let (w, h) = self.window_buffer_size(id).ok_or("the window has no size")?;
+
+        struct Job(smithay::desktop::Window, Rect, f64, (i32, i32));
+        impl RendererJob for Job {
+            type Output = Result<Screenshot, String>;
+            fn run<R: AnyRenderer<T>, T: 'static>(self, renderer: &mut R) -> Self::Output {
+                let Job(window, place, scale, (w, h)) = self;
+                let mut elements: Vec<OutputElements<R>> = Vec::new();
+                push_window(renderer, &window, place, Origin { x: 0, y: 0, scale }, false, &mut elements);
+                crate::backend::render_to_image(renderer, &elements, (w, h).into(), scale)
+            }
+        }
+        let place = Rect::new(0, 0, size.w, size.h);
+        self.backend.with_renderer(Job(window, place, scale, (w, h)))?
+    }
+
+    fn window_copy(&mut self, session: &SessionRef, frame: Frame, id: WindowId) {
+        let Some((w, h)) = self.window_buffer_size(id) else {
+            self.stop_session(session);
+            return frame.fail(CaptureFailureReason::Stopped);
+        };
+        if session.current_constraints().is_some_and(|c| (c.size.w, c.size.h) != (w, h)) {
+            // The window has another size now: the client allocates a new buffer and asks again.
+            session.update_constraints(constraints((w, h)));
+            return frame.fail(CaptureFailureReason::BufferConstraints);
+        }
+        let version = self.screencopy.windows.get(&id).copied();
+        if let Some((_, seen)) = self.screencopy.sessions.iter_mut().find(|(s, _)| s == session) {
+            *seen = version;
+        }
+        let buffer = frame.buffer();
+        let region = Rectangle::from_size((w, h).into());
+        match self.capture_window(id).and_then(|shot| copy_to_shm(&shot, region, &buffer)) {
+            Ok(()) => frame.success(Transform::Normal, vec![Rectangle::from_size((w, h).into())], self.now()),
+            Err(err) => {
+                tracing::debug!(%err, "window capture failed");
+                frame.fail(CaptureFailureReason::BufferConstraints);
+            }
+        }
+    }
+
+    /// The window of a session is gone: so is the session.
+    fn stop_session(&mut self, session: &SessionRef) {
+        if let Some(i) = self.screencopy.sessions.iter().position(|(s, _)| s == session) {
+            let (session, _) = self.screencopy.sessions.remove(i);
+            session.stop();
         }
     }
 
@@ -147,12 +267,12 @@ impl Ri3 {
         self.screencopy.frames.retain(|o, _| outputs.contains(o));
         let (waiting, gone): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.screencopy.pending)
             .into_iter()
-            .partition(|p| self.pending_output(p).is_some_and(|o| outputs.contains(&o)));
+            .partition(|p| matches!(p, Pending::Window(..)) || self.pending_output(p).is_some_and(|o| outputs.contains(&o)));
         self.screencopy.pending = waiting;
         for pending in gone {
             match pending {
                 Pending::Wlr(frame, _) => frame.failed(),
-                Pending::Ext(_, frame) => frame.fail(CaptureFailureReason::Stopped),
+                Pending::Ext(_, frame) | Pending::Window(_, frame, _) => frame.fail(CaptureFailureReason::Stopped),
             }
         }
     }
@@ -161,6 +281,7 @@ impl Ri3 {
         match pending {
             Pending::Wlr(frame, _) => frame.data::<WlrFrameData>().and_then(|d| d.output.upgrade()),
             Pending::Ext(session, _) => session.source().user_data().get::<WeakOutput>().and_then(WeakOutput::upgrade),
+            Pending::Window(..) => None,
         }
     }
 
@@ -220,6 +341,19 @@ impl Ri3 {
 
 impl ImageCaptureSourceHandler for Ri3 {}
 
+impl ToplevelCaptureSourceHandler for Ri3 {
+    fn toplevel_capture_source_state(&mut self) -> &mut ToplevelCaptureSourceState {
+        &mut self.screencopy.toplevel_capture_source
+    }
+
+    fn toplevel_source_created(&mut self, source: ImageCaptureSource, toplevel: ForeignToplevelHandle) {
+        if let Some(id) = self.window_of_list_handle(&toplevel) {
+            source.user_data().insert_if_missing(|| id);
+            self.screencopy.windows.entry(id).or_default();
+        }
+    }
+}
+
 impl OutputCaptureSourceHandler for Ri3 {
     fn output_capture_source_state(&mut self) -> &mut OutputCaptureSourceState {
         &mut self.screencopy.output_capture_source
@@ -236,6 +370,9 @@ impl ImageCopyCaptureHandler for Ri3 {
     }
 
     fn capture_constraints(&mut self, source: &ImageCaptureSource) -> Option<BufferConstraints> {
+        if let Some(&id) = source.user_data().get::<WindowId>() {
+            return Some(constraints(self.window_buffer_size(id)?));
+        }
         let output = source.user_data().get::<WeakOutput>()?.upgrade()?;
         Some(constraints(output_buffer_size(&output)?))
     }
@@ -245,6 +382,12 @@ impl ImageCopyCaptureHandler for Ri3 {
     }
 
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
+        if let Some(&id) = session.source().user_data().get::<WindowId>() {
+            return match self.window_capture_due(session, id) {
+                true => self.window_copy(session, frame, id),
+                false => self.screencopy.pending.push(Pending::Window(session.clone(), frame, id)),
+            };
+        }
         let seen = self.screencopy.sessions.iter().find(|(s, _)| s == session).and_then(|(_, seen)| *seen);
         let output = session.source().user_data().get::<WeakOutput>().and_then(WeakOutput::upgrade);
         if output.is_some_and(|o| seen == Some(self.output_frame(&o))) {
@@ -255,12 +398,16 @@ impl ImageCopyCaptureHandler for Ri3 {
     }
 
     fn frame_aborted(&mut self, frame: FrameRef) {
-        self.screencopy.pending.retain(|p| !matches!(p, Pending::Ext(_, f) if *f == frame));
+        self.screencopy.pending.retain(|p| !matches!(p, Pending::Ext(_, f) | Pending::Window(_, f, _) if *f == frame));
     }
 
     fn session_destroyed(&mut self, session: SessionRef) {
         self.screencopy.sessions.retain(|(s, _)| *s != session);
-        self.screencopy.pending.retain(|p| !matches!(p, Pending::Ext(s, _) if *s == session));
+        self.screencopy.pending.retain(|p| !matches!(p, Pending::Ext(s, _) | Pending::Window(s, _, _) if *s == session));
+        // Windows nobody captures are not followed.
+        let captured: Vec<WindowId> =
+            self.screencopy.sessions.iter().filter_map(|(s, _)| s.source().user_data().get::<WindowId>().copied()).collect();
+        self.screencopy.windows.retain(|id, _| captured.contains(id));
     }
 }
 

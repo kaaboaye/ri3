@@ -64,7 +64,7 @@ step in. It looks the same to you whatever they do with that window, also while 
 | to | use | does not work here |
 | --- | --- | --- |
 | list windows, workspaces, monitors | `ri3-msg -t get_tree`, `get_workspaces`, `get_outputs` (JSON); i3ipc libraries | `wmctrl`, `xdotool search`, `xprop`, `xwininfo`, `xrandr`: they only see X11 apps |
-| screenshot of the user's screen | `grim FILE.png`, `grim -o DP-1 FILE.png`, `grim -g "X,Y WxH" FILE.png`, region picked by the user: `slurp` | `maim`, `scrot`, `import`: black pictures |
+| screenshot of the user's screen | `grim FILE.png`, `grim -o DP-1 FILE.png`, `grim -g "X,Y WxH" FILE.png`, region picked by the user: `slurp`; one window, also a hidden one: `grim -T ID FILE.png` (its identifier from `lswt`) | `maim`, `scrot`, `import`: black pictures |
 | clipboard | `wl-copy`, `wl-paste` (`-l` lists the types); `xclip` and `xsel` work too | |
 | type or press keys in the user's windows | `wtype TEXT`, `wtype -M ctrl v -m ctrl` | `xdotool`: X11 apps only |
 | insert text from a program of your own (dictation, an emoji picker) | see [below](#programs-that-insert-text) | `XTEST`, XIM |

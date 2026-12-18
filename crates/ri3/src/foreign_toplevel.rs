@@ -80,6 +80,12 @@ impl Toplevel {
 }
 
 impl Ri3 {
+    /// The window an `ext-foreign-toplevel-list` handle stands for.
+    pub fn window_of_list_handle(&self, handle: &ForeignToplevelHandle) -> Option<WindowId> {
+        let id = handle.identifier();
+        self.foreign_toplevels.toplevels.iter().find(|(_, t)| t.list_handle.identifier() == id).map(|(&w, _)| w)
+    }
+
     /// Tells clients what changed about the windows since the last call. Called whenever the tree changed.
     pub fn update_foreign_toplevels(&mut self) {
         let focused = self.tree.focused(&Owner::User);

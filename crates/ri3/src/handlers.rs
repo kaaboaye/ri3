@@ -74,6 +74,7 @@ impl CompositorHandler for Ri3 {
         let synced = is_sync_subsurface(surface);
         if let Some(window) = window.as_ref().filter(|_| !synced) {
             window.on_commit();
+            self.window_capture_drew(window);
             if root == *surface {
                 self.toplevel_committed(window, surface);
             }

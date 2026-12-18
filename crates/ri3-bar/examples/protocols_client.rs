@@ -20,6 +20,8 @@
 //!                                                  `OUTPUT: NAME[*!] …` per group (* active, ! urgent); on stdin
 //!                                                  `activate NAME`, `assign NAME OUTPUT`, `create OUTPUT NAME`, each
 //!                                                  with a commit
+//!     protocols_client record TITLE N              N frames of a window (`ext-image-copy-capture` of a toplevel), each
+//!                                                  as `frame WxH COLOR after MS ms`; one that fails as `failed REASON`
 //!     protocols_client fixes                       makes a registry and destroys it through `wl_fixes`, prints `fixed`
 //!     protocols_client vpointer ACTION…            a virtual pointer (`wlr-virtual-pointer`) does each of: `abs X Y`
 //!                                                  (on the whole layout), `abs-on OUTPUT X Y`, `rel DX DY`, `click`,
@@ -45,6 +47,19 @@ use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::{GlobalList, registry_queue_init};
 use wayland_client::protocol::{wl_fixes::WlFixes, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
+    ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
+    ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
+};
+use wayland_protocols::ext::image_capture_source::v1::client::{
+    ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
+    ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+};
+use wayland_protocols::ext::image_copy_capture::v1::client::{
+    ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1},
+    ext_image_copy_capture_manager_v1::{ExtImageCopyCaptureManagerV1, Options},
+    ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
+};
 use wayland_protocols::ext::workspace::v1::client::{
     ext_workspace_group_handle_v1::{self, ExtWorkspaceGroupHandleV1},
     ext_workspace_handle_v1::{self, ExtWorkspaceHandleV1},
@@ -105,6 +120,18 @@ struct App {
     sent: Option<std::time::Instant>,
     drawn: bool,
     workspaces: Workspaces,
+    record: Record,
+}
+
+/// What `record` knows.
+#[derive(Default)]
+struct Record {
+    toplevels: Vec<(ExtForeignToplevelHandleV1, String)>,
+    session: Option<ExtImageCopyCaptureSessionV1>,
+    size: (u32, u32),
+    frames_left: u32,
+    buffer: Option<smithay_client_toolkit::shm::slot::Buffer>,
+    asked: Option<std::time::Instant>,
 }
 
 /// What `workspaces` heard.
@@ -144,6 +171,7 @@ fn main() {
         sent: None,
         drawn: false,
         workspaces: Workspaces::default(),
+        record: Record::default(),
     };
     event_loop.dispatch(Duration::from_millis(200), &mut app).expect("dispatch");
     conn.roundtrip().expect("roundtrip");
@@ -242,6 +270,24 @@ fn main() {
                     app.workspace_action(&line);
                 })
                 .expect("stdin");
+        }
+        Some("record") => {
+            let _list: ExtForeignToplevelListV1 = globals.bind(&qh, 1..=1, Capture).expect("ext_foreign_toplevel_list_v1");
+            let title = arg(1);
+            let find = |app: &App| app.record.toplevels.iter().find(|(_, t)| *t == title).map(|(h, _)| h.clone());
+            // Through the event loop, which reads what comes (a roundtrip would take it away from there).
+            for _ in 0..50 {
+                if find(&app).is_some() {
+                    break;
+                }
+                event_loop.dispatch(Duration::from_millis(20), &mut app).expect("dispatch");
+            }
+            let handle = find(&app).expect("such a window");
+            let sources: ExtForeignToplevelImageCaptureSourceManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("toplevel sources");
+            let source: ExtImageCaptureSourceV1 = sources.create_source(&handle, &qh, Noop);
+            let manager: ExtImageCopyCaptureManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("ext_image_copy_capture_manager_v1");
+            app.record.frames_left = arg(2).parse().unwrap_or_else(|_| usage());
+            app.record.session = Some(manager.create_session(&source, Options::empty(), &qh, Capture));
         }
         Some("fixes") => {
             let fixes: WlFixes = globals.bind(&qh, 1..=1, Noop).expect("wl_fixes");
@@ -453,6 +499,97 @@ impl Dispatch2<ZwlrGammaControlV1, App> for GammaTable {
             zwlr_gamma_control_v1::Event::Failed => {
                 say("failed");
                 app.exit = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Capture;
+
+impl Dispatch2<ExtForeignToplevelListV1, App> for Capture {
+    fn event(&self, app: &mut App, _: &ExtForeignToplevelListV1, event: ext_foreign_toplevel_list_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+        if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = event {
+            app.record.toplevels.push((toplevel, String::new()));
+        }
+    }
+
+    wayland_client::event_created_child!(App, ExtForeignToplevelListV1, [
+        ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, Capture),
+    ]);
+}
+
+impl Dispatch2<ExtForeignToplevelHandleV1, App> for Capture {
+    fn event(&self, app: &mut App, handle: &ExtForeignToplevelHandleV1, event: ext_foreign_toplevel_handle_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+        if let ext_foreign_toplevel_handle_v1::Event::Title { title } = event
+            && let Some(t) = app.record.toplevels.iter_mut().find(|(h, _)| h == handle)
+        {
+            t.1 = title;
+        }
+    }
+}
+
+impl App {
+    fn next_frame(&mut self, qh: &QueueHandle<App>) {
+        if self.record.frames_left == 0 {
+            self.exit = true;
+            return;
+        }
+        self.record.frames_left -= 1;
+        let (w, h) = self.record.size;
+        let pool = self.pool.get_or_insert_with(|| SlotPool::new((w * h * 4) as usize, &self.shm).expect("pool"));
+        let (buffer, _) = pool.create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Argb8888).expect("buffer");
+        let session = self.record.session.as_ref().expect("a session");
+        let frame = session.create_frame(qh, Capture);
+        frame.attach_buffer(buffer.wl_buffer());
+        frame.damage_buffer(0, 0, w as i32, h as i32);
+        frame.capture();
+        self.record.buffer = Some(buffer);
+        self.record.asked = Some(std::time::Instant::now());
+    }
+}
+
+impl Dispatch2<ExtImageCopyCaptureSessionV1, App> for Capture {
+    fn event(&self, app: &mut App, _: &ExtImageCopyCaptureSessionV1, event: ext_image_copy_capture_session_v1::Event, _: &Connection, qh: &QueueHandle<App>) {
+        use ext_image_copy_capture_session_v1::Event;
+        match event {
+            Event::BufferSize { width, height } => app.record.size = (width, height),
+            Event::Done if app.record.buffer.is_none() => app.next_frame(qh),
+            Event::Stopped => {
+                say("stopped");
+                app.exit = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch2<ExtImageCopyCaptureFrameV1, App> for Capture {
+    fn event(&self, app: &mut App, frame: &ExtImageCopyCaptureFrameV1, event: ext_image_copy_capture_frame_v1::Event, _: &Connection, qh: &QueueHandle<App>) {
+        use ext_image_copy_capture_frame_v1::Event;
+        match event {
+            Event::Ready => {
+                let after = app.record.asked.map_or(0, |a| a.elapsed().as_millis());
+                let color = match (&app.record.buffer, &mut app.pool) {
+                    (Some(buffer), Some(pool)) => buffer.canvas(pool).map(|c| format!("{:02x}{:02x}{:02x}", c[2], c[1], c[0])),
+                    _ => None,
+                };
+                let (w, h) = app.record.size;
+                say(&format!("frame {w}x{h} {} after {after} ms", color.unwrap_or_default()));
+                frame.destroy();
+                app.next_frame(qh);
+            }
+            Event::Failed { reason } => {
+                say(&format!("failed {reason:?}"));
+                frame.destroy();
+                // The session told the new constraints before.
+                match reason.into_result() {
+                    Ok(ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints) => {
+                        app.pool = None;
+                        app.next_frame(qh);
+                    }
+                    _ => app.exit = true,
+                }
             }
             _ => {}
         }

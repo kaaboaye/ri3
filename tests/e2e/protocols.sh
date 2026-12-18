@@ -112,6 +112,27 @@ $P vpointer abs 500 500 >/dev/null
 eventually "the window put the pointer at 10,20" "motion 10 20" sh -c "grep -A1 'warp asked' $DIR/warp | tail -1"
 $M '[app_id="protocols_client"] kill' >/dev/null
 
+# Capture of single windows (ext-foreign-toplevel-image-capture-source): grim -T and a recorder of several frames.
+F=/src/target/debug/examples/foreign_toplevels
+$M 'workspace capture' >/dev/null
+$P alpha captured 100 >/dev/null &
+wait_for captured
+size=$(node captured 'str(n["window_rect"]["width"]) + "x" + str(n["window_rect"]["height"])')
+window=$($F identifier captured)
+grim -T "$window" "$DIR/window.png"
+check "grim -T takes the window without ri3's border" "$(python3 /src/tests/e2e/png.py "$DIR/window.png")" "$size ff0000:100%"
+$M 'workspace elsewhere' >/dev/null
+grim -T "$window" "$DIR/hidden.png"
+check "also when it is not shown" "$(python3 /src/tests/e2e/png.py "$DIR/hidden.png")" "$size ff0000:100%"
+$P record captured 5 >"$DIR/record" &
+sleep 1
+check "a recorder gets a frame, and waits for the next one" "$(sed 's/ after .*//' "$DIR/record" | xargs)" "frame $size ff0000"
+$M '[title="^captured$"] floating enable, resize set 400 300' >/dev/null
+size=$(node captured 'str(n["window_rect"]["width"]) + "x" + str(n["window_rect"]["height"])')
+eventually "the window's new size, once it drew" "frame $size ff0000" sh -c "grep -v failed $DIR/record | tail -1 | sed 's/ after .*//'"
+$M '[title="^captured$"] kill' >/dev/null
+eventually "the recording ends with the window" stopped sh -c "tail -1 $DIR/record"
+
 check "wl_fixes" "$($P fixes)" fixed
 # Real monitors only; tests/vm has those (gamma).
 check "no gamma ramps without a monitor" "$(timeout 5 $P gamma HEADLESS-1 warm)" failed

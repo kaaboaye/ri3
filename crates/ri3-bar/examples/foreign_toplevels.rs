@@ -5,6 +5,7 @@
 //!     foreign_toplevels watch            a line for everything that changes after the windows were listed, until killed
 //!     foreign_toplevels ACTION TITLE     activate, close, fullscreen, unfullscreen or minimize a window
 //!     foreign_toplevels fullscreen TITLE OUTPUT
+//!     foreign_toplevels identifier TITLE   the window's identifier in the ext list (`grim -T` takes it)
 
 use std::collections::HashMap;
 
@@ -23,6 +24,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 struct Window {
     title: String,
     app_id: String,
+    identifier: String,
     states: Vec<&'static str>,
     outputs: Vec<String>,
     parent: Option<String>,
@@ -79,6 +81,10 @@ fn main() {
         (Some("watch"), None) => {
             app.watching = true;
             while queue.blocking_dispatch(&mut app).is_ok() {}
+        }
+        (Some("identifier"), Some(title)) => {
+            let listed = app.listed.iter().find(|(_, w)| w.title == *title);
+            say(listed.map(|(_, w)| w.identifier.clone()).unwrap_or_else(|| "none".into()));
         }
         (Some(action), Some(title)) => {
             let Some((handle, _)) = app.windows.iter().find(|(_, w)| w.title == *title) else {
@@ -230,6 +236,11 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for App {
             Event::Title { title } => {
                 if let Some((_, w)) = app.listed.iter_mut().find(|(h, _)| h == handle) {
                     w.title = title;
+                }
+            }
+            Event::Identifier { identifier } => {
+                if let Some((_, w)) = app.listed.iter_mut().find(|(h, _)| h == handle) {
+                    w.identifier = identifier;
                 }
             }
             Event::Closed => app.listed.retain(|(h, _)| h != handle),
