@@ -61,6 +61,11 @@ impl<L> Transactions<L> {
         self.in_flight.is_some()
     }
 
+    /// Whether the transaction in flight waits for `window` to draw.
+    pub fn is_waiting(&self, window: WindowId) -> bool {
+        self.in_flight.as_ref().is_some_and(|t| t.windows.contains_key(&window))
+    }
+
     /// Queues a layout, replacing one that was queued before. Start it with [`Transactions::take_next`] and
     /// [`Transactions::begin`].
     pub fn queue(&mut self, layout: L) {
@@ -188,6 +193,7 @@ mod tests {
     fn waits_for_every_resized_window() {
         let mut t = Transactions::new("old");
         assert!(!start(&mut t, "new", &[(A, 10), (B, 11)]));
+        assert!(t.is_waiting(A) && t.is_waiting(B) && !t.is_waiting(WindowId(3)));
         assert_eq!(*t.current(), "old");
         assert_eq!(*t.latest(), "new");
         assert!(t.includes(A, 10) && !t.drew(A, 10));

@@ -112,7 +112,7 @@ impl Ri3 {
             self.start_layouts();
         } else if !self.layouts.transactions.is_in_flight() {
             // Nothing moved, but an X11 client may have changed its own geometry: put it back.
-            self.configure_windows(&layout);
+            self.configure_windows(&layout, &layout);
         }
         self.update_foreign_toplevels();
         self.update_ewmh();
@@ -122,8 +122,8 @@ impl Ri3 {
     /// Starts the queued layout, unless another one is still waiting for its windows.
     fn start_layouts(&mut self) {
         while let Some(layout) = self.layouts.transactions.take_next() {
-            let (resized, hidden) = self.configure_windows(&layout);
-            self.let_draw(resized.iter().map(|(id, _)| *id));
+            let (resized, hidden, woken) = self.configure_windows(&layout, &self.layouts.current());
+            self.let_draw(woken.into_iter());
             let names: Vec<_> = resized.iter().map(|(id, _)| (*id, self.name_in_timings(*id))).collect();
             self.timings.asked(&names);
             let now = Instant::now();
@@ -140,9 +140,9 @@ impl Ri3 {
         }
     }
 
-    /// Lets windows draw at once that were just asked for a new size. Otherwise they wait for their turn (a frame
-    /// callback), which comes with the next picture, or once in a while for a window in a background tab or on another
-    /// workspace.
+    /// Lets windows draw at once that were just told something new or come into view. Otherwise they wait for their turn
+    /// (a frame callback), which comes with the next picture, or once in a while for a window in a background tab or on
+    /// another workspace: what they draw in answer would be a picture later.
     fn let_draw(&self, windows: impl Iterator<Item = WindowId>) {
         let Some(first) = self.space.outputs().next() else { return };
         let time = crate::frames::frame_time();
@@ -330,25 +330,51 @@ impl Ri3 {
     }
 
     /// Tells every window its size and state. Returns the ones that have to draw a new size first, with the serial of
-    /// the configure that asks for it: those somebody sees, and those nobody does.
-    fn configure_windows(&self, layout: &Snapshot) -> (Vec<Configured>, Vec<Configured>) {
-        let (mut resized, mut hidden) = (Vec::new(), Vec::new());
+    /// the configure that asks for it: those somebody sees, and those nobody does. And the ones somebody will see that
+    /// were told something or come into view (from `previous`, the layout on screen), to let them draw at once.
+    fn configure_windows(&self, layout: &Snapshot, previous: &Snapshot) -> (Vec<Configured>, Vec<Configured>, Vec<WindowId>) {
+        let (mut resized, mut hidden, mut woken) = (Vec::new(), Vec::new(), Vec::new());
         for p in &layout.windows {
             let Some(window) = self.windows.get(p.window) else { continue };
+            let mut told = false;
             let serial = if let Some(x11) = window.x11_surface() {
-                crate::xwayland::configure(x11, p.rect, p.visible, p.fullscreen, p.focused)
+                let serial = crate::xwayland::configure(x11, p.rect, p.visible, p.fullscreen, p.focused);
+                told = serial.is_some();
+                serial
             } else if let Some(toplevel) = window.toplevel() {
-                configure_toplevel(toplevel, p).filter(|_| {
+                let serial = configure_toplevel(toplevel, p);
+                told = serial.is_some();
+                serial.filter(|_| {
                     !self.windows.is_unborn(p) && !(self.windows.has_content(p.window) && has_drawn(window, toplevel, p))
                 }).map(Into::into)
             } else {
                 None
             };
+            let seen = layout.is_seen(p);
+            let revealed = !previous.placement(p.window).is_some_and(|old| previous.is_seen(old));
+            if seen && (told || revealed) {
+                woken.push(p.window);
+            }
             if let Some(serial) = serial {
-                if layout.is_seen(p) { &mut resized } else { &mut hidden }.push((p.window, serial));
+                if seen { &mut resized } else { &mut hidden }.push((p.window, serial));
             }
         }
-        (resized, hidden)
+        (resized, hidden, woken)
+    }
+
+    /// Whether what a window just committed (not held back for a layout) changes the picture. While a layout waits for
+    /// its windows, a window that leaves the screen with it, or that is still to draw for it, is not worth a frame of the
+    /// layout that is about to go: that frame would make the new layout wait for the one after.
+    pub fn commit_needs_redraw(&self, window: &Window) -> bool {
+        if self.space.element_location(window).is_none() {
+            return false;
+        }
+        if !self.layouts.transactions.is_in_flight() {
+            return true;
+        }
+        let Some(id) = Windows::id_of(window) else { return true };
+        !self.layouts.transactions.is_waiting(id)
+            && self.layouts.transactions.latest().placement(id).is_some_and(|p| p.visible)
     }
 
     /// Whether a window on screen has not drawn the size the layout gives it.

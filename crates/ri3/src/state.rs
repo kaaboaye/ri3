@@ -395,9 +395,6 @@ impl Ri3 {
         for event in self.tree.take_events() {
             self.broadcast(event.event_type, &event.payload);
         }
-        if let Backend::Nested(nested) = &self.backend {
-            nested.flush();
-        }
         self.continue_handover();
         self.lock_sync_outputs();
         self.update_idle_inhibit();
@@ -411,6 +408,11 @@ impl Ri3 {
         }
         self.update_shortcuts();
         self.update_surfaces_above();
+        // Configures, the keyboard focus and frame callbacks go out before drawing, so that clients draw their answers
+        // meanwhile, in time for the frame after a short wait, or for the next one.
+        if let Err(err) = self.display_handle.flush_clients() {
+            tracing::warn!(?err, "failed to flush clients");
+        }
         if self.needs_redraw || !self.damaged_outputs.is_empty() {
             self.update_glass();
             self.damage_casts();
@@ -427,6 +429,9 @@ impl Ri3 {
             }
         }
         self.udev_render_pending();
+        if let Backend::Nested(nested) = &self.backend {
+            nested.flush();
+        }
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!(?err, "failed to flush clients");
         }

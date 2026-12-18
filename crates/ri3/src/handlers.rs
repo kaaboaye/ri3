@@ -88,7 +88,7 @@ impl CompositorHandler for Ri3 {
         // another. The commit of a synchronized subsurface is part of its parent's, which follows.
         if !synced && !is_layer {
             if let Some(window) = window {
-                if self.space.element_location(&window).is_some() {
+                if self.commit_needs_redraw(&window) {
                     let outputs = self.space.outputs_for_element(&window);
                     if outputs.is_empty() {
                         // Newly mapped, before `space.refresh()` has recorded its outputs.

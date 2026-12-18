@@ -47,6 +47,13 @@ impl Ri3 {
         let last = if std::mem::take(&mut self.layout_changed) { clock.last_change } else { clock.last_render };
         let now = Instant::now();
         let due = last.map_or(now, |at| (at + FRAME_INTERVAL).max(now));
+        if due <= now {
+            if let Some((token, _)) = clock.scheduled.take() {
+                self.loop_handle.remove(token);
+            }
+            self.render();
+            return;
+        }
         if let Some((token, at)) = clock.scheduled.take() {
             if at <= due {
                 clock.scheduled = Some((token, at));
