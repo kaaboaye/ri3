@@ -16,7 +16,6 @@ Goal of the three latency agents: no action slower than on i3, every operation, 
 | As quick as i3, A: from a command to the finished picture (first change 5–10 ms vs 1 ms; focus, tab, workspace finished after 17 ms vs 2–5 ms) | subagent (Opus); Astra and Gemini done | Gemini (branch perf/layout-latency-i3-parity, nothing merged yet): windows that leave the screen no longer use up a frame, windows get their frame callback and messages before ri3 draws (send away 14.8 → 7.9 ms), titles kept between frames (focus 1.1 → 0.4 ms); the same fix as Gemini on C, so merged together after Opus and recordings. The i3-like layout (RI3_IMMEDIATE_LAYOUT) gives the first change at once, but with vsync costs the finished picture one refresh, and growing windows look bad: not the default; it comes back with tearing |
 | As quick as i3, B: opening windows (GTK terminal 54 ms vs 22 ms) | subagent (Opus); Astra and Gemini done | ri3's own share is 0.09 ms; exec without a shell is live (1.5–2.5 ms). The rest is the apps on Wayland: GTK 3 loads the cursor theme itself (5–7 ms) and waits a fixed 16 ms after its first configure, foot spends 4.4 ms on the keymap. The benchmark gives i3 8.5 ms with GTK (no XSETTINGS on its Xvfb). Waiting for a recording: new windows learn their monitor before their first frame (branch perf/faster-window-open-latency) |
 | As quick as i3, C: real monitors and keyboard (key press to picture, vblank, udev), a fair comparison with i3 | subagent (Opus); Gemini done | Gemini (branch perf-udev-vblank-input-latency, rebased, with a fix so tearing is not held back by pacing): ri3 knows the vblank phase also when idle and draws just before it (a key after a mouse move 28.8 → 12.4 ms; 144 Hz pacing worked never before), windows get their frame callbacks before ri3 draws (focus and workspace in one refresh, 27 → 12.5 ms), each monitor redraws on its own (typing next to an animation on the other one 17 → 11 ms). Merged after a recording. On a 60 Hz monitor i3 without a compositor is half a refresh ahead in the middle of the screen; tearing covers that |
-| Chromium can be disconnected after a restart: it acks a configure serial the new ri3 never sent (`wrong configure serial` from ri3-session, e2e `app-shortcuts-chromium` on the GPU backend, now and then) | subagent "configure serial" | |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 Also running: a recorder that keeps
@@ -82,6 +81,10 @@ tell the developer what to try, remove the worktree.
   transaction (Chromium) and in the i3-like layout. Fill with the window's background color instead.
 - `a second screen locker was refused: the session is already locked` in the log: swayidle starts swaylock again while
   the screen is locked (its timeout or before-sleep); ri3 refuses the second one and the first stays. Harmless.
+- A window an app hides by attaching an empty buffer comes back after a restart as an empty managed window
+  (ri3-session never resets `committed`). Rare: GTK, Qt and Chromium destroy their hidden windows.
+- In the VM's `restart` scenario "crash: the picture is the same" failed once with tests running side by side;
+  passes alone.
 - Chromium cuts emoji typed by key to 16 bits; text-input (see above) may be the way around it.
 - Custom modes, adaptive sync, the pointer in screenshots, dmabuf screencopy.
 
@@ -97,6 +100,11 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 A restart no longer closes Chromium (it happened now and then): ri3-session answered a window's newest
+  size itself and then let through the app's own answer to an older one, which smithay took for an error; and it
+  brought Chromium's windows back in another order (icons), so ri3 mixed them up. ri3 drops such answers now, also
+  under the ri3-session of the current login; ri3-session itself is fixed from the next login. Windows also keep
+  their icons over a restart.
 - 2026-12-18 X11 pagers, wmctrl and xdotool get i3's answers (desktops, sticky, closing, moving; compared step by
   step with the real i3), floating windows move by their own header bar, night light (wlsunset, gammastep), workspaces
   for other bars (waybar), Flatpak apps see only their own windows (`sandbox_allow` to allow more), capture of single
