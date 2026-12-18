@@ -19,8 +19,9 @@ Goal of the three latency agents: no action slower than on i3, every operation, 
 | As quick as i3, C: real monitors and keyboard (key press to picture, vblank, udev), a fair comparison with i3 | subagents (Opus), (Gemini) | |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
-Still to start when a latency agent is done (disk: each worktree takes 10–14 GB): C with Astra, on tearing (async page
-flips) as an option. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
+Also running: tearing for single changes (async page flips, smithay patch; GPT-6.3 Astra), and a recorder that keeps
+every frame ri3 draws and finds flashes, flicker and half-drawn frames (Sonnet): nothing about speed is merged before
+its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
 a real monitor, against i3 on Xorg without a compositor (the developer had no picom): it draws into the buffer on the
 monitor at once, never waits for vblank and tears, so a tear-free ri3 loses about half a refresh on average (8 ms at 60 Hz).
 
@@ -78,6 +79,10 @@ tell the developer what to try, remove the worktree.
 
 ## Decided
 
+- 2026-12-18 Speed against i3 without a compositor (the developer's i3): single changes (a key, a command, a click after
+  a quiet moment) go to the monitor without waiting for vblank, tearing once like on i3; anything that keeps changing
+  (video, scrolling, animations, dragging) stays in step with the monitor. Default on, can be switched off. Whether the
+  new layout shows before the windows have redrawn is decided on recordings of both.
 - The dictation tool (ttser) is ported by its own agent; ri3 offers it the GlobalShortcuts portal and input-method-v2.
 - Agent sessions keep access to the user's files and to password managers that ask on the user's desktop. No private home.
 - Checked fixes go live at once by `./update`.
