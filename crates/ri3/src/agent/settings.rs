@@ -5,9 +5,12 @@
 //! the session's first process: it alone has the address of the user's bus.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::pin::Pin;
+use std::task::Poll;
 use std::time::Duration;
 
+use futures_channel::oneshot;
 use futures_core::Stream;
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, OwnedVariant, Proxy, Variant, interface};
@@ -50,7 +53,7 @@ async fn connect(users_bus: &str, sessions_bus: &str) -> zbus::Result<(Connectio
     let users = zbus::connection::Builder::address(users_bus).method_timeout(PATIENCE).build().await?;
     let users = Proxy::new(&users, PORTAL, OBJECT_PATH, INTERFACE).await?;
     let settings = Settings { users: users.clone() };
-    let builder = zbus::connection::Builder::address(sessions_bus);
+    let builder = zbus::connection::Builder::address(sessions_bus).method_timeout(PATIENCE);
     Ok((builder.name(BUS_NAME).serve_at(OBJECT_PATH, settings).build().await?, users))
 }
 
@@ -67,24 +70,75 @@ async fn follow(session: &Connection, users: &Proxy<'static>) -> zbus::Result<()
     Ok(())
 }
 
-/// Serves the settings of the portal on one bus to the portal on the other, on a thread of its own. Returns whether it
-/// can, once apps may ask.
-pub fn share(users_bus: String, sessions_bus: String) -> bool {
+/// Resolves `fut` unless `stop` fires first.
+async fn until_stopped<T>(fut: impl Future<Output = T>, stop: &mut oneshot::Receiver<()>) -> Option<T> {
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(|cx| {
+        if Pin::new(&mut *stop).poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        fut.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// The running settings bridge. Dropping it releases the bus name and closes its connections before the session's bus
+/// is stopped.
+pub struct Bridge {
+    stop: Option<oneshot::Sender<()>>,
+    done: Option<std::sync::mpsc::Receiver<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Bridge {
+    /// Stops the bridge and waits until its connections are closed.
+    pub fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(done) = self.done.take()
+            && done.recv_timeout(PATIENCE).is_ok()
+            && let Some(thread) = self.thread.take()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Serves the settings of the portal on one bus to the portal on the other, on a thread of its own. Waits until apps
+/// may ask (or gives up); drop the returned [`Bridge`] before stopping `sessions_bus`.
+pub fn share(users_bus: String, sessions_bus: String) -> Bridge {
     let (ready, is_ready) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
         zbus::block_on(async {
-            let connected = connect(&users_bus, &sessions_bus).await;
-            let _ = ready.send(connected.is_ok());
+            let connected = until_stopped(connect(&users_bus, &sessions_bus), &mut stop_rx).await;
+            let _ = ready.send(matches!(connected, Some(Ok(_))));
             match connected {
-                Ok((session, users)) => {
-                    if let Err(err) = follow(&session, &users).await {
-                        tracing::info!(%err, "agent session: changes of the user's settings do not arrive");
+                Some(Ok((session, users))) => {
+                    if let Some(result) = until_stopped(follow(&session, &users), &mut stop_rx).await {
+                        if let Err(err) = result {
+                            tracing::info!(%err, "agent session: changes of the user's settings do not arrive");
+                        }
+                        let _ = (&mut stop_rx).await;
                     }
-                    std::future::pending::<()>().await
+                    let _ = session.release_name(BUS_NAME).await;
+                    let _ = session.close().await;
+                    let _ = users.connection().clone().close().await;
                 }
-                Err(err) => tracing::info!(%err, "agent session without the user's portal settings"),
+                Some(Err(err)) => tracing::info!(%err, "agent session without the user's portal settings"),
+                None => {}
             }
         });
+        let _ = done_tx.send(());
     });
-    is_ready.recv_timeout(PATIENCE).unwrap_or(false)
+    let _ = is_ready.recv_timeout(PATIENCE);
+    Bridge { stop: Some(stop_tx), done: Some(done_rx), thread: Some(thread) }
 }

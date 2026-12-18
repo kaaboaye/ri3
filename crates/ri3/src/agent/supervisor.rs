@@ -63,7 +63,7 @@ pub fn run(name: &str, ipc_socket: &Path) -> io::Result<()> {
     // The directory of the user's that this process was started with.
     let users = runtime_dir().parent().map(PathBuf::from).unwrap_or_default();
     let shared = Shared::new(&users, &dir)?;
-    let mut session = Session { signals, dir, ipc_socket: ipc_socket.into(), bus: 0, ri3: 0, ended: HashSet::new() };
+    let mut session = Session { signals, dir, ipc_socket: ipc_socket.into(), bus: 0, ri3: 0, settings: None, ended: HashSet::new() };
     let result = session.start(name, &users, &shared);
     if result.is_ok() {
         session.look_after(&shared);
@@ -119,6 +119,8 @@ struct Session {
     /// Process ids.
     bus: i32,
     ri3: i32,
+    /// Portal settings bridge to the session's bus, closed before stopping `bus`.
+    settings: Option<settings::Bridge>,
     /// Those of children that ended.
     ended: HashSet<i32>,
 }
@@ -159,7 +161,7 @@ impl Session {
             return Err(io::Error::other("dbus-daemon does not start"));
         }
         if let Some(users_bus) = users_bus(users) {
-            settings::share(users_bus, address.clone());
+            self.settings = Some(settings::share(users_bus, address.clone()));
         }
 
         let mut ri3 = command(&crate::program()?);
@@ -220,6 +222,7 @@ impl Session {
         signal(self.ri3, libc::SIGTERM);
         let ri3 = self.ri3;
         self.wait_until(ANSWER, |session| ri3 == 0 || session.ended.contains(&ri3));
+        self.settings.take();
         signal(self.bus, libc::SIGTERM);
         self.wait_until(ENDING, |_| {
             let left = descendants();

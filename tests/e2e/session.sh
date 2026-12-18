@@ -139,6 +139,7 @@ for end in "$M exit" "kill -KILL \$(pgrep -f -- '--headless-outputs 640x48[0]')"
 done
 long=$(printf 'a%.0s' $(seq 64))
 check "a name that is too long for sockets here" "$($R session start "$long" | field "r['success'], 'too long' in r['error']")" "False True"
+check "no NameLost errors when sessions end" "$(grep -c 'Failed to parse.*NameLost' "$E/session.log" "$E/session-user.log" | awk -F: '{s+=$2} END {print s}')" 0
 
 rm -rf "$work"
 echo "== $fails failures"
