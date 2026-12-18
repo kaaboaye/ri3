@@ -1438,4 +1438,57 @@ mod tests {
         );
         client.end();
     }
+
+    /// A raw ei message to the `ei_handshake` object (id 0).
+    fn handshake_message(opcode: u32, args: &[u8]) -> Vec<u8> {
+        let mut message = 0u64.to_ne_bytes().to_vec();
+        message.extend((16 + args.len() as u32).to_ne_bytes());
+        message.extend(opcode.to_ne_bytes());
+        message.extend(args);
+        message
+    }
+
+    /// `ei_handshake.handshake_version(version)`.
+    fn handshake_version(version: u32) -> Vec<u8> {
+        handshake_message(0, &version.to_ne_bytes())
+    }
+
+    /// `ei_handshake.interface_version(name, version)`.
+    fn interface_version(name: &str, version: u32) -> Vec<u8> {
+        let mut args = (name.len() as u32 + 1).to_ne_bytes().to_vec();
+        args.extend(name.as_bytes());
+        args.push(0);
+        while !args.len().is_multiple_of(4) {
+            args.push(0);
+        }
+        args.extend(version.to_ne_bytes());
+        handshake_message(4, &args)
+    }
+
+    #[test]
+    fn eis_handshake_takes_only_versions_there_are() {
+        use smithay::reexports::calloop::EventLoop;
+        use std::io::Write;
+
+        let cases = [
+            ("handshake version 1", vec![handshake_version(1)], false),
+            ("handshake version 0", vec![handshake_version(0)], true),
+            ("handshake version 2", vec![handshake_version(2)], true),
+            ("interface version 1", vec![handshake_version(1), interface_version("ei_callback", 1)], false),
+            ("interface version 0", vec![handshake_version(1), interface_version("ei_callback", 0)], true),
+        ];
+        for (case, messages, ends) in cases {
+            let mut event_loop: EventLoop<Seen> = EventLoop::try_new().unwrap();
+            let (server, mut client) = UnixStream::pair().unwrap();
+            insert_test_source(&event_loop, server, BitFlags::from(DeviceCapability::Pointer), add_pointer);
+            for message in messages {
+                client.write_all(&message).unwrap();
+            }
+            let mut seen = Seen::default();
+            for _ in 0..5 {
+                event_loop.dispatch(Some(std::time::Duration::from_millis(20)), &mut seen).unwrap();
+            }
+            assert_eq!(seen.events.iter().any(|e| e == "ended"), ends, "{case}: {:?}", seen.events);
+        }
+    }
 }

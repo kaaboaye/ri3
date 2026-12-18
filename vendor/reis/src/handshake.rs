@@ -52,6 +52,9 @@ pub enum HandshakeError {
     MissingInterface,
     /// Duplicate event.
     DuplicateEvent,
+    /// ri3 patch: a version the server does not offer (`ei_handshake` versions other than 1, version 0 of an
+    /// interface).
+    InvalidVersion(String, u32),
 }
 
 impl fmt::Display for HandshakeError {
@@ -61,6 +64,9 @@ impl fmt::Display for HandshakeError {
             Self::NonHandshakeEvent => write!(f, "non-handshake event during handshake"),
             Self::MissingInterface => write!(f, "missing required interface"),
             Self::DuplicateEvent => write!(f, "duplicate event during handshake"),
+            Self::InvalidVersion(interface, version) => {
+                write!(f, "invalid version {version} of '{interface}' during handshake")
+            }
         }
     }
 }
@@ -212,7 +218,12 @@ impl EisHandshaker {
             return Err(HandshakeError::NonHandshakeEvent);
         };
         match request {
-            eis::handshake::Request::HandshakeVersion { version: _ } => {}
+            // ri3 patch: the server offered version 1 (`EisHandshaker::new`), the only one there is.
+            eis::handshake::Request::HandshakeVersion { version } => {
+                if version != 1 {
+                    return Err(HandshakeError::InvalidVersion("ei_handshake".into(), version));
+                }
+            }
             eis::handshake::Request::Name { name } => {
                 if self.name.is_some() {
                     return Err(HandshakeError::DuplicateEvent);
@@ -226,6 +237,10 @@ impl EisHandshaker {
                 self.context_type = Some(context_type);
             }
             eis::handshake::Request::InterfaceVersion { name, version } => {
+                // ri3 patch: versions start at 1.
+                if version == 0 {
+                    return Err(HandshakeError::InvalidVersion(name, version));
+                }
                 if let Some((interface, server_version)) = interfaces().get_key_value(name.as_str())
                 {
                     self.negotiated_interfaces

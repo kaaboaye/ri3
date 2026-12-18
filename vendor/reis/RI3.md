@@ -23,6 +23,8 @@ memory, or stop its event loop. Upstream, a server lets a client do all three:
   `InputCapture` receiver gets every captured input event; any client can ask for answers with `ei_connection.sync`).
 - The descriptors it sends (one with each keymap) wait in a queue of their own beside those bytes, also without a
   limit, each a duplicate the server holds; and when a duplicate cannot be made (`EMFILE`), `Arg::write` panics.
+- The server's handshake takes any version a client names: `ei_handshake.handshake_version` other than the 1 it
+  offered, and version 0 of an interface, which does not exist.
 
 The patch changes only the server side (`client == false`), but for the panic, which it removes on both sides; the
 client side (`ei`, used by ri3's test clients, which get the keymap as a descriptor) is otherwise unchanged:
@@ -43,9 +45,11 @@ client side (`ei`, used by ri3's test clients, which get the keymap as a descrip
   would need more makes it give up the same way ("ei client does not read the file descriptors it is sent").
 - `Arg::write` returns an error instead of panicking when it cannot duplicate a descriptor; `request()` then gives up
   too ("cannot duplicate a file descriptor for the ei peer"), on either side, as the message cannot go out whole.
+- `EisHandshaker` turns down `handshake_version` other than 1 and `interface_version` 0 with the new
+  `HandshakeError::InvalidVersion`; versions above the server's are still lowered to it, as the protocol says.
 
-Each of these errors makes `EisRequestSource` disconnect the client, as for any read or protocol error, and ri3 then
-forgets it (and ends an `InputCapture` capture it was receiving).
+Each of these errors makes `EisRequestSource` disconnect the client (in the handshake: drop it), as for any read or
+protocol error, and ri3 then forgets it (and ends an `InputCapture` capture it was receiving).
 
 ## Moving to a newer reis
 
@@ -53,5 +57,5 @@ Unpack the new release over this directory (keeping this file, `ri3.patch` and t
 `ri3.patch` (`patch -p1 < ri3.patch`, fixing by hand what moved), remove what is listed above as left out, write the new
 `ri3.patch` (a diff against the unpacked release), and run all checks. Drop a part of the patch once upstream does the
 same (refuses a client's descriptors, bounds reads per call, the requests waiting for a frame, the unsent bytes and
-descriptors, does not panic on a failed duplicate), and this directory with the `[patch.crates-io]` entry once nothing
-is left.
+descriptors, does not panic on a failed duplicate, checks handshake versions), and this directory with the
+`[patch.crates-io]` entry once nothing is left.
