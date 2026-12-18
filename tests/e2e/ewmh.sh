@@ -174,6 +174,12 @@ steps() {
     echo "dock placed by top strut: $(docks)"
     $W --set-strut "$dock2" 0,0,0,16 && settle
     echo "dock moved to bottom by strut: $(docks)"
+    msg '[title="^ewmh-d$"] focus, fullscreen enable' >/dev/null && settle
+    echo "dock under fullscreen hidden state: $(xprop -id "$dock1" _NET_WM_STATE | grep -c HIDDEN)"
+    msg '[title="^ewmh-d$"] fullscreen disable' >/dev/null && settle
+    msg 'workspace 1' >/dev/null && settle
+    wmctrl -i -c "$dock2" && settle
+    echo "dock2 closed via _NET_CLOSE_WINDOW: $(docks)"
     kill "$dock1_pid" "$dock2_pid" 2>/dev/null
     wait "$dock1_pid" "$dock2_pid" 2>/dev/null
     settle

@@ -581,7 +581,8 @@ impl Ri3 {
                 {
                     self.hold_x11_commits(p.window, until);
                 }
-                let Some(cfg) = crate::xwayland::configure(&x11, p.rect, p.visible, p.fullscreen, p.focused) else {
+                let hidden = !p.visible && !p.dock;
+                let Some(cfg) = crate::xwayland::configure(&x11, p.rect, p.visible, hidden, p.fullscreen, p.focused) else {
                     if revealed {
                         woken.push(p.window);
                     }

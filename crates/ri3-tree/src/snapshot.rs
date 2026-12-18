@@ -27,6 +27,7 @@ pub struct Placement {
     /// The window chooses its own size; `rect` is only a guess until it has drawn something.
     pub natural_size: bool,
     pub visible: bool,
+    pub dock: bool,
     pub floating: bool,
     /// Its container is fullscreen.
     pub fullscreen: bool,
@@ -152,6 +153,7 @@ impl Tree {
             rect: self.content_rect(con),
             natural_size: c.natural_size,
             visible: self.is_window_visible(con),
+            dock: self.is_dock(con),
             floating: self.is_floating(con),
             fullscreen: c.fullscreen != FullscreenMode::None,
             app_fullscreen: c.tells_fullscreen(),

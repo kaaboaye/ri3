@@ -303,7 +303,14 @@ pub struct Configured {
 /// new size, and Xwayland shows nothing of it before that: it would be the new part of the window without anything
 /// drawn in it yet, black or garbage for apps without a background of their own. Windows nobody sees are not asked,
 /// some apps do not draw then.
-pub fn configure(surface: &X11Surface, rect: Rect, visible: bool, fullscreen: bool, activated: bool) -> Option<Configured> {
+pub fn configure(
+    surface: &X11Surface,
+    rect: Rect,
+    visible: bool,
+    hidden: bool,
+    fullscreen: bool,
+    activated: bool,
+) -> Option<Configured> {
     let mut resized = false;
     if rect.width > 0 && rect.height > 0 {
         let geometry = Rectangle::new((rect.x, rect.y).into(), (rect.width, rect.height).into());
@@ -328,9 +335,9 @@ pub fn configure(surface: &X11Surface, rect: Rect, visible: bool, fullscreen: bo
     if focus {
         let _ = surface.set_activated(activated);
     }
-    // i3 marks windows on hidden workspaces and in background tabs as hidden.
-    if surface.is_hidden() == visible {
-        let _ = surface.set_hidden(!visible);
+    // i3 marks windows on hidden workspaces and in background tabs as hidden, never dock clients.
+    if surface.is_hidden() != hidden {
+        let _ = surface.set_hidden(hidden);
     }
     if resized || focus {
         let asked = asked(surface);
@@ -628,7 +635,10 @@ impl Ri3 {
         let c = self.tree.get(con);
         let rect = Rect::new(c.rect.x + c.window_rect.x, c.rect.y + c.window_rect.y, c.window_rect.width, c.window_rect.height);
         let output = self.tree.output_of(con).map(|o| self.tree.get(o).name().to_owned());
-        let visible = self.tree.is_window_visible(con);
+        let visible = self
+            .tree
+            .workspace_of(con)
+            .map_or_else(|| self.tree.is_window_visible(con), |ws| self.tree.is_visible_workspace(ws));
         if hold_commits
             && visible
             && !x11.sync_request_supported()
@@ -775,10 +785,15 @@ impl Ri3 {
                 self.tree.update_window(con, |w| w.machine = machine);
             }
             WmWindowProperty::Other(atom) if Some(atom) == strut => {
+                if !self.tree.is_dock(con) {
+                    return;
+                }
                 let Some(reserved) = self.xwayland.conn.as_ref().map(|c| c.strut_partial(surface.window_id())) else {
                     return;
                 };
-                self.tree.update_dock_strut(con, reserved);
+                if !self.tree.update_dock_strut(con, reserved) {
+                    return;
+                }
             }
             WmWindowProperty::Other(atom) if Some(atom) == icon => {
                 if let Some(id) = self.tree.get(con).window.as_ref().and_then(|w| w.id) {

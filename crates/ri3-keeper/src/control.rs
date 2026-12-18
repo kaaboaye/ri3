@@ -41,7 +41,8 @@ pub enum ToCompositor {
     },
     /// All clients from before the restart have their windows back.
     Restored,
-    /// Xwayland wants to connect. ri3 has to start the program called `Xwayland` in this directory for it.
+    /// Xwayland wants to connect. ri3 connects to `socket` in this directory and passes it an Xwayland Wayland fd
+    /// (older ri3s run the stand-in `Xwayland` executable in the same directory).
     Xwayland { directory: String },
     /// Xwayland is ready for a window manager, on the connection that comes along.
     WindowManager,

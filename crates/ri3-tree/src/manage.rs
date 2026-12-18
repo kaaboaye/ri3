@@ -335,27 +335,36 @@ impl Tree {
         nc
     }
 
-    /// Updates a window's `_NET_WM_STRUT_PARTIAL` reserved edges; for a dock client, moves it between its
-    /// output's top and bottom dock areas if its side changed (i3's `handle_strut_partial_change`).
-    pub fn update_dock_strut(&mut self, con: ConId, reserved: ReservedEdges) {
-        if let Some(window) = self.get_mut(con).window.as_mut() {
-            window.reserved = reserved;
-        }
+    /// Updates a dock client's `_NET_WM_STRUT_PARTIAL` reserved edges and moves it between its output's top and bottom
+    /// dock areas if its side changed (i3's `handle_strut_partial_change`). Returns whether anything changed.
+    pub fn update_dock_strut(&mut self, con: ConId, reserved: ReservedEdges) -> bool {
         if !self.is_dock(con) {
-            return;
+            return false;
         }
-        let Some(output) = self.output_of(con) else { return };
+        let mut changed = false;
+        if let Some(window) = self.get_mut(con).window.as_mut()
+            && window.reserved != reserved
+        {
+            window.reserved = reserved;
+            changed = true;
+        }
+        let Some(output) = self.output_of(con) else { return changed };
         let y = self.get(con).geometry.y;
         let side = dock_side(reserved, y, self.get(output).rect);
-        if let Some(window) = self.get_mut(con).window.as_mut() {
+        if let Some(window) = self.get_mut(con).window.as_mut()
+            && window.dock != side
+        {
             window.dock = side;
+            changed = true;
         }
         if let Some(dockarea) = self.output_dockarea(output, side)
             && self.get(con).parent != Some(dockarea)
         {
             self.detach(con);
             self.attach(con, dockarea, true);
+            changed = true;
         }
+        changed
     }
 
     /// Handles a dock client's ConfigureRequest: may change its height and move it to another output's matching

@@ -295,7 +295,13 @@ impl Ri3 {
             }
         } else if kind == a._NET_CLOSE_WINDOW {
             if let Some(con) = con {
-                self.run_on_con(con, "kill");
+                if self.tree.is_dock(con) {
+                    if let Some(surface) = surface {
+                        self.kill_x11(&surface, ri3_config::command::KillMode::Window);
+                    }
+                } else {
+                    self.run_on_con(con, "kill");
+                }
             }
         } else if kind == a._NET_MOVERESIZE_WINDOW {
             let Some(surface) = surface else { return };
