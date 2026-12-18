@@ -4,9 +4,10 @@
 FROM ri3-dev
 USER root
 
-# The versions known to ri3-dev's package database, from the archive in case the mirrors have moved on, so nothing the
-# dev image already has is upgraded. `linux` without an initramfs generator: the guest brings its own.
-RUN echo 'Server = https://archive.archlinux.org/packages/.all' >>/etc/pacman.d/mirrorlist \
+# The versions known to ri3-dev's package database, from the archive first: a mirror that has moved on can still list a
+# package but no longer have its signature, and pacman does not look for that elsewhere. Nothing the dev image already
+# has is upgraded. `linux` without an initramfs generator: the guest brings its own.
+RUN sed -i '1i Server = https://archive.archlinux.org/packages/.all' /etc/pacman.d/mirrorlist \
     && pacman -S --noconfirm --needed --assume-installed initramfs \
         linux busybox qemu-system-x86 qemu-ui-egl-headless \
         qemu-hw-display-virtio-gpu-gl qemu-hw-display-virtio-gpu-pci-gl \
