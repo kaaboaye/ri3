@@ -66,7 +66,9 @@ real devices and agent input share one input path:
 not installed. `nagbar.sh` gets `nagbar-editor.sh` as `$VISUAL` and `$PAGER` and a config with an error from run-all.sh.
 
 `agent.sh` plays the user as well as the agent: the outer ri3 runs as an agent session too, so `ri3-agent` can click and
-type in it. `agent-typing.sh` types into a page in Chromium (`agent_typing.py`). `session.sh` (what an agent session starts,
+type in it. `agent-typing.sh` types into a page in Chromium (`agent_typing.py`). `agent-input.sh` (`agent_input.py`):
+the agent's input at the pace of the apps, big batches to GTK, windows that go away in a batch, Return in GTK's file
+dialog, text beyond U+FFFF right after a click, settling and `wait_for_idle`. `session.sh` (what an agent session starts,
 shares and leaves behind) runs on a session bus whose `$XDG_DATA_HOME` has services that must not be started; run-all.sh
 sets both up.
 

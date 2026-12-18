@@ -37,7 +37,8 @@ step in. It looks the same to you whatever they do with that window, also while 
     ri3-agent windows
     ri3-agent expect_focus --title 'Editor'         # fail with focus_changed if another window has the focus
     ri3-agent wait_for_window --title 'Save As' --focused --timeout 3
-    ri3-agent wait_for_change 400 200 800 600 --timeout 3
+    ri3-agent wait_for_change 400 200 800 600 --timeout 3   # until pixels in this region change: always give one
+    ri3-agent wait_for_idle                         # until the focused window took all input and stopped drawing
     ri3-agent i3_command '[class="foot"] focus'     # i3 commands for the windows in your session, not for the user's
     echo '{"actions": [{"action": "key", "text": "ctrl+s"},
                        {"action": "wait_for_window", "title": "Save As", "focused": true, "timeout": 3},
@@ -49,14 +50,27 @@ step in. It looks the same to you whatever they do with that window, also while 
 - **Work fastest with large `batch` calls.** Every separate tool call costs a full model round trip, while a `batch` runs
   dozens of steps in milliseconds on one connection and ends with a single settled `screenshot` or `zoom`. Use
   `wait_for_window` (`title` and/or `app_id`, exact or with `"regex": true`, optional `"focused": true` and `"timeout"`),
-  `expect_focus` (stops the batch with `focus_changed` if focus is elsewhere), and `wait_for_change` (waits until pixels
-  in a `region` or the whole screen change) inside the batch instead of splitting into extra turns. A batch stops at the
-  first failure (`failed_at`, `done`, `code`) and still takes the final picture if requested so you see where it stopped.
-- Screenshots wait for the screen to settle after the last action (keeping a ~260 ms reaction window open even after a
-  brief hover or menu-close frame, plus ~80 ms of stillness after the last frame) and return immediately when the screen
-  is already still. For slower reactions (page loads, network requests, heavy file dialogs that take more than ~300 ms
-  to appear), put `wait_for_window` or `wait_for_change` in the batch before continuing instead of relying on automatic
-  settling alone. Screenshots default to 1280x800; pass `scale` (`--scale`, 0.25–1.0) for a smaller preview — action
+  `expect_focus` (stops the batch with `focus_changed` if focus is elsewhere), `wait_for_change` and `wait_for_idle`
+  (below) inside the batch instead of splitting into extra turns. A batch stops at the first failure (`failed_at`,
+  `done`, `code`) and still takes the final picture if requested so you see where it stopped.
+- **Give `wait_for_change` the region where the result will appear** (`"region": [x0, y0, x1, y1]`: the search
+  results, the status line, the list that fills). Without one any change on the screen counts, also a blinking text
+  cursor or a hover effect, so it returns after a few milliseconds and tells you nothing.
+- `wait_for_idle` waits until the window with the focus has taken all your input and drew nothing for 0.25 s (`quiet`
+  in seconds for another time, `timeout` 5 s by default). Put it before a key that submits something an app checks in
+  the background, or after opening a heavy dialog. Return right after `type` (a `key` Return or a line end at the end of
+  the text) does that on its own in dialogs: GTK's file chooser ignores Return for ~0.2 s after a name was typed.
+- Input goes at the pace of the app: a batch of a thousand keys takes as long as the app needs for them, and no app
+  loses keys or its connection. If the window goes away before it took your input (its app crashed), the batch stops
+  with `window_gone` and the picture shows what is left.
+- Screenshots wait for the screen to settle after the last action: until the app took the input, then a ~260 ms
+  reaction window (dialogs, page updates, suggestions; also after a brief hover or menu-close frame) and ~80 ms of
+  stillness after the last frame. They return immediately when the screen is already still. `"settle": "input"` (on
+  `batch`, `screenshot`, `zoom`; `--settle input`) waits only until the app took the input and drew it (~0.1 s): for
+  typing, scrolling or moving the text cursor, where nothing comes later. `"none"` takes the picture at once. For
+  slower reactions (page loads, network requests, heavy file dialogs that take more than ~300 ms to appear), put
+  `wait_for_window` or `wait_for_change` in the batch before continuing instead of relying on automatic settling
+  alone. Screenshots default to 1280x800; pass `scale` (`--scale`, 0.25–1.0) for a smaller preview — action
   coordinates always stay in 1280x800 pixels.
 - `ri3-agent --help` lists all actions, `ri3-agent mcp` is the same as an MCP server.
 - `user_in_control`: the user clicked or typed in your session and is working in it, for example to log in for you.
@@ -70,10 +84,15 @@ step in. It looks the same to you whatever they do with that window, also while 
 - File choosers and dialogs open inside the session; type a path into them.
 - Your files, `op`, ssh and gpg work in the session as outside. The keyring, `systemctl --user` and notifications do not.
 - Everything you start with `launch` ends with the session.
+- Text with emoji and other characters beyond U+FFFF goes into the text field that has the text cursor. Right after a
+  click `type` waits until the app put the cursor there; if no text field gets it within a second, nothing of that
+  text is typed (`no_text_field`) rather than something wrong.
 - Failures say `"success": false` with an `error` for you to read and a `code`: `user_in_control`; `no_session` (start
   it); `out_of_screen` (a coordinate beside the screenshot); `invalid_params`; `not_found`; `unknown_action`;
   `command_failed` (`launch` or `--command`); `focus_changed` (`expect_focus` failed or a secret was not typed);
-  `timeout`; `session_stopping`; `no_ri3`; `failed` for anything else.
+  `window_gone` (the window went away before it took your input: take a screenshot); `not_responding` (the app did not
+  take its input for 10 s; nothing more was sent); `no_text_field`; `timeout`; `session_stopping`; `no_ri3`; `failed`
+  for anything else.
 
 ## Which tools work
 
