@@ -78,6 +78,8 @@ tell the developer what to try, remove the worktree.
 - Windows that have not redrawn at their new size yet are drawn with their last column and row of pixels stretched: in
   foot that is streaks of digits, in xfce4-terminal its scroll bar over half the monitor. Seen after the 30 ms of a
   transaction (Chromium) and in the i3-like layout. Fill with the window's background color instead.
+- `a second screen locker was refused: the session is already locked` in the log: swayidle starts swaylock again while
+  the screen is locked (its timeout or before-sleep); ri3 refuses the second one and the first stays. Harmless.
 - Chromium cuts emoji typed by key to 16 bits; text-input (see above) may be the way around it.
 - Custom modes, adaptive sync, the pointer in screenshots, dmabuf screencopy.
 
