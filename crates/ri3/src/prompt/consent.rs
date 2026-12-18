@@ -1,9 +1,10 @@
 //! Explicit on-screen consent dialog for security-sensitive portals (RemoteDesktop and InputCapture).
 //!
 //! Like [`crate::app_shortcuts::question::KeyList`], keys and clicks are ignored for [`PAUSE`] after the prompt
-//! appears (or after accidental typing) so the user cannot grant remote control while typing into another window.
-//! Pressing `Enter` allows once; persisting permission (`restore_token`) requires explicitly choosing `R` (or clicking
-//! "Allow & remember") when the app requested `persist_mode != 0`.
+//! appears (and extended on every key or click during the grace period) so the user cannot grant remote control
+//! while typing or clicking in another window. `Enter` does nothing on purpose; allowing once requires pressing
+//! `A` (or clicking "Allow once: A"), and persisting permission (`restore_token`) requires pressing `R` (or
+//! clicking "Allow & remember: R") when the app requested `persist_mode != 0`.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -56,9 +57,10 @@ impl Consent {
             return Action::None;
         }
         match sym {
-            Keysym::Return | Keysym::KP_Enter => Action::Allow,
+            Keysym::a | Keysym::A => Action::Allow,
             Keysym::r | Keysym::R if self.allow_persist => Action::AllowPersist,
             Keysym::Escape => Action::Cancel,
+            // Enter is deliberately ignored so an accidental Enter while typing never grants desktop control.
             _ => Action::None,
         }
     }
@@ -69,6 +71,7 @@ impl Consent {
 
     fn click_at(&mut self, at: Point<f64, Logical>, now: Instant) -> Action {
         if now.duration_since(self.quiet_since) < PAUSE {
+            self.quiet_since = now;
             return Action::None;
         }
         self.targets.values().find_map(|targets| hit(targets, at)).unwrap_or(Action::None)
@@ -105,7 +108,7 @@ impl Consent {
             canvas.text(&self.warning, WARN, Rect::new(left, y, inner, line));
             y += line + 12;
 
-            let mut buttons: Vec<(&str, [f32; 4], Action)> = vec![("Allow once: Enter", ALLOW, Action::Allow)];
+            let mut buttons: Vec<(&str, [f32; 4], Action)> = vec![("Allow once: A", ALLOW, Action::Allow)];
             if self.allow_persist {
                 buttons.push(("Allow & remember: R", BORDER, Action::AllowPersist));
             }
@@ -136,15 +139,30 @@ mod tests {
     }
 
     #[test]
-    fn ignores_keys_during_grace_period() {
+    fn ignores_keys_during_grace_period_and_ignores_enter() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut c = consent(true, start);
-        assert_eq!(c.key_at(Keysym::Return, at(100)), Action::None);
-        assert_eq!(c.key_at(Keysym::Return, at(650)), Action::None, "grace resets while typing");
-        assert_eq!(c.key_at(Keysym::Return, at(1300)), Action::Allow);
+        assert_eq!(c.key_at(Keysym::a, at(100)), Action::None);
+        assert_eq!(c.key_at(Keysym::a, at(650)), Action::None, "grace resets while typing");
+        assert_eq!(c.key_at(Keysym::Return, at(1300)), Action::None, "Enter must never approve");
+        assert_eq!(c.key_at(Keysym::KP_Enter, at(1300)), Action::None);
+        assert_eq!(c.key_at(Keysym::a, at(1300)), Action::Allow);
+        assert_eq!(c.key_at(Keysym::A, at(1300)), Action::Allow);
         assert_eq!(c.key_at(Keysym::r, at(1300)), Action::AllowPersist);
         assert_eq!(c.key_at(Keysym::Escape, at(1300)), Action::Cancel);
+    }
+
+    #[test]
+    fn clicks_during_grace_period_extend_it() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut c = consent(false, start);
+        c.targets.insert("OUT".into(), vec![(Rect::new(0, 0, 100, 50), Action::Allow)]);
+        let pt: Point<f64, Logical> = (10.0, 10.0).into();
+        assert_eq!(c.click_at(pt, at(200)), Action::None);
+        assert_eq!(c.click_at(pt, at(700)), Action::None, "click at 200 ms extended grace to 800 ms");
+        assert_eq!(c.click_at(pt, at(1400)), Action::Allow);
     }
 
     #[test]
@@ -153,6 +171,7 @@ mod tests {
         let later = start + Duration::from_secs(1);
         let mut c = consent(false, start);
         assert_eq!(c.key_at(Keysym::r, later), Action::None);
-        assert_eq!(c.key_at(Keysym::Return, later), Action::Allow);
+        assert_eq!(c.key_at(Keysym::Return, later), Action::None);
+        assert_eq!(c.key_at(Keysym::a, later), Action::Allow);
     }
 }

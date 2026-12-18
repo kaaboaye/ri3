@@ -492,7 +492,13 @@ impl Ri3 {
             }
         }
         for (approved, info, cast_restore) in ready_rd {
-            self.activate_remote_desktop(approved.request, vec![info], approved.remember, cast_restore);
+            self.activate_remote_desktop(
+                approved.request,
+                vec![info],
+                approved.remember,
+                cast_restore,
+                approved.restored_grant,
+            );
         }
         for (id, why) in ended {
             self.end_cast(id, Some(&why));
@@ -522,7 +528,7 @@ impl Ri3 {
         }
         if reason.is_some() && !self.screencast.casts.iter().any(|c| c.session == cast.session) {
             if let Some(rd_id) = self.remote_desktop.sessions.iter().find(|s| s.session == cast.session).map(|s| s.id) {
-                self.end_remote_desktop_by_id(rd_id, reason);
+                self.end_remote_desktop_by_id(rd_id, reason, reason == Some("stopped by the user"));
             } else {
                 self.tell_portal(ToPortal::SessionClosed(cast.session));
             }

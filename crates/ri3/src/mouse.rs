@@ -333,10 +333,10 @@ impl Ri3 {
             self.cancel_mouse_drag();
             match target {
                 crate::prompt::indicator::StopTarget::RemoteDesktop(id) => {
-                    self.end_remote_desktop_by_id(id, Some("stopped by the user"));
+                    self.end_remote_desktop_by_id(id, Some("stopped by the user"), true);
                 }
                 crate::prompt::indicator::StopTarget::InputCapture(id) => {
-                    self.end_input_capture_by_id(id, Some("stopped by the user"));
+                    self.end_input_capture_by_id(id, Some("stopped by the user"), true);
                 }
             }
             self.mouse.consumed.push(button);

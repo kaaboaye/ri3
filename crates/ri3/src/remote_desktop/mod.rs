@@ -25,6 +25,7 @@ use self::portal::{InputAction, RemoteDesktopRequest, StartOutcome, StartRequest
 use crate::agent::KeyTable;
 use crate::eis::{DEV_KEYBOARD, DEV_POINTER, DEV_TOUCHSCREEN, EisRole, RawEisRegion};
 use crate::portal::ToPortal;
+use crate::portal_grants::GrantKind;
 use crate::prompt::consent::Consent;
 use crate::prompt::{Action, Question, View};
 use crate::screencast::Picker;
@@ -71,6 +72,7 @@ impl RateLimiter {
 pub struct ApprovedCast {
     pub request: StartRequest,
     pub remember: bool,
+    pub restored_grant: Option<String>,
 }
 
 /// An active, user-approved RemoteDesktop session.
@@ -79,6 +81,8 @@ pub struct RemoteSession {
     pub session: String,
     pub app_id: String,
     pub devices: u32,
+    /// Persistent grant backing this session, if remembered or restored (revoked when the user stops the session).
+    pub grant_id: Option<String>,
     /// XKB keycodes pressed via `NotifyKeyboardKeycode` / EIS `KeyboardKey` and not yet released.
     held_keys: Vec<u32>,
     /// Keysyms pressed via `NotifyKeyboardKeysym` / EIS `TextKeysym`: `(keysym, xkb_code, pressed_shift)`.
@@ -131,25 +135,6 @@ fn effective_persist_mode(request: &StartRequest) -> u32 {
     request.devices.persist_mode.max(request.cast.as_ref().map_or(0, |c| c.persist_mode))
 }
 
-fn build_restore_data(devices: u32, cast_restore: Option<&str>) -> String {
-    json!({
-        "kind": "remote_desktop",
-        "devices": devices,
-        "cast": cast_restore,
-    })
-    .to_string()
-}
-
-fn parse_restore_data(data: &str) -> Option<(u32, Option<String>)> {
-    let v: Value = serde_json::from_str(data).ok()?;
-    if v["kind"].as_str()? != "remote_desktop" {
-        return None;
-    }
-    let devices = v["devices"].as_u64()? as u32;
-    let cast = v["cast"].as_str().map(str::to_string);
-    Some((devices, cast))
-}
-
 impl Ri3 {
     pub fn remote_desktop_request(&mut self, request: RemoteDesktopRequest) {
         match request {
@@ -177,22 +162,27 @@ impl Ri3 {
             let _ = request.reply.send(StartOutcome::Failed("the session is locked".into()));
             return;
         }
-        // Check explicit restore data only when previously saved by user choice.
+        // Check HMAC-signed restore data only when previously saved by user choice and not revoked.
         let restore_str = request.devices.restore.as_deref().or_else(|| request.cast.as_ref().and_then(|c| c.restore.as_deref()));
-        if let Some(data) = restore_str
-            && let Some((remembered_devices, remembered_cast)) = parse_restore_data(data)
-            && (request.devices.types & remembered_devices) == request.devices.types
-        {
+        let verified = restore_str.and_then(|data| {
+            self.portal_grants
+                .verify(GrantKind::RemoteDesktop, &request.app_id, request.devices.types, data)
+                .map(|g| (g.id.clone(), g.cast.clone()))
+        });
+        if let Some((grant_id, remembered_cast)) = verified {
             match (&request.cast, remembered_cast) {
                 (None, _) => {
-                    tracing::info!(session = %request.session, "remote desktop restored without asking");
-                    self.activate_remote_desktop(request, Vec::new(), true, None);
+                    tracing::info!(session = %request.session, grant = %grant_id, "remote desktop restored without asking");
+                    self.activate_remote_desktop(request, Vec::new(), true, None, Some(grant_id));
                     return;
                 }
                 (Some(_), Some(cast_data)) => {
                     if let Some(target) = target::restore_target(&self.tree, &cast_data, self.screencast.instance(), &self.output_infos()) {
-                        tracing::info!(session = %request.session, ?target, "remote desktop + cast restored without asking");
-                        self.begin_remote_desktop_cast(ApprovedCast { request, remember: true }, target);
+                        tracing::info!(session = %request.session, grant = %grant_id, ?target, "remote desktop + cast restored without asking");
+                        self.begin_remote_desktop_cast(
+                            ApprovedCast { request, remember: true, restored_grant: Some(grant_id) },
+                            target,
+                        );
                         return;
                     }
                 }
@@ -232,16 +222,16 @@ impl Ri3 {
             return;
         }
         if request.cast.is_some() {
-            self.ask(Question::RemoteDesktopCast(ApprovedCast { request, remember }));
+            self.ask(Question::RemoteDesktopCast(ApprovedCast { request, remember, restored_grant: None }));
         } else {
-            self.activate_remote_desktop(request, Vec::new(), remember, None);
+            self.activate_remote_desktop(request, Vec::new(), remember, None, None);
         }
     }
 
     /// Starts the PipeWire stream for a combined RemoteDesktop + ScreenCast session.
     pub fn begin_remote_desktop_cast(&mut self, approved: ApprovedCast, target: Target) {
         let Some(cast_opts) = approved.request.cast.clone() else {
-            self.activate_remote_desktop(approved.request, Vec::new(), approved.remember, None);
+            self.activate_remote_desktop(approved.request, Vec::new(), approved.remember, None, approved.restored_grant);
             return;
         };
         let cast_restore = approved
@@ -259,6 +249,7 @@ impl Ri3 {
         streams: Vec<StreamInfo>,
         remember: bool,
         cast_restore: Option<String>,
+        restored_grant: Option<String>,
     ) {
         if self.lock.locked {
             self.close_casts(&request.session);
@@ -267,7 +258,23 @@ impl Ri3 {
         }
         let devices = request.devices.types & (DEV_KEYBOARD | DEV_POINTER | DEV_TOUCHSCREEN);
         let persist_mode = if remember { effective_persist_mode(&request) } else { 0 };
-        let restore = (persist_mode != 0).then(|| build_restore_data(devices, cast_restore.as_deref()));
+        let (grant_id, restore) = if let Some(existing_id) = restored_grant {
+            let signed = if persist_mode != 0 {
+                self.portal_grants
+                    .list(GrantKind::RemoteDesktop)
+                    .into_iter()
+                    .find(|g| g.id == existing_id)
+                    .map(|g| self.portal_grants.resign(g))
+            } else {
+                None
+            };
+            (Some(existing_id), signed)
+        } else if persist_mode != 0 {
+            let (id, signed) = self.portal_grants.issue(GrantKind::RemoteDesktop, &request.app_id, devices, cast_restore);
+            (Some(id), Some(signed))
+        } else {
+            (None, None)
+        };
 
         // If the same session handle calls Start again, release any held inputs and drop its old EIS socket first.
         if let Some(pos) = self.remote_desktop.sessions.iter().position(|s| s.session == request.session) {
@@ -284,6 +291,7 @@ impl Ri3 {
             session: request.session,
             app_id: request.app_id,
             devices,
+            grant_id,
             held_keys: Vec::new(),
             held_keysyms: Vec::new(),
             held_buttons: Vec::new(),
@@ -293,7 +301,7 @@ impl Ri3 {
         self.sync_touch_capability();
         self.needs_redraw = true;
         if request.reply.send(StartOutcome::Started { devices, streams, persist_mode, restore }).is_err() {
-            self.end_remote_desktop_by_id(id, None);
+            self.end_remote_desktop_by_id(id, None, false);
         }
     }
 
@@ -312,23 +320,31 @@ impl Ri3 {
     /// Called when the app closed its session via D-Bus.
     pub fn close_remote_desktop(&mut self, session: &str) {
         if let Some(id) = self.remote_desktop.sessions.iter().find(|s| s.session == session).map(|s| s.id) {
-            self.end_remote_desktop_by_id(id, None);
+            self.end_remote_desktop_by_id(id, None, false);
         }
     }
 
     /// Stops all active RemoteDesktop sessions (e.g. `Super+Escape` or compositor exit).
-    pub fn end_all_remote_desktop(&mut self, reason: &str) {
+    /// When `revoke_grants` is true (user-initiated stop), remembered grants backing those sessions are revoked.
+    pub fn end_all_remote_desktop(&mut self, reason: &str, revoke_grants: bool) {
         let ids: Vec<u64> = self.remote_desktop.sessions.iter().map(|s| s.id).collect();
         for id in ids {
-            self.end_remote_desktop_by_id(id, Some(reason));
+            self.end_remote_desktop_by_id(id, Some(reason), revoke_grants);
         }
     }
 
     /// Stops one RemoteDesktop session. With `Some(reason)`, notifies the app via `Session::Closed`.
-    pub fn end_remote_desktop_by_id(&mut self, id: u64, reason: Option<&str>) {
+    /// When `revoke_grant` is true (user clicked Stop, pressed Super+Escape, or ran IPC stop), revokes its saved grant.
+    pub fn end_remote_desktop_by_id(&mut self, id: u64, reason: Option<&str>, revoke_grant: bool) {
         let Some(pos) = self.remote_desktop.sessions.iter().position(|s| s.id == id) else { return };
         let session = self.remote_desktop.sessions.remove(pos);
-        tracing::info!(id, session = %session.session, reason = reason.unwrap_or("closed by app"), "remote desktop ended");
+        tracing::info!(id, session = %session.session, reason = reason.unwrap_or("closed by app"), revoke_grant, "remote desktop ended");
+        if revoke_grant
+            && let Some(grant_id) = &session.grant_id
+            && self.portal_grants.revoke_by_id(grant_id)
+        {
+            tracing::info!(grant = %grant_id, app = %session.app_id, "revoked remembered remote desktop grant");
+        }
         self.release_remote_session_inputs(session.held_keys, session.held_keysyms, session.held_buttons, session.held_touches);
         self.eis_disconnect_session(&session.session);
         self.close_casts(&session.session);
@@ -834,7 +850,7 @@ impl Ri3 {
             }
             "stop" => {
                 if request["all"].as_bool() == Some(true) {
-                    self.end_all_remote_desktop("stopped by the user");
+                    self.end_all_remote_desktop("stopped by the user", true);
                     return json!({ "success": true });
                 }
                 let id = request["id"].as_u64().or_else(|| {
@@ -847,8 +863,25 @@ impl Ri3 {
                 if !self.remote_desktop.sessions.iter().any(|s| s.id == id) {
                     return json!({ "success": false, "error": "no such session" });
                 }
-                self.end_remote_desktop_by_id(id, Some("stopped by the user"));
+                self.end_remote_desktop_by_id(id, Some("stopped by the user"), true);
                 json!({ "success": true })
+            }
+            "revoke" => {
+                if request["all"].as_bool() == Some(true) {
+                    let removed = self.portal_grants.revoke_all(GrantKind::RemoteDesktop);
+                    return json!({ "success": true, "revoked": removed });
+                }
+                if let Some(id) = request["id"].as_str() {
+                    if self.portal_grants.revoke_by_id(id) {
+                        return json!({ "success": true, "revoked": 1 });
+                    }
+                    return json!({ "success": false, "error": "no such grant" });
+                }
+                if let Some(app_id) = request["app_id"].as_str() {
+                    let removed = self.portal_grants.revoke_by_app(GrantKind::RemoteDesktop, app_id);
+                    return json!({ "success": true, "revoked": removed });
+                }
+                json!({ "success": false, "error": "specify \"id\", \"app_id\", or \"all\": true" })
             }
             other => json!({ "success": false, "error": format!("unknown action {other:?}") }),
         }
@@ -885,14 +918,17 @@ impl Ri3 {
                     "app_id": s.app_id,
                     "devices": s.devices,
                     "label": describe_devices(s.devices, false),
+                    "grant_id": s.grant_id,
                 })
             })
             .collect();
+        let grants: Vec<Value> = self.portal_grants.list(GrantKind::RemoteDesktop).into_iter().map(|g| g.to_json()).collect();
         json!({
             "success": true,
             "portal": self.portal.is_some(),
             "prompt": prompt,
             "sessions": sessions,
+            "grants": grants,
         })
     }
 }
@@ -900,18 +936,6 @@ impl Ri3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn restore_data_roundtrip() {
-        let data = build_restore_data(DEV_KEYBOARD | DEV_POINTER, Some("{\"kind\":\"output\",\"output\":\"OUT-1\"}"));
-        let (devices, cast) = parse_restore_data(&data).unwrap();
-        assert_eq!(devices, DEV_KEYBOARD | DEV_POINTER);
-        assert_eq!(cast.as_deref(), Some("{\"kind\":\"output\",\"output\":\"OUT-1\"}"));
-
-        let no_cast = build_restore_data(DEV_KEYBOARD, None);
-        assert_eq!(parse_restore_data(&no_cast), Some((DEV_KEYBOARD, None)));
-        assert_eq!(parse_restore_data("{\"kind\":\"other\"}"), None);
-    }
 
     #[test]
     fn rate_limiter_caps_burst_and_refills() {

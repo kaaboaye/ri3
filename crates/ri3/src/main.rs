@@ -40,6 +40,7 @@ mod outputs;
 mod pointer_focus;
 mod popups;
 mod portal;
+mod portal_grants;
 mod prepare;
 mod prompt;
 mod protocols;

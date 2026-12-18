@@ -326,10 +326,10 @@ impl Ri3 {
                 self.begin_remote_desktop_cast(approved, picker.candidates[i].target.clone());
             }
             (Question::InputCapture(request), View::Consent(_), Action::Allow) => {
-                self.allow_input_capture(request, false);
+                self.allow_input_capture(request, false, None);
             }
             (Question::InputCapture(request), View::Consent(_), Action::AllowPersist) => {
-                self.allow_input_capture(request, true);
+                self.allow_input_capture(request, true, None);
             }
             (question, ..) => self.refuse(question),
         }

@@ -327,7 +327,7 @@ impl Ri3 {
             Some(KeyAction::StopRemoteDesktop) => {
                 tracing::info!("Super+Escape: stopping active remote desktop control");
                 self.cancel_mouse_drag();
-                self.end_all_remote_desktop("stopped with Super+Escape");
+                self.end_all_remote_desktop("stopped with Super+Escape", true);
             }
             Some(KeyAction::CapturedKey(evdev)) => {
                 self.input_capture_forward_key(evdev, !release);

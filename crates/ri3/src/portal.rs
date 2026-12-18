@@ -168,13 +168,13 @@ impl Ri3 {
                 tracing::info!("xdg-desktop-portal is gone");
                 // Nobody waits for the answers anymore. Screen casts go on: their streams do not need it.
                 self.cancel_questions(|_| true);
-                self.end_all_remote_desktop("xdg-desktop-portal is gone");
-                self.end_all_input_capture("xdg-desktop-portal is gone");
+                self.end_all_remote_desktop("xdg-desktop-portal is gone", false);
+                self.end_all_input_capture("xdg-desktop-portal is gone", false);
                 self.app_shortcuts.close_sessions(|s| s.frontend == name);
             }
             ToCompositor::Unavailable => {
-                self.end_all_remote_desktop("desktop portal unavailable");
-                self.end_all_input_capture("desktop portal unavailable");
+                self.end_all_remote_desktop("desktop portal unavailable", false);
+                self.end_all_input_capture("desktop portal unavailable", false);
                 self.app_shortcuts.close_sessions(|_| true);
             }
         }
@@ -192,8 +192,8 @@ impl Ri3 {
         // RemoteDesktop and InputCapture hold EIS sockets and active input grabs that end with this process,
         // so always terminate them cleanly with `Closed` even across `./update` restarts.
         let reason = if self.restarting { "ri3 restarts" } else { "ri3 exits" };
-        self.end_all_remote_desktop(reason);
-        self.end_all_input_capture(reason);
+        self.end_all_remote_desktop(reason, false);
+        self.end_all_input_capture(reason, false);
         if !self.restarting {
             self.end_casts("ri3 exits");
             self.end_shortcut_sessions();

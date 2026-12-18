@@ -109,6 +109,8 @@ pub struct Ri3 {
     pub nagbars: crate::nagbar::Nagbars,
     /// The portals ri3 offers to apps on the session bus.
     pub portal: Option<crate::portal::Portal>,
+    /// HMAC-signed persistent portal grants (RemoteDesktop and InputCapture).
+    pub portal_grants: crate::portal_grants::PortalGrants,
     pub screencast: crate::screencast::ScreenCast,
     pub screenshots: crate::screenshot::Screenshots,
     /// Shortcuts of apps that work everywhere.
@@ -341,6 +343,7 @@ impl Ri3 {
             bars: Default::default(),
             nagbars: Default::default(),
             portal: None,
+            portal_grants: Default::default(),
             screencast: Default::default(),
             screenshots: Default::default(),
             app_shortcuts: Default::default(),
