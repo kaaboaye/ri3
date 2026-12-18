@@ -10,6 +10,7 @@ urgent. Finished things move to the end and are deleted after a while.
 ## Now
 
 Goal for speed: no action slower than on i3 without a compositor, every operation, first change and finished picture.
+i3 is the floor, not the target: each action costs what it has to, better than i3 where i3 does more than needed.
 
 | what | where | notes |
 | --- | --- | --- |
