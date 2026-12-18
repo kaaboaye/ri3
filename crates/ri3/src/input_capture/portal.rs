@@ -74,6 +74,25 @@ impl InputCapturePortal {
     pub fn new(sessions: Sessions) -> InputCapturePortal {
         InputCapturePortal { sessions }
     }
+
+    /// Makes a session: the compositor takes it if the app and everybody have sessions to spare (see
+    /// `MAX_SESSIONS_PER_APP`), and only then is it exported on the bus.
+    async fn create(&self, server: &ObjectServer, session: &OwnedObjectPath, app_id: &str) -> bool {
+        let (reply, created) = oneshot::channel();
+        self.sessions.tell_compositor(ToCompositor::InputCapture(InputCaptureRequest::Create {
+            session: session.to_string(),
+            app_id: app_id.to_string(),
+            reply,
+        }));
+        if !created.await.unwrap_or(false) {
+            return false;
+        }
+        if !self.sessions.add(server, session).await {
+            self.sessions.tell_compositor(ToCompositor::CloseSession { session: session.to_string() });
+            return false;
+        }
+        true
+    }
 }
 
 #[interface(name = "org.freedesktop.impl.portal.InputCapture")]
@@ -93,17 +112,7 @@ impl InputCapturePortal {
         self.sessions.require_frontend(&header).await?;
         let path = session_handle.to_string();
         tracing::info!(session = %path, app = %app_id, "input capture session (v1)");
-        if !self.sessions.add(server, &session_handle).await {
-            return Ok((FAILED, Vardict::new()));
-        }
-        let (reply, created) = oneshot::channel();
-        self.sessions.tell_compositor(ToCompositor::InputCapture(InputCaptureRequest::Create {
-            session: path.clone(),
-            app_id: app_id.clone(),
-            reply,
-        }));
-        if !created.await.unwrap_or(false) {
-            self.sessions.remove(server, &path).await;
+        if !self.create(server, &session_handle, &app_id).await {
             return Ok((FAILED, Vardict::new()));
         }
         let capabilities = options.get("capabilities").and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
@@ -148,18 +157,8 @@ impl InputCapturePortal {
         self.sessions.require_frontend(&header).await?;
         let path = session_handle.to_string();
         tracing::info!(session = %path, app = %app_id, "input capture session (v2)");
-        if !self.sessions.add(server, &session_handle).await {
-            return Err(zbus::fdo::Error::Failed("cannot export session".into()));
-        }
-        let (reply, created) = oneshot::channel();
-        self.sessions.tell_compositor(ToCompositor::InputCapture(InputCaptureRequest::Create {
-            session: path.clone(),
-            app_id,
-            reply,
-        }));
-        if !created.await.unwrap_or(false) {
-            self.sessions.remove(server, &path).await;
-            return Err(zbus::fdo::Error::Failed("too many input capture sessions".into()));
+        if !self.create(server, &session_handle, &app_id).await {
+            return Err(zbus::fdo::Error::Failed("too many input capture sessions, or cannot export it".into()));
         }
         Ok(Vardict::new())
     }
