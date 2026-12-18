@@ -1,5 +1,6 @@
 //! Titlebar text, drawn with pango and cairo like i3 does, cached between frames.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use pangocairo::cairo;
@@ -10,6 +11,10 @@ use smithay::utils::Transform;
 
 /// i3's fallback font when none is configured (its X core default, `fixed`, is about this size).
 const DEFAULT_FONT: &str = "monospace 9";
+/// Rendered title buffers kept across frames (LRU) so focus, tab and workspace switches hit the cache.
+const MAX_CACHED_TEXT: usize = 128;
+/// Measured string widths kept across frames.
+const MAX_CACHED_WIDTHS: usize = 256;
 
 /// Turns an i3 font spec into a pango description: `pango:DejaVu Sans 10` → `DejaVu Sans 10`. X core
 /// font names (`-misc-fixed-…`) are not available on Wayland and fall back to a monospace font.
@@ -40,10 +45,16 @@ pub struct TextBuffer {
     pub size: (i32, i32),
 }
 
+struct CachedText {
+    buffer: TextBuffer,
+    last_used: u64,
+}
+
 #[derive(Default)]
 pub struct Text {
-    cache: HashMap<Key, TextBuffer>,
-    used: Vec<Key>,
+    cache: HashMap<Key, CachedText>,
+    widths: RefCell<HashMap<(String, String), i32>>,
+    frame: u64,
 }
 
 fn layout_for(font: &pango::FontDescription) -> Option<(cairo::Context, pango::Layout)> {
@@ -68,10 +79,23 @@ impl Text {
 
     /// Logical width of `text` in `font`.
     pub fn width(&self, text: &str, font: Option<&str>) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let key = (text.to_string(), font.unwrap_or("").to_string());
+        if let Some(&width) = self.widths.borrow().get(&key) {
+            return width;
+        }
         let Some((_, layout)) = layout_for(&font_description(font)) else { return 0 };
         layout.set_text(text);
         layout.set_single_paragraph_mode(true);
-        layout.pixel_size().0
+        let width = layout.pixel_size().0;
+        let mut widths = self.widths.borrow_mut();
+        if widths.len() >= MAX_CACHED_WIDTHS {
+            widths.clear();
+        }
+        widths.insert(key, width);
+        width
     }
 
     /// `text` rendered for a `width`×`height` logical area, vertically centred, ellipsized at the end. The
@@ -96,9 +120,9 @@ impl Text {
             height,
             scale: (scale * 120.0).round() as u32,
         };
-        self.used.push(key.clone());
-        if let Some(buffer) = self.cache.get(&key) {
-            return Some(buffer.clone());
+        if let Some(entry) = self.cache.get_mut(&key) {
+            entry.last_used = self.frame;
+            return Some(entry.buffer.clone());
         }
 
         let (buffer_width, buffer_height) = ((width as f64 * scale).round() as i32, (height as f64 * scale).round() as i32);
@@ -123,21 +147,68 @@ impl Text {
         }
         surface.flush();
         let stride = surface.stride() as usize;
+        let row_bytes = buffer_width as usize * 4;
         let data = surface.data().ok()?;
         // cairo ARGB32 is premultiplied native-endian ARGB, i.e. DRM Argb8888 on little-endian.
-        let mut packed = Vec::with_capacity(buffer_width as usize * buffer_height as usize * 4);
-        for row in 0..buffer_height as usize {
-            packed.extend_from_slice(&data[row * stride..row * stride + buffer_width as usize * 4]);
-        }
-        let buffer =
-            MemoryRenderBuffer::from_slice(&packed, Fourcc::Argb8888, (buffer_width, buffer_height), 1, Transform::Normal, None);
+        let buffer = if stride == row_bytes {
+            MemoryRenderBuffer::from_slice(
+                &data[..row_bytes * buffer_height as usize],
+                Fourcc::Argb8888,
+                (buffer_width, buffer_height),
+                1,
+                Transform::Normal,
+                None,
+            )
+        } else {
+            let mut packed = Vec::with_capacity(row_bytes * buffer_height as usize);
+            for row in 0..buffer_height as usize {
+                packed.extend_from_slice(&data[row * stride..row * stride + row_bytes]);
+            }
+            MemoryRenderBuffer::from_slice(&packed, Fourcc::Argb8888, (buffer_width, buffer_height), 1, Transform::Normal, None)
+        };
         let text = TextBuffer { buffer, size: (buffer_width, buffer_height) };
-        self.cache.insert(key, text.clone());
+        self.cache.insert(key, CachedText { buffer: text.clone(), last_used: self.frame });
         Some(text)
     }
 
     pub fn finish_frame(&mut self) {
-        let used = std::mem::take(&mut self.used);
-        self.cache.retain(|k, _| used.contains(k));
+        self.frame += 1;
+        if self.cache.len() > MAX_CACHED_TEXT {
+            let mut stamps: Vec<u64> = self.cache.values().map(|e| e.last_used).collect();
+            stamps.sort_unstable();
+            let cutoff = stamps[stamps.len() - MAX_CACHED_TEXT / 2];
+            self.cache.retain(|_, e| e.last_used >= cutoff);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_cache_survives_focus_and_workspace_switches() {
+        let mut text = Text::default();
+        let white = [1.0, 1.0, 1.0, 1.0];
+        let grey = [0.5, 0.5, 0.5, 1.0];
+        let a = text.render("foot", None, white, 40, 18, 1.0).unwrap();
+        text.finish_frame();
+        // Focus moves away: white is not used in this frame, only grey is.
+        let _b = text.render("foot", None, grey, 40, 18, 1.0).unwrap();
+        text.finish_frame();
+        // Focus returns: the cached white buffer is still there.
+        let a2 = text.render("foot", None, white, 40, 18, 1.0).unwrap();
+        assert_eq!(a.size, a2.size);
+        assert_eq!(text.cache.len(), 2);
+    }
+
+    #[test]
+    fn width_cache_matches_measured_width() {
+        let text = Text::default();
+        let w1 = text.width("[it]", None);
+        let w2 = text.width("[it]", None);
+        assert!(w1 > 0);
+        assert_eq!(w1, w2);
+        assert_eq!(text.widths.borrow().len(), 1);
     }
 }

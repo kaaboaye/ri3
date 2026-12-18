@@ -206,10 +206,10 @@ impl Scene<'_> {
         });
         let icon_space = icon.as_ref().map_or(0, |(_, padding)| icon_size + 2 * padding);
         let available = r.width - 2 * TITLE_PADDING - icon_space - marks_width;
+        let text_width = self.text.width(&t.text, font).min(available);
         let title_x = match align {
             TitleAlign::Left => TITLE_PADDING + icon_space,
             TitleAlign::Center | TitleAlign::Right => {
-                let text_width = self.text.width(&t.text, font).min(available);
                 let free = r.width - marks_width - icon_space - text_width;
                 let x = if align == TitleAlign::Center { (free / 2).max(TITLE_PADDING) + icon_space } else { free + marks_width - TITLE_PADDING };
                 x.max(TITLE_PADDING)
@@ -223,8 +223,12 @@ impl Scene<'_> {
             };
             out.push(Deco::Text(icon, origin.point(r.x + x, r.y + 1), (icon_size, icon_size)));
         }
-        if let Some(text) = self.text.render(&t.text, font, colors.text, available, text_height, origin.scale) {
-            out.push(Deco::Text(text, origin.point(r.x + title_x, r.y + 1), (available, text_height)));
+        // Size the buffer to the rendered text (with a small margin for italic overhang), not the full titlebar width:
+        // avoids re-rasterizing on every resize and skips blending empty pixels across the rest of the bar.
+        let remaining = (r.width - TITLE_PADDING - title_x).min(available);
+        let drawn_width = if text_width > 0 { (text_width + 2).min(remaining) } else { 0 };
+        if let Some(text) = self.text.render(&t.text, font, colors.text, drawn_width, text_height, origin.scale) {
+            out.push(Deco::Text(text, origin.point(r.x + title_x, r.y + 1), (drawn_width, text_height)));
         }
 
         let key = |part| DecoKey { output, con: t.con, part };
