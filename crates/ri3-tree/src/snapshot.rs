@@ -281,20 +281,51 @@ impl Tree {
     /// A titlebar's text: the window title, the container's layout (`i3: H[foot foot]`), or `title_format` with
     /// its placeholders filled in.
     fn title(&self, con: ConId) -> String {
+        self.formatted_title(con).unwrap_or_else(|| self.plain_title(con))
+    }
+
+    fn plain_title(&self, con: ConId) -> String {
         let c = self.get(con);
-        let title = match &c.window {
+        match &c.window {
             Some(w) => w.title.clone().unwrap_or_default(),
             None => format!("i3: {}", self.layout_summary(con)),
-        };
-        let Some(format) = &c.title_format else { return title };
+        }
+    }
+
+    /// The custom title from `title_format` with its placeholders filled in (`None` when no `title_format` is set).
+    /// Used both for titlebar rendering and for X11's `_NET_WM_VISIBLE_NAME`.
+    pub fn formatted_title(&self, con: ConId) -> Option<String> {
+        let c = self.get(con);
+        let format = c.title_format.as_deref()?;
+        let title = self.plain_title(con);
         let field = |f: fn(&crate::con::WindowInfo) -> &Option<String>| {
-            c.window.as_ref().and_then(|w| f(w).as_deref()).unwrap_or("").to_string()
+            c.window.as_ref().and_then(|w| f(w).as_deref()).unwrap_or("")
         };
-        format
-            .replace("%title", &title)
-            .replace("%class", &field(|w| &w.class))
-            .replace("%instance", &field(|w| &w.instance))
-            .replace("%machine", &field(|w| &w.machine))
+        let (class, instance, machine) = (field(|w| &w.class), field(|w| &w.instance), field(|w| &w.machine));
+        let mut out = String::with_capacity(format.len());
+        let mut rest = format;
+        while let Some(i) = rest.find('%') {
+            out.push_str(&rest[..i]);
+            rest = &rest[i..];
+            if let Some(after) = rest.strip_prefix("%title") {
+                out.push_str(&title);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("%class") {
+                out.push_str(class);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("%instance") {
+                out.push_str(instance);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("%machine") {
+                out.push_str(machine);
+                rest = after;
+            } else {
+                out.push('%');
+                rest = &rest[1..];
+            }
+        }
+        out.push_str(rest);
+        Some(out)
     }
 }
 
@@ -416,13 +447,20 @@ mod tests {
     #[test]
     fn title_format_marks_and_icons() {
         let mut tree = tree();
-        tree.manage(info(1));
+        let con = tree.manage(info(1));
+        assert_eq!(tree.formatted_title(con), None);
         run(&mut tree, "title_format \"%class: %title\", mark --add a, mark --add _hidden, title_window_icon padding 3px");
+        assert_eq!(tree.formatted_title(con).as_deref(), Some("w1: w1"));
         let s = snapshot(&mut tree);
         let title = s.outputs[0].items.iter().find_map(|i| if let Item::Title(t) = i { Some(t) } else { None }).unwrap();
         assert_eq!(title.text, "w1: w1");
         assert_eq!(title.marks, "[a]");
         assert_eq!(title.icon, Some(("w1".to_string(), 3)));
+        // Placeholders inside the title itself are not expanded a second time.
+        tree.update_window(con, |w| w.title = Some("100% %class".into()));
+        assert_eq!(tree.formatted_title(con).as_deref(), Some("w1: 100% %class"));
+        run(&mut tree, "title_format %title");
+        assert_eq!(tree.formatted_title(con), None);
     }
 
     #[test]

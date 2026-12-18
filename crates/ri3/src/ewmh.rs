@@ -37,6 +37,7 @@ smithay::reexports::x11rb::atom_manager! {
         _NET_SUPPORTED,
         _NET_SUPPORTING_WM_CHECK,
         _NET_WM_NAME,
+        _NET_WM_VISIBLE_NAME,
         _NET_WM_MOVERESIZE,
         _NET_WM_STATE,
         _NET_WM_STATE_STICKY,
@@ -99,6 +100,8 @@ pub struct Ewmh {
     current: Option<u32>,
     /// `_NET_WM_DESKTOP` of every managed window, by X11 id.
     desktops: HashMap<Window, Option<u32>>,
+    /// `_NET_WM_VISIBLE_NAME` of every managed window that currently has one (set by `title_format`).
+    visible_names: HashMap<Window, String>,
 }
 
 impl Ewmh {
@@ -111,6 +114,7 @@ impl Ewmh {
             a._NET_SUPPORTED,
             a._NET_SUPPORTING_WM_CHECK,
             a._NET_WM_NAME,
+            a._NET_WM_VISIBLE_NAME,
             a._NET_WM_MOVERESIZE,
             a._NET_WM_STATE_STICKY,
             a._NET_WM_STATE_FULLSCREEN,
@@ -155,7 +159,15 @@ impl Ewmh {
         // Requests to the window manager go to whoever listens on the root window for either of these.
         let listen = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
         conn.change_window_attributes(root, &listen)?.check()?;
-        Ok(Ewmh { atoms, root, names: None, viewports: None, current: None, desktops: HashMap::new() })
+        Ok(Ewmh {
+            atoms,
+            root,
+            names: None,
+            viewports: None,
+            current: None,
+            desktops: HashMap::new(),
+            visible_names: HashMap::new(),
+        })
     }
 }
 
@@ -180,13 +192,13 @@ impl Ri3 {
             .flat_map(|o| [tree.get(o).rect.x.max(0) as u32, tree.get(o).rect.y.max(0) as u32])
             .collect();
         let current = tree.focused(&Owner::User).and_then(|f| tree.ewmh_desktop_of(f));
-        let windows: Vec<(X11Surface, Option<u32>, bool)> = self
+        let windows: Vec<(X11Surface, Option<u32>, bool, Option<String>)> = self
             .windows
             .all()
             .filter_map(|w| {
                 let surface = w.x11_surface()?.clone();
                 let con = crate::windows::Windows::id_of(w).and_then(|id| tree.find_window(id))?;
-                Some((surface, tree.ewmh_wm_desktop(con), tree.get(con).sticky))
+                Some((surface, tree.ewmh_wm_desktop(con), tree.get(con).sticky, tree.formatted_title(con)))
             })
             .collect();
         let Some(x) = self.xwayland.conn.as_mut() else { return };
@@ -208,7 +220,7 @@ impl Ri3 {
             ewmh.current = Some(current);
         }
         let mut seen = Vec::with_capacity(windows.len());
-        for (surface, desktop, sticky) in windows {
+        for (surface, desktop, sticky, visible_name) in windows {
             let window = surface.window_id();
             seen.push(window);
             if ewmh.desktops.get(&window) != Some(&desktop) {
@@ -221,8 +233,25 @@ impl Ri3 {
             if surface.is_sticky() != sticky {
                 let _ = surface.set_sticky(sticky);
             }
+            match visible_name {
+                Some(name) if ewmh.visible_names.get(&window) != Some(&name) => {
+                    let _ = conn.change_property8(
+                        PropMode::REPLACE,
+                        window,
+                        a._NET_WM_VISIBLE_NAME,
+                        a.UTF8_STRING,
+                        name.as_bytes(),
+                    );
+                    ewmh.visible_names.insert(window, name);
+                }
+                None if ewmh.visible_names.remove(&window).is_some() => {
+                    let _ = conn.delete_property(window, a._NET_WM_VISIBLE_NAME);
+                }
+                _ => {}
+            }
         }
         ewmh.desktops.retain(|w, _| seen.contains(w));
+        ewmh.visible_names.retain(|w, _| seen.contains(w));
         let _ = conn.flush();
     }
 
