@@ -82,6 +82,88 @@ Terminals that draw at once: foot on ri3, xterm on i3; `monitor.sh` until the mi
   the vblank, so that often fails here. With a GPU it should be about 4 ms (the blanking interval, a reserve of 2.5 ms
   and what drawing takes the processor; `RUST_LOG=ri3::frames=debug` shows it).
 
+## What each operation costs
+
+`latency.py` also counts the work behind each operation (`cpu.py`), so that ri3 cannot be quicker only by using more
+cores or by doing more than it has to:
+
+    RI3_PERF=1 ./dev tests/perf/latency.py --clients fast,xfce4 --rounds 10       times and work
+    RI3_PERF=1 ./dev tests/perf/latency.py --clients fast,xfce4 --rounds 10 --allocations
+    RI3_PERF=1 ./dev tests/perf/latency.py --only ri3 --clients fast --rounds 20 --profile resize,swap
+    RI3_PERF=1 ./dev perf report -i target/perf/ri3-fast.data --no-children --comm ri3
+    RI3_PERF=1 ./dev tests/perf/latency.py --only ri3 --backend headless-gpu       ri3 drawing with the GPU
+
+Run them like every benchmark here while the machine is quiet, and where other agents measure too, one at a time:
+`flock /tmp/claude-1000/ri3-perf.lock env RI3_PERF=1 ./dev …`.
+
+- Each side in two groups: the window manager with its display server (`wm`: i3 and Xvfb; ri3, ri3-session and
+  Xwayland when it runs) and its clients (everything else on that desktop: the terminals, their shells, D-Bus). The
+  clients are not the same with `fast` (foot, xterm); `xfce4` has the same program on both sides.
+- Counted from just before the command until the picture stopped changing (the quiet time after the last change
+  included), on every thread, also those that start meanwhile. What the window manager forks counts as its work until
+  it execs a program, and from then on as a client.
+- The tables: `CPU ms`, CPU time of all threads in user and kernel mode; `M inst`, millions of instructions; `IPC`,
+  instructions per cycle; `cores`, the CPU time over the time from the command to the finished picture (1 is one
+  core busy all that time); `wakeup`, context switches; `faults`, page faults. Then in thousands: misses of the last
+  level cache (`cache`, the processor's own event), of the L1 data cache (`L1`), loads that missed the last level cache
+  (`LLC`), instruction fetches that missed L1 (`L1i`), data TLB misses (`TLB`) and mispredicted branches (`branch`).
+  The processor counts these in two sets taking turns by round, each small enough for its counters (nothing is
+  multiplexed and estimated): each column comes from half the rounds. Instructions and cycles are in both.
+- Counting hardly changes the times. Next to the same build as `--before` with `--uncounted before` (and the other way
+  round), the counted ri3 was 0.1 ms slower in the median of all operations, first change and finished picture alike;
+  `open` about 1 ms, as a new program inherits the counters. `--counters off` for times alone.
+- `doing nothing`: each desktop with its windows, `--idle` seconds (4) before the first round, per second, and which
+  threads woke up (`woke`).
+- Memory: resident and Anonymous (what the programs allocated themselves, as `./health` counts) of each group before
+  the first and after the last round. With a constant workload, Anonymous should not grow.
+- `--allocations` loads `allocations.c` into every program of both desktops (LD_PRELOAD: i3, Xvfb, ri3 and all
+  clients): calls of malloc and its relatives and the bytes asked for. It slows everything down: its times do not
+  count, and it is a run of its own. Programs with a malloc of their own (Chromium) are not seen.
+- `--profile OPERATION,...` (`all`) runs `perf record` on the window manager and display server of each side during
+  those operations only, into `target/perf/DESKTOP-CLIENTS.data`; `--profile-event cache-misses` samples cache misses
+  instead of cycles. Programs the window manager starts meanwhile are recorded too: `perf report --comm ri3`. Rust
+  frames need the DWARF call graphs it records by default; pixman and the kernel show their symbols.
+- `--json` has all of it. Each operation: `work: {wm: {...}, clients: {...}}`, `span` (ms from the command to the
+  finished picture), `pixels` (how many changed, estimated from every eighth row) and `events` (the set counted).
+  The names, the same in tests/vm: `cpu_ms`, `instructions`, `cycles`, `cache_misses`, `l1_misses`, `llc_misses`,
+  `tlb_misses`, `wakeups`, `faults`, `anon_mb`, `allocs`, `alloc_bytes`; also `cache_references`, `l1_loads`,
+  `llc_loads`, `l1i_misses`, `branch_misses`, `migrations`, `major_faults`, `rss_mb`, `frees`.
+
+Permissions. Docker lets `perf_event_open` through only with `CAP_PERFMON`. `RI3_PERF=1 ./dev …` adds it for that one
+command, and `CAP_SYSLOG` so that perf can read the kernel's symbols; `capsh` hands both on to the image's user as
+ambient capabilities (the programs measured do not get them). Without `RI3_PERF=1`, CPU time, wakeups and page faults
+come from /proc (threads and processes that start and end within one operation are lost there) and the processor's
+columns stay empty; `--counters off` counts nothing. Nothing about the host's kernel settings changes.
+
+The running ri3, only reading (on the host, where `perf_event_paranoid` is 2, the processor counts user mode only;
+CPU time is complete):
+
+    ./health --counters
+    tests/perf/cpu.py --seconds 10 PID...
+
+Not the same on real hardware: headless, both sides draw with the processor (pixman; Xvfb's fb), while ri3 composites
+with the GPU on a monitor, so there its drawing costs the processor less than here, and i3 has Xorg draw with the GPU
+or the processor (glamor or not). `--backend headless-gpu` counts ri3 drawing through the render node; its times are by
+ri3's own account.
+
+## A standing check
+
+    RI3_PERF=1 ./dev tests/perf/latency.py --clients fast,xfce4 --rounds 10 --check tests/perf/baseline.json
+
+exits with 1 if ri3 regressed (`baseline.py`). For each operation it compares the medians of the first change and the
+finished picture, ri3's CPU time, instructions and wakeups, the clients' instructions (what they do because of ri3)
+and, doing nothing, ri3's CPU time, instructions and wakeups. Something regressed if it is over the baseline by more
+than its limit (`LIMITS`), and also over the baseline scaled by how i3 did in the same run, so that a busy machine,
+which slows both, does not count. Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from
+what it needs: a budget the baseline kept has to be kept; `baseline.py budgets RUN.json` lists the rest.
+
+Run it before merging anything that changes rendering, layouts, how ri3 answers clients, ri3-session or smithay, and
+after `./update` when in doubt. One run takes about five minutes. A new baseline after a change that is meant to cost
+more or less (several runs make it steadier):
+
+    RI3_PERF=1 ./dev tests/perf/latency.py --clients fast,xfce4 --rounds 10 --json target/run-1.json    (and -2, -3)
+    ./dev tests/perf/baseline.py write tests/perf/baseline.json target/run-*.json --made "what and when"
+
 Resource benchmark: CPU, memory and wakeups of ri3 (release build) in typical situations.
 
     ./dev cargo build --release --workspace

@@ -1,0 +1,617 @@
+{
+ "made": "2026-12-18, main at fabee27: two runs of RI3_PERF=1 latency.py --clients fast,xfce4 --rounds 10, with other agents' tests running",
+ "values": {
+  "fast/close": {
+   "i3": {
+    "clients.cpu_ms": 1.268,
+    "clients.instructions": 8266000.0,
+    "final": 8.143,
+    "first": 1.585,
+    "pixels": 347400.0,
+    "wm.cpu_ms": 6.822,
+    "wm.cycles": 33950000.0,
+    "wm.instructions": 35950000.0,
+    "wm.wakeups": 66.88
+   },
+   "ri3": {
+    "clients.cpu_ms": 25.92,
+    "clients.instructions": 246600000.0,
+    "final": 12.07,
+    "first": 10.58,
+    "pixels": 890900.0,
+    "wm.cpu_ms": 3.791,
+    "wm.cycles": 18670000.0,
+    "wm.instructions": 21040000.0,
+    "wm.wakeups": 35.44
+   }
+  },
+  "fast/float": {
+   "i3": {
+    "clients.cpu_ms": 0.9663,
+    "clients.instructions": 7932000.0,
+    "final": 7.614,
+    "first": 1.56,
+    "pixels": 294800.0,
+    "wm.cpu_ms": 5.619,
+    "wm.cycles": 28060000.0,
+    "wm.instructions": 25710000.0,
+    "wm.wakeups": 30.84
+   },
+   "ri3": {
+    "clients.cpu_ms": 17.37,
+    "clients.instructions": 161800000.0,
+    "final": 11.02,
+    "first": 9.705,
+    "pixels": 919100.0,
+    "wm.cpu_ms": 2.781,
+    "wm.cycles": 13850000.0,
+    "wm.instructions": 17400000.0,
+    "wm.wakeups": 14.94
+   }
+  },
+  "fast/focus": {
+   "i3": {
+    "clients.cpu_ms": 0.156,
+    "clients.instructions": 201700.0,
+    "final": 1.893,
+    "first": 1.344,
+    "pixels": 54560.0,
+    "wm.cpu_ms": 1.077,
+    "wm.cycles": 5290000.0,
+    "wm.instructions": 2781000.0,
+    "wm.wakeups": 12.56
+   },
+   "ri3": {
+    "clients.cpu_ms": 2.448,
+    "clients.instructions": 6405000.0,
+    "final": 3.462,
+    "first": 3.06,
+    "pixels": 54620.0,
+    "wm.cpu_ms": 0.7727,
+    "wm.cycles": 3738000.0,
+    "wm.instructions": 2076000.0,
+    "wm.wakeups": 10.41
+   }
+  },
+  "fast/idle": {
+   "i3": {
+    "clients.cpu_ms": 0.0,
+    "clients.instructions": 0.0,
+    "wm.cpu_ms": 0.0,
+    "wm.cycles": 0.0,
+    "wm.instructions": 0.0,
+    "wm.wakeups": 0.0
+   },
+   "ri3": {
+    "clients.cpu_ms": 0.096,
+    "clients.instructions": 176500.0,
+    "wm.cpu_ms": 0.1228,
+    "wm.cycles": 538900.0,
+    "wm.instructions": 81450.0,
+    "wm.wakeups": 2.499
+   }
+  },
+  "fast/open": {
+   "i3": {
+    "clients.cpu_ms": 20.88,
+    "clients.instructions": 156100000.0,
+    "final": 26.31,
+    "first": 19.42,
+    "pixels": 347400.0,
+    "wm.cpu_ms": 8.833,
+    "wm.cycles": 41700000.0,
+    "wm.instructions": 49510000.0,
+    "wm.wakeups": 325.8
+   },
+   "ri3": {
+    "clients.cpu_ms": 42.07,
+    "clients.instructions": 371000000.0,
+    "final": 44.38,
+    "first": 23.2,
+    "pixels": 890900.0,
+    "wm.cpu_ms": 5.732,
+    "wm.cycles": 28370000.0,
+    "wm.instructions": 29820000.0,
+    "wm.wakeups": 39.25
+   }
+  },
+  "fast/resize": {
+   "i3": {
+    "clients.cpu_ms": 0.888,
+    "clients.instructions": 7445000.0,
+    "final": 6.303,
+    "first": 1.385,
+    "pixels": 282400.0,
+    "wm.cpu_ms": 4.944,
+    "wm.cycles": 24750000.0,
+    "wm.instructions": 30080000.0,
+    "wm.wakeups": 21.72
+   },
+   "ri3": {
+    "clients.cpu_ms": 15.42,
+    "clients.instructions": 143500000.0,
+    "final": 9.859,
+    "first": 8.548,
+    "pixels": 791900.0,
+    "wm.cpu_ms": 2.4,
+    "wm.cycles": 11900000.0,
+    "wm.instructions": 15950000.0,
+    "wm.wakeups": 13.75
+   }
+  },
+  "fast/send away": {
+   "i3": {
+    "clients.cpu_ms": 0.7196,
+    "clients.instructions": 6530000.0,
+    "final": 5.767,
+    "first": 1.315,
+    "pixels": 235400.0,
+    "wm.cpu_ms": 4.336,
+    "wm.cycles": 21600000.0,
+    "wm.instructions": 21480000.0,
+    "wm.wakeups": 29.69
+   },
+   "ri3": {
+    "clients.cpu_ms": 10.77,
+    "clients.instructions": 98680000.0,
+    "final": 8.614,
+    "first": 7.552,
+    "pixels": 732800.0,
+    "wm.cpu_ms": 2.322,
+    "wm.cycles": 11540000.0,
+    "wm.instructions": 15390000.0,
+    "wm.wakeups": 14.88
+   }
+  },
+  "fast/six quick keys": {
+   "i3": {
+    "clients.cpu_ms": 3.785,
+    "clients.instructions": 29650000.0,
+    "final": 1.683,
+    "first": 1.373,
+    "pixels": 0.0,
+    "wm.cpu_ms": 21.8,
+    "wm.cycles": 109200000.0,
+    "wm.instructions": 128000000.0,
+    "wm.wakeups": 113.9
+   },
+   "ri3": {
+    "clients.cpu_ms": 68.13,
+    "clients.instructions": 596200000.0,
+    "final": 1.564,
+    "first": 8.723,
+    "pixels": 0.0,
+    "wm.cpu_ms": 10.9,
+    "wm.cycles": 54040000.0,
+    "wm.instructions": 69590000.0,
+    "wm.wakeups": 81.31
+   }
+  },
+  "fast/split direction": {
+   "i3": {
+    "clients.cpu_ms": 0.835,
+    "clients.instructions": 6996000.0,
+    "final": 6.842,
+    "first": 1.404,
+    "pixels": 454000.0,
+    "wm.cpu_ms": 5.339,
+    "wm.cycles": 26650000.0,
+    "wm.instructions": 23710000.0,
+    "wm.wakeups": 33.41
+   },
+   "ri3": {
+    "clients.cpu_ms": 14.83,
+    "clients.instructions": 132800000.0,
+    "final": 10.55,
+    "first": 9.222,
+    "pixels": 992700.0,
+    "wm.cpu_ms": 2.805,
+    "wm.cycles": 13960000.0,
+    "wm.instructions": 18270000.0,
+    "wm.wakeups": 16.28
+   }
+  },
+  "fast/swap": {
+   "i3": {
+    "clients.cpu_ms": 0.299,
+    "clients.instructions": 2681000.0,
+    "final": 3.901,
+    "first": 1.381,
+    "pixels": 457200.0,
+    "wm.cpu_ms": 3.146,
+    "wm.cycles": 15840000.0,
+    "wm.instructions": 12940000.0,
+    "wm.wakeups": 6.375
+   },
+   "ri3": {
+    "clients.cpu_ms": 0.0,
+    "clients.instructions": 0.0,
+    "final": 1.818,
+    "first": 0.5949,
+    "pixels": 889000.0,
+    "wm.cpu_ms": 1.348,
+    "wm.cycles": 6785000.0,
+    "wm.instructions": 10480000.0,
+    "wm.wakeups": 1.719
+   }
+  },
+  "fast/switch tab": {
+   "i3": {
+    "clients.cpu_ms": 0.4665,
+    "clients.instructions": 4999000.0,
+    "final": 5.206,
+    "first": 0.5788,
+    "pixels": 344300.0,
+    "wm.cpu_ms": 3.915,
+    "wm.cycles": 19650000.0,
+    "wm.instructions": 19390000.0,
+    "wm.wakeups": 15.62
+   },
+   "ri3": {
+    "clients.cpu_ms": 3.916,
+    "clients.instructions": 11620000.0,
+    "final": 6.236,
+    "first": 3.855,
+    "pixels": 46080.0,
+    "wm.cpu_ms": 1.829,
+    "wm.cycles": 9058000.0,
+    "wm.instructions": 11130000.0,
+    "wm.wakeups": 11.19
+   }
+  },
+  "fast/switch workspace": {
+   "i3": {
+    "clients.cpu_ms": 0.5156,
+    "clients.instructions": 5298000.0,
+    "final": 4.285,
+    "first": 0.6151,
+    "pixels": 292300.0,
+    "wm.cpu_ms": 2.969,
+    "wm.cycles": 14720000.0,
+    "wm.instructions": 18460000.0,
+    "wm.wakeups": 29.22
+   },
+   "ri3": {
+    "clients.cpu_ms": 1.593,
+    "clients.instructions": 3935000.0,
+    "final": 2.748,
+    "first": 1.699,
+    "pixels": 732800.0,
+    "wm.cpu_ms": 1.752,
+    "wm.cycles": 8704000.0,
+    "wm.instructions": 11910000.0,
+    "wm.wakeups": 11.62
+   }
+  },
+  "fast/to tabs": {
+   "i3": {
+    "clients.cpu_ms": 1.011,
+    "clients.instructions": 8724000.0,
+    "final": 9.904,
+    "first": 1.486,
+    "pixels": 430300.0,
+    "wm.cpu_ms": 8.328,
+    "wm.cycles": 41810000.0,
+    "wm.instructions": 32880000.0,
+    "wm.wakeups": 36.16
+   },
+   "ri3": {
+    "clients.cpu_ms": 20.74,
+    "clients.instructions": 188300000.0,
+    "final": 13.82,
+    "first": 12.38,
+    "pixels": 707500.0,
+    "wm.cpu_ms": 3.368,
+    "wm.cycles": 16780000.0,
+    "wm.instructions": 21890000.0,
+    "wm.wakeups": 17.0
+   }
+  },
+  "xfce4/close": {
+   "i3": {
+    "clients.cpu_ms": 5.536,
+    "clients.instructions": 53200000.0,
+    "final": 27.35,
+    "first": 2.019,
+    "pixels": 646700.0,
+    "wm.cpu_ms": 10.71,
+    "wm.cycles": 54130000.0,
+    "wm.instructions": 53700000.0,
+    "wm.wakeups": 27.12
+   },
+   "ri3": {
+    "clients.cpu_ms": 10.75,
+    "clients.instructions": 93330000.0,
+    "final": 25.76,
+    "first": 8.708,
+    "pixels": 678400.0,
+    "wm.cpu_ms": 3.672,
+    "wm.cycles": 18220000.0,
+    "wm.instructions": 24250000.0,
+    "wm.wakeups": 25.25
+   }
+  },
+  "xfce4/float": {
+   "i3": {
+    "clients.cpu_ms": 4.478,
+    "clients.instructions": 53090000.0,
+    "final": 25.07,
+    "first": 1.218,
+    "pixels": 732200.0,
+    "wm.cpu_ms": 10.41,
+    "wm.cycles": 52690000.0,
+    "wm.instructions": 47970000.0,
+    "wm.wakeups": 16.84
+   },
+   "ri3": {
+    "clients.cpu_ms": 11.17,
+    "clients.instructions": 97710000.0,
+    "final": 25.17,
+    "first": 8.411,
+    "pixels": 849400.0,
+    "wm.cpu_ms": 4.038,
+    "wm.cycles": 20080000.0,
+    "wm.instructions": 27210000.0,
+    "wm.wakeups": 20.22
+   }
+  },
+  "xfce4/focus": {
+   "i3": {
+    "clients.cpu_ms": 2.088,
+    "clients.instructions": 20510000.0,
+    "final": 6.33,
+    "first": 1.224,
+    "pixels": 88240.0,
+    "wm.cpu_ms": 4.353,
+    "wm.cycles": 21980000.0,
+    "wm.instructions": 29130000.0,
+    "wm.wakeups": 10.06
+   },
+   "ri3": {
+    "clients.cpu_ms": 5.33,
+    "clients.instructions": 48600000.0,
+    "final": 7.178,
+    "first": 5.879,
+    "pixels": 87970.0,
+    "wm.cpu_ms": 2.344,
+    "wm.cycles": 11690000.0,
+    "wm.instructions": 17010000.0,
+    "wm.wakeups": 11.19
+   }
+  },
+  "xfce4/idle": {
+   "i3": {
+    "clients.cpu_ms": 0.0,
+    "clients.instructions": 0.0,
+    "wm.cpu_ms": 0.0,
+    "wm.cycles": 0.0,
+    "wm.instructions": 0.0,
+    "wm.wakeups": 0.0
+   },
+   "ri3": {
+    "clients.cpu_ms": 0.0,
+    "clients.instructions": 0.0,
+    "wm.cpu_ms": 0.05926,
+    "wm.cycles": 256600.0,
+    "wm.instructions": 35560.0,
+    "wm.wakeups": 1.374
+   }
+  },
+  "xfce4/open": {
+   "i3": {
+    "clients.cpu_ms": 36.08,
+    "clients.instructions": 308100000.0,
+    "final": 62.81,
+    "first": 21.58,
+    "pixels": 646700.0,
+    "wm.cpu_ms": 13.0,
+    "wm.cycles": 64760000.0,
+    "wm.instructions": 70880000.0,
+    "wm.wakeups": 108.8
+   },
+   "ri3": {
+    "clients.cpu_ms": 59.86,
+    "clients.instructions": 555800000.0,
+    "final": 70.68,
+    "first": 53.5,
+    "pixels": 678400.0,
+    "wm.cpu_ms": 6.262,
+    "wm.cycles": 30960000.0,
+    "wm.instructions": 36070000.0,
+    "wm.wakeups": 41.69
+   }
+  },
+  "xfce4/resize": {
+   "i3": {
+    "clients.cpu_ms": 4.436,
+    "clients.instructions": 47900000.0,
+    "final": 25.57,
+    "first": 1.307,
+    "pixels": 757000.0,
+    "wm.cpu_ms": 10.41,
+    "wm.cycles": 52700000.0,
+    "wm.instructions": 49380000.0,
+    "wm.wakeups": 10.22
+   },
+   "ri3": {
+    "clients.cpu_ms": 9.484,
+    "clients.instructions": 83990000.0,
+    "final": 24.09,
+    "first": 7.098,
+    "pixels": 797700.0,
+    "wm.cpu_ms": 3.414,
+    "wm.cycles": 16970000.0,
+    "wm.instructions": 22840000.0,
+    "wm.wakeups": 20.16
+   }
+  },
+  "xfce4/send away": {
+   "i3": {
+    "clients.cpu_ms": 5.234,
+    "clients.instructions": 62570000.0,
+    "final": 23.6,
+    "first": 1.433,
+    "pixels": 885600.0,
+    "wm.cpu_ms": 10.9,
+    "wm.cycles": 55150000.0,
+    "wm.instructions": 66950000.0,
+    "wm.wakeups": 22.59
+   },
+   "ri3": {
+    "clients.cpu_ms": 10.04,
+    "clients.instructions": 86970000.0,
+    "final": 25.34,
+    "first": 8.564,
+    "pixels": 677900.0,
+    "wm.cpu_ms": 3.503,
+    "wm.cycles": 17410000.0,
+    "wm.instructions": 23280000.0,
+    "wm.wakeups": 20.34
+   }
+  },
+  "xfce4/six quick keys": {
+   "i3": {
+    "clients.cpu_ms": 19.58,
+    "clients.instructions": 228700000.0,
+    "final": 6.31,
+    "first": 1.286,
+    "pixels": 0.0,
+    "wm.cpu_ms": 46.18,
+    "wm.cycles": 231900000.0,
+    "wm.instructions": 238200000.0,
+    "wm.wakeups": 57.5
+   },
+   "ri3": {
+    "clients.cpu_ms": 47.49,
+    "clients.instructions": 434500000.0,
+    "final": 6.934,
+    "first": 6.998,
+    "pixels": 0.0,
+    "wm.cpu_ms": 17.19,
+    "wm.cycles": 85210000.0,
+    "wm.instructions": 124800000.0,
+    "wm.wakeups": 108.0
+   }
+  },
+  "xfce4/split direction": {
+   "i3": {
+    "clients.cpu_ms": 3.921,
+    "clients.instructions": 46170000.0,
+    "final": 24.11,
+    "first": 1.271,
+    "pixels": 793900.0,
+    "wm.cpu_ms": 9.079,
+    "wm.cycles": 45880000.0,
+    "wm.instructions": 42280000.0,
+    "wm.wakeups": 18.72
+   },
+   "ri3": {
+    "clients.cpu_ms": 9.031,
+    "clients.instructions": 81150000.0,
+    "final": 23.68,
+    "first": 6.828,
+    "pixels": 837700.0,
+    "wm.cpu_ms": 3.384,
+    "wm.cycles": 16830000.0,
+    "wm.instructions": 22940000.0,
+    "wm.wakeups": 20.31
+   }
+  },
+  "xfce4/swap": {
+   "i3": {
+    "clients.cpu_ms": 0.1438,
+    "clients.instructions": 128500.0,
+    "final": 2.433,
+    "first": 1.231,
+    "pixels": 88240.0,
+    "wm.cpu_ms": 2.239,
+    "wm.cycles": 11300000.0,
+    "wm.instructions": 6175000.0,
+    "wm.wakeups": 4.375
+   },
+   "ri3": {
+    "clients.cpu_ms": 0.01889,
+    "clients.instructions": 16620.0,
+    "final": 1.758,
+    "first": 0.9803,
+    "pixels": 87970.0,
+    "wm.cpu_ms": 1.468,
+    "wm.cycles": 7416000.0,
+    "wm.instructions": 11540000.0,
+    "wm.wakeups": 1.812
+   }
+  },
+  "xfce4/switch tab": {
+   "i3": {
+    "clients.cpu_ms": 3.424,
+    "clients.instructions": 36400000.0,
+    "final": 10.11,
+    "first": 0.5551,
+    "pixels": 662300.0,
+    "wm.cpu_ms": 8.667,
+    "wm.cycles": 43970000.0,
+    "wm.instructions": 54700000.0,
+    "wm.wakeups": 12.0
+   },
+   "ri3": {
+    "clients.cpu_ms": 9.614,
+    "clients.instructions": 87440000.0,
+    "final": 18.52,
+    "first": 1.211,
+    "pixels": 46080.0,
+    "wm.cpu_ms": 4.282,
+    "wm.cycles": 21520000.0,
+    "wm.instructions": 31570000.0,
+    "wm.wakeups": 12.38
+   }
+  },
+  "xfce4/switch workspace": {
+   "i3": {
+    "clients.cpu_ms": 3.757,
+    "clients.instructions": 34970000.0,
+    "final": 23.97,
+    "first": 1.241,
+    "pixels": 646800.0,
+    "wm.cpu_ms": 10.72,
+    "wm.cycles": 54310000.0,
+    "wm.instructions": 68750000.0,
+    "wm.wakeups": 15.78
+   },
+   "ri3": {
+    "clients.cpu_ms": 7.494,
+    "clients.instructions": 66870000.0,
+    "final": 14.76,
+    "first": 3.995,
+    "pixels": 677900.0,
+    "wm.cpu_ms": 3.199,
+    "wm.cycles": 16020000.0,
+    "wm.instructions": 23160000.0,
+    "wm.wakeups": 11.81
+   }
+  },
+  "xfce4/to tabs": {
+   "i3": {
+    "clients.cpu_ms": 5.761,
+    "clients.instructions": 69730000.0,
+    "final": 28.12,
+    "first": 1.15,
+    "pixels": 808300.0,
+    "wm.cpu_ms": 14.87,
+    "wm.cycles": 75290000.0,
+    "wm.instructions": 69210000.0,
+    "wm.wakeups": 17.5
+   },
+   "ri3": {
+    "clients.cpu_ms": 11.99,
+    "clients.instructions": 110900000.0,
+    "final": 26.43,
+    "first": 9.612,
+    "pixels": 652500.0,
+    "wm.cpu_ms": 3.618,
+    "wm.cycles": 17990000.0,
+    "wm.instructions": 24460000.0,
+    "wm.wakeups": 20.34
+   }
+  }
+ }
+}

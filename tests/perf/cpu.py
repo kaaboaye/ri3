@@ -306,6 +306,21 @@ class Counting:
         self.fds, self.groups, self.last = [], [], {}
 
 
+def thread_wakeups(found):
+    """{("process/thread", tid): context switches} from /proc."""
+    counts = {}
+    for pid, name in found.items():
+        for tid in threads(pid):
+            base = f"/proc/{pid}/task/{tid}"
+            try:
+                comm = open(f"{base}/comm").read().strip()
+                counts[(f"{name}/{comm}", tid)] = (number(f"{base}/status", "voluntary_ctxt_switches")
+                                                   + number(f"{base}/status", "nonvoluntary_ctxt_switches"))
+            except OSError:
+                continue
+    return counts
+
+
 def memory(found, group_of):
     """{group: {"rss_mb", "anon_mb"}} of the processes {pid: name}."""
     totals = {}
@@ -375,7 +390,7 @@ class Profile:
         self.path = path
         self.process = subprocess.Popen(
             ["perf", "record", "--quiet", "-D", "-1", "--control", f"fifo:{control},{ack}", "-e", event, "-F", str(frequency),
-             "--call-graph", call_graph, "-o", path, "-p", ",".join(map(str, pids))],
+             *(["--call-graph", call_graph] if call_graph != "none" else []), "-o", path, "-p", ",".join(map(str, pids))],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(f"{self.directory}/log", "w"),
             preexec_fn=raise_capabilities)
 
@@ -402,6 +417,8 @@ def add_arguments(parser):
     group = parser.add_argument_group("work", "what each operation costs the processor (README.md)")
     group.add_argument("--counters", choices=["auto", "proc", "off"], default="auto",
                        help="auto: the processor's counters where allowed (RI3_PERF=1 ./dev), else CPU time from /proc")
+    group.add_argument("--uncounted", choices=["i3", "ri3", "before"],
+                       help="count nothing on this desktop: next to --before of the same build, what counting does to times")
     group.add_argument("--idle", type=float, default=4, metavar="SECONDS",
                        help="count each desktop doing nothing this long before the operations (0: not)")
     group.add_argument("--allocations", action="store_true",
@@ -409,7 +426,7 @@ def add_arguments(parser):
     group.add_argument("--profile", metavar="OPERATION,...",
                        help="perf record the window manager and display server during these operations ('all')")
     group.add_argument("--profile-event", default="cycles", help="what perf record samples, e.g. cache-misses")
-    group.add_argument("--profile-call-graph", default="dwarf,16384", help="perf record --call-graph")
+    group.add_argument("--profile-call-graph", default="dwarf,16384", help="perf record --call-graph (none: without)")
     group.add_argument("--profile-frequency", type=int, default=20000)
     group.add_argument("--profile-dir", default=f"{ROOT}/target/perf", help="perf record writes DESKTOP-CLIENTS.data here")
 
@@ -451,6 +468,7 @@ class Work:
         options = getattr(desktop, "options", None)
         roots = getattr(desktop, "roots", None)
         self.enabled = roots is not None and options is not None and options.counters != "off"
+        self.enabled = self.enabled and options.uncounted != desktop.which
         if not self.enabled:
             return
         self.desktop, self.options = desktop, options
@@ -508,6 +526,7 @@ class Work:
         if not self.enabled or seconds <= 0:
             return None
         totals, durations = {}, {}
+        threads_before, begun = thread_wakeups(self.find()), time.monotonic()
         for events in EVENT_SETS:
             self.counting.attach(events)
             before = self.counting.snapshot()
@@ -519,7 +538,12 @@ class Work:
                     totals[group][name] += value
                     durations[(group, name)] = durations.get((group, name), 0) + after["time"] - before["time"]
         work = {g: {n: v / durations[(g, n)] for n, v in values.items()} for g, values in totals.items()}
-        return {"operation": "idle", "seconds": seconds, "work": work, **self.counted()}
+        elapsed, woke = time.monotonic() - begun, {}
+        for key, count in thread_wakeups(self.find()).items():
+            if count > threads_before.get(key, 0):
+                woke[key[0]] = woke.get(key[0], 0) + (count - threads_before.get(key, 0)) / elapsed
+        # Which threads woke up, per second ("process/thread"): where to look first.
+        return {"operation": "idle", "seconds": seconds, "work": work, "threads": woke, **self.counted()}
 
     def memory(self):
         return memory(self.find(), desktop_group) if self.enabled else None
@@ -635,6 +659,9 @@ def report(results, desktops, titles, operations):
                     line = f"  {r['desktop'] + ' ' + group:18} {fmt(w.get('cpu_ms'), 7, 2)} {fmt(w.get('instructions'), 7, 2, 1e6)}"
                     line += f" {fmt(w.get('wakeups'), 7, 1)} {fmt(w.get('faults'), 7, 1)} {fmt(w.get('cache_misses'), 7, 0)} {fmt(w.get('l1_misses'), 7, 0)}"
                     print(line.rstrip())
+                woke = sorted((r.get("threads") or {}).items(), key=lambda item: -item[1])[:6]
+                if woke:
+                    print(f"  {'':18} woke: " + ", ".join(f"{name} {count:.1f}" for name, count in woke))
         held = [r for r in worked if r.get("operation") == "memory" and r["clients"] == clients]
         if held:
             print(f"\n  {titles.get(clients, clients)}: memory before the first and after the last round, MB")

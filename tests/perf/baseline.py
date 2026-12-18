@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Whether ri3 got slower or does more work: the medians of a latency.py run against a baseline file, against i3 in
-the same run, and against budgets of what an operation has to cost. See README.md.
+"""Whether ri3 got slower or does more work: a latency.py run against a baseline file, against i3 in the same run, and
+against budgets of what an operation has to cost. See README.md.
 
     RI3_PERF=1 ./dev tests/perf/latency.py --clients fast,xfce4 --rounds 10 --check tests/perf/baseline.json
-    tests/perf/baseline.py write tests/perf/baseline.json RUN.json...   a baseline: medians over runs saved with --json
+    tests/perf/baseline.py write tests/perf/baseline.json RUN.json...   a baseline from runs saved with --json
     tests/perf/baseline.py check tests/perf/baseline.json RUN.json...   runs saved before, each against it
 """
 import argparse
@@ -27,21 +27,40 @@ LIMITS = {
 IDLE_LIMITS = {"wm.cpu_ms": (0.5, 0.3), "wm.instructions": (0.5, 0.3e6), "wm.wakeups": (0.5, 3)}
 WHO = "ri3"
 
-# What an operation has to cost at most, whatever i3 does: limits of ri3's own work (window manager and display server)
-# from what the operation needs. With `fast` (foot next to foot, 1920x1080):
-#   - a command over IPC, a new layout, configures to the windows it changes, their answers;
-#   - titlebars it changes drawn again (a title is about 0.1 M instructions with pango and cairo);
-#   - the pixels that change composited once (pixman: about 2 instructions per pixel from a client's buffer);
-#   - a handful of wakeups: the command, each window's answer, a frame.
-# A focus change between two terminals: two titlebars, two windows that draw their cursor anew, one composition of
-# those few thousand pixels, so 2 M instructions and 12 wakeups are plenty. Only checked where the baseline was within
-# its budget; the others are what to work on (`baseline.py budgets`).
-BUDGETS = {}
+# What an operation has to cost at most, whatever i3 does: limits of the window manager's work (with its display
+# server) from what the operation needs, with `fast` (foot next to foot, 1920x1080, drawn by pixman):
+#   - compositing each pixel that changes once: pixman takes 4.3 instructions a pixel for an opaque window over
+#     another (OVER; 0.8 to copy, 11 for a translucent one), measured on the machine's performance cores;
+#   - a titlebar drawn anew: about 0.3 M (pango and cairo); a command over IPC with its new layout: 0.3 M; a window
+#     told something (a configure, its answer, a frame callback): 0.1 M;
+#   - wakeups: the command, each window's answer (twice: through ri3-session and in ri3), a frame or two.
+# Then half as much again for what no budget can foresee. A focus change between two terminals: two titlebars, two
+# windows that draw their cursor anew, one composition of the 55 thousand pixels that changed: 0.6 + 0.2 + 0.24 + 0.3
+# M, so 2 M; ten wakeups. Doing nothing: nothing. `pixels` in the JSON is how many changed. A budget the baseline kept
+# is checked; `baseline.py budgets RUN.json` lists the others, which are the work still to do.
+BUDGETS = {
+    "fast/idle": {"wm.wakeups": 0.5, "wm.cpu_ms": 0.05},
+    "xfce4/idle": {"wm.wakeups": 0.5, "wm.cpu_ms": 0.05},
+    # Two titlebars, two windows, 55 k pixels.
+    "fast/focus": {"wm.instructions": 2.0e6, "wm.wakeups": 16},
+    # The same windows elsewhere, no client draws: 900 k pixels, two titlebars.
+    "fast/swap": {"wm.instructions": 7.0e6, "wm.wakeups": 8},
+    # The other workspace's window instead of the two: 730 k pixels, one titlebar.
+    "fast/switch workspace": {"wm.instructions": 6.0e6, "wm.wakeups": 16},
+    # The other window of the tabs, all of it (1 M pixels) though its text looks the same, and the tab bar.
+    "fast/switch tab": {"wm.instructions": 8.0e6, "wm.wakeups": 16},
+    # Both windows at their new sizes (800 k pixels changed), two titlebars, two configures and answers.
+    "fast/resize": {"wm.instructions": 7.0e6, "wm.wakeups": 24},
+}
 
 
-def median(values):
-    values = [v for v in values if v is not None]
-    return statistics.median(values) if values else None
+def typical(values):
+    """The mean of the middle 80 %: steadier than a median where an operation has two kinds of rounds (to workspace 2
+    and back to 1 are both "switch workspace"), and a hiccup does not count."""
+    values = sorted(v for v in values if v is not None)
+    cut = len(values) // 10
+    values = values[cut:len(values) - cut]
+    return statistics.mean(values) if values else None
 
 
 def round4(value):
@@ -49,7 +68,7 @@ def round4(value):
 
 
 def summarize(results):
-    """{"clients/operation": {desktop: {metric: median}}}, and {"clients/idle": ...} per second."""
+    """{"clients/operation": {desktop: {metric: typical value}}}, and {"clients/idle": ...} per second."""
     found = {}
     for r in results:
         if r.get("operation") in (None, "memory"):
@@ -66,7 +85,7 @@ def summarize(results):
                 metrics.setdefault(f"{group}.{name}", []).append(value)
         if r.get("pixels") is not None:
             metrics.setdefault("pixels", []).append(r["pixels"])
-    return {key: {desktop: {m: round4(median(v)) for m, v in metrics.items()} for desktop, metrics in desktops.items()}
+    return {key: {desktop: {m: round4(typical(v)) for m, v in metrics.items()} for desktop, metrics in desktops.items()}
             for key, desktops in found.items()}
 
 
@@ -119,13 +138,13 @@ def check(results, path, who=WHO):
     """Prints what regressed against the baseline file; returns 1 if anything did."""
     baseline = json.load(open(path))
     now = summarize(results)
-    problems = compare(now, baseline["medians"], who)
+    problems = compare(now, baseline["values"], who)
     # A budget the baseline kept has to be kept; the others are listed.
-    kept = {(k, m) for k, d, m, v, l in budgets(baseline["medians"]) if d == who}
+    kept = {(k, m) for k, d, m, v, l in budgets(baseline["values"]) if d == who}
     for key, desktop, metric, value, limit in budgets(now):
         if desktop == who and (key, metric) not in kept:
             problems.append(f"{key}: {metric} {show(metric, value)}, budget {show(metric, limit)}")
-    compared = sum(1 for key in baseline["medians"] if now.get(key, {}).get(who))
+    compared = sum(1 for key in baseline["values"] if now.get(key, {}).get(who))
     print(f"\n{who} against {path} ({baseline.get('made', '')}): {compared} operations compared")
     for problem in problems:
         print(f"! {problem}")
@@ -137,16 +156,19 @@ def check(results, path, who=WHO):
 
 
 def write(results, path, made):
-    medians = summarize(results)
+    # What is checked, and a little to understand it by.
+    kept = {*LIMITS, *IDLE_LIMITS, *(m for limits in BUDGETS.values() for m in limits), "pixels", "clients.cpu_ms", "wm.cycles"}
+    values = {key: {desktop: {m: v for m, v in metrics.items() if m in kept} for desktop, metrics in desktops.items()}
+               for key, desktops in summarize(results).items()}
     with open(path, "w") as file:
-        json.dump({"made": made, "medians": medians}, file, indent=1, sort_keys=True)
+        json.dump({"made": made, "values": values}, file, indent=1, sort_keys=True)
         file.write("\n")
 
 
 def add_arguments(parser):
     group = parser.add_argument_group("regressions", "a standing check against a baseline (README.md)")
     group.add_argument("--check", metavar="BASELINE", help="exit with 1 if ri3 regressed against this baseline file")
-    group.add_argument("--write-baseline", metavar="FILE", help="write this run's medians as a new baseline")
+    group.add_argument("--write-baseline", metavar="FILE", help="write this run as a new baseline")
 
 
 def finish(options, results, complete):
@@ -166,7 +188,7 @@ def print_budgets(summary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     actions = parser.add_subparsers(dest="action", required=True)
-    action = actions.add_parser("write", help="a baseline from saved runs")
+    action = actions.add_parser("write", help="a baseline from saved runs (all their rounds together)")
     action.add_argument("baseline")
     action.add_argument("runs", nargs="+", help="JSON files of latency.py --json")
     action.add_argument("--made", default="", help="what it was made of")
