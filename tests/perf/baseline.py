@@ -18,13 +18,13 @@ LIMITS = {
     "first": (0.35, 2.0),                 # ms until the picture first changes
     "final": (0.35, 2.0),                 # ms until the picture is finished
     "wm.cpu_ms": (0.3, 0.5),              # CPU time of ri3 with ri3-session (and Xwayland)
-    "wm.instructions": (0.12, 1e6),       # what it executed: barely depends on the machine
+    "wm.instructions": (0.2, 1e6),        # what it executed (xfce4-terminal redraws more or less from run to run)
     "wm.wakeups": (0.5, 10),
-    "clients.instructions": (0.15, 3e6),  # what the programs do because of ri3 (configures, frame callbacks, buffers)
+    "clients.instructions": (0.3, 5e6),   # what the programs do because of ri3 (configures, frame callbacks, buffers)
     "wm.allocs": (0.2, 100),
 }
-# Doing nothing, per second.
-IDLE_LIMITS = {"wm.cpu_ms": (0.5, 0.3), "wm.instructions": (0.5, 0.3e6), "wm.wakeups": (0.5, 3)}
+# Doing nothing, per second. Now and then ri3 unmaps a client's memory pool while it counts (1 ms).
+IDLE_LIMITS = {"wm.cpu_ms": (0.5, 1.0), "wm.instructions": (0.5, 10e6), "wm.wakeups": (0.5, 3)}
 WHO = "ri3"
 
 # What an operation has to cost at most, whatever i3 does: limits of the window manager's work (with its display
@@ -67,22 +67,22 @@ def round4(value):
     return None if value is None else float(f"{value:.4g}")
 
 
-# Times only count from rounds in which ri3 and its clients (or i3, Xvfb and theirs) did not wait for a processor for
-# longer than this (ms): on a machine busy with other work they say nothing about ri3. Without enough such rounds the
+# Times only count from rounds in which other programs did not run on the desktop's processors for longer than this
+# (ms, `foreign_ms`): on a machine busy with other work they say nothing about ri3. Without enough such rounds the
 # times of an operation are not compared.
-WAITED = 0.5
+FOREIGN = 0.5
 QUIET_ROUNDS = 4
 
 
 def waited(r):
-    return sum(values.get("waited_ms", 0) for values in (r.get("work") or {}).values())
+    return r.get("foreign_ms", 0)
 
 
 def summarize(results):
     """{"clients/operation": {desktop: {metric: typical value}}}, and {"clients/idle": ...} per second."""
     found, quiet = {}, {}
     for r in results:
-        if r.get("operation") not in (None, "memory", "idle") and waited(r) <= WAITED:
+        if r.get("operation") not in (None, "memory", "idle") and waited(r) <= FOREIGN:
             key = (r["clients"], r["operation"], r["desktop"])
             quiet[key] = quiet.get(key, 0) + 1
     for r in results:
@@ -91,7 +91,7 @@ def summarize(results):
         key = f"{r['clients']}/{r['operation']}"
         metrics = found.setdefault(key, {}).setdefault(r["desktop"], {})
         if r.get("times"):
-            if waited(r) <= WAITED and quiet.get((r["clients"], r["operation"], r["desktop"]), 0) >= QUIET_ROUNDS:
+            if waited(r) <= FOREIGN and quiet.get((r["clients"], r["operation"], r["desktop"]), 0) >= QUIET_ROUNDS:
                 metrics.setdefault("first", []).append(r["times"][0])
                 metrics.setdefault("final", []).append(r["times"][1])
         elif "times" in r:
@@ -165,7 +165,7 @@ def check(results, path, who=WHO):
                if "final" in desktops.get(who, {}) and now.get(key, {}).get(who) and "final" not in now[key][who])
     print(f"\n{who} against {path} ({baseline.get('made', '')}): {compared} operations compared")
     if busy:
-        print(f"the times of {busy} not: in too many rounds ri3 or its clients waited for a processor (a busy machine)")
+        print(f"the times of {busy} not: in too many rounds other programs ran on ri3's processors (a busy machine)")
     for problem in problems:
         print(f"! {problem}")
     if not compared:

@@ -130,7 +130,8 @@ Run them like every benchmark here while the machine is quiet, and where other a
   The names, the same in tests/vm: `cpu_ms`, `instructions`, `cycles`, `cache_misses`, `l1_misses`, `llc_misses`,
   `tlb_misses`, `wakeups`, `faults`, `anon_mb`, `allocs`, `alloc_bytes`; also `cache_references`, `l1_loads`,
   `llc_loads`, `l1i_misses`, `branch_misses`, `migrations`, `major_faults`, `rss_mb`, `frees`, and `waited_ms`, how
-  long the threads could have run but waited for a processor: other work on the machine.
+  long the threads could have run but waited for a processor (foot's twenty render threads wait for each other on
+  four processors). Next to `work`, `foreign_ms`: how long other programs ran on the desktop's processors meanwhile.
 
 Permissions. Docker lets `perf_event_open` through only with `CAP_PERFMON`. `RI3_PERF=1 ./dev …` adds it for that one
 command, and `CAP_SYSLOG` so that perf can read the kernel's symbols; `capsh` hands both on to the image's user as
@@ -157,8 +158,9 @@ exits with 1 if ri3 regressed (`baseline.py`). For each operation it compares th
 finished picture, ri3's CPU time, instructions and wakeups, the clients' instructions (what they do because of ri3)
 and, doing nothing, ri3's CPU time, instructions and wakeups. Something regressed if it is over the baseline by more
 than its limit (`LIMITS`), and also over the baseline scaled by how i3 did in the same run, so that a busy machine,
-which slows both, does not count. Times count only from rounds in which nobody waited for a processor (`waited_ms`
-under 0.5 ms); an operation with fewer than four such rounds has its times left out, and the check says so. Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from
+which slows both, does not count. Times count only from rounds in which no other program ran on the desktop's processors
+(`foreign_ms` under 0.5 ms); an operation with fewer than four such rounds has its times left out, and the check says
+so. Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from
 what it needs: a budget the baseline kept has to be kept; `baseline.py budgets RUN.json` lists the rest.
 
 The budgets go by what pixman needs on this machine's performance cores for a 1920x1080 picture: 1.6 M instructions

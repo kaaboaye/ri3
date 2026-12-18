@@ -324,6 +324,18 @@ class Counting:
         self.fds, self.groups, self.last = [], [], {}
 
 
+def busy(cpus):
+    """ns the processors `cpus` spent running anything (/proc/schedstat), to tell what others did there."""
+    total = 0
+    with open("/proc/schedstat") as file:
+        for line in file:
+            if line.startswith("cpu"):
+                name, *fields = line.split()
+                if int(name[3:]) in cpus:
+                    total += int(fields[6])
+    return total
+
+
 def thread_wakeups(found):
     """{("process/thread", tid): context switches} from /proc."""
     counts = {}
@@ -505,6 +517,8 @@ class Work:
         self.counting = Counting(self.find, desktop_roles, desktop_group, "perf" if options.counters == "auto" else "proc")
         directory = f"{desktop.directory}/allocations"
         self.allocations = Allocations(directory, desktop_group) if options.allocations else None
+        # The processors of this desktop (latency.py's taskset): what else ran on them meanwhile is `foreign_ms`.
+        self.cpus = os.sched_getaffinity(roots[0])
         self.operations = set((options.profile or "").split(",")) - {""}
         self.profile = None
         if self.operations:
@@ -534,12 +548,13 @@ class Work:
             self.profile.command("enable")
         look = getattr(self.desktop.watcher, "look", None)
         return (self.counting.snapshot(), self.allocations.snapshot() if self.allocations else None,
-                look() if look else None)
+                look() if look else None, busy(self.cpus))
 
     def end(self, operation, begun, watcher):
         if not self.enabled:
             return {}
         counted, allocated = self.counting.snapshot(), self.allocations.snapshot() if self.allocations else None
+        busy_ms = (busy(self.cpus) - begun[3]) / 1e6
         if self.profile and (operation in self.operations or "all" in self.operations):
             self.profile.command("disable")
         work = self.counting.difference(begun[0], counted)
@@ -548,6 +563,8 @@ class Work:
                 work.setdefault(group, {}).update(values)
         # From the first command to the last change of the picture: "cores" is the CPU time over that.
         result = {"work": work, "span": getattr(watcher, "span", None), "events": list(self.counting.events)}
+        # Other programs on this desktop's processors meanwhile (ms): the machine was busy, the times are worth less.
+        result["foreign_ms"] = max(0.0, busy_ms - sum(g.get("cpu_ms", 0) for g in work.values()))
         if begun[2] is not None:
             result["pixels"] = changed(begun[2], watcher.look())
         return result
