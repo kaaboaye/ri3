@@ -37,6 +37,7 @@ GTK_X11 = ("", "env GDK_BACKEND=x11 dbus-run-session -- gtk3-demo")
 SCENARIOS = {
     "foot": ("two foot terminals", [FOOT, FOOT], FOOT, 0.4),
     "xfce4": ("foot and xfce4-terminal (GTK 3, VTE)", [FOOT, XFCE4], XFCE4, 0.4),
+    "xfce4-pair": ("two xfce4-terminal windows in one process", [XFCE4, XFCE4], XFCE4, 0.4),
     "gtk": ("foot and gtk3-demo (GTK 3)", [FOOT, GTK], GTK, 0.6),
     "chromium": ("foot and Chromium", [FOOT, CHROMIUM], CHROMIUM, 0.6),
     "x11": ("foot and xterm (X11, through Xwayland)", [FOOT, XTERM], XTERM, 0.4),

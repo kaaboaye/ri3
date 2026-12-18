@@ -19,6 +19,9 @@ operations as in the latency benchmark are done one after another, and ri3 write
 the one before (`RI3_HEADLESS_RECORD=DIR` makes any headless, CPU-drawn ri3 do that, see
 `crates/ri3/src/backend/record.rs`). No terminal has a black background: black on the screen is where ri3 drew nothing.
 
+`xfce4-pair` puts two xfce4-terminal windows side by side, as in the latency benchmark. They share a process,
+so drawing the window that loses focus can delay the one that gains it.
+
 ## What comes out
 
 - `summary.txt` (printed, and as `summary.json`): for each operation the number of frames, the time from the command to
