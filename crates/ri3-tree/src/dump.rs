@@ -97,8 +97,9 @@ impl Serialize for DumpNodes<'_> {
     }
 }
 
-/// Direct `serde::Serialize` view of a container node, matching i3's `dump_node` without building an
-/// intermediate `serde_json::Value`.
+/// Direct `serde::Serialize` view of a container node, matching i3's `dump_node` key order
+/// (followed by Wayland/ri3 extensions `app_id`, `shell`, `pid`, `ri3_agent_session`) without
+/// building an intermediate `serde_json::Value`.
 pub struct DumpNode<'a> {
     tree: &'a Tree,
     id: ConId,
@@ -124,6 +125,9 @@ impl Serialize for DumpNode<'_> {
         map.serialize_entry("urgent", &con.urgent)?;
         map.serialize_entry("marks", &con.marks)?;
         map.serialize_entry("focused", &(self.user_focus == Some(self.id)))?;
+        if let Some(o) = node_output {
+            map.serialize_entry("output", o)?;
+        }
         map.serialize_entry("layout", con.layout.ipc_name())?;
         map.serialize_entry("workspace_layout", con.workspace_layout.ipc_name())?;
         let last_split = if con.last_split_layout == crate::con::Layout::SplitV { "splitv" } else { "splith" };
@@ -131,15 +135,35 @@ impl Serialize for DumpNode<'_> {
         map.serialize_entry("border", con.border_style.ipc_name())?;
         map.serialize_entry("current_border_width", &self.tree.effective_border_width(self.id))?;
         map.serialize_entry("rect", &RectSer(con.rect))?;
+        if self.tree.draws_deco_into_frame(self.id) {
+            let parent_rect = con.parent.map(|p| self.tree.get(p).rect).unwrap_or_default();
+            let mut simulated = con.deco_rect;
+            simulated.x = con.rect.x - parent_rect.x;
+            simulated.y = con.rect.y - parent_rect.y;
+            map.serialize_entry("deco_rect", &RectSer(simulated))?;
+            map.serialize_entry("actual_deco_rect", &RectSer(con.deco_rect))?;
+        } else {
+            map.serialize_entry("deco_rect", &RectSer(con.deco_rect))?;
+        }
         map.serialize_entry("window_rect", &RectSer(con.window_rect))?;
         map.serialize_entry("geometry", &RectSer(con.geometry))?;
         let name = con.window.as_ref().and_then(|w| w.title.as_deref()).or(con.name.as_deref());
         map.serialize_entry("name", &name)?;
+        if let Some(f) = &con.title_format {
+            map.serialize_entry("title_format", f)?;
+        }
         map.serialize_entry("window_icon_padding", &con.window_icon_padding)?;
+        if con.kind == ConKind::Workspace {
+            map.serialize_entry("num", &con.num)?;
+            map.serialize_entry("gaps", &GapsSer(con.gaps))?;
+        }
         let window_id = con.window.as_ref().and_then(|w| w.x11_id);
         map.serialize_entry("window", &window_id)?;
         let window_type = con.window.as_ref().map(|w| w.window_type.as_deref().unwrap_or("normal"));
         map.serialize_entry("window_type", &window_type)?;
+        if let Some(w) = &con.window {
+            map.serialize_entry("window_properties", &WindowPropsSer { tree: self.tree, w })?;
+        }
         map.serialize_entry(
             "nodes",
             &DumpNodes {
@@ -163,28 +187,7 @@ impl Serialize for DumpNode<'_> {
         map.serialize_entry("sticky", &con.sticky)?;
         map.serialize_entry("floating", con.floating.ipc_name())?;
         map.serialize_entry("swallows", &[(); 0])?;
-        if let Some(o) = node_output {
-            map.serialize_entry("output", o)?;
-        }
-        if self.tree.draws_deco_into_frame(self.id) {
-            let parent_rect = con.parent.map(|p| self.tree.get(p).rect).unwrap_or_default();
-            let mut simulated = con.deco_rect;
-            simulated.x = con.rect.x - parent_rect.x;
-            simulated.y = con.rect.y - parent_rect.y;
-            map.serialize_entry("deco_rect", &RectSer(simulated))?;
-            map.serialize_entry("actual_deco_rect", &RectSer(con.deco_rect))?;
-        } else {
-            map.serialize_entry("deco_rect", &RectSer(con.deco_rect))?;
-        }
-        if let Some(f) = &con.title_format {
-            map.serialize_entry("title_format", f)?;
-        }
-        if con.kind == ConKind::Workspace {
-            map.serialize_entry("num", &con.num)?;
-            map.serialize_entry("gaps", &GapsSer(con.gaps))?;
-        }
         if let Some(w) = &con.window {
-            map.serialize_entry("window_properties", &WindowPropsSer { tree: self.tree, w })?;
             if w.x11_id.is_none() {
                 map.serialize_entry("app_id", &w.class)?;
                 map.serialize_entry("shell", "xdg_shell")?;

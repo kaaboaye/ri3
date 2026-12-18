@@ -491,7 +491,7 @@ fn event_mask_and_direct_json_serialization() {
     tree.run_command_str("workspace 2", &Owner::User);
     assert!(tree.take_events().is_empty());
 
-    // Direct JSON serialization matches serde_json::Value dump_tree.
+    // Direct JSON serialization matches serde_json::Value dump_tree and preserves i3's dump_node key order.
     tree.render(&[]);
     let parsed: serde_json::Value = serde_json::from_slice(&tree.dump_tree_json()).unwrap();
     assert_eq!(parsed, tree.dump_tree());
@@ -509,6 +509,66 @@ fn event_mask_and_direct_json_serialization() {
     assert_eq!(last["container"]["output"], "OUT-1");
     assert_eq!(last["container"], tree.dump_node(a));
     let _ = b;
+}
+
+#[test]
+fn dump_node_json_matches_golden_i3_key_order() {
+    let (mut tree, _) = tree_with_output();
+    let mut info = window(1);
+    info.class = Some("App".into());
+    info.instance = Some("app".into());
+    info.title = Some("Hello".into());
+    info.pid = Some(4242);
+    let con = tree.manage(info);
+    tree.run_command_str("title_format \"<b>%title</b>\"", &Owner::User);
+    tree.render(&[]);
+
+    // Exact golden JSON for a window node (asserts field names, values, and exact i3 dump_node key order).
+    let win_json = String::from_utf8(tree.dump_node_json(con)).unwrap();
+    let expected_win = format!(
+        concat!(
+            r#"{{"id":{id},"type":"con","orientation":"horizontal","scratchpad_state":"none","#,
+            r#""percent":1.0,"urgent":false,"marks":[],"focused":true,"output":"OUT-1","#,
+            r#""layout":"splith","workspace_layout":"default","last_split_layout":"splith","#,
+            r#""border":"normal","current_border_width":2,"#,
+            r#""rect":{{"x":0,"y":0,"width":1000,"height":600}},"#,
+            r#""deco_rect":{{"x":0,"y":0,"width":1000,"height":18}},"#,
+            r#""actual_deco_rect":{{"x":0,"y":0,"width":1000,"height":18}},"#,
+            r#""window_rect":{{"x":2,"y":18,"width":996,"height":580}},"#,
+            r#""geometry":{{"x":0,"y":0,"width":0,"height":0}},"#,
+            r#""name":"Hello","title_format":"<b>%title</b>","window_icon_padding":-1,"#,
+            r#""window":null,"window_type":"normal","#,
+            r#""window_properties":{{"class":"App","instance":"app","title":"Hello","transient_for":null}},"#,
+            r#""nodes":[],"floating_nodes":[],"focus":[],"fullscreen_mode":0,"sticky":false,"#,
+            r#""floating":"auto_off","swallows":[],"app_id":"App","shell":"xdg_shell","pid":4242}}"#,
+        ),
+        id = con.0,
+    );
+    assert_eq!(win_json, expected_win);
+
+    // Exact golden JSON for a workspace node (num and gaps after window_icon_padding, output after focused).
+    let ws = tree.workspace_of(con).unwrap();
+    let ws_json = String::from_utf8(tree.dump_node_json(ws)).unwrap();
+    let expected_ws = format!(
+        concat!(
+            r#"{{"id":{ws_id},"type":"workspace","orientation":"horizontal","scratchpad_state":"none","#,
+            r#""percent":null,"urgent":false,"marks":[],"focused":false,"output":"OUT-1","#,
+            r#""layout":"splith","workspace_layout":"default","last_split_layout":"splith","#,
+            r#""border":"normal","current_border_width":2,"#,
+            r#""rect":{{"x":0,"y":0,"width":1000,"height":600}},"#,
+            r#""deco_rect":{{"x":0,"y":0,"width":0,"height":0}},"#,
+            r#""window_rect":{{"x":0,"y":0,"width":0,"height":0}},"#,
+            r#""geometry":{{"x":0,"y":0,"width":0,"height":0}},"#,
+            r#""name":"1","window_icon_padding":-1,"num":1,"#,
+            r#""gaps":{{"inner":0,"top":0,"right":0,"bottom":0,"left":0}},"#,
+            r#""window":null,"window_type":null,"nodes":[{win}],"floating_nodes":[],"#,
+            r#""focus":[{win_id}],"fullscreen_mode":1,"sticky":false,"floating":"auto_off","swallows":[]}}"#,
+        ),
+        ws_id = ws.0,
+        win = expected_win,
+        win_id = con.0,
+    );
+    assert_eq!(ws_json, expected_ws);
 }
 
 #[test]
