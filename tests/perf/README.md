@@ -179,7 +179,10 @@ Where ri3 stands (2026-12-18, seven runs of `--rounds 10`, medians; millions of 
   ri3-session as often.
 - Allocations: ri3 allocates as often as i3 and Xvfb together but far fewer bytes (100 to 300 kB an operation against
   8 to 57 MB of pixmaps); more often for switching workspaces (2300 against 640), sending a window away (2400 against
-  840) and switching tabs (1400 against 710).
+  840) and switching tabs (1400 against 710). A third of them build the JSON of IPC events (`Tree::dump_node` into
+  `serde_json::Value`), also when no client subscribed; `Tree::fullscreen_con` allocates on each call. heaptrack
+  (in the image) shows where: run ri3 under `heaptrack -o FILE` and end it with `ri3-msg exit`, then
+  `heaptrack_print -f FILE.zst | c++filt`.
 
 ## A standing check
 
