@@ -343,7 +343,7 @@ struct OutputId {
 enum RenderOutcome {
     Skipped,
     /// How each surface got on screen: drawn by ri3, or scanned out directly.
-    Queued { states: RenderElementStates, primary_rendered: bool, cursor_on_plane: bool },
+    Queued { states: RenderElementStates },
     /// Presented by updating only the hardware cursor plane (zero scene/GLES work).
     CursorOnlyQueued,
     NoDamage,
@@ -707,7 +707,7 @@ impl Udev {
         if !self.session.is_active() || self.interrupted || self.planes == PlaneUse::None {
             return None;
         }
-        let Udev { devices, gpus, cursor_status, cursor_theme, planes, loop_handle, .. } = self;
+        let Udev { devices, gpus, cursor_status, cursor_theme, planes, loop_handle, counts, .. } = self;
         let device = devices.get_mut(&id.node)?;
         let render_node = device.render_node.unwrap_or(gpus.primary);
         let conn = device.connectors.get_mut(&id.crtc)?;
@@ -759,6 +759,7 @@ impl Udev {
                         conn.cursor_image_dirty = false;
                         conn.cursor_on_plane = true;
                         conn.cursor_only_frame = true;
+                        counts.sent(&output.name(), super::counts::Planes::pointer_only(), false);
                         RenderOutcome::CursorOnlyQueued
                     }
                     Err(err) => {
@@ -840,7 +841,6 @@ impl Udev {
         let outcome = match rendered {
             Ok(result) if !result.is_empty => {
                 let cursor_on_plane = result.cursor_element.is_some();
-                let primary_rendered = result.primary_plane_rendered;
                 conn.cursor_on_plane = cursor_on_plane;
                 conn.cursor_on_primary = had_pointer && !cursor_on_plane;
                 // Where the kernel cannot wait for the GPU to finish the picture, ri3 has to.
@@ -869,7 +869,7 @@ impl Udev {
                         if window_tears {
                             tracing::debug!(target: "ri3::frames", output = output.name(), asynchronous, "a window that asked to tear");
                         }
-                        RenderOutcome::Queued { states: result.states, primary_rendered, cursor_on_plane }
+                        RenderOutcome::Queued { states: result.states }
                     }
                     Err(err) => {
                         let err = SwapBuffersError::from(err);
@@ -1778,12 +1778,8 @@ impl Ri3 {
             let Backend::Udev(udev) = &mut self.backend else { return };
             if let Some(outcome) = udev.try_render_cursor_only(id, geometry, pointer) {
                 match outcome {
-                    RenderOutcome::CursorOnlyQueued => {
-                        self.timings.record_frame(false, true);
-                        self.send_cursor_frame_callback(&output);
-                    }
+                    RenderOutcome::CursorOnlyQueued => self.send_cursor_frame_callback(&output),
                     RenderOutcome::CursorNoDamage => {
-                        self.timings.record_no_damage();
                         // A client's cursor that committed nothing new hears of a frame a refresh later, as below.
                         if matches!(&self.backend, Backend::Udev(udev) if matches!(udev.cursor_status, CursorImageStatus::Surface(_))) {
                             self.defer_frame_callbacks(id, &output);
@@ -1825,8 +1821,7 @@ impl Ri3 {
 
         match outcome {
             RenderOutcome::Skipped | RenderOutcome::CursorOnlyQueued | RenderOutcome::CursorNoDamage => {}
-            RenderOutcome::Queued { states, primary_rendered, cursor_on_plane } => {
-                self.timings.record_frame(primary_rendered, !primary_rendered && cursor_on_plane);
+            RenderOutcome::Queued { states } => {
                 self.timings.rendered(true);
                 let feedback = self.take_presentation_feedback(&output, &states);
                 self.send_buffer_hints(id, &output, &states);
@@ -1844,7 +1839,6 @@ impl Ri3 {
                 self.send_frame_callbacks(&output);
             }
             RenderOutcome::NoDamage => {
-                self.timings.record_no_damage();
                 self.timings.rendered(false);
                 // The monitor already shows this picture. Defer frame callbacks by one refresh so clients committing
                 // invisible frames are throttled without blocking real damage (typing, pointer motion) on this monitor.

@@ -68,14 +68,6 @@ enum State {
     Done,
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct FrameStats {
-    pub frames: u64,
-    pub primary_redraws: u64,
-    pub cursor_only: u64,
-    pub no_damage: u64,
-}
-
 #[derive(Default)]
 pub struct Timings {
     changes: VecDeque<Change>,
@@ -83,8 +75,6 @@ pub struct Timings {
     cause: Option<(String, Instant, Option<f64>)>,
     /// When the key or button being handled went down (`CLOCK_MONOTONIC`).
     input: Option<Duration>,
-    /// Monotonic frame counters (read via `ri3-msg -t timings frames`).
-    pub frames: FrameStats,
 }
 
 fn ms(since: Instant, until: Instant) -> f64 {
@@ -174,29 +164,11 @@ impl Timings {
             change.presented = Some(ms(change.at, at));
         }
     }
-    /// Records a presented frame and whether it redrew the primary plane or only updated the cursor plane.
-    pub fn record_frame(&mut self, primary_redrawn: bool, cursor_only: bool) {
-        self.frames.frames += 1;
-        if primary_redrawn {
-            self.frames.primary_redraws += 1;
-        }
-        if cursor_only {
-            self.frames.cursor_only += 1;
-        }
-    }
-
-    pub fn record_no_damage(&mut self) {
-        self.frames.no_damage += 1;
-    }
 }
 
 impl Ri3 {
-    /// Answers `ri3-msg -t timings`: the last changes, the oldest first. `clear` as the payload forgets them;
-    /// `frames` returns monotonic frame counters (`frames`, `primary_redraws`, `cursor_only`, `no_damage`).
+    /// Answers `ri3-msg -t timings`: the last changes, the oldest first. `clear` as the payload forgets them.
     pub fn timings_reply(&mut self, payload: &[u8]) -> Vec<u8> {
-        if payload == b"frames" {
-            return serde_json::to_vec(&self.timings.frames).expect("frame stats serialize");
-        }
         let reply = serde_json::to_vec(&self.timings.changes).expect("timings serialize");
         if payload == b"clear" {
             self.timings.changes.clear();
@@ -248,18 +220,5 @@ mod tests {
         }
         t.drew(A);
         assert!(t.changes.iter().all(|c| c.windows[0].drew.is_some()));
-    }
-
-    #[test]
-    fn frame_counters_distinguish_primary_and_cursor_only_frames() {
-        let mut t = Timings::default();
-        t.record_frame(true, false);
-        t.record_frame(false, true);
-        t.record_frame(false, true);
-        t.record_no_damage();
-        assert_eq!(t.frames.frames, 3);
-        assert_eq!(t.frames.primary_redraws, 1);
-        assert_eq!(t.frames.cursor_only, 2);
-        assert_eq!(t.frames.no_damage, 1);
     }
 }

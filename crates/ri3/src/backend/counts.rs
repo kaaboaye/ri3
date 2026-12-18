@@ -54,6 +54,13 @@ pub struct Planes {
     overlays: bool,
 }
 
+impl Planes {
+    /// A frame that only moved the pointer, or changed its picture, on the cursor plane (no `render_frame`).
+    pub fn pointer_only() -> Planes {
+        Planes { redrawn: Some(0), cursor: true, overlays: false }
+    }
+}
+
 impl crate::state::Ri3 {
     /// Answers `ri3-msg -t frames`. Only monitors driven by ri3 itself (the `udev` backend) are counted.
     pub fn frames_reply(&self) -> Vec<u8> {
@@ -64,6 +71,14 @@ impl crate::state::Ri3 {
 }
 
 impl Counts {
+    /// The counts of `output`, without a new `String` for every frame.
+    fn output(&mut self, output: &str) -> &mut OutputCounts {
+        if !self.outputs.contains_key(output) {
+            self.outputs.insert(output.to_string(), OutputCounts::default());
+        }
+        self.outputs.get_mut(output).expect("just inserted")
+    }
+
     /// A frame was put together for `output`, in `took`.
     pub fn rendered<B: Buffer, F: Framebuffer, E>(
         &mut self,
@@ -71,7 +86,7 @@ impl Counts {
         result: Option<&RenderFrameResult<'_, B, F, E>>,
         took: Duration,
     ) -> Planes {
-        let counts = self.outputs.entry(output.to_string()).or_default();
+        let counts = self.output(output);
         counts.renders += 1;
         counts.render_ms += took.as_secs_f64() * 1000.0;
         let Some(result) = result else { return Planes::default() };
@@ -96,7 +111,7 @@ impl Counts {
 
     /// The frame is on its way to the monitor.
     pub fn sent(&mut self, output: &str, planes: Planes, torn: bool) {
-        let counts = self.outputs.entry(output.to_string()).or_default();
+        let counts = self.output(output);
         counts.frames += 1;
         match planes.redrawn {
             Some(0) => {}
@@ -119,7 +134,7 @@ mod tests {
     #[test]
     fn frames_that_only_move_the_pointer_are_not_redraws() {
         let mut counts = Counts::default();
-        let pointer = Planes { redrawn: Some(0), cursor: true, overlays: false };
+        let pointer = Planes::pointer_only();
         let drawn = Planes { redrawn: Some(640 * 480), cursor: true, overlays: false };
         let window = Planes { redrawn: None, cursor: false, overlays: false };
         for (planes, torn) in [(pointer, false), (drawn, true), (window, false), (pointer, false)] {

@@ -831,7 +831,9 @@ print(json.dumps({{"cpu_ms": cpu_ms, "wakeups": wakeups}}))
         return json.loads(out)
 
     def frame_stats():
-        return json.loads(run.msg("-t timings frames"))
+        """`ri3-msg -t frames` of all monitors together."""
+        outputs = json.loads(run.msg("-t frames"))["outputs"].values()
+        return {key: sum(o[key] for o in outputs) for key in ("frames", "primary_redraws", "cursor_plane")}
 
     ri3_pid = int(run.sh("pgrep -x ri3"))
     results = {}
@@ -848,7 +850,7 @@ print(json.dumps({{"cpu_ms": cpu_ms, "wakeups": wakeups}}))
             "wakeups": p1["wakeups"] - p0["wakeups"],
             "frames": f1["frames"] - f0["frames"],
             "primary_redraws": f1["primary_redraws"] - f0["primary_redraws"],
-            "cursor_only": f1["cursor_only"] - f0["cursor_only"],
+            "cursor_plane": f1["cursor_plane"] - f0["cursor_plane"],
         }
         results[name] = entry
         return entry
