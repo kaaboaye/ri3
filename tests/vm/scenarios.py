@@ -1621,6 +1621,10 @@ END""", root=True)
     run.check("without exiting", run.exit_code() == "", run.log())
     vm.key("ctrl-alt-f1")
     run.eventually("and starts when its console is shown", run.primary_plane_owner, "ri3")
+    # The keeper opens input devices after the first modeset. A key sent before libinput
+    # opens the keyboard is lost, even though ri3 already owns the primary plane.
+    run.eventually("the keyboard is open", lambda: any("input device" in line and '"keyboard"' in line
+                                                       for line in run.log().splitlines()))
     vm.key("mod-ret")
     run.eventually("with a working keyboard", lambda: run.shows("242424"))
     run.stop()
