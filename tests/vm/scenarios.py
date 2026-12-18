@@ -653,13 +653,18 @@ def tearing(run):
 def add_vkms(run):
     """A GPU that can only display (the kernel's vkms), with one monitor. Returns its configuration directory."""
     gpu = "/sys/kernel/config/vkms/gpu"
-    run.sh(f"""set -e; modprobe vkms create_default_dev=0; mkdir {gpu}; cd {gpu}
-        mkdir planes/primary planes/cursor crtcs/crtc encoders/encoder connectors/connector
-        echo 1 >planes/primary/type; echo 2 >planes/cursor/type
-        ln -s $PWD/crtcs/crtc planes/primary/possible_crtcs/; ln -s $PWD/crtcs/crtc planes/cursor/possible_crtcs/
-        ln -s $PWD/crtcs/crtc encoders/encoder/possible_crtcs/
-        ln -s $PWD/encoders/encoder connectors/connector/possible_encoders/
-        echo 1 >enabled""", root=True)
+    # A scenario before may have made it already, and turned it off.
+    run.sh(f"""set -e; modprobe vkms create_default_dev=0
+        if [ ! -d {gpu} ]; then
+            mkdir {gpu}; cd {gpu}
+            mkdir planes/primary planes/cursor crtcs/crtc encoders/encoder connectors/connector
+            echo 1 >planes/primary/type; echo 2 >planes/cursor/type
+            ln -s $PWD/crtcs/crtc planes/primary/possible_crtcs/; ln -s $PWD/crtcs/crtc planes/cursor/possible_crtcs/
+            ln -s $PWD/crtcs/crtc encoders/encoder/possible_crtcs/
+            ln -s $PWD/encoders/encoder connectors/connector/possible_encoders/
+        fi
+        echo 1 >{gpu}/connectors/connector/status 2>/dev/null || true
+        echo 1 >{gpu}/enabled""", root=True)
     return gpu
 
 
