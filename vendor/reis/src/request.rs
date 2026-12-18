@@ -28,6 +28,10 @@ const EIS_MAX_TOUCHES: usize = 16;
 // counts a trailing null byte that a Rust String does not store.
 const EI_TEXT_MAX_UTF8_LEN: usize = 254;
 
+// ri3 patch: how many requests a device may have waiting for its `ei_device.frame`. A client that sends more without
+// a frame (they would stay in memory until it disconnects) gets `RequestError::TooManyPendingRequests`.
+const MAX_PENDING_REQUESTS: usize = 512;
+
 /// Protocol errors of the client.
 #[derive(Debug)]
 pub enum RequestError {
@@ -39,6 +43,8 @@ pub enum RequestError {
     TooManyTouches,
     /// Empty or too long text in `ei_text.utf8`
     InvalidTextLength,
+    /// ri3 patch: more than `MAX_PENDING_REQUESTS` requests of a device without `ei_device.frame`
+    TooManyPendingRequests,
 }
 impl fmt::Display for RequestError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -47,6 +53,7 @@ impl fmt::Display for RequestError {
             Self::DuplicatedTouchDown => write!(f, "Touch down event for duplicated touch ID"),
             Self::TooManyTouches => write!(f, "Too many simultaneous touch events"),
             Self::InvalidTextLength => write!(f, "Empty or too long text string"),
+            Self::TooManyPendingRequests => write!(f, "Too many requests without a frame"),
         }
     }
 }
@@ -243,6 +250,8 @@ use crate::util::now_micros as eis_now;
 pub struct EisRequestConverter {
     requests: VecDeque<EisRequest>,
     connection: Connection,
+    // ri3 patch: a device went over `MAX_PENDING_REQUESTS`.
+    too_many_pending: bool,
 }
 
 impl Drop for EisRequestConverter {
@@ -263,6 +272,7 @@ impl EisRequestConverter {
     ) -> Self {
         Self {
             requests: VecDeque::new(),
+            too_many_pending: false,
             connection: Connection(Arc::new(ConnectionInner {
                 context: context.clone(),
                 handshake_resp,
@@ -297,7 +307,12 @@ impl EisRequestConverter {
                 .device()
                 .expect("timestamped request without a device")
                 .clone();
-            device.0.pending_requests.lock().unwrap().push_back(request);
+            let mut pending = device.0.pending_requests.lock().unwrap();
+            if pending.len() < MAX_PENDING_REQUESTS {
+                pending.push_back(request);
+            } else {
+                self.too_many_pending = true;
+            }
         } else if let EisRequest::Frame(Frame { device, time, .. }) = &request {
             // A frame commits only the requests pending for its own device.
             let (device, time) = (device.clone(), *time);
@@ -377,6 +392,9 @@ impl EisRequestConverter {
             }
         }
 
+        if std::mem::take(&mut self.too_many_pending) {
+            return Err(RequestError::TooManyPendingRequests.into());
+        }
         Ok(())
     }
 

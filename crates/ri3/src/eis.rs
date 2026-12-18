@@ -1120,4 +1120,129 @@ mod tests {
         assert_eq!(seen, ["ended"]);
         assert_eq!(pipe_fds(inode), 2);
     }
+
+    /// What an [`EisSource`] reported, for the tests below.
+    #[derive(Default)]
+    struct Seen {
+        events: Vec<String>,
+        devices: Vec<Device>,
+    }
+
+    /// Runs `event_loop` until the source has ended, or for at most 10 s.
+    fn dispatch_until_ended(event_loop: &mut smithay::reexports::calloop::EventLoop<Seen>, seen: &mut Seen) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !seen.events.iter().any(|e| e == "ended") && std::time::Instant::now() < deadline {
+            event_loop.dispatch(Some(std::time::Duration::from_millis(100)), seen).unwrap();
+        }
+    }
+
+    /// Inserts an [`EisSource`] that gives a connecting sender a seat with a pointer, and records what happens.
+    fn insert_test_source(event_loop: &smithay::reexports::calloop::EventLoop<Seen>, server: UnixStream) {
+        let source = EisSource(EisRequestSource::new(eis::Context::new(server).unwrap(), 1));
+        event_loop
+            .handle()
+            .insert_source(source, |event, connection, seen: &mut Seen| {
+                match (event, connection.as_mut()) {
+                    (Some(Ok(EisRequestSourceEvent::Connected)), Some(conn)) => {
+                        let _ = conn.add_seat(Some("default"), BitFlags::from(DeviceCapability::Pointer));
+                        let _ = conn.flush();
+                    }
+                    (Some(Ok(EisRequestSourceEvent::Request(EisRequest::Bind(bind)))), Some(conn)) => {
+                        let device = bind.seat.add_device(
+                            Some("pointer"),
+                            DeviceType::Virtual,
+                            BitFlags::from(DeviceCapability::Pointer),
+                            |_| {},
+                        );
+                        device.resumed();
+                        let _ = conn.flush();
+                        seen.devices.push(device);
+                    }
+                    (Some(Ok(_)), _) => {}
+                    (Some(Err(err)), _) => seen.events.push(err.to_string()),
+                    (None, _) => seen.events.push("ended".into()),
+                }
+                Ok(PostAction::Continue)
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn eis_server_drops_a_client_that_does_not_read() {
+        use smithay::reexports::calloop::EventLoop;
+        use std::io::Write;
+
+        let mut event_loop: EventLoop<Seen> = EventLoop::try_new().unwrap();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let context = eis::Context::new(server).unwrap();
+        let source = EisSource(EisRequestSource::new(context.clone(), 1));
+        event_loop
+            .handle()
+            .insert_source(source, |event, _, seen: &mut Seen| {
+                seen.events.push(match event {
+                    Some(Ok(_)) => "event".into(),
+                    Some(Err(err)) => err.to_string(),
+                    None => "ended".into(),
+                });
+                Ok(PostAction::Continue)
+            })
+            .unwrap();
+        // 8 MiB of messages for a client that reads none of them.
+        let handshake = context.handshake();
+        for _ in 0..8 * 1024 * 1024 / 20 / 1024 {
+            for _ in 0..1024 {
+                handshake.handshake_version(1);
+            }
+            let _ = context.flush();
+        }
+        // The server wakes up by itself, ends the client and stops taking anything from it.
+        let mut seen = Seen::default();
+        dispatch_until_ended(&mut event_loop, &mut seen);
+        assert_eq!(seen.events, ["ended"]);
+        let error = context.read().unwrap_err();
+        assert!(error.to_string().contains("does not read"), "{error}");
+        assert_eq!(client.write(b"x").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn eis_server_drops_a_client_that_sends_events_without_frames() {
+        use reis::ei::handshake::ContextType;
+        use reis::event::EiEvent;
+        use smithay::reexports::calloop::EventLoop;
+
+        let mut event_loop: EventLoop<Seen> = EventLoop::try_new().unwrap();
+        let (server, client) = UnixStream::pair().unwrap();
+        insert_test_source(&event_loop, server);
+        let sender = std::thread::spawn(move || {
+            let context = reis::ei::Context::new(client).unwrap();
+            let (conn, events) = context.handshake_blocking("test", ContextType::Sender).unwrap();
+            for event in events {
+                match event {
+                    Ok(EiEvent::SeatAdded(ev)) => {
+                        ev.seat.bind_capabilities(BitFlags::from(DeviceCapability::Pointer));
+                        let _ = conn.flush();
+                    }
+                    Ok(EiEvent::DeviceResumed(ev)) => {
+                        ev.device.device().start_emulating(conn.serial(), 1);
+                        let pointer = ev.device.interface::<reis::ei::Pointer>().unwrap();
+                        // Motion without ever a frame.
+                        for _ in 0..10_000 {
+                            pointer.motion_relative(1.0, 0.0);
+                        }
+                        while let Err(rustix::io::Errno::AGAIN) = conn.flush() {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    }
+                    Ok(EiEvent::Disconnected(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let mut seen = Seen::default();
+        dispatch_until_ended(&mut event_loop, &mut seen);
+        assert_eq!(seen.devices.len(), 1);
+        assert!(seen.events.first().is_some_and(|e| e.contains("Too many requests without a frame")), "{:?}", seen.events);
+        drop(event_loop);
+        sender.join().unwrap();
+    }
 }

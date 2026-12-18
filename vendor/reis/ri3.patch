@@ -1,3 +1,76 @@
+diff --git a/src/request.rs b/src/request.rs
+index 8110106..a0af00c 100644
+--- a/src/request.rs
++++ b/src/request.rs
+@@ -28,6 +28,10 @@ const EIS_MAX_TOUCHES: usize = 16;
+ // counts a trailing null byte that a Rust String does not store.
+ const EI_TEXT_MAX_UTF8_LEN: usize = 254;
+ 
++// ri3 patch: how many requests a device may have waiting for its `ei_device.frame`. A client that sends more without
++// a frame (they would stay in memory until it disconnects) gets `RequestError::TooManyPendingRequests`.
++const MAX_PENDING_REQUESTS: usize = 512;
++
+ /// Protocol errors of the client.
+ #[derive(Debug)]
+ pub enum RequestError {
+@@ -39,6 +43,8 @@ pub enum RequestError {
+     TooManyTouches,
+     /// Empty or too long text in `ei_text.utf8`
+     InvalidTextLength,
++    /// ri3 patch: more than `MAX_PENDING_REQUESTS` requests of a device without `ei_device.frame`
++    TooManyPendingRequests,
+ }
+ impl fmt::Display for RequestError {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+@@ -47,6 +53,7 @@ impl fmt::Display for RequestError {
+             Self::DuplicatedTouchDown => write!(f, "Touch down event for duplicated touch ID"),
+             Self::TooManyTouches => write!(f, "Too many simultaneous touch events"),
+             Self::InvalidTextLength => write!(f, "Empty or too long text string"),
++            Self::TooManyPendingRequests => write!(f, "Too many requests without a frame"),
+         }
+     }
+ }
+@@ -243,6 +250,8 @@ use crate::util::now_micros as eis_now;
+ pub struct EisRequestConverter {
+     requests: VecDeque<EisRequest>,
+     connection: Connection,
++    // ri3 patch: a device went over `MAX_PENDING_REQUESTS`.
++    too_many_pending: bool,
+ }
+ 
+ impl Drop for EisRequestConverter {
+@@ -263,6 +272,7 @@ impl EisRequestConverter {
+     ) -> Self {
+         Self {
+             requests: VecDeque::new(),
++            too_many_pending: false,
+             connection: Connection(Arc::new(ConnectionInner {
+                 context: context.clone(),
+                 handshake_resp,
+@@ -297,7 +307,12 @@ impl EisRequestConverter {
+                 .device()
+                 .expect("timestamped request without a device")
+                 .clone();
+-            device.0.pending_requests.lock().unwrap().push_back(request);
++            let mut pending = device.0.pending_requests.lock().unwrap();
++            if pending.len() < MAX_PENDING_REQUESTS {
++                pending.push_back(request);
++            } else {
++                self.too_many_pending = true;
++            }
+         } else if let EisRequest::Frame(Frame { device, time, .. }) = &request {
+             // A frame commits only the requests pending for its own device.
+             let (device, time) = (device.clone(), *time);
+@@ -377,6 +392,9 @@ impl EisRequestConverter {
+             }
+         }
+ 
++        if std::mem::take(&mut self.too_many_pending) {
++            return Err(RequestError::TooManyPendingRequests.into());
++        }
+         Ok(())
+     }
+ 
 diff --git a/src/util.rs b/src/util.rs
 index 5a72c5a..8bbc0a8 100644
 --- a/src/util.rs
@@ -30,10 +103,10 @@ index 5a72c5a..8bbc0a8 100644
  pub struct UnlinkOnDrop<T> {
      inner: T,
 diff --git a/src/wire/backend.rs b/src/wire/backend.rs
-index 248e87b..c7e393a 100644
+index 248e87b..7a77a0a 100644
 --- a/src/wire/backend.rs
 +++ b/src/wire/backend.rs
-@@ -24,6 +24,11 @@ use crate::{
+@@ -24,10 +24,21 @@ use crate::{
  // 1 MiB. Matches `max_msglen` in libei
  const MAX_MSGLEN: u32 = 1024 * 1024;
  
@@ -42,17 +115,34 @@ index 248e87b..c7e393a 100644
 +// socket: a level-triggered poll (as `calloop::EisRequestSource` does) wakes the server again for it.
 +const SERVER_MAX_READS: usize = 16;
 +
++// ri3 patch: how much a server keeps for a client that does not read what it is sent (beyond what the socket holds).
++// More, and the server drops it, stops sending to the client and makes its next `read()` fail, which disconnects it.
++const SERVER_MAX_UNSENT: usize = 4 * 1024 * 1024;
++
  #[derive(Debug, Default)]
  struct Buffer {
      buf: VecDeque<u8>,
-@@ -143,14 +148,33 @@ impl Backend {
+     fds: VecDeque<OwnedFd>,
++    // ri3 patch: the write buffer of a server went over `SERVER_MAX_UNSENT`.
++    overflowed: bool,
+ }
+ 
+ impl Buffer {
+@@ -143,14 +154,40 @@ impl Backend {
      /// Reads any pending data on the socket into the backend's internal buffer.
      ///
      /// Returns `UnexpectedEof` if end-of-file is reached.
 +    ///
 +    /// ri3 patch: a server returns `InvalidData` if the client sent file descriptors (none of them is kept), and
-+    /// reads at most `SERVER_MAX_READS` times per call.
++    /// reads at most `SERVER_MAX_READS` times per call. It returns an error of kind `Other` once the client has left
++    /// more than `SERVER_MAX_UNSENT` unread.
      pub fn read(&self) -> io::Result<usize> {
++        if !self.0.client && self.0.write.lock().unwrap().overflowed {
++            return Err(io::Error::new(
++                io::ErrorKind::Other,
++                "ei client does not read what it is sent",
++            ));
++        }
          let mut read = self.0.read.lock().unwrap();
  
          // TODO read into read.buf with iov?
@@ -80,3 +170,29 @@ index 248e87b..c7e393a 100644
                  Ok(0) if total_count == 0 => {
                      return Err(io::Error::new(
                          io::ErrorKind::UnexpectedEof,
+@@ -302,6 +339,9 @@ impl Backend {
+         }
+ 
+         let mut write = self.0.write.lock().unwrap();
++        if write.overflowed {
++            return;
++        }
+ 
+         let start_len = write.buf.len();
+ 
+@@ -323,6 +363,15 @@ impl Backend {
+         for (i, b) in header.as_bytes().enumerate() {
+             write.buf[start_len + i] = b;
+         }
++
++        // ri3 patch: see `SERVER_MAX_UNSENT`. Shutting the socket for reading wakes whoever polls it.
++        if !self.0.client && write.buf.len() > SERVER_MAX_UNSENT {
++            write.buf = VecDeque::new();
++            write.fds.clear();
++            write.overflowed = true;
++            drop(write);
++            self.shutdown_read();
++        }
+     }
+ 
+     /// Sends buffered messages.

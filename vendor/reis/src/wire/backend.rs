@@ -29,10 +29,16 @@ const MAX_MSGLEN: u32 = 1024 * 1024;
 // socket: a level-triggered poll (as `calloop::EisRequestSource` does) wakes the server again for it.
 const SERVER_MAX_READS: usize = 16;
 
+// ri3 patch: how much a server keeps for a client that does not read what it is sent (beyond what the socket holds).
+// More, and the server drops it, stops sending to the client and makes its next `read()` fail, which disconnects it.
+const SERVER_MAX_UNSENT: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 struct Buffer {
     buf: VecDeque<u8>,
     fds: VecDeque<OwnedFd>,
+    // ri3 patch: the write buffer of a server went over `SERVER_MAX_UNSENT`.
+    overflowed: bool,
 }
 
 impl Buffer {
@@ -150,8 +156,15 @@ impl Backend {
     /// Returns `UnexpectedEof` if end-of-file is reached.
     ///
     /// ri3 patch: a server returns `InvalidData` if the client sent file descriptors (none of them is kept), and
-    /// reads at most `SERVER_MAX_READS` times per call.
+    /// reads at most `SERVER_MAX_READS` times per call. It returns an error of kind `Other` once the client has left
+    /// more than `SERVER_MAX_UNSENT` unread.
     pub fn read(&self) -> io::Result<usize> {
+        if !self.0.client && self.0.write.lock().unwrap().overflowed {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "ei client does not read what it is sent",
+            ));
+        }
         let mut read = self.0.read.lock().unwrap();
 
         // TODO read into read.buf with iov?
@@ -326,6 +339,9 @@ impl Backend {
         }
 
         let mut write = self.0.write.lock().unwrap();
+        if write.overflowed {
+            return;
+        }
 
         let start_len = write.buf.len();
 
@@ -346,6 +362,15 @@ impl Backend {
         };
         for (i, b) in header.as_bytes().enumerate() {
             write.buf[start_len + i] = b;
+        }
+
+        // ri3 patch: see `SERVER_MAX_UNSENT`. Shutting the socket for reading wakes whoever polls it.
+        if !self.0.client && write.buf.len() > SERVER_MAX_UNSENT {
+            write.buf = VecDeque::new();
+            write.fds.clear();
+            write.overflowed = true;
+            drop(write);
+            self.shutdown_read();
         }
     }
 
