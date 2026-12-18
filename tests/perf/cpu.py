@@ -18,6 +18,7 @@ import ctypes
 import os
 import platform
 import resource
+import select
 import shutil
 import signal
 import statistics
@@ -387,15 +388,21 @@ class Profile:
         os.mkfifo(control)
         os.mkfifo(ack)
         self.control, self.ack = os.open(control, os.O_RDWR), os.open(ack, os.O_RDWR)
-        self.path = path
+        self.path, self.error = path, None
         self.process = subprocess.Popen(
-            ["perf", "record", "--quiet", "-D", "-1", "--control", f"fifo:{control},{ack}", "-e", event, "-F", str(frequency),
+            ["perf", "record", "-D", "-1", "--control", f"fifo:{control},{ack}", "-e", event, "-F", str(frequency),
              *(["--call-graph", call_graph] if call_graph != "none" else []), "-o", path, "-p", ",".join(map(str, pids))],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(f"{self.directory}/log", "w"),
             preexec_fn=raise_capabilities)
 
     def command(self, text):
+        """Sends perf "enable" or "disable" and waits for it to answer; gives up on a perf that is gone."""
+        if self.error is not None:
+            return
         os.write(self.control, text.encode() + b"\n")
+        if not select.select([self.ack], [], [], 10)[0] or self.process.poll() is not None:
+            self.error = f"perf record stopped ({self.process.poll()}): {open(f'{self.directory}/log').read().strip()}"
+            return
         os.read(self.ack, 16)
 
     def close(self):
@@ -404,7 +411,8 @@ class Profile:
             self.process.wait(60)
         except subprocess.TimeoutExpired:
             self.process.kill()
-        error = open(f"{self.directory}/log").read().strip()
+        error = self.error or "\n".join(line for line in open(f"{self.directory}/log").read().splitlines()
+                                        if not line.startswith("[ perf record:") and "Events disabled" not in line)
         for fd in (self.control, self.ack):
             os.close(fd)
         shutil.rmtree(self.directory, ignore_errors=True)
@@ -480,7 +488,9 @@ class Work:
         self.operations = set((options.profile or "").split(",")) - {""}
         self.profile = None
         if self.operations:
-            servers = [pid for pid, name in self.find().items() if name in SERVERS]
+            # Not a fork of the window manager that is about to exec: perf gives up on a process that is gone.
+            time.sleep(0.2)
+            servers = [pid for pid, name in self.find().items() if name in SERVERS and os.path.exists(f"/proc/{pid}")]
             path = f"{options.profile_dir}/{desktop.which}-{clients}.data"
             self.profile = Profile(servers, path, options.profile_event, options.profile_call_graph, options.profile_frequency)
             self.exclude.add(self.profile.process.pid)

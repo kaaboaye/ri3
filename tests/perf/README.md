@@ -157,6 +157,10 @@ than its limit (`LIMITS`), and also over the baseline scaled by how i3 did in th
 which slows both, does not count. Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from
 what it needs: a budget the baseline kept has to be kept; `baseline.py budgets RUN.json` lists the rest.
 
+The budgets go by what pixman needs on this machine's performance cores for a 1920x1080 picture: 1.6 M instructions
+to copy it (SRC, 0.8 a pixel), 8.9 M to put it over another one when it is opaque (OVER, 4.3 a pixel), 22.8 M when it
+is translucent (11 a pixel). smithay's pixman renderer uses OVER for every buffer with an alpha channel, opaque or not.
+
 Run it before merging anything that changes rendering, layouts, how ri3 answers clients, ri3-session or smithay, and
 after `./update` when in doubt. One run takes about five minutes. A new baseline after a change that is meant to cost
 more or less (several runs make it steadier):

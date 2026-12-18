@@ -28,29 +28,29 @@ IDLE_LIMITS = {"wm.cpu_ms": (0.5, 0.3), "wm.instructions": (0.5, 0.3e6), "wm.wak
 WHO = "ri3"
 
 # What an operation has to cost at most, whatever i3 does: limits of the window manager's work (with its display
-# server) from what the operation needs, with `fast` (foot next to foot, 1920x1080, drawn by pixman):
-#   - compositing each pixel that changes once: pixman takes 4.3 instructions a pixel for an opaque window over
-#     another (OVER; 0.8 to copy, 11 for a translucent one), measured on the machine's performance cores;
-#   - a titlebar drawn anew: about 0.3 M (pango and cairo); a command over IPC with its new layout: 0.3 M; a window
+# server) from what the operation needs, with `fast` (foot next to foot, 1920x1080, drawn by the processor):
+#   - the area to composite anew: windows whose content or place changed, even where their pixels look alike (the
+#     terminals show the same text). An opaque window is copied: pixman's SRC takes 0.8 instructions a pixel on the
+#     performance cores (OVER takes 4.3 for an opaque source, 11 for a translucent one; tests/perf/README.md);
+#   - a titlebar drawn anew: 0.3 M (pango and cairo); the command over IPC with its new layout: 0.3 M; each window
 #     told something (a configure, its answer, a frame callback): 0.1 M;
-#   - wakeups: the command, each window's answer (twice: through ri3-session and in ri3), a frame or two.
-# Then half as much again for what no budget can foresee. A focus change between two terminals: two titlebars, two
-# windows that draw their cursor anew, one composition of the 55 thousand pixels that changed: 0.6 + 0.2 + 0.24 + 0.3
-# M, so 2 M; ten wakeups. Doing nothing: nothing. `pixels` in the JSON is how many changed. A budget the baseline kept
-# is checked; `baseline.py budgets RUN.json` lists the others, which are the work still to do.
+#   - wakeups: the command, about four for each window told something (ri3-session passes everything on), a frame.
+# Then about half as much again. A focus change between two terminals: two titlebars (0.6 M), two windows drawing their
+# cursor (0.2 M), the command (0.3 M) and compositing those 40 thousand pixels: 1.1 M, budget 2 M and 16 wakeups.
+# Doing nothing: nothing (i3 and Xvfb do not wake up at all). A budget the baseline kept is checked;
+# `baseline.py budgets RUN.json` lists the others, which are what is still to do.
 BUDGETS = {
     "fast/idle": {"wm.wakeups": 0.5, "wm.cpu_ms": 0.05},
     "xfce4/idle": {"wm.wakeups": 0.5, "wm.cpu_ms": 0.05},
-    # Two titlebars, two windows, 55 k pixels.
     "fast/focus": {"wm.instructions": 2.0e6, "wm.wakeups": 16},
-    # The same windows elsewhere, no client draws: 900 k pixels, two titlebars.
-    "fast/swap": {"wm.instructions": 7.0e6, "wm.wakeups": 8},
-    # The other workspace's window instead of the two: 730 k pixels, one titlebar.
-    "fast/switch workspace": {"wm.instructions": 6.0e6, "wm.wakeups": 16},
-    # The other window of the tabs, all of it (1 M pixels) though its text looks the same, and the tab bar.
-    "fast/switch tab": {"wm.instructions": 8.0e6, "wm.wakeups": 16},
-    # Both windows at their new sizes (800 k pixels changed), two titlebars, two configures and answers.
-    "fast/resize": {"wm.instructions": 7.0e6, "wm.wakeups": 24},
+    # Both windows in each other's place, 2.07 M pixels (1.7 M), two titlebars, the command: 2.6 M; no client draws.
+    "fast/swap": {"wm.instructions": 4.0e6, "wm.wakeups": 8},
+    # The whole monitor anew (1.7 M), one titlebar, the command, three windows that lose or get focus or show: 2.6 M.
+    "fast/switch workspace": {"wm.instructions": 4.0e6, "wm.wakeups": 24},
+    # The other window under the tab bar (1.7 M), the tab bar with two titles, the command, two windows: 2.8 M.
+    "fast/switch tab": {"wm.instructions": 4.0e6, "wm.wakeups": 24},
+    # Both windows at their new sizes (1.7 M), two titlebars, the command, two configures with their answers: 2.8 M.
+    "fast/resize": {"wm.instructions": 4.0e6, "wm.wakeups": 24},
 }
 
 
