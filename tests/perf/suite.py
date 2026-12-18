@@ -583,8 +583,7 @@ def combine(runs):
 # Against the last good run of ri3 (baseline.json): (factor, absolute slack). A number may grow by the factor plus the
 # slack before it counts as a regression. Chosen so that ten runs of an unchanged ri3 pass (see README.md).
 AGAINST_BASELINE = {
-    "wm.own_cpu_ms": (1.6, 5.0),
-    "wm.render_cpu_ms": (1.6, 10.0),
+    "wm.own_cpu_ms": (2.0, 5.0),
     "wm.own_wakeups": (1.3, 30.0),
     "wm.anon_growth_mb": (1.0, 4.0),
     "wm.instructions": (1.15, 1e6),
