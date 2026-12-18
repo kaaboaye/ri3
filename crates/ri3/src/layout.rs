@@ -7,7 +7,7 @@
 //!
 //! That is worth a frame or two, which most windows do not need, but not more ([`TIMEOUT`]). A window that took longer
 //! the last time is not waited for at all, until it is quick again. It gets its place at once, where its old contents
-//! are cut off or continued at the edge (see `crate::render::push_window`) until it has drawn itself.
+//! are cut off or filled with its background color (see `crate::render::push_window`) until it has drawn itself.
 //!
 //! Windows that gain or lose the focus are waited for too ([`Ri3::answer_wait`]). On a monitor that shows the next
 //! frame at its next refresh, until the last moment that frame can be started: that costs nothing. Where a frame is

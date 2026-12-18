@@ -1,26 +1,33 @@
 //! Draws what the current layout says each output shows: windows, i3-style borders and titlebars, and the layer
 //! surfaces around them.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use ri3_config::config::{Config, TitleAlign};
 use ri3_tree::snapshot::{Item, Role, Side, Snapshot, Title};
 use ri3_tree::{ConId, Rect};
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
-use smithay::backend::renderer::element::utils::{CropRenderElement, RescaleRenderElement};
-use smithay::backend::renderer::element::{Element, Kind};
-use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::element::surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree};
-use smithay::backend::renderer::utils::with_renderer_surface_state;
-use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
+use smithay::backend::renderer::element::texture::TextureRenderElement;
+use smithay::backend::renderer::element::utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement};
+use smithay::backend::renderer::element::{Element, Kind};
+use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData, with_renderer_surface_state};
+use smithay::backend::renderer::{ExportMem, ImportAll, ImportMem, Renderer, Texture};
 use smithay::desktop::{PopupManager, Window};
 use smithay::output::Output;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
+use smithay::utils::{Buffer as BufferCoord, Logical, Physical, Point, Rectangle, Scale, Size};
+use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::wlr_layer::Layer;
+use smithay::wayland::shm::with_buffer_contents;
 
 use crate::closing::ClosingWindows;
 use crate::icons::Icons;
@@ -35,7 +42,7 @@ smithay::backend::renderer::element::render_elements! {
     Text=MemoryRenderBufferRenderElement<R>,
     Closing=TextureRenderElement<R::TextureId>,
     Cut=CropRenderElement<WaylandSurfaceRenderElement<R>>,
-    Stretched=RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<R>>>,
+    Stretched=RescaleRenderElement<RelocateRenderElement<CropRenderElement<WaylandSurfaceRenderElement<R>>>>,
 }
 
 /// A decoration piece before it is turned into a renderer-specific element.
@@ -270,7 +277,7 @@ impl Scene<'_> {
     /// The elements of `output`, front to back.
     pub fn output_elements<R>(&mut self, renderer: &mut R, output: &Output) -> Vec<OutputElements<R>>
     where
-        R: Renderer + ImportAll + ImportMem,
+        R: Renderer + ImportAll + ImportMem + ExportMem,
         R::TextureId: Send + Clone + Texture + 'static,
     {
         if self.lock.locked {
@@ -383,7 +390,7 @@ pub fn push_window<R>(
     release: bool,
     elements: &mut Vec<OutputElements<R>>,
 ) where
-    R: Renderer + ImportAll + ImportMem,
+    R: Renderer + ImportAll + ImportMem + ExportMem,
     R::TextureId: Send + Clone + Texture + 'static,
 {
     let Some(surface) = window.wl_surface() else { return };
@@ -412,53 +419,272 @@ pub fn push_window<R>(
         elements.extend(cut.map(OutputElements::Cut));
     }
     // It may be smaller than its place because that is how it wants to be. If it has just not drawn that size yet (X11
-    // windows always take what they are given), its last column and row fill the rest meanwhile: most windows have their
-    // background there.
+    // windows always take what they are given), fill the rest with its background color meanwhile instead of stretching
+    // its edge pixels (which turns text or scrollbars into stripes).
     let asked = window.toplevel().map(|t| t.with_committed_state(|state| state.and_then(|s| s.size)));
     if asked != Some(Some((rect.width, rect.height).into())) {
         let drawn = drawn_size(window);
         let contents = origin.rect(Rect::new(rect.x, rect.y, drawn.w.min(rect.width), drawn.h.min(rect.height)));
-        push_stretched_edges(renderer, &surface, location, scale, contents, origin.rect(rect), elements);
+        push_background_fill(renderer, window, &surface, location, scale, drawn, contents, origin.rect(rect), elements);
     }
 }
 
-/// Fills what `contents` (the part of a window that is drawn) leaves free on the right and at the bottom of `place`.
-fn push_stretched_edges<R>(
+/// Cached background color and reusable solid-color buffers for filling uncovered space while a window has not drawn a
+/// larger size yet.
+#[derive(Default)]
+struct WindowFill {
+    color: Option<(ObjectId, CommitCounter, [f32; 4])>,
+    right: SolidColorBuffer,
+    bottom: SolidColorBuffer,
+}
+
+/// Fills what `contents` (the part of a window that is drawn) leaves free on the right and at the bottom of `place`,
+/// using the window's dominant interior color.
+#[allow(clippy::too_many_arguments)]
+fn push_background_fill<R>(
     renderer: &mut R,
+    window: &Window,
     surface: &WlSurface,
     location: Point<i32, Physical>,
     scale: f64,
+    drawn: Size<i32, Logical>,
     contents: Rectangle<i32, Physical>,
     place: Rectangle<i32, Physical>,
     elements: &mut Vec<OutputElements<R>>,
 ) where
-    R: Renderer + ImportAll + ImportMem,
+    R: Renderer + ImportAll + ImportMem + ExportMem,
     R::TextureId: Send + Clone + Texture + 'static,
 {
     let free = place.size - contents.size;
     if contents.is_empty() || (free.w <= 0 && free.h <= 0) {
         return;
     }
-    // The pixel in the corner next to the free space, and how far it reaches into it. Not quite the last one: enlarging
-    // that would mix in what is beyond the edge.
-    let inset = 1 + scale.ceil() as i32;
-    let corner = Point::from(((contents.size.w - inset).max(0), (contents.size.h - inset).max(0)));
-    let left = contents.size - Size::from((corner.x, corner.y));
-    let reach = (f64::from(free.w.max(0) + left.w), f64::from(free.h.max(0) + left.h));
-    let corner = contents.loc + corner;
-    let right = (Rectangle::new((corner.x, contents.loc.y).into(), (1, contents.size.h).into()), (reach.0, 1.0));
-    let bottom = (Rectangle::new((contents.loc.x, corner.y).into(), (contents.size.w, 1).into()), (1.0, reach.1));
-    let both = (Rectangle::new(corner, (1, 1).into()), reach);
-    for (edge, stretch) in [(right, free.w > 0), (bottom, free.h > 0), (both, free.w > 0 && free.h > 0)]
-        .into_iter()
-        .filter_map(|(edge, needed)| needed.then_some(edge))
-    {
+    let content = content_surface(surface, window.geometry().loc, drawn);
+    let commit = with_renderer_surface_state(&content, |state| state.current_commit()).unwrap_or_default();
+    let content_id = content.id();
+
+    window.user_data().insert_if_missing(|| RefCell::new(WindowFill::default()));
+    let mut fill = window.user_data().get::<RefCell<WindowFill>>().expect("just inserted").borrow_mut();
+
+    let color = match &fill.color {
+        Some((id, c, color)) if *id == content_id && *c == commit => Some(*color),
+        _ => {
+            let sampled = sample_shm_background(&content).or_else(|| sample_texture_background(renderer, &content));
+            if let Some(color) = sampled {
+                fill.color = Some((content_id, commit, color));
+                Some(color)
+            } else {
+                fill.color.as_ref().map(|(_, _, color)| *color)
+            }
+        }
+    };
+
+    if let Some(color) = color {
+        if free.w > 0 {
+            let loc = Point::from((contents.loc.x + contents.size.w, place.loc.y));
+            fill.right.update((free.w, place.size.h), color);
+            elements.push(OutputElements::Solid(SolidColorRenderElement::from_buffer(
+                &fill.right,
+                loc,
+                Scale::from(1.0),
+                1.0,
+                Kind::Unspecified,
+            )));
+        }
+        if free.h > 0 {
+            let loc = Point::from((place.loc.x, contents.loc.y + contents.size.h));
+            fill.bottom.update((contents.size.w, free.h), color);
+            elements.push(OutputElements::Solid(SolidColorRenderElement::from_buffer(
+                &fill.bottom,
+                loc,
+                Scale::from(1.0),
+                1.0,
+                Kind::Unspecified,
+            )));
+        }
+        return;
+    }
+
+    // Unreadable external GPU texture with no cached color yet: enlarge a single interior pixel so it stays flat.
+    let sample_at = contents.loc + Point::from((contents.size.w * 3 / 4, contents.size.h * 3 / 4));
+    let pixel = Rectangle::new(sample_at, (1, 1).into());
+    let strips = [
+        (free.w > 0, Point::from((contents.loc.x + contents.size.w, place.loc.y)), (f64::from(free.w), f64::from(place.size.h))),
+        (free.h > 0, Point::from((place.loc.x, contents.loc.y + contents.size.h)), (f64::from(contents.size.w), f64::from(free.h))),
+    ];
+    for (needed, dst, stretch) in strips {
+        if !needed {
+            continue;
+        }
         let surfaces: Vec<WaylandSurfaceRenderElement<R>> =
             render_elements_from_surface_tree(renderer, surface, location, scale, 1.0, Kind::Unspecified);
-        let on_top = surfaces.into_iter().find(|s| s.geometry(scale.into()).contains(corner));
-        let Some(strip) = on_top.and_then(|s| CropRenderElement::from_element(s, scale, edge)) else { return };
-        elements.push(OutputElements::Stretched(RescaleRenderElement::from_element(strip, edge.loc, stretch)));
+        let on_top = surfaces.into_iter().find(|s| s.geometry(scale.into()).contains(sample_at));
+        let Some(dot) = on_top.and_then(|s| CropRenderElement::from_element(s, scale, pixel)) else { return };
+        let relocated = RelocateRenderElement::from_element(dot, dst - sample_at, Relocate::Relative);
+        elements.push(OutputElements::Stretched(RescaleRenderElement::from_element(relocated, dst, stretch)));
     }
+}
+
+/// Topmost surface in the tree that covers the center of `window` (handles apps that paint their body in a subsurface).
+fn content_surface(root: &WlSurface, offset: Point<i32, Logical>, drawn: Size<i32, Logical>) -> WlSurface {
+    let center = Point::from((offset.x + drawn.w / 2, offset.y + drawn.h / 2));
+    let mut found = None;
+    with_surface_tree_downward(
+        root,
+        Point::<i32, Logical>::default(),
+        |_, states, parent| {
+            let view = states.data_map.get::<RendererSurfaceStateUserData>().and_then(|d| d.lock().unwrap().view());
+            view.map_or(TraversalAction::SkipChildren, |v| TraversalAction::DoChildren(*parent + v.offset))
+        },
+        |surface, states, parent| {
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
+            let state = data.lock().unwrap();
+            let Some(view) = state.view() else { return };
+            if state.buffer().is_none() {
+                return;
+            }
+            let rect = Rectangle::new(*parent + view.offset, view.dst);
+            if rect.contains(center) {
+                found = Some(surface.clone());
+            }
+        },
+        |_, _, _| true,
+    );
+    found.unwrap_or_else(|| root.clone())
+}
+
+/// Samples a grid of interior pixels directly from a `wl_shm` buffer (no GPU readback, < 1 µs).
+fn sample_shm_background(surface: &WlSurface) -> Option<[f32; 4]> {
+    let buffer = with_renderer_surface_state(surface, |state| state.buffer().cloned()).flatten()?;
+    with_buffer_contents(&buffer, |ptr, len, spec| {
+        let format = match spec.format {
+            wl_shm::Format::Argb8888 => PixelOrder::Bgra,
+            wl_shm::Format::Xrgb8888 => PixelOrder::Bgrx,
+            wl_shm::Format::Abgr8888 => PixelOrder::Rgba,
+            wl_shm::Format::Xbgr8888 => PixelOrder::Rgbx,
+            _ => return None,
+        };
+        if spec.offset < 0 || spec.width <= 0 || spec.height <= 0 || spec.stride < spec.width * 4 {
+            return None;
+        }
+        let (offset, w, h, stride) = (spec.offset as usize, spec.width as usize, spec.height as usize, spec.stride as usize);
+        let needed = offset.checked_add(h.checked_mul(stride)?)?;
+        if needed > len {
+            return None;
+        }
+        // Safety: `with_buffer_contents` guards against SIGBUS and `needed <= len`.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.add(offset), h * stride) };
+        sample_grid(bytes, w, h, stride, format)
+    })
+    .ok()
+    .flatten()
+}
+
+/// Samples a small interior patch from a GPU texture when the buffer is not SHM (cached per commit).
+fn sample_texture_background<R>(renderer: &mut R, surface: &WlSurface) -> Option<[f32; 4]>
+where
+    R: Renderer + ExportMem,
+    R::TextureId: Clone + Texture + 'static,
+{
+    let texture = with_renderer_surface_state(surface, |state| {
+        state.texture::<R::TextureId>(renderer.context_id()).cloned()
+    })
+    .flatten()?;
+    if !renderer.can_read_texture(&texture).unwrap_or(false) {
+        return None;
+    }
+    let has_alpha = !matches!(
+        texture.format(),
+        Some(Fourcc::Xrgb8888 | Fourcc::Xbgr8888 | Fourcc::Rgbx8888 | Fourcc::Bgrx8888 | Fourcc::Xrgb2101010 | Fourcc::Xbgr2101010)
+    );
+    let size = texture.size();
+    if size.w <= 0 || size.h <= 0 {
+        return None;
+    }
+    let (pw, ph) = (size.w.min(32), size.h.min(32));
+    let px = ((size.w - pw) * 55 / 100).max(0);
+    let py = ((size.h - ph) * 55 / 100).max(0);
+    let region: Rectangle<i32, BufferCoord> = Rectangle::new((px, py).into(), (pw, ph).into());
+    let mapping = renderer.copy_texture(&texture, region, Fourcc::Abgr8888).ok()?;
+    let map_size = mapping.size();
+    let bytes = renderer.map_texture(&mapping).ok()?;
+    let (w, h) = (map_size.w as usize, map_size.h as usize);
+    if w == 0 || h == 0 || bytes.len() < w * h * 4 {
+        return None;
+    }
+    let stride = bytes.len() / h;
+    let order = if has_alpha { PixelOrder::Rgba } else { PixelOrder::Rgbx };
+    sample_grid(bytes, w, h, stride, order)
+}
+
+#[derive(Clone, Copy)]
+enum PixelOrder {
+    Bgra,
+    Bgrx,
+    Rgba,
+    Rgbx,
+}
+
+/// Samples a 9×9 grid from the window's interior (skipping menubars at the top and scrollbars on the right) and picks
+/// the dominant color.
+fn sample_grid(bytes: &[u8], w: usize, h: usize, stride: usize, order: PixelOrder) -> Option<[f32; 4]> {
+    const GRID: usize = 9;
+    let (x0, x1) = if w >= 16 { (w * 10 / 100, w * 85 / 100) } else { (0, w) };
+    let (y0, y1) = if h >= 16 { (h * 15 / 100, h * 90 / 100) } else { (0, h) };
+    let (span_x, span_y) = ((x1 - x0).max(1), (y1 - y0).max(1));
+    let mut samples = Vec::with_capacity(GRID * GRID);
+    for gy in 0..GRID {
+        let y = (y0 + (gy * 2 + 1) * span_y / (GRID * 2)).min(h - 1);
+        for gx in 0..GRID {
+            let x = (x0 + (gx * 2 + 1) * span_x / (GRID * 2)).min(w - 1);
+            let at = y * stride + x * 4;
+            let p = [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
+            let rgba = match order {
+                PixelOrder::Bgra => [p[2], p[1], p[0], p[3]],
+                PixelOrder::Bgrx => [p[2], p[1], p[0], 255],
+                PixelOrder::Rgba => p,
+                PixelOrder::Rgbx => [p[0], p[1], p[2], 255],
+            };
+            samples.push(rgba);
+        }
+    }
+    dominant_color(&samples)
+}
+
+/// The most frequent non-transparent color in `samples`, or the average of the most frequent coarse bucket if every
+/// sample differs (e.g. a gradient or photo).
+fn dominant_color(samples: &[[u8; 4]]) -> Option<[f32; 4]> {
+    let mut counts: Vec<([u8; 4], u16)> = Vec::new();
+    for &c in samples {
+        if c[3] == 0 {
+            continue;
+        }
+        if let Some((_, n)) = counts.iter_mut().find(|(k, _)| *k == c) {
+            *n += 1;
+        } else {
+            counts.push((c, 1));
+        }
+    }
+    let &(best, max) = counts.iter().max_by_key(|(_, n)| *n)?;
+    let chosen = if max >= 2 {
+        best
+    } else {
+        let mut buckets: Vec<([u8; 4], [u32; 4], u32)> = Vec::new();
+        for &(c, _) in &counts {
+            let key = c.map(|v| v >> 4);
+            if let Some((_, sum, n)) = buckets.iter_mut().find(|(k, _, _)| *k == key) {
+                for i in 0..4 {
+                    sum[i] += u32::from(c[i]);
+                }
+                *n += 1;
+            } else {
+                buckets.push((key, c.map(u32::from), 1));
+            }
+        }
+        let &(_, sum, n) = buckets.iter().max_by_key(|(_, _, n)| *n)?;
+        sum.map(|v| (v / n) as u8)
+    };
+    Some(chosen.map(|v| f32::from(v) / 255.0))
 }
 
 /// Moves finished decorations over to `elements`.
@@ -488,5 +714,47 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rgba_approx(got: [f32; 4], want: [u8; 4]) {
+        for (g, w) in got.into_iter().zip(want) {
+            assert!((g - f32::from(w) / 255.0).abs() < 1e-4, "got {got:?}, want {want:?}");
+        }
+    }
+
+    #[test]
+    fn sample_grid_ignores_menubar_and_scrollbar() {
+        let (w, h) = (100usize, 100usize);
+        let bg = [0x2a, 0x3a, 0x1d, 0xff]; // BGRX for #1d3a2a
+        let chrome = [0x88, 0x88, 0x88, 0xff];
+        let text = [0xdd, 0xdd, 0xdd, 0xff];
+        let mut buf = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let pixel = if y < 12 || x >= 88 {
+                    chrome
+                } else if (x + y) % 7 == 0 {
+                    text
+                } else {
+                    bg
+                };
+                buf[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&pixel);
+            }
+        }
+        let color = sample_grid(&buf, w, h, w * 4, PixelOrder::Bgrx).unwrap();
+        rgba_approx(color, [0x1d, 0x3a, 0x2a, 0xff]);
+    }
+
+    #[test]
+    fn dominant_color_skips_transparent_and_handles_gradients() {
+        assert_eq!(dominant_color(&[[10, 20, 30, 0], [40, 50, 60, 0]]), None);
+        let gradient: Vec<[u8; 4]> = (0..16u8).map(|i| [0x20 + i, 0x30 + i / 2, 0x40, 0xff]).collect();
+        let color = dominant_color(&gradient).unwrap();
+        assert!(color[0] > 0.1 && color[0] < 0.25 && color[3] == 1.0, "{color:?}");
     }
 }

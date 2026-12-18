@@ -10,7 +10,7 @@ use smithay::backend::drm::{DrmDeviceFd, DrmNode};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesTexture;
 use smithay::backend::renderer::pixman::PixmanRenderer;
-use smithay::backend::renderer::{Bind, ImportAll, ImportMem, Offscreen, Renderer, Texture};
+use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture};
 use smithay::desktop::{Space, Window};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::pixman;
@@ -64,7 +64,7 @@ impl<B> Screen<B> {
     /// Draws the output. Returns the damaged physical rectangles, or `None` if nothing changed.
     fn render<R>(&mut self, renderer: &mut R, scene: &mut Scene, output: &Output) -> Option<Vec<Rectangle<i32, Physical>>>
     where
-        R: Renderer + ImportAll + ImportMem + Bind<B>,
+        R: Renderer + ImportAll + ImportMem + ExportMem + Bind<B>,
         R::TextureId: Send + Clone + Texture + 'static,
     {
         let elements = scene.output_elements(renderer, output);
