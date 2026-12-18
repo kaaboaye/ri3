@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Patched third-party crates: built like other dependencies, not linted or tested as ours.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,3 +17,6 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 2
 
+# reis 0.7.1 as published, kept here so that ri3 can patch it.
+[patch.crates-io]
+reis = { path = "vendor/reis" }
