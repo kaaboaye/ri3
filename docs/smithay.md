@@ -17,6 +17,7 @@ upstream. Cargo.toml names the commit.
 | `xwayland/xwm: Let the compositor hold back commits via _XWAYLAND_ALLOW_COMMITS` | non-sync X11 apps (such as xterm) committed an unredrawn buffer on `ConfigureWindow` and lost a frame to `wl_surface.frame` | not reported yet |
 | `xwayland: Allow creating XWaylandClientData for an externally managed Xwayland` | every ri3 under `ri3-session` left a defunct `Xwayland` stand-in child until Xwayland disconnected | not reported yet |
 | `wayland/shell/xdg: Ignore popup pre-commit hook after xdg_popup is destroyed` | committing a `wl_surface` after destroying its `xdg_popup` (Thunderbird, Chromium) logged `surface missing from known popups` | not reported yet |
+| `drm/compositor: Add cursor buffer cache, cursor-only update fast path, and primary_plane_rendered` | moving the mouse redrew the whole picture for every frame and uploaded a new cursor buffer each time: now a move commits only the cursor plane, with its buffers cached | not reported yet |
 
 Other things ri3 does differently from smithay live in ri3 itself, for example text input and input methods
 (`crates/ri3/src/text_input.rs`, `input_method.rs`) and layout transactions.
