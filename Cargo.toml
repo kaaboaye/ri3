@@ -14,7 +14,3 @@ debug = "line-tables-only"
 # Third-party crates change rarely: optimise them once so the compositor runs at a usable speed in dev builds.
 [profile.dev.package."*"]
 opt-level = 2
-
-[patch."https://github.com/kaaboaye/smithay"]
-smithay = { path = "refs/smithay" }
-smithay-drm-extras = { path = "refs/smithay/smithay-drm-extras" }
