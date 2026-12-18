@@ -67,6 +67,7 @@ state INITIAL:
   'input'                                  -> INPUT
   'primary_selection'                      -> PRIMARY_SELECTION
   'tearing_on_input'                       -> TEARING_ON_INPUT
+  'immediate_resize'                       -> IMMEDIATE_RESIZE
   'sandbox_allow'                          -> SANDBOX_ALLOW
 
 # We ignore comments and 'set' lines (variables).
@@ -890,6 +891,10 @@ state PRIMARY_SELECTION:
 state TEARING_ON_INPUT:
   value = word
       -> call cfg_tearing_on_input($value)
+
+state IMMEDIATE_RESIZE:
+  value = word
+      -> call cfg_immediate_resize($value)
 
 # ri3 extension (not in i3): what an app in a sandbox (Flatpak, by its app id) may use beyond its own windows.
 # sandbox_allow <app_id> layer_shell|screen_capture|clipboard|windows|outputs|input|lock

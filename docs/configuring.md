@@ -43,6 +43,10 @@ On a physical display, ri3 can show the first change after a key or mouse button
 
 To always wait for the next refresh, set `tearing_on_input disabled`. The default is `tearing_on_input enabled`.
 
+### Immediate resize layout
+
+By default, a layout change that resizes windows waits (up to 30 ms) for them to draw at their new sizes so the screen changes atomically in one frame. To show the new layout immediately like on X11 — clipping shrinking windows and filling growing areas with each window's background color until they redraw — set `immediate_resize enabled`. The default is `immediate_resize disabled`. New windows still wait for their first frame, and focus/tab/workspace switches still wait for windows to draw their new state.
+
 Games and other apps can ask to tear themselves (`tearing-control`; Mesa does for Vulkan's immediate present mode, Xwayland for X11 games that present asynchronously). ri3 lets them only while the window is fullscreen and its own buffer is on the monitor, so nothing else is torn with it, and only on displays that can flip asynchronously. `tearing_on_input` does not affect this.
 
 ## Keyboard, mouse and touchpad

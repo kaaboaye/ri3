@@ -272,9 +272,15 @@ impl Ri3 {
                 }
             }
             // Slow windows are not waited for, but what they draw for it is held back, like that of windows it hides.
+            // With `immediate_resize enabled`, existing windows that already have contents are shown in the new layout
+            // right away (clipped or filled with their background color until they redraw), like on X11; new windows
+            // still wait for their first picture.
+            let immediate = self.config.config.immediate_resize;
             self.layouts.held_outputs.clear();
             for &mut (id, _, ref mut expect) in &mut configured {
-                if *expect == Expect::Size && self.layouts.slow.contains(&id) {
+                if *expect == Expect::Size
+                    && (self.layouts.slow.contains(&id) || (immediate && self.windows.has_content(id)))
+                {
                     *expect = Expect::Nothing;
                 }
                 if matches!(*expect, Expect::Answer(_))
@@ -655,6 +661,7 @@ impl Ri3 {
             let (serial, focus, size_changed) = if let Some(x11) = window.x11_surface().cloned() {
                 if !x11.sync_request_supported()
                     && !self.layouts.slow.contains(&p.window)
+                    && !(self.config.config.immediate_resize && self.windows.has_content(p.window))
                     && crate::xwayland::will_resize(&x11, p.rect)
                     && let Some(until) = self.x11_hold_deadline(now, output_of(layout, p.window))
                 {

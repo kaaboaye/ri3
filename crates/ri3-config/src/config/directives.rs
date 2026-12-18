@@ -381,6 +381,13 @@ impl Loader {
                     text(0)
                 ))),
             },
+            "cfg_immediate_resize" => match input::parse_flag(&text(0)) {
+                Some(on) => config.immediate_resize = on,
+                None => problems.push(Problem::Error(format!(
+                    "invalid immediate_resize \"{}\", expected enabled or disabled",
+                    text(0)
+                ))),
+            },
             "cfg_primary_selection" => match input::parse_flag(&text(0)) {
                 Some(on) => config.primary_selection = on,
                 None => problems.push(Problem::Error(format!(
