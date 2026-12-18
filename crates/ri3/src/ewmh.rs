@@ -190,6 +190,9 @@ impl Ri3 {
             return;
         }
         self.x11_messages();
+        if self.xwayland.conn.as_ref().and_then(|x| x.ewmh.as_ref()).is_none() {
+            return;
+        }
         let tree = &self.tree;
         let desktops = tree.ewmh_desktops();
         let names: Vec<String> = desktops.iter().map(|&ws| tree.get(ws).name().to_string()).collect();

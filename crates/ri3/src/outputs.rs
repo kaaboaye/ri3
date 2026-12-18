@@ -53,6 +53,15 @@ pub fn scale(s: OutputScale) -> Scale {
     if s.0.is_multiple_of(120) { Scale::Integer((s.0 / 120) as i32) } else { Scale::Fractional(s.as_f64()) }
 }
 
+/// Cached output name stored in `Output::user_data` so lookups avoid cloning a `String` on every call.
+struct CachedOutputName(String);
+
+/// The name of `output` without allocating a new `String` on every call.
+pub fn output_name(output: &Output) -> &str {
+    output.user_data().insert_if_missing(|| CachedOutputName(output.name()));
+    &output.user_data().get::<CachedOutputName>().unwrap().0
+}
+
 /// Tells the client of `surface` to draw it for `output`.
 pub fn tell_scale(output: &Output, surface: &WlSurface, states: &SurfaceData) {
     let scale = output.current_scale();
@@ -138,11 +147,11 @@ impl Ri3 {
     /// mapped in the space yet also get `wl_surface.enter`, so `wl_surface < v6` clients (like GTK 3) know their
     /// output's scale and refresh rate before drawing their first frame.
     pub fn update_surface_scales(&self) {
-        for con in self.tree.all_windows() {
+        self.tree.for_each_window(|con| {
             let c = self.tree.get(con);
-            let Some(id) = c.window.as_ref().and_then(|w| w.id) else { continue };
-            let Some(window) = self.windows.get(id) else { continue };
-            let Some(output) = self.output_of_con(con) else { continue };
+            let Some(id) = c.window.as_ref().and_then(|w| w.id) else { return };
+            let Some(window) = self.windows.get(id) else { return };
+            let Some(output) = self.output_of_con(con) else { return };
             let pre_enter = !self.windows.has_content(id) && self.space.element_location(window).is_none();
             let visible = pre_enter
                 && self
@@ -162,7 +171,7 @@ impl Ri3 {
                     }
                 }
             });
-        }
+        });
         for output in self.space.outputs() {
             for layer in layer_map_for_output(output).layers() {
                 layer.with_surfaces(|surface, states| tell_scale(output, surface, states));
@@ -173,6 +182,6 @@ impl Ri3 {
     /// The smithay output showing a tree container's workspace.
     pub fn output_of_con(&self, con: ri3_tree::ConId) -> Option<Output> {
         let name = self.tree.get(self.tree.output_of(con)?).name();
-        self.space.outputs().find(|o| o.name() == name).cloned()
+        self.space.outputs().find(|o| output_name(o) == name).cloned()
     }
 }

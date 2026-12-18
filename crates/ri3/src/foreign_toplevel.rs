@@ -6,7 +6,7 @@
 //! nothing; a window in the scratchpad counts as minimized. An agent session is one window here, the session
 //! itself: the windows in it belong to another ri3 process.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use ri3_tree::con::FullscreenMode;
 use ri3_tree::{ConId, Owner, WindowId};
@@ -30,6 +30,7 @@ pub struct ForeignToplevels {
     managers: Vec<ZwlrForeignToplevelManagerV1>,
     /// What clients were told about every window.
     toplevels: HashMap<WindowId, Toplevel>,
+    generation: u64,
 }
 
 struct Toplevel {
@@ -42,6 +43,7 @@ struct Toplevel {
     list_handle: ForeignToplevelHandle,
     /// One object for every manager.
     handles: Vec<(ZwlrForeignToplevelManagerV1, ZwlrForeignToplevelHandleV1)>,
+    seen: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +69,7 @@ impl ForeignToplevels {
     pub fn new(dh: &DisplayHandle) -> ForeignToplevels {
         dh.create_global::<Ri3, ZwlrForeignToplevelManagerV1, _>(3, ManagerGlobal);
         let list = ForeignToplevelListState::new_with_filter::<Ri3>(dh, |c| crate::security::may(c, crate::security::Capability::Windows));
-        ForeignToplevels { list, managers: Vec::new(), toplevels: HashMap::new() }
+        ForeignToplevels { list, managers: Vec::new(), toplevels: HashMap::new(), generation: 0 }
     }
 }
 
@@ -105,10 +107,12 @@ impl Ri3 {
     /// Tells clients what changed about the windows since the last call. Called whenever the tree changed.
     pub fn update_foreign_toplevels(&mut self) {
         let focused = self.tree.focused(&Owner::User);
-        let mut open = HashSet::new();
+        self.foreign_toplevels.generation = self.foreign_toplevels.generation.wrapping_add(1);
+        let stamp = self.foreign_toplevels.generation;
+        let mut open_count = 0usize;
         for con in self.tree.all_windows() {
             let Some(id) = self.user_window(con) else { continue };
-            open.insert(id);
+            open_count += 1;
             let c = self.tree.get(con);
             let window = c.window.as_ref().expect("a window container");
             let title = window.title.as_deref().unwrap_or("");
@@ -123,7 +127,8 @@ impl Ri3 {
             let Some(toplevel) = self.foreign_toplevels.toplevels.get_mut(&id) else {
                 let list_handle = self.foreign_toplevels.list.new_toplevel::<Ri3>(title, app_id);
                 let (title, app_id) = (title.to_string(), app_id.to_string());
-                let toplevel = Toplevel { title, app_id, state, output, parent, list_handle, handles: Vec::new() };
+                let toplevel =
+                    Toplevel { title, app_id, state, output, parent, list_handle, handles: Vec::new(), seen: stamp };
                 self.foreign_toplevels.toplevels.insert(id, toplevel);
                 for manager in self.foreign_toplevels.managers.clone() {
                     self.announce_toplevel(&manager, id);
@@ -131,6 +136,7 @@ impl Ri3 {
                 }
                 continue;
             };
+            toplevel.seen = stamp;
 
             let mut changed = false;
             if toplevel.title != title || toplevel.app_id != app_id {
@@ -171,8 +177,8 @@ impl Ri3 {
         }
 
         let toplevels = &mut self.foreign_toplevels;
-        if open.len() < toplevels.toplevels.len() {
-            for (_, closed) in toplevels.toplevels.extract_if(|id, _| !open.contains(id)) {
+        if open_count < toplevels.toplevels.len() {
+            for (_, closed) in toplevels.toplevels.extract_if(|_, t| t.seen != stamp) {
                 for (_, handle) in &closed.handles {
                     handle.closed();
                 }

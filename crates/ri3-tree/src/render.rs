@@ -67,13 +67,28 @@ impl From<ri3_config::command::Direction> for Direction {
     }
 }
 
+struct Sizes {
+    inline: [i32; 16],
+    overflow: Vec<i32>,
+}
+
+impl Sizes {
+    fn empty() -> Sizes {
+        Sizes { inline: [0; 16], overflow: Vec::new() }
+    }
+
+    fn get(&self, i: usize) -> i32 {
+        if self.overflow.is_empty() { self.inline[i] } else { self.overflow[i] }
+    }
+}
+
 struct Params {
     rect: Rect,
     x: i32,
     y: i32,
     children: usize,
     deco_height: i32,
-    sizes: Vec<i32>,
+    sizes: Sizes,
 }
 
 impl Tree {
@@ -373,7 +388,9 @@ impl Tree {
     /// Workspaces that are not visible are laid out as if they were shown on their output, but stay unmapped:
     /// their windows get their real sizes, and a hidden container can be screen cast as it would look.
     pub fn render(&mut self, usable: &[(ConId, Rect)]) {
-        self.mark_unmapped(self.root);
+        for con in self.cons.values_mut() {
+            con.mapped = false;
+        }
         let outputs = self.outputs();
         let mut root_rect = Rect::default();
         for &o in &outputs {
@@ -397,7 +414,9 @@ impl Tree {
         for &o in &outputs {
             let Some(ws) = self.visible_workspace(o) else { continue };
             let fullscreen = self.fullscreen_covering(ws);
-            for f in self.get(ws).floating_nodes.clone() {
+            let count = self.get(ws).floating_nodes.len();
+            for i in 0..count {
+                let f = self.get(ws).floating_nodes[i];
                 if self.fullscreen_blocks_floating(fullscreen, f) {
                     continue;
                 }
@@ -425,12 +444,17 @@ impl Tree {
         let output_rect = self.get(output).rect;
         let area = self.output_content_area(output, usable);
         let visible = self.visible_workspace(output);
-        for ws in self.get(self.output_content(output)).nodes.clone() {
+        let content = self.output_content(output);
+        let ws_count = self.get(content).nodes.len();
+        for i in 0..ws_count {
+            let ws = self.get(content).nodes[i];
             if Some(ws) == visible {
                 continue;
             }
             self.render_workspace(ws, area, output_rect);
-            for f in self.get(ws).floating_nodes.clone() {
+            let f_count = self.get(ws).floating_nodes.len();
+            for j in 0..f_count {
+                let f = self.get(ws).floating_nodes[j];
                 self.render_con(f);
             }
             self.mark_unmapped(ws);
@@ -450,13 +474,28 @@ impl Tree {
     }
 
     fn mark_unmapped(&mut self, id: ConId) {
-        self.get_mut(id).mapped = false;
-        let children: Vec<ConId> = {
-            let c = self.get(id);
-            c.nodes.iter().chain(c.floating_nodes.iter()).copied().collect()
-        };
-        for child in children {
-            self.mark_unmapped(child);
+        let mut stack = [ConId(0); 64];
+        let mut len = 1usize;
+        stack[0] = id;
+        let mut overflow: Vec<ConId> = Vec::new();
+        while let Some(current) = overflow.pop().or_else(|| {
+            if len > 0 {
+                len -= 1;
+                Some(stack[len])
+            } else {
+                None
+            }
+        }) {
+            let c = self.get_mut(current);
+            c.mapped = false;
+            for &child in c.nodes.iter().chain(c.floating_nodes.iter()) {
+                if len < stack.len() {
+                    stack[len] = child;
+                    len += 1;
+                } else {
+                    overflow.push(child);
+                }
+            }
         }
     }
 
@@ -513,15 +552,18 @@ impl Tree {
             return;
         }
         let area = usable.unwrap_or(output_rect);
-        let children = self.get(output).nodes.clone();
-        let total_dock: i32 = children
+        let child_count = self.get(output).nodes.len();
+        let total_dock: i32 = self
+            .get(output)
+            .nodes
             .iter()
             .filter(|&&c| self.get(c).kind == ConKind::Dockarea)
             .map(|&c| self.dockarea_height(c))
             .sum();
         let content_height = (area.height - total_dock).max(0);
         let mut y = area.y;
-        for child in children {
+        for i in 0..child_count {
+            let child = self.get(output).nodes[i];
             let kind = self.get(child).kind;
             let height = if kind == ConKind::Dockarea { self.dockarea_height(child) } else { content_height };
             let rect = Rect::new(area.x, y, area.width, height);
@@ -562,7 +604,7 @@ impl Tree {
             y: self.get(id).rect.y,
             children,
             deco_height: self.settings.deco_height,
-            sizes: Vec::new(),
+            sizes: Sizes::empty(),
         };
 
         if self.get(id).kind == ConKind::Workspace {
@@ -625,8 +667,8 @@ impl Tree {
             p.sizes = self.precalculate_sizes(id, &p);
         }
 
-        let nodes = self.get(id).nodes.clone();
-        for (i, &child) in nodes.iter().enumerate() {
+        for i in 0..children {
+            let child = self.get(id).nodes[i];
             match layout {
                 Layout::SplitH | Layout::SplitV => self.render_split(id, child, &mut p, i),
                 Layout::Stacked => self.render_stacked(id, child, &p, i),
@@ -644,23 +686,27 @@ impl Tree {
         }
     }
 
-    fn precalculate_sizes(&self, id: ConId, p: &Params) -> Vec<i32> {
+    fn precalculate_sizes(&self, id: ConId, p: &Params) -> Sizes {
         let con = self.get(id);
         let total = if con.layout == Layout::SplitH { p.rect.width } else { p.rect.height };
         let n = p.children;
-        let mut sizes: Vec<i32> = con
-            .nodes
-            .iter()
-            .map(|&c| {
-                let pct = self.get(c).percent;
-                let pct = if pct > 0.0 { pct } else { 1.0 / n as f64 };
-                (pct * total as f64).round() as i32
-            })
-            .collect();
-        let mut assigned: i32 = sizes.iter().sum();
+        let mut sizes = Sizes::empty();
+        let slice: &mut [i32] = if n <= sizes.inline.len() {
+            &mut sizes.inline[..n]
+        } else {
+            sizes.overflow.resize(n, 0);
+            &mut sizes.overflow
+        };
+        let mut assigned: i32 = 0;
+        for (slot, &c) in slice.iter_mut().zip(&con.nodes) {
+            let pct = self.get(c).percent;
+            let pct = if pct > 0.0 { pct } else { 1.0 / n as f64 };
+            *slot = (pct * total as f64).round() as i32;
+            assigned += *slot;
+        }
         let signal = if assigned < total { 1 } else { -1 };
         while assigned != total {
-            for s in sizes.iter_mut() {
+            for s in slice.iter_mut() {
                 if assigned == total {
                     break;
                 }
@@ -674,11 +720,11 @@ impl Tree {
     fn render_split(&mut self, _parent: ConId, child: ConId, p: &mut Params, i: usize) {
         let layout = self.get(_parent).layout;
         let rect = if layout == Layout::SplitH {
-            let r = Rect::new(p.x, p.y, p.sizes[i], p.rect.height);
+            let r = Rect::new(p.x, p.y, p.sizes.get(i), p.rect.height);
             p.x += r.width;
             r
         } else {
-            let r = Rect::new(p.x, p.y, p.rect.width, p.sizes[i]);
+            let r = Rect::new(p.x, p.y, p.rect.width, p.sizes.get(i));
             p.y += r.height;
             r
         };

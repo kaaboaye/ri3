@@ -146,7 +146,8 @@ impl Ri3 {
         self.space
             .outputs()
             .filter_map(|output| {
-                let con = self.tree.output_by_name(&output.name())?;
+                let name = crate::outputs::output_name(output);
+                let con = self.tree.output_by_name(name)?;
                 let geo = self.space.output_geometry(output)?;
                 let mut map = layer_map_for_output(output);
                 // Picks up output size changes.
@@ -155,7 +156,7 @@ impl Ri3 {
                 let now = Rect::new(geo.loc.x + zone.loc.x, geo.loc.y + zone.loc.y, zone.size.w, zone.size.h);
                 // Right after a restart the bars are not back yet.
                 let whole = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
-                let before = self.handover.as_ref().and_then(|h| h.area(&output.name(), whole));
+                let before = self.handover.as_ref().and_then(|h| h.area(name, whole));
                 Some((con, before.unwrap_or(now)))
             })
             .collect()

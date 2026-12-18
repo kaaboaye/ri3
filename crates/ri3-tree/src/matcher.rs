@@ -12,12 +12,60 @@ use ri3_config::criteria::{self, Criteria, DockMatch, Pattern, Urgency, WindowMo
 use crate::con::*;
 use crate::tree::Tree;
 
-/// A property pattern ready for matching.
-enum CompiledPattern {
+/// A compiled regex with zero-allocation fast paths for plain literal patterns (and anchored literals),
+/// which cover almost all criteria such as `[con_mark=it]` or `[class="^foot$"]`.
+enum CompiledRegex<'a> {
+    Contains(&'a str),
+    Exact(&'a str),
+    Prefix(&'a str),
+    Suffix(&'a str),
     Regex(Regex),
+}
+
+fn is_plain_literal(s: &str) -> bool {
+    !s.bytes().any(|b| matches!(b, b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'|' | b'[' | b']' | b'{' | b'}' | b'^' | b'$'))
+}
+
+impl<'a> CompiledRegex<'a> {
+    fn compile(source: &'a str) -> Result<CompiledRegex<'a>, String> {
+        if is_plain_literal(source) {
+            return Ok(CompiledRegex::Contains(source));
+        }
+        if let Some(inner) = source.strip_prefix('^').and_then(|s| s.strip_suffix('$'))
+            && is_plain_literal(inner)
+        {
+            return Ok(CompiledRegex::Exact(inner));
+        }
+        if let Some(inner) = source.strip_prefix('^')
+            && is_plain_literal(inner)
+        {
+            return Ok(CompiledRegex::Prefix(inner));
+        }
+        if let Some(inner) = source.strip_suffix('$')
+            && is_plain_literal(inner)
+        {
+            return Ok(CompiledRegex::Suffix(inner));
+        }
+        compile_regex(source).map(CompiledRegex::Regex)
+    }
+
+    fn is_match(&self, value: &str) -> bool {
+        match self {
+            CompiledRegex::Contains(s) => value.contains(s),
+            CompiledRegex::Exact(s) => value == *s,
+            CompiledRegex::Prefix(s) => value.starts_with(s),
+            CompiledRegex::Suffix(s) => value.ends_with(s),
+            CompiledRegex::Regex(regex) => regex.is_match(value),
+        }
+    }
+}
+
+/// A property pattern ready for matching.
+enum CompiledPattern<'a> {
+    Regex(CompiledRegex<'a>),
     /// `__focused__`: the property equals the focused window's. If it does not, i3 still tries the literal
     /// text `__focused__` as a regex.
-    Focused(Regex),
+    Focused,
 }
 
 fn compile_regex(source: &str) -> Result<Regex, String> {
@@ -27,15 +75,11 @@ fn compile_regex(source: &str) -> Result<Regex, String> {
     })
 }
 
-impl CompiledPattern {
-    fn compile(pattern: &Pattern) -> Result<CompiledPattern, String> {
-        let regex = compile_regex(match pattern {
-            Pattern::Regex(source) => source,
-            Pattern::Focused => "__focused__",
-        })?;
+impl<'a> CompiledPattern<'a> {
+    fn compile(pattern: &'a Pattern) -> Result<CompiledPattern<'a>, String> {
         Ok(match pattern {
-            Pattern::Regex(_) => CompiledPattern::Regex(regex),
-            Pattern::Focused => CompiledPattern::Focused(regex),
+            Pattern::Regex(source) => CompiledPattern::Regex(CompiledRegex::compile(source)?),
+            Pattern::Focused => CompiledPattern::Focused,
         })
     }
 
@@ -45,20 +89,20 @@ impl CompiledPattern {
         let value = value.unwrap_or("");
         match self {
             CompiledPattern::Regex(regex) => regex.is_match(value),
-            CompiledPattern::Focused(regex) => focused == Some(value) || regex.is_match(value),
+            CompiledPattern::Focused => focused == Some(value) || value.contains("__focused__"),
         }
     }
 }
 
 /// Compiled criteria (i3's `Match`).
-pub(crate) struct Matcher {
-    class: Option<CompiledPattern>,
-    instance: Option<CompiledPattern>,
-    window_role: Option<CompiledPattern>,
-    title: Option<CompiledPattern>,
-    machine: Option<CompiledPattern>,
-    workspace: Option<CompiledPattern>,
-    con_mark: Option<Regex>,
+pub(crate) struct Matcher<'a> {
+    class: Option<CompiledPattern<'a>>,
+    instance: Option<CompiledPattern<'a>>,
+    window_role: Option<CompiledPattern<'a>>,
+    title: Option<CompiledPattern<'a>>,
+    machine: Option<CompiledPattern<'a>>,
+    workspace: Option<CompiledPattern<'a>>,
+    con_mark: Option<CompiledRegex<'a>>,
     con_id: Option<criteria::ConId>,
     id: Option<u64>,
     window_type: Option<WindowType>,
@@ -67,14 +111,14 @@ pub(crate) struct Matcher {
     window_mode: Option<WindowMode>,
 }
 
-impl Matcher {
+impl<'a> Matcher<'a> {
     /// Compiles criteria. Errors are the text after i3's `Invalid match: ` prefix: the criteria's own parse
     /// error, or a regex the `regex` crate cannot compile.
-    pub(crate) fn compile(criteria: &Criteria) -> Result<Matcher, String> {
+    pub(crate) fn compile(criteria: &'a Criteria) -> Result<Matcher<'a>, String> {
         if let Some(error) = &criteria.error {
             return Err(error.clone());
         }
-        let pattern = |p: &Option<Pattern>| p.as_ref().map(CompiledPattern::compile).transpose();
+        let pattern = |p: &'a Option<Pattern>| p.as_ref().map(CompiledPattern::compile).transpose();
         Ok(Matcher {
             class: pattern(&criteria.class)?,
             instance: pattern(&criteria.instance)?,
@@ -82,7 +126,7 @@ impl Matcher {
             title: pattern(&criteria.title)?,
             machine: pattern(&criteria.machine)?,
             workspace: pattern(&criteria.workspace)?,
-            con_mark: criteria.con_mark.as_deref().map(compile_regex).transpose()?,
+            con_mark: criteria.con_mark.as_deref().map(CompiledRegex::compile).transpose()?,
             con_id: criteria.con_id,
             id: criteria.id,
             window_type: criteria.window_type,

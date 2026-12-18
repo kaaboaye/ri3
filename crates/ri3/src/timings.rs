@@ -2,7 +2,8 @@
 //! the last ones, so a desktop that feels slow can be looked at while it is used: nothing has to be turned on first,
 //! because keeping this costs nothing worth mentioning. `tests/perf/latency.py` reads it too.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ri3_tree::WindowId;
@@ -50,10 +51,15 @@ struct Change {
 
 #[derive(Debug, Serialize)]
 struct Drawn {
-    window: String,
+    #[serde(serialize_with = "ser_rc_str")]
+    window: Rc<str>,
     drew: Option<f64>,
     #[serde(skip)]
     id: WindowId,
+}
+
+fn ser_rc_str<S: Serializer>(s: &Rc<str>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(s)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +81,8 @@ pub struct Timings {
     cause: Option<(String, Instant, Option<f64>)>,
     /// When the key or button being handled went down (`CLOCK_MONOTONIC`).
     input: Option<Duration>,
+    /// Cached `"{class}#{id}"` labels per window so layout changes do not allocate strings.
+    window_names: HashMap<WindowId, Rc<str>>,
 }
 
 fn ms(since: Instant, until: Instant) -> f64 {
@@ -117,13 +125,44 @@ impl Timings {
     }
 
     /// The queued layout (and those it replaced) got its turn: these windows have to draw a new size or focus.
-    pub fn asked(&mut self, windows: &[(WindowId, String)]) {
+    pub fn asked<'a>(&mut self, windows: impl IntoIterator<Item = (WindowId, Option<&'a str>)>) {
         let now = Instant::now();
+        let queued = self.changes.iter().filter(|c| c.state == State::Queued).count();
+        if queued == 0 {
+            return;
+        }
+        let mut drawn: Vec<Drawn> = Vec::new();
+        for (id, class) in windows {
+            let class = class.unwrap_or("");
+            let label = match self.window_names.get(&id) {
+                Some(cached)
+                    if cached.as_bytes().get(class.len()) == Some(&b'#') && cached.starts_with(class) =>
+                {
+                    cached.clone()
+                }
+                _ => {
+                    let s: Rc<str> = format!("{class}#{}", id.0).into();
+                    self.window_names.insert(id, s.clone());
+                    s
+                }
+            };
+            drawn.push(Drawn { window: label, drew: None, id });
+        }
+        let mut remaining = queued;
         for change in self.changes.iter_mut().filter(|c| c.state == State::Queued) {
             change.state = State::Asked;
             change.asked = Some(ms(change.at, now));
-            change.windows = windows.iter().map(|(id, name)| Drawn { window: name.clone(), drew: None, id: *id }).collect();
+            remaining -= 1;
+            change.windows = if remaining == 0 {
+                std::mem::take(&mut drawn)
+            } else {
+                drawn.iter().map(|d| Drawn { window: d.window.clone(), drew: None, id: d.id }).collect()
+            };
         }
+    }
+
+    pub fn forget(&mut self, window: WindowId) {
+        self.window_names.remove(&window);
     }
 
     /// A window drew the size or focus it was told last, in time for its layout or late.
@@ -178,8 +217,8 @@ impl Ri3 {
 
     /// A window's name in the list.
     pub fn name_in_timings(&self, id: WindowId) -> String {
-        let class = self.tree.find_window(id).and_then(|con| self.tree.get(con).window.as_ref()?.class.clone());
-        format!("{}#{}", class.unwrap_or_default(), id.0)
+        let class = self.tree.find_window(id).and_then(|con| self.tree.get(con).window.as_ref()?.class.as_deref());
+        format!("{}#{}", class.unwrap_or(""), id.0)
     }
 }
 
@@ -196,7 +235,7 @@ mod tests {
         t.cause("split h");
         t.handled();
         t.queued();
-        t.asked(&[(A, "a".into())]);
+        t.asked([(A, Some("a"))]);
         t.queued();
         t.drew(A);
         t.shown();
@@ -215,7 +254,7 @@ mod tests {
         let mut t = Timings::default();
         for _ in 0..2 {
             t.queued();
-            t.asked(&[(A, "a".into())]);
+            t.asked([(A, Some("a"))]);
             t.shown();
         }
         t.drew(A);

@@ -106,6 +106,8 @@ pub struct Layouts {
     /// they redraw a resize or initial map, and the timer that releases them.
     x11_held_commits: Vec<WindowId>,
     x11_commit_timer: Option<Alarm>,
+    /// Reusable set of visible window ids during [`Ri3::show_layout`].
+    shown_scratch: HashSet<WindowId>,
     /// See [`X11_HOLD_MAX`].
     x11_hold: Duration,
 }
@@ -165,6 +167,7 @@ impl Layouts {
             last_shown_windows: Vec::new(),
             x11_held_commits: Vec::new(),
             x11_commit_timer: Alarm::new(loop_handle, Ri3::release_x11_commits),
+            shown_scratch: HashSet::new(),
             x11_hold: ms(X11_HOLD_ENV).unwrap_or(X11_HOLD_MAX),
         }
     }
@@ -247,25 +250,36 @@ impl Ri3 {
         while let Some(layout) = self.layouts.transactions.take_next() {
             let now = Instant::now();
             let previous = self.layouts.current();
-            let (configured, woken) = self.configure_windows(&layout, &previous, now);
+            let (mut configured, woken) = self.configure_windows(&layout, &previous, now);
             self.let_draw(woken.into_iter());
-            let expected = |which: fn(Expect) -> bool| configured.iter().filter(move |c| which(c.2)).map(|c| c.0);
-            let resized: Vec<WindowId> = expected(|e| e == Expect::Size).collect();
-            let names: Vec<_> = expected(|e| e != Expect::Nothing).map(|id| (id, self.name_in_timings(id))).collect();
-            self.timings.asked(&names);
+            {
+                let tree = &self.tree;
+                let asked = configured.iter().filter(|c| c.2 != Expect::Nothing).map(|&(id, _, _)| {
+                    let class = tree.find_window(id).and_then(|con| tree.get(con).window.as_ref()?.class.as_deref());
+                    (id, class)
+                });
+                self.timings.asked(asked);
+            }
             // How long a window takes to open says nothing about how quick it is then.
-            let open = resized.iter().copied().filter(|id| self.windows.has_content(*id));
-            self.layouts.asked.extend(open.map(|id| (id, now)));
+            for &(id, _, expect) in &configured {
+                if expect == Expect::Size && self.windows.has_content(id) {
+                    self.layouts.asked.insert(id, now);
+                }
+            }
             // Slow windows are not waited for, but what they draw for it is held back, like that of windows it hides.
-            let slow = |id: &WindowId, expect: Expect| expect == Expect::Size && self.layouts.slow.contains(id);
-            let included: Vec<_> = configured
-                .iter()
-                .map(|&(id, serial, expect)| (id, serial, if slow(&id, expect) { Expect::Nothing } else { expect }))
-                .collect();
-            let answered = included.iter().filter(|c| matches!(c.2, Expect::Answer(_)));
-            let held_outputs = answered.filter_map(|c| output_of(&layout, c.0)).map(str::to_owned).collect();
-            self.layouts.held_outputs = held_outputs;
-            if !self.layouts.transactions.begin(layout, included, now, now + self.layouts.timeout) {
+            self.layouts.held_outputs.clear();
+            for &mut (id, _, ref mut expect) in &mut configured {
+                if *expect == Expect::Size && self.layouts.slow.contains(&id) {
+                    *expect = Expect::Nothing;
+                }
+                if matches!(*expect, Expect::Answer(_))
+                    && let Some(output) = output_of(&layout, id)
+                    && !self.layouts.held_outputs.iter().any(|o| o == output)
+                {
+                    self.layouts.held_outputs.push(output.to_owned());
+                }
+            }
+            if !self.layouts.transactions.begin(layout, configured, now, now + self.layouts.timeout) {
                 self.arm_layout_timer();
                 return;
             }
@@ -471,6 +485,7 @@ impl Ri3 {
 
     /// Stops waiting for a window that is gone.
     pub fn forget_in_layouts(&mut self, window: WindowId) {
+        self.timings.forget(window);
         self.layouts.asked.remove(&window);
         self.layouts.slow.remove(&window);
         self.layouts.focus_told.remove(&window);
@@ -531,14 +546,14 @@ impl Ri3 {
     pub fn show_layout(&mut self) {
         self.timings.shown();
         let layout = self.layouts.current();
-        let placements: HashMap<WindowId, &Placement> = layout.windows.iter().map(|p| (p.window, p)).collect();
         // Back to front, floating windows above the tiling ones of every output.
-        let mut shown = HashSet::new();
-        let mut next_shown = Vec::with_capacity(placements.len());
+        let mut shown = std::mem::take(&mut self.layouts.shown_scratch);
+        shown.clear();
+        let mut next_shown = Vec::with_capacity(layout.windows.len());
         for floating in [false, true] {
             for item in layout.outputs.iter().flat_map(|o| o.items.iter().rev()) {
                 let Item::Window { window: id, rect, .. } = item else { continue };
-                if placements.get(id).is_none_or(|p| p.floating != floating) || !shown.insert(*id) {
+                if layout.placement(*id).is_none_or(|p| p.floating != floating) || !shown.insert(*id) {
                     continue;
                 }
                 if self.windows.get(*id).is_some() {
@@ -556,14 +571,17 @@ impl Ri3 {
                     self.space.map_element(window, (rect.x, rect.y), false);
                 }
             }
-            for id in placements.keys().filter(|id| !shown.contains(id)) {
-                if let Some(window) = self.windows.get(*id).cloned() {
+            for p in &layout.windows {
+                if !shown.contains(&p.window)
+                    && let Some(window) = self.windows.get(p.window).cloned()
+                {
                     self.space.unmap_elem(&window);
                 }
             }
             self.closing.retain(|id| shown.contains(&id));
             self.layouts.last_shown_windows = next_shown;
         }
+        self.layouts.shown_scratch = shown;
         // Also when nothing moved: a window that has just drawn its first picture (one coming back after a restart) is
         // under the pointer now.
         self.refresh_pointer_focus();
@@ -764,27 +782,36 @@ fn has_drawn(window: &Window, toplevel: &ToplevelSurface, p: &Placement) -> bool
 fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<(Serial, bool)> {
     use xdg_toplevel::State;
     let focused = |states: &smithay::wayland::shell::xdg::ToplevelState| states.states.contains(State::Activated);
-    let focus = toplevel.with_committed_state(|state| state.map(focused)) != Some(p.focused)
-        || toplevel.with_pending_state(|state| focused(state)) != p.focused;
+    let mut focus = toplevel.with_committed_state(|state| state.map(focused)) != Some(p.focused);
+    let mut changed = false;
     toplevel.with_pending_state(|state| {
-        if p.natural_size {
-            state.size = None;
+        if focused(state) != p.focused {
+            focus = true;
+        }
+        let wanted_size = if p.natural_size {
+            None
         } else if p.rect.width > 0 && p.rect.height > 0 {
-            state.size = Some((p.rect.width, p.rect.height).into());
+            Some((p.rect.width, p.rect.height).into())
+        } else {
+            state.size
+        };
+        if state.size != wanted_size {
+            state.size = wanted_size;
+            changed = true;
         }
         // Only a window that asked for fullscreen is told so; one a command made fullscreen fills the output like a
         // tile, floating or not, and keeps its tabs and toolbars.
         let tiled = !p.floating || p.fullscreen;
         let tiled = [State::TiledLeft, State::TiledRight, State::TiledTop, State::TiledBottom].map(|s| (s, tiled));
         for (flag, on) in tiled.into_iter().chain([(State::Fullscreen, p.app_fullscreen), (State::Activated, p.focused)]) {
-            if on {
-                state.states.set(flag);
-            } else {
-                state.states.unset(flag);
-            }
+            let diff = if on { state.states.set(flag) } else { state.states.unset(flag) };
+            changed |= diff;
         }
     });
     let serial = if toplevel.is_initial_configure_sent() {
+        if !changed {
+            return None;
+        }
         toplevel.send_pending_configure()
     } else {
         Some(toplevel.send_configure())

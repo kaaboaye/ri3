@@ -138,8 +138,14 @@ impl Tree {
     pub fn snapshot(&self, groups: &[ConId]) -> Snapshot {
         let outputs = self.outputs();
         let global = self.fullscreen_con(self.root, FullscreenMode::Global);
+        let mut windows = Vec::with_capacity(8);
+        self.for_each_window(|con| {
+            if let Some(p) = self.placement_of(con) {
+                windows.push(p);
+            }
+        });
         Snapshot {
-            windows: self.all_windows().into_iter().filter_map(|con| self.placement_of(con)).collect(),
+            windows,
             outputs: outputs.iter().map(|&o| self.output_layout(o, &outputs, global)).collect(),
             groups: groups.iter().filter(|&&con| self.exists(con)).filter_map(|&con| self.group(con)).collect(),
         }
@@ -271,7 +277,14 @@ impl Tree {
             return;
         }
         let c = self.get(con);
-        let marks = c.marks.iter().filter(|m| !m.starts_with('_')).map(|m| format!("[{m}]")).collect();
+        let mut marks = String::new();
+        for m in &c.marks {
+            if !m.starts_with('_') {
+                marks.push('[');
+                marks.push_str(m);
+                marks.push(']');
+            }
+        }
         let icon = c.window.as_ref().filter(|_| c.window_icon_padding > -1).map(|w| TitleIcon {
             window: w.id,
             x11_id: w.x11_id,

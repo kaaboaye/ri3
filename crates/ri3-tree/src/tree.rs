@@ -194,17 +194,37 @@ impl Tree {
     }
 
     /// All windows below `id` (including `id`), tiling and floating.
-    pub fn windows_below(&self, id: ConId) -> Vec<ConId> {
-        let mut out = Vec::new();
-        let mut stack = vec![id];
-        while let Some(c) = stack.pop() {
+    pub fn for_each_window_below(&self, id: ConId, mut f: impl FnMut(ConId)) {
+        let mut stack = [ConId(0); 64];
+        let mut len = 1usize;
+        stack[0] = id;
+        let mut overflow: Vec<ConId> = Vec::new();
+        while let Some(c) = overflow.pop().or_else(|| {
+            if len > 0 {
+                len -= 1;
+                Some(stack[len])
+            } else {
+                None
+            }
+        }) {
             let con = self.get(c);
             if con.window.is_some() {
-                out.push(c);
+                f(c);
             }
-            stack.extend(con.nodes.iter().rev());
-            stack.extend(con.floating_nodes.iter().rev());
+            for &child in con.nodes.iter().rev().chain(con.floating_nodes.iter().rev()) {
+                if len < stack.len() {
+                    stack[len] = child;
+                    len += 1;
+                } else {
+                    overflow.push(child);
+                }
+            }
         }
+    }
+
+    pub fn windows_below(&self, id: ConId) -> Vec<ConId> {
+        let mut out = Vec::with_capacity(8);
+        self.for_each_window_below(id, |c| out.push(c));
         out
     }
 
@@ -503,7 +523,11 @@ impl Tree {
     }
 
     pub fn output_by_name(&self, name: &str) -> Option<ConId> {
-        self.outputs().into_iter().find(|&o| self.get(o).name() == name)
+        self.get(self.root)
+            .nodes
+            .iter()
+            .copied()
+            .find(|&o| !self.is_internal_output(o) && self.get(o).name() == name)
     }
 
     /// The focused output of `owner`: the first of its outputs in the root's focus stack.
@@ -1036,6 +1060,10 @@ impl Tree {
     }
 
     /// Containers with a window, in tree order.
+    pub fn for_each_window(&self, f: impl FnMut(ConId)) {
+        self.for_each_window_below(self.root, f);
+    }
+
     pub fn all_windows(&self) -> Vec<ConId> {
         self.windows_below(self.root)
     }

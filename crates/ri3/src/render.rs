@@ -1,7 +1,7 @@
 //! Draws what the current layout says each output shows: windows, i3-style borders and titlebars, and the layer
 //! surfaces around them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use ri3_config::config::{Config, TitleAlign};
@@ -100,11 +100,14 @@ impl Colors {
     }
 }
 
-/// Solid color buffers reused across frames, so damage tracking only repaints what changed.
+/// Solid color buffers reused across frames (LRU), so damage tracking only repaints what changed and
+/// switching workspaces or tabs keeps existing buffers and their element ids alive.
+const MAX_CACHED_DECOS: usize = 512;
+
 #[derive(Default)]
 pub struct Decorations {
-    buffers: HashMap<DecoKey, SolidColorBuffer>,
-    used: HashSet<DecoKey>,
+    buffers: HashMap<DecoKey, (SolidColorBuffer, u64)>,
+    frame: u64,
 }
 
 /// One rectangle of a container's decoration on one output (a floating window can reach over two, with
@@ -119,6 +122,7 @@ struct DecoKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Part {
     Border(Side),
+    TitleBorder,
     TitleTop,
     TitleBottom,
     TitleLeft,
@@ -136,9 +140,11 @@ impl Decorations {
         // Sized in physical pixels, so the element is drawn at scale 1.
         let physical = origin.rect(r);
         let size = (physical.size.w, physical.size.h);
-        let buffer = self.buffers.entry(key).or_insert_with(|| SolidColorBuffer::new(size, color));
+        let frame = self.frame;
+        let (buffer, last_used) =
+            self.buffers.entry(key).or_insert_with(|| (SolidColorBuffer::new(size, color), frame));
         buffer.update(size, color);
-        self.used.insert(key);
+        *last_used = frame;
         out.push(Deco::Solid(SolidColorRenderElement::from_buffer(
             buffer,
             physical.loc,
@@ -148,10 +154,15 @@ impl Decorations {
         )));
     }
 
-    /// Forgets buffers of containers that were not drawn this frame.
+    /// Evicts oldest unused buffers once the cache exceeds [`MAX_CACHED_DECOS`].
     fn finish_frame(&mut self) {
-        let used = std::mem::take(&mut self.used);
-        self.buffers.retain(|k, _| used.contains(k));
+        self.frame += 1;
+        if self.buffers.len() > MAX_CACHED_DECOS {
+            let mut stamps: Vec<u64> = self.buffers.values().map(|(_, last)| *last).collect();
+            stamps.sort_unstable();
+            let cutoff = stamps[stamps.len() - MAX_CACHED_DECOS / 2];
+            self.buffers.retain(|_, (_, last)| *last >= cutoff);
+        }
     }
 }
 
@@ -233,12 +244,24 @@ impl Scene<'_> {
 
         let key = |part| DecoKey { output, con: t.con, part };
         let deco = &mut *self.decorations;
-        deco.rect(key(Part::TitleTop), Rect::new(r.x, r.y, r.width, 1), colors.border, origin, out);
-        deco.rect(key(Part::TitleBottom), Rect::new(r.x, r.y + r.height - 1, r.width, 1), colors.border, origin, out);
-        deco.rect(key(Part::TitleLeft), Rect::new(r.x, r.y + 1, 1, r.height - 2), colors.border, origin, out);
-        deco.rect(key(Part::TitleRight), Rect::new(r.x + r.width - 1, r.y + 1, 1, r.height - 2), colors.border, origin, out);
-        let inner = Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2);
-        deco.rect(key(Part::TitleBackground), inner, colors.background, origin, out);
+        if colors.background[3] >= 1.0 && r.width > 2 && r.height > 2 {
+            // Front to back: opaque inner background occludes the full-size border rect behind it,
+            // letting damage tracking paint only the 1px rim in a single element instead of four.
+            if colors.border == colors.background {
+                deco.rect(key(Part::TitleBackground), r, colors.background, origin, out);
+            } else {
+                let inner = Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2);
+                deco.rect(key(Part::TitleBackground), inner, colors.background, origin, out);
+                deco.rect(key(Part::TitleBorder), r, colors.border, origin, out);
+            }
+        } else {
+            deco.rect(key(Part::TitleTop), Rect::new(r.x, r.y, r.width, 1), colors.border, origin, out);
+            deco.rect(key(Part::TitleBottom), Rect::new(r.x, r.y + r.height - 1, r.width, 1), colors.border, origin, out);
+            deco.rect(key(Part::TitleLeft), Rect::new(r.x, r.y + 1, 1, r.height - 2), colors.border, origin, out);
+            deco.rect(key(Part::TitleRight), Rect::new(r.x + r.width - 1, r.y + 1, 1, r.height - 2), colors.border, origin, out);
+            let inner = Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2);
+            deco.rect(key(Part::TitleBackground), inner, colors.background, origin, out);
+        }
     }
 
     /// The elements of `output`, front to back.
@@ -251,13 +274,14 @@ impl Scene<'_> {
             return self.lock.output_elements(renderer, output);
         }
         let layout = self.layout.clone();
-        let Some(shown) = layout.output(&output.name()) else { return Vec::new() };
+        let output_name = crate::outputs::output_name(output);
+        let Some(shown) = layout.output(output_name) else { return Vec::new() };
         let origin = Origin { x: shown.rect.x, y: shown.rect.y, scale: output.current_scale().fractional_scale() };
-        let mut elements: Vec<OutputElements<R>> = Vec::new();
+        let mut elements: Vec<OutputElements<R>> = Vec::with_capacity(shown.items.len() * 2 + 8);
         // Prompts and active-session banners stay in front of drag icons and IM popups so clients cannot cover them.
         if let Some(prompts) = self.prompts.as_deref_mut() {
             let font = self.config.font.as_deref();
-            elements.extend(prompts.elements(renderer, output.name(), shown.rect, origin, self.text, font));
+            elements.extend(prompts.elements(renderer, output_name.to_string(), shown.rect, origin, self.text, font));
         }
         for (surface, at) in &self.above {
             let at = (*at - Point::from((f64::from(origin.x), f64::from(origin.y)))).to_physical(origin.scale).to_i32_round();
@@ -265,7 +289,7 @@ impl Scene<'_> {
         }
 
         // Drag indicators in front of everything, like i3's override-redirect indicator windows.
-        let mut decos = Vec::new();
+        let mut decos = Vec::with_capacity(8);
         for (i, &(r, color)) in self.overlays.iter().enumerate() {
             let key = DecoKey { output: shown.output, con: shown.output, part: Part::Overlay(i) };
             self.decorations.rect(key, r, color, origin, &mut decos);
