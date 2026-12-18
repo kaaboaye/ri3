@@ -91,6 +91,7 @@ impl Ri3 {
     /// Handles one request and returns the reply payload (the reply type equals the request type),
     /// or `None` when the reply will be sent asynchronously later.
     pub fn handle_ipc(&mut self, client: u64, message_type: u32, payload: &[u8]) -> Option<Vec<u8>> {
+        self.needs_refresh = true;
         let reply = match MessageType::from_u32(message_type) {
             Some(MessageType::RunCommand) => json(&self.run_user_command(&String::from_utf8_lossy(payload))),
             Some(MessageType::GetTree) => json(&self.tree.dump_tree()),

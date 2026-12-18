@@ -257,7 +257,9 @@ impl XdgShellHandler for Ri3 {
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
         self.unconstrain_popup(&surface);
-        let _ = self.popups.track_popup(PopupKind::Xdg(surface));
+        if self.popups.track_popup(PopupKind::Xdg(surface.clone())).is_ok() {
+            self.active_popups.push(surface.wl_surface().clone());
+        }
     }
 
     fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {

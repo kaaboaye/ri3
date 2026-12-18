@@ -39,6 +39,8 @@ pub struct Lock {
     /// Lock surfaces with the output they cover.
     surfaces: Vec<(Output, LockSurface)>,
     pub idle: IdleNotifierState<Ri3>,
+    /// Last time `idle.notify_activity` was called, to avoid re-arming calloop timers 1000 times/s on mouse motion.
+    last_activity: Option<std::time::Instant>,
     _inhibit_manager: IdleInhibitManagerState,
     /// Surfaces with an idle inhibitor; they inhibit while they are visible.
     inhibitors: Vec<WlSurface>,
@@ -53,6 +55,7 @@ impl Lock {
             pending: None,
             surfaces: Vec::new(),
             idle: IdleNotifierState::new(dh, loop_handle),
+            last_activity: None,
             _inhibit_manager: IdleInhibitManagerState::new::<Ri3>(dh),
             inhibitors: Vec::new(),
         }
@@ -260,6 +263,9 @@ impl Ri3 {
 
     /// Recomputes whether a visible window inhibits idle. Runs after every dispatch.
     pub fn update_idle_inhibit(&mut self) {
+        if self.lock.inhibitors.is_empty() && !self.lock.idle.is_inhibited() {
+            return;
+        }
         self.lock.inhibitors.retain(|s| s.is_alive());
         // Nothing of an app is visible behind the lock screen, so a paused movie does not keep the monitor on.
         let inhibited = !self.lock.locked && self.lock.inhibitors.iter().any(|surface| {
@@ -284,8 +290,12 @@ impl Ri3 {
     /// does. Releases do not `wake` them, so a key binding that turns the monitors off is not undone by letting go
     /// of its keys.
     pub fn user_activity(&mut self, wake: bool) {
-        let seat: Seat<Ri3> = self.seat.clone();
-        self.lock.idle.notify_activity(&seat);
+        let now = std::time::Instant::now();
+        if self.lock.last_activity.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_millis(200)) {
+            self.lock.last_activity = Some(now);
+            let seat: Seat<Ri3> = self.seat.clone();
+            self.lock.idle.notify_activity(&seat);
+        }
         if wake {
             self.wake_outputs();
         }

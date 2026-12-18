@@ -235,6 +235,11 @@ impl Ri3 {
         }
     }
 
+    /// Whether `surface` has any pointer constraint registered for `pointer`.
+    pub fn has_pointer_constraint(&self, surface: &WlSurface, pointer: &PointerHandle<Ri3>) -> bool {
+        with_pointer_constraint(surface, pointer, |c| c.is_some())
+    }
+
     /// Activates the pointer constraint of the surface under the pointer once the pointer is inside its region
     /// (smithay deactivates it when the surface loses the pointer). Returns how the constraint limits motion.
     pub fn pointer_constraint(

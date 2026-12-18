@@ -166,10 +166,16 @@ fn place(cursor: Rectangle<i32, Logical>, popup: Size<i32, Logical>, screen: Rec
 impl Ri3 {
     /// Runs after every dispatch: passes on what the input method wrote and keeps its popups at the text cursor.
     pub fn update_input_method(&mut self) {
+        if !self.input_method.is_connected() && self.agent_name.is_none() && self.text_fields.surface().is_none() {
+            return;
+        }
         self.update_text_focus();
         if self.pass_on_text() {
             // Drawing may come first otherwise, and the app has more time to say something this does not answer.
             let _ = self.display_handle.flush_clients();
+        }
+        if self.input_method.0.is_none() {
+            return;
         }
         let field = self.text_fields.surface().and_then(|surface| self.surface_on_screen(surface));
         let Some(input_method) = &mut self.input_method.0 else { return };

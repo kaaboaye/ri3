@@ -52,6 +52,9 @@ impl Ri3 {
 
     /// Runs after every dispatch.
     pub fn update_surfaces_above(&self) {
+        if !self.drag.has_icon() && self.input_method.popups().next().is_none() {
+            return;
+        }
         for (surface, area, main) in self.surfaces_above() {
             for output in self.space.outputs() {
                 let is_on = self.space.output_geometry(output).is_some_and(|g| g.overlaps(area));

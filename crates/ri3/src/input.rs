@@ -382,11 +382,22 @@ impl Ri3 {
     /// `to` if it is on an output, else `to` moved back onto the output `from` is on, so the pointer stops at
     /// screen edges without gaps between outputs.
     pub fn clamp_to_outputs(&self, from: Point<f64, Logical>, to: Point<f64, Logical>) -> Point<f64, Logical> {
-        let geometries: Vec<_> = self.space.outputs().filter_map(|o| self.space.output_geometry(o)).collect();
-        if geometries.iter().any(|g| g.to_f64().contains(to)) {
-            return to;
+        let mut fallback = None;
+        let mut from_geo = None;
+        for output in self.space.outputs() {
+            let Some(g) = self.space.output_geometry(output) else { continue };
+            let gf = g.to_f64();
+            if gf.contains(to) {
+                return to;
+            }
+            if from_geo.is_none() && gf.contains(from) {
+                from_geo = Some(g);
+            }
+            if fallback.is_none() {
+                fallback = Some(g);
+            }
         }
-        let Some(g) = geometries.iter().find(|g| g.to_f64().contains(from)).or(geometries.first()) else { return from };
+        let Some(g) = from_geo.or(fallback) else { return from };
         let max_x = (g.loc.x + g.size.w) as f64 - 1.0;
         let max_y = (g.loc.y + g.size.h) as f64 - 1.0;
         (to.x.clamp(g.loc.x as f64, max_x), to.y.clamp(g.loc.y as f64, max_y)).into()

@@ -54,6 +54,10 @@ pub struct Ri3 {
 
     pub space: Space<Window>,
     pub popups: PopupManager,
+    /// Live popup surfaces tracked by `popups`, so hit-testing skips `PopupManager::popups_for_surface` when empty.
+    pub active_popups: Vec<WlSurface>,
+    /// Whether `space.refresh()` and `popups.cleanup()` should run in `after_dispatch` (skipped on pure pointer motion).
+    pub needs_refresh: bool,
     /// The open menu that holds the keyboard and the pointer.
     pub popup_grab: crate::popups::OpenMenu,
     pub backend: Backend,
@@ -311,6 +315,8 @@ impl Ri3 {
             guide,
             space,
             popups: PopupManager::default(),
+            active_popups: Vec::new(),
+            needs_refresh: true,
             popup_grab: Default::default(),
             backend,
             tree,
@@ -412,6 +418,7 @@ impl Ri3 {
             }
         };
         loop_handle.insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, state| {
+            state.needs_refresh = true;
             // Safety: the display is never dropped while the loop runs.
             unsafe { display.get_mut().dispatch_clients(state)? };
             Ok(PostAction::Continue)
@@ -437,8 +444,13 @@ impl Ri3 {
         self.continue_handover();
         self.lock_sync_outputs();
         self.update_idle_inhibit();
-        self.space.refresh();
-        self.popups.cleanup();
+        if std::mem::take(&mut self.needs_refresh) || self.needs_redraw || self.layout_changed {
+            self.space.refresh();
+            if !self.active_popups.is_empty() {
+                self.popups.cleanup();
+                self.active_popups.retain(|s| s.is_alive());
+            }
+        }
         self.finish_popup_grab();
         self.update_drag();
         self.update_toplevel_drag();
@@ -448,12 +460,15 @@ impl Ri3 {
         }
         self.update_shortcuts();
         self.update_surfaces_above();
+        let draw_pending = self.needs_redraw || !self.damaged_outputs.is_empty();
         // Configures, the keyboard focus and frame callbacks go out before drawing, so that clients draw their answers
         // meanwhile, in time for the frame after a short wait, or for the next one.
-        if let Err(err) = self.display_handle.flush_clients() {
+        if (draw_pending || self.layout_changed)
+            && let Err(err) = self.display_handle.flush_clients()
+        {
             tracing::warn!(?err, "failed to flush clients");
         }
-        if self.needs_redraw || !self.damaged_outputs.is_empty() {
+        if draw_pending {
             self.update_glass();
             self.damage_casts();
             match &mut self.backend {
@@ -576,22 +591,17 @@ impl Ri3 {
     /// Marks every output within `margin` logical pixels of `pos` (so a cursor image overlapping a monitor edge
     /// updates on both monitors without waking unrelated ones).
     pub fn damage_outputs_near(&mut self, pos: Point<f64, Logical>, margin: f64) {
-        let outputs: Vec<_> = self
-            .space
-            .outputs()
-            .filter(|o| {
-                self.space.output_geometry(o).is_some_and(|g| {
-                    let g = g.to_f64();
-                    pos.x >= g.loc.x - margin
-                        && pos.x <= g.loc.x + g.size.w + margin
-                        && pos.y >= g.loc.y - margin
-                        && pos.y <= g.loc.y + g.size.h + margin
-                })
-            })
-            .cloned()
-            .collect();
-        for output in outputs {
-            self.damage_output(output);
+        for output in self.space.outputs() {
+            let near = self.space.output_geometry(output).is_some_and(|g| {
+                let g = g.to_f64();
+                pos.x >= g.loc.x - margin
+                    && pos.x <= g.loc.x + g.size.w + margin
+                    && pos.y >= g.loc.y - margin
+                    && pos.y <= g.loc.y + g.size.h + margin
+            });
+            if near && !self.damaged_outputs.contains(output) {
+                self.damaged_outputs.push(output.clone());
+            }
         }
     }
 
@@ -673,6 +683,13 @@ impl Ri3 {
         }
         let layout = self.layouts.current();
         let dragged = self.toplevel_drag.attached_surface();
+        let all_kinds = if self.active_popups.is_empty() {
+            WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE
+        } else {
+            WindowSurfaceType::ALL
+        };
+        let px = pos.x.floor() as i32;
+        let py = pos.y.floor() as i32;
         let under = self.space.elements().rev().find_map(|window| {
             if let Some(dragged) = dragged
                 && window.toplevel().is_some_and(|t| t.wl_surface() == dragged)
@@ -681,10 +698,16 @@ impl Ri3 {
             }
             let location = self.space.element_location(window)? - window.geometry().loc;
             let place = Windows::id_of(window).and_then(|id| layout.placement(id)).map(|p| p.rect);
-            let outside = |r: &Rect| !r.contains(pos.x.floor() as i32, pos.y.floor() as i32);
+            let outside = |r: &Rect| !r.contains(px, py);
             let kinds = match place.filter(outside) {
-                Some(place) if is_cut_off(window, place) => WindowSurfaceType::ALL - WindowSurfaceType::TOPLEVEL,
-                _ => WindowSurfaceType::ALL,
+                Some(place) if is_cut_off(window, place) => {
+                    let k = all_kinds - WindowSurfaceType::TOPLEVEL;
+                    if !k.contains(WindowSurfaceType::POPUP) {
+                        return None;
+                    }
+                    k
+                }
+                _ => all_kinds,
             };
             window.surface_under(pos - location.to_f64(), kinds).map(|(s, p)| (s, (p + location).to_f64()))
         });
