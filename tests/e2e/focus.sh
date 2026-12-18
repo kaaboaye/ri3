@@ -80,5 +80,51 @@ kill -CONT $RIGHT
 sleep 1
 
 kill $LEFT $RIGHT
+sleep 0.5
+
+# The same for X11 windows through Xwayland: focus waits for them to redraw, times out once if one hangs, skips it
+# while slow, and waits again once it has answered quickly three times in a row.
+xterm -T xleft -e sh -c 'exec sleep 60' &
+XLEFT=$!
+sleep 1
+xterm -T xright -e sh -c 'exec sleep 60' &
+XRIGHT=$!
+sleep 1
+check "the right X11 window has the focus" "$(focused)" 641
+
+$M 'focus left' >/dev/null
+sleep 0.3
+check "X11 focus moves at once when both windows draw it" "$(focused)" 1
+check "and both X11 windows were in the first frame" "$(waited)" "XTerm+ XTerm+"
+
+kill -STOP $XRIGHT
+$M 'focus right' >/dev/null
+sleep 0.5
+check "the old focus stays while an X11 window draws the new one" "$(focused)" 1
+sleep 3
+check "until the deadline (X11)" "$(focused)" 641
+kill -CONT $XRIGHT
+sleep 1
+
+kill -STOP $XRIGHT
+$M 'focus left' >/dev/null
+sleep 0.3
+check "an X11 window that was slow is not waited for" "$(focused)" 1
+kill -CONT $XRIGHT
+sleep 1
+
+$M 'focus right' >/dev/null
+sleep 0.5
+$M 'focus left' >/dev/null
+sleep 0.5
+kill -STOP $XRIGHT
+$M 'focus right' >/dev/null
+sleep 0.5
+check "once quick again, an X11 window is waited for again" "$(focused)" 1
+kill -CONT $XRIGHT
+sleep 1
+check "and then the X11 focus moves" "$(focused)" 641
+
+kill $XLEFT $XRIGHT
 echo "== $fails failures"
 $M exit >/dev/null

@@ -19,7 +19,7 @@ wanted() { [ "$only" = "  " ] || case "$only" in *" $1 "*) true ;; *) false ;; e
 # windows: the others do without Xwayland, as there are just 33 displays for all ri3s in here, agent sessions included.
 # `$wrapper` is put in front of ri3.
 wrapper=""
-x11="xwayland xwayland-stuck x11-paste hung drag fullscreen move restart restart-input shortcuts window-list ewmh moveresize x11-frames"
+x11="xwayland xwayland-stuck x11-paste hung drag fullscreen move restart restart-input shortcuts window-list ewmh moveresize x11-frames focus"
 run() { # name outputs config [ri3 options…]
     wanted "$1" || return 0
     name=$1 outputs=$2 config=$3
