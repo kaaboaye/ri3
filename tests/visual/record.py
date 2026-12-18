@@ -7,6 +7,8 @@ See README.md.
     ./dev tests/visual/record.py --scenarios foot,x11
     ./dev tests/visual/record.py --before target/old          side by side with a ri3 built earlier
     ./dev tests/visual/record.py --mouse                      also focus that follows the mouse
+    ./dev tests/visual/record.py --before target/release --config 'immediate_resize enabled' --before-config ''
+                                                              the same ri3 side by side with another config
     ./dev tests/visual/record.py --analyze target/visual/…    again, recordings kept with --keep
 """
 import argparse
@@ -85,12 +87,12 @@ class Recorder(latency.Bench):
                 self.measure("focus by mouse", POINTER.format(x=x, y=500))
 
 
-def record(options, programs, scenario, directory):
-    """Runs one scenario in a fresh ri3 that records into `directory`."""
+def record(options, programs, config, scenario, directory):
+    """Runs one scenario in a fresh ri3 with these config lines that records into `directory`."""
     shutil.rmtree(directory, ignore_errors=True)
     os.makedirs(directory)
     runtime = latency.tempfile.mkdtemp(prefix="ri3-visual-")
-    settings = argparse.Namespace(backend="headless", size=options.size, config=options.config, programs=programs,
+    settings = argparse.Namespace(backend="headless", size=options.size, config=config, programs=programs,
                                   program=options.program, timings=False, counters="off", allocations=False)
     desktop = latency.Desktop("ri3", settings, runtime)
     # A blinking cursor would be a change of the picture that no command made.
@@ -130,6 +132,7 @@ def main():
     parser.add_argument("--config", default="", help="more lines for ri3's config")
     parser.add_argument("--mouse", action="store_true",
                         help="also focus by mouse (focus_follows_mouse; build the examples too: cargo build --examples)")
+    parser.add_argument("--before-config", help="more lines for the config of the ri3 of --before (default: --config)")
     parser.add_argument("--keep", action="store_true", help="keep the recordings (gigabytes) for --analyze")
     parser.add_argument("--frames", action="store_true", help="also save each operation's frames at full size")
     parser.add_argument("--no-video", action="store_true")
@@ -137,6 +140,8 @@ def main():
     options = parser.parse_args()
     if options.mouse:
         options.config += "\nfocus_follows_mouse yes\n"
+        if options.before_config is not None:
+            options.before_config += "\nfocus_follows_mouse yes\n"
 
     out = options.analyze or options.out or f"/src/target/visual/{time.strftime('%Y%m%d-%H%M%S')}"
     scenarios = options.scenarios.split(",")
@@ -160,7 +165,8 @@ def main():
                 print(f"recording {scenario} ({build})", file=sys.stderr, flush=True)
                 # The one who watches, as in latency.py: away from the processors of ri3 and its programs.
                 os.sched_setaffinity(0, {latency.PROCESSORS["ri3"][1]} & processors or processors)
-                record(options, os.path.abspath(programs), scenario, directories[build])
+                config = options.before_config if build == "before" and options.before_config is not None else options.config
+                record(options, os.path.abspath(programs), config.replace("\\n", "\n"), scenario, directories[build])
         os.sched_setaffinity(0, processors)
         print(f"analyzing {scenario}", file=sys.stderr, flush=True)
         results.append(analyze.scenario(out, scenario, SCENARIOS[scenario][0], directories, video=not options.no_video,

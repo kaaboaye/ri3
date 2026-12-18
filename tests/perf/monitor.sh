@@ -3,6 +3,7 @@
 # with picom), in the virtual machine of tests/vm. See README.md.
 #   tests/perf/monitor.sh [--rounds N] [--repeat N] [--clients fast,xfce4] [--desktops ri3,i3,i3+picom] [--size WxH]
 #   tests/perf/monitor.sh --ri3 before=target/old --ri3 after=target/release --repeat 2
+#   tests/perf/monitor.sh --ri3 wait=target/release --ri3 'immediate=target/release:immediate_resize enabled'
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 

@@ -198,13 +198,14 @@ class Desktop:
 
 
 class Ri3(Desktop):
-    def __init__(self, guest, name, clients, programs, vm):
+    def __init__(self, guest, name, clients, build, vm):
         super().__init__(guest, name, clients)
+        programs, _, self.lines = build.partition(":")
         self.programs, self.vm = programs, vm
         self.msg_prefix = f"I3SOCK=$(ls /run/user/1000/ri3/ipc-socket.*) {programs}/ri3-msg"
 
     def config(self):
-        return super().config() + f"output Virtual-1 disable\noutput Virtual-3 mode {self.guest.size}\n"
+        return super().config() + f"output Virtual-1 disable\noutput Virtual-3 mode {self.guest.size}\n{self.lines}\n"
 
     def start(self):
         self.guest.write("/tmp/wm.config", self.config())
@@ -296,7 +297,8 @@ def main():
     parser.add_argument("--clients", default="fast,xfce4", help=", ".join(CLIENTS))
     parser.add_argument("--desktops", default="ri3,i3", help="ri3, i3, i3+picom")
     parser.add_argument("--ri3", action="append", default=[],
-                        help="NAME=DIR: a ri3 to measure (a desktop of that name); default ri3=target/release")
+                        help="NAME=DIR[:CONFIG]: a ri3 to measure (a desktop of that name), with one more line for its"
+                        " config if given; default ri3=target/release")
     parser.add_argument("--size", default="1024x768", help="of the monitor; everybody draws with the processor here, which"
                         " takes longer the larger it is")
     parser.add_argument("--json", help="also write all results to this file")

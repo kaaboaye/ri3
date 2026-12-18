@@ -42,11 +42,14 @@ FOOT = ("xterm -e {text}", "foot {text}")
 XFCE4 = ("xfce4-terminal -x {text}",) * 2
 SLOW = (f"{HERE}/slow_client.py",) * 2
 XTERM = ("xterm -e {text}",) * 2
+# A session bus of its own, or the second window would be a request to the first one to show itself.
+GTK = ("dbus-run-session -- gtk3-demo",) * 2
 CLIENTS = {
     "fast": ("terminals that draw at once (foot on ri3, xterm on i3)", [FOOT, FOOT], FOOT, 0.12),
     "xfce4": ("xfce4-terminal", [XFCE4, XFCE4], XFCE4, 0.15),
     "slow": ("a terminal next to a window that needs 150 ms to draw", [SLOW, FOOT], FOOT, 0.35),
     "x11": ("xterm (on ri3 through Xwayland) next to a terminal", [FOOT, XTERM], XTERM, 0.12),
+    "gtk": ("gtk3-demo (GTK 3, on i3 through X11) next to a terminal", [FOOT, GTK], FOOT, 0.35),
     "chromium": ("a terminal next to Chromium", [("chromium {chromium}",) * 2, FOOT], FOOT, 0.35),
 }
 
@@ -204,7 +207,9 @@ class Desktop:
     def start(self):
         config, path = f"{self.directory}/config", f"{self.directory}/ipc"
         with open(config, "w") as file:
-            file.write(CONFIG + (f"ipc-socket {path}\n" if self.which == "i3" else "") + self.options.config)
+            mine = {"ri3": getattr(self.options, "ri3_config", ""), "before": getattr(self.options, "before_config", "")}
+            mine = mine.get(self.which, "")
+            file.write(CONFIG + (f"ipc-socket {path}\n" if self.which == "i3" else "") + self.options.config + f"\n{mine}\n")
         if self.which == "i3":
             self.run(["Xvfb", ":77", "-screen", "0", f"{self.options.size}x24", "-fbdir", self.directory])
             while not os.path.exists("/tmp/.X11-unix/X77"):
@@ -421,6 +426,8 @@ def main():
     parser.add_argument("--backend", default="headless")
     parser.add_argument("--size", default="1920x1080", help="of the screen")
     parser.add_argument("--config", default="", help="more lines for the config")
+    parser.add_argument("--ri3-config", default="", help="more lines for the config of ri3 only, not of i3 or --before")
+    parser.add_argument("--before-config", default="", help="more lines for the config of --before only")
     parser.add_argument("--timings", action="store_true", help="by ri3's own account")
     parser.add_argument("--json", help="also write all results to this file")
     parser.add_argument("--details", action="store_true", help="include ri3 layout timings alongside headless framebuffer times in --json")
