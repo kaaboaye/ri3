@@ -288,9 +288,12 @@ class Bench:
             self.command(self.program(commands))
             self.wait_windows(i + 2)
         self.command("mark it")
-        time.sleep(1.5)
+        # Hidden clients can take another second to get their frame callback and finish
+        # drawing. Keep that startup work out of the idle sample.
         self.work = cpu.Work(self.desktop, clients)
-        idle = self.work.idle(self.desktop.options.idle if self.work.enabled else 0)
+        idle_seconds = self.desktop.options.idle if self.work.enabled else 0
+        time.sleep(3 if idle_seconds else 1.5)
+        idle = self.work.idle(idle_seconds)
         if idle:
             self.emit({"desktop": self.desktop.which, "clients": clients, **idle})
         held = self.work.memory()

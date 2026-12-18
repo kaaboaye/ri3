@@ -113,7 +113,8 @@ Run them like every benchmark here while the machine is quiet, and where other a
   round), the counted ri3 was 0.1 ms slower in the median of all operations, first change and finished picture alike;
   `open` about 1 ms, as a new program inherits the counters. `--counters off` for times alone.
 - `doing nothing`: each desktop with its windows, `--idle` seconds (10) before the first round, per second, and which
-  threads woke up (`woke`).
+  threads woke up (`woke`). The sample starts 3 s after the windows open so hidden clients have time to
+  receive a frame callback and finish drawing.
 - Memory: resident and Anonymous (what the programs allocated themselves, as `./health` counts) of each group before
   the first and after the last round. With a constant workload, Anonymous should not grow.
 - `--allocations` loads `allocations.c` into every program of both desktops (LD_PRELOAD: i3, Xvfb, ri3 and all
@@ -178,11 +179,13 @@ Where ri3 stands (2026-12-18, ten runs of `--rounds 10`, medians; millions of in
 - Drawing with the GPU (`--backend headless-gpu`) ri3 executes 30 to 85 % fewer instructions but needs about as much
   CPU time or more (the GL driver).
 - Doing nothing, i3 and Xvfb never woke up. Those runs predate the change to `frames.rs`: hidden windows now
-  get a one-shot timer only for outstanding frame callbacks or FIFO barriers. ri3-session still pings every 5 s.
-  Its pidfd reports an exit, but a hung or stopped compositor can keep every socket open without answering.
-  The ping gives it 10 s to answer, so recovery starts within 15 s even on a quiet desktop.
-  In a separate 20 s headless run (five foot windows and one xterm on three workspaces, static status),
-  ri3 and ri3-session together went from 1.65 to 0.60 switches/s and 0.135 to 0.030 ms CPU/s
+  get a one-shot timer only for outstanding frame callbacks or FIFO barriers. The event-loop watchdog sleeps
+  between turns. After 3 s in one turn it asks ri3-session to ping ri3. SIGCHLD reports a stopped compositor
+  even if the watchdog itself stopped. The keeper gives ri3 10 s to answer and uses pidfd for exits.
+  An older keeper or compositor, or one without a working watchdog, still uses the 5 s ping.
+  In separate 20 s headless runs (five foot windows and one xterm on three workspaces, static status),
+  ri3 and ri3-session together went from 1.65 switches/s with the hidden-window timer to 0.60 with only
+  the periodic ping and then to zero. CPU time fell from 0.135 to 0.026 to 0 ms/s
   (`/proc/PID/task/TID/schedstat`). Xwayland and ri3-bar never woke up. With i3status writing every second
   (`tests/e2e/bar.config`), ri3-bar took 0.31 ms CPU/s and switched 3 times/s.
 - Allocations: ri3 allocates as often as i3 and Xvfb together but far fewer bytes (100 to 300 kB an operation against
@@ -205,8 +208,8 @@ processors (`foreign`); an operation with fewer than four such rounds has its ti
 The limits were set so that ten runs of `main` next to other agents' work all passed, each against a baseline of the
 other nine; they notice ri3 doing a fifth more work for an operation or taking a third longer plus 2 ms (2026-12-18).
 For `fast` and `xfce4`, the idle wakeup budget applies even to older baselines that exceeded it. The default ten
-seconds cover two watchdog exchanges (six switches) and allow three more switches for late client activity.
-A 1 Hz timer alone would exceed the 0.9 switches/s limit.
+seconds allow three switches for late client activity. Even the old watchdog alone (six switches in ten
+seconds) would exceed the 0.3 switches/s limit.
 Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from what it needs: a budget the baseline kept has to be kept; `baseline.py budgets RUN.json` lists the rest.
 
 The budgets go by what pixman needs on this machine's performance cores for a 1920x1080 picture: 1.6 M instructions

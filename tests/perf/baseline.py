@@ -40,9 +40,9 @@ WHO = "ri3"
 # Doing nothing: nothing (i3 and Xvfb do not wake up at all). A budget the baseline kept is checked;
 # `baseline.py budgets RUN.json` lists the others, which are what is still to do.
 BUDGETS = {
-    # Two watchdog exchanges (six switches) and up to three late switches from client startup in ten seconds.
-    "fast/idle": {"wm.wakeups": 0.9, "wm.cpu_ms": 0.05},
-    "xfce4/idle": {"wm.wakeups": 0.9, "wm.cpu_ms": 0.05},
+    # No idle timer. Allow up to three late switches from client startup in ten seconds.
+    "fast/idle": {"wm.wakeups": 0.3, "wm.cpu_ms": 0.05},
+    "xfce4/idle": {"wm.wakeups": 0.3, "wm.cpu_ms": 0.05},
     "fast/focus": {"wm.instructions": 2.0e6, "wm.wakeups": 16},
     # Both windows in each other's place, 2.07 M pixels (1.7 M), two titlebars, the command: 2.6 M; no client draws.
     "fast/swap": {"wm.instructions": 4.0e6, "wm.wakeups": 8},
