@@ -90,9 +90,15 @@ impl<L> Transactions<L> {
         self.in_flight.is_some()
     }
 
-    /// Whether the transaction in flight waits for `window` to draw.
+    /// Whether `window` takes part in the transaction in flight: what it draws for it is held back.
     pub fn is_waiting(&self, window: WindowId) -> bool {
         self.in_flight.as_ref().is_some_and(|t| t.windows.contains_key(&window))
+    }
+
+    /// Whether the transaction in flight still waits for `window` to draw.
+    pub fn waits_for(&self, window: WindowId) -> bool {
+        let t = self.in_flight.as_ref();
+        t.and_then(|t| t.windows.get(&window)).is_some_and(|w| t.is_some_and(|t| w.until(t.deadline).is_some()))
     }
 
     /// Queues a layout, replacing one that was queued before. Start it with [`Transactions::take_next`] and
@@ -340,6 +346,7 @@ mod tests {
         assert!(!t.includes(A, 3), "and nothing in flight to hold answers for");
         assert!(!start_with(&mut t, "new", &[(A, 4, Expect::Size), (B, 5, Expect::Nothing)]));
         assert!(t.includes(B, 5), "B's answer belongs to the new layout");
+        assert!(t.is_waiting(B) && !t.waits_for(B) && t.waits_for(A));
         assert!(!t.includes(B, 4));
         assert!(!t.drew(B, 5, now()), "B is not waited for");
         assert_eq!(t.missing(), [A]);

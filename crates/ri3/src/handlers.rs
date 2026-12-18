@@ -98,8 +98,11 @@ impl CompositorHandler for Ri3 {
                             self.damage_output(output);
                         }
                     }
-                } else if self.screencast.is_casting() {
-                    self.damage_casts();
+                } else {
+                    self.let_waited_draw(&window);
+                    if self.screencast.is_casting() {
+                        self.damage_casts();
+                    }
                 }
             } else {
                 self.needs_redraw = true;

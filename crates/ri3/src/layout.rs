@@ -532,6 +532,15 @@ impl Ri3 {
         (configured, woken)
     }
 
+    /// A window that a layout waits for committed something else than what the layout waits for, which is not drawn:
+    /// it may draw the next picture at once instead of with the next frame, which waits for it. Toolkits that draw only
+    /// when told to (a frame callback) would otherwise not answer before the layout stops waiting.
+    pub fn let_waited_draw(&self, window: &Window) {
+        if let Some(id) = Windows::id_of(window).filter(|id| self.layouts.transactions.waits_for(*id)) {
+            self.let_draw(std::iter::once(id));
+        }
+    }
+
     /// Whether what a window just committed (not held back for a layout) changes the picture. While a layout waits for
     /// its windows, a window that leaves the screen with it, or that is still to draw for it, is not worth a frame of the
     /// layout that is about to go: that frame would make the new layout wait for the one after.
