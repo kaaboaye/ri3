@@ -6,13 +6,14 @@ use ri3_config::config::Binding;
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, Event, GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent as _,
     GestureSwipeUpdateEvent as _, InputBackend, InputEvent, InputTime, KeyState, KeyboardKeyEvent, PointerAxisEvent,
-    PointerButtonEvent, PointerMotionEvent,
+    PointerButtonEvent, PointerMotionEvent, TouchSlot,
 };
 use smithay::input::keyboard::{FilterResult, KeyboardSource, Keycode, Keysym, ModifiersState, xkb};
 use smithay::input::pointer::{
     AxisFrame, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent,
     GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, PointerHandle,
 };
+use smithay::input::touch::{DownEvent as TouchDownEvent, MotionEvent as TouchMotionEvent, UpEvent as TouchUpEvent};
 use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial};
 
 use crate::backend::Backend;
@@ -30,8 +31,13 @@ enum KeyAction {
     Quit,
     /// A key pressed during a mouse drag cancels it (like i3) and goes nowhere else.
     CancelDrag,
-    /// Super+Escape: whether the focused app gets ri3's keys, see [`crate::shortcuts`].
-    ToggleShortcuts,
+    /// Super+Escape: takes keys back from a shortcut-inhibiting window, stops active RemoteDesktop control, or
+    /// releases active InputCapture.
+    WayOut,
+    /// Super+Escape pressed while InputCapture is actively capturing.
+    ReleaseCapture,
+    /// A key intercepted by an active InputCapture session (evdev keycode).
+    CapturedKey(u32),
     /// A key for the question on the screen.
     Prompt(Key),
     /// The shortcut of an app (app id and shortcut id).
@@ -139,13 +145,15 @@ impl Ri3 {
         }
         let serial = SERIAL_COUNTER.next_serial();
         let release = key_state == KeyState::Released;
+        let from_remote = self.remote_desktop.injecting;
+        let capturing = !from_remote && !self.lock.locked && self.input_capture.is_capturing();
         self.user_activity(!release);
-        if self.shortcut_key(keycode, key_state, time) {
+        if !capturing && self.shortcut_key(keycode, key_state, time) {
             return;
         }
         let keyboard = self.seat.get_keyboard().unwrap();
         let locks = keyboard.modifier_state();
-        let owns_seat = matches!(self.backend, Backend::Udev(_));
+        let owns_seat = matches!(self.backend, Backend::Udev(_)) && !from_remote;
         let locked = self.lock.locked;
         let dragging = self.mouse_dragging();
         let mut cancel_drop = false;
@@ -165,6 +173,13 @@ impl Ri3 {
             }
             if locked {
                 return FilterResult::Forward;
+            }
+            if capturing {
+                if !release && is_way_out(&raw_syms, mods) {
+                    return FilterResult::Intercept(Some(KeyAction::ReleaseCapture));
+                }
+                let evdev = handle.raw_code().raw().saturating_sub(8);
+                return FilterResult::Intercept(Some(KeyAction::CapturedKey(evdev)));
             }
             if state.prompts.is_open() {
                 if release {
@@ -199,8 +214,12 @@ impl Ri3 {
             }
             if let Some(binding) = state.match_binding(&key, mods, inhibited) {
                 FilterResult::Intercept(Some(KeyAction::Binding(binding)))
-            } else if shortcuts.is_some() && !release && is_way_out(&raw_syms, mods) {
-                FilterResult::Intercept(Some(KeyAction::ToggleShortcuts))
+            } else if !from_remote
+                && !release
+                && is_way_out(&raw_syms, mods)
+                && (shortcuts.is_some() || state.remote_desktop.is_active())
+            {
+                FilterResult::Intercept(Some(KeyAction::WayOut))
             } else if !release && state.has_release_binding(&key, mods, inhibited) {
                 FilterResult::Intercept(None)
             } else if let Some(action) = shortcut(state) {
@@ -232,7 +251,23 @@ impl Ri3 {
                 self.loop_signal.stop();
             }
             Some(KeyAction::CancelDrag) => self.cancel_mouse_drag(),
-            Some(KeyAction::ToggleShortcuts) => self.toggle_shortcuts(),
+            Some(KeyAction::ReleaseCapture) => {
+                tracing::info!("Super+Escape: releasing active input capture");
+                self.deactivate_input_capture(true);
+            }
+            Some(KeyAction::CapturedKey(evdev)) => {
+                self.input_capture_forward_key(evdev, !release);
+            }
+            Some(KeyAction::WayOut) => {
+                if self.shortcuts_wanted().is_some_and(|(_, has_them)| has_them) {
+                    self.toggle_shortcuts();
+                } else if self.remote_desktop.is_active() {
+                    tracing::info!("Super+Escape: stopping active remote desktop control");
+                    self.end_all_remote_desktop("stopped with Super+Escape");
+                } else {
+                    self.toggle_shortcuts();
+                }
+            }
             Some(KeyAction::Prompt(key)) => {
                 if modifier_of(key.plain) == 0 {
                     // Its release must not reach the window that has the focus afterwards.
@@ -264,6 +299,41 @@ impl Ri3 {
         let max_x = (g.loc.x + g.size.w) as f64 - 1.0;
         let max_y = (g.loc.y + g.size.h) as f64 - 1.0;
         (to.x.clamp(g.loc.x as f64, max_x), to.y.clamp(g.loc.y as f64, max_y)).into()
+    }
+
+    /// Touch input on the seat (used by RemoteDesktop portal touch injection).
+    pub fn touch_down(&mut self, slot: u32, location: Point<f64, Logical>, time: InputTime) {
+        self.user_activity(true);
+        let Some(touch) = self.seat.get_touch() else { return };
+        let under = self.surface_under(location);
+        let serial = SERIAL_COUNTER.next_serial();
+        touch.down(self, under, &TouchDownEvent { slot: TouchSlot::from(Some(slot)), location, serial, time });
+    }
+
+    pub fn touch_motion(&mut self, slot: u32, location: Point<f64, Logical>, time: InputTime) {
+        self.user_activity(true);
+        let Some(touch) = self.seat.get_touch() else { return };
+        let under = self.surface_under(location);
+        touch.motion(self, under, &TouchMotionEvent { slot: TouchSlot::from(Some(slot)), location, time });
+    }
+
+    pub fn touch_up(&mut self, slot: u32, time: InputTime) {
+        self.user_activity(false);
+        let Some(touch) = self.seat.get_touch() else { return };
+        let serial = SERIAL_COUNTER.next_serial();
+        touch.up(self, &TouchUpEvent { slot: TouchSlot::from(Some(slot)), serial, time });
+    }
+
+    pub fn touch_cancel(&mut self) {
+        if let Some(touch) = self.seat.get_touch() {
+            touch.cancel(self);
+        }
+    }
+
+    pub fn touch_frame(&mut self) {
+        if let Some(touch) = self.seat.get_touch() {
+            touch.frame(self);
+        }
     }
 }
 

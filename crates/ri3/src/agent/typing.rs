@@ -266,7 +266,7 @@ impl Ri3 {
 
     /// Types what is waiting: into a text field with text-input where the focus is in one, else with keys. `hurry`: also
     /// what would have to wait for the app.
-    pub(super) fn type_queued(&mut self, hurry: bool) {
+    pub fn type_queued(&mut self, hurry: bool) {
         while let Some(piece) = self.agent.typing.queue.pop_front() {
             let commits = self.text_fields.active_commits();
             let typing = &mut self.agent.typing;

@@ -110,6 +110,8 @@ impl SessionLockHandler for Ri3 {
         self.save();
         self.cancel_mouse_drag();
         self.release_shortcuts();
+        self.deactivate_input_capture(true);
+        self.remote_desktop_on_lock();
         self.suspend_questions();
         self.lock_input();
         self.arm_hidden_frames();
@@ -236,6 +238,7 @@ impl Ri3 {
         if pointer.is_grabbed() {
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), smithay::backend::input::InputTime::now());
         }
+        self.touch_cancel();
         self.update_keyboard_focus();
         self.refresh_pointer_focus();
     }

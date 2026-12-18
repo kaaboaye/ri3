@@ -1,0 +1,702 @@
+//! Emulated Input Server (EIS / libei) for the RemoteDesktop and InputCapture portals.
+//!
+//! Each `ConnectToEIS` portal call pairs a Unix stream socket: the client end goes back over D-Bus as a file
+//! descriptor, while the server end lives here on calloop via `reis::calloop::EisRequestSource`.
+//!
+//! - **RemoteDesktop** sessions are EIS *sender* clients: the client binds a seat, receives virtual devices
+//!   (keyboard, pointer, absolute pointer, touchscreen) with the current keymap and output/stream regions, and
+//!   injects input events through the compositor's standard input path.
+//! - **InputCapture** sessions are EIS *receiver* clients: the client binds a seat and receives virtual keyboard
+//!   and pointer devices; when a pointer barrier triggers capture, ri3 calls `start_emulating(activation_id)` and
+//!   forwards real input events here until `Release`, `Disable`, `Super+Escape`, or session lock calls
+//!   `stop_emulating()`.
+
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+
+use reis::calloop::{EisRequestSource, EisRequestSourceEvent};
+use reis::ei::connection::DisconnectReason;
+use reis::eis;
+use reis::eis::button::ButtonState as EisButtonState;
+use reis::eis::device::DeviceType;
+use reis::eis::handshake::ContextType;
+use reis::eis::keyboard::{KeyState as EisKeyState, KeymapType};
+use reis::enumflags2::BitFlags;
+use reis::request::{Connection, Device, DeviceCapability, EisRequest, Seat};
+use smithay::backend::input::{Axis, AxisSource, InputTime};
+use smithay::input::pointer::AxisFrame;
+use smithay::reexports::calloop::{PostAction, RegistrationToken};
+use smithay::utils::{Clock, Monotonic};
+
+use crate::state::Ri3;
+
+/// Device bitmask values shared by RemoteDesktop (`AvailableDeviceTypes`) and InputCapture (`SupportedCapabilities`).
+pub const DEV_KEYBOARD: u32 = 1;
+pub const DEV_POINTER: u32 = 2;
+pub const DEV_TOUCHSCREEN: u32 = 4;
+
+/// A logical coordinate region advertised on absolute EIS devices (outputs or screen-cast streams).
+#[derive(Debug, Clone)]
+pub struct EisRegion {
+    pub offset_x: u32,
+    pub offset_y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    pub mapping_id: Option<String>,
+}
+
+/// Which portal owns an EIS connection and what device types were granted to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EisRole {
+    Sender { session: String, devices: u32 },
+    Receiver { session: String, capabilities: u32 },
+}
+
+impl EisRole {
+    pub fn session(&self) -> &str {
+        match self {
+            EisRole::Sender { session, .. } | EisRole::Receiver { session, .. } => session,
+        }
+    }
+
+    fn expected_context_type(&self) -> ContextType {
+        match self {
+            EisRole::Sender { .. } => ContextType::Sender,
+            EisRole::Receiver { .. } => ContextType::Receiver,
+        }
+    }
+
+    fn bitmask(&self) -> u32 {
+        match self {
+            EisRole::Sender { devices, .. } => *devices,
+            EisRole::Receiver { capabilities, .. } => *capabilities,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingScroll {
+    dx: f64,
+    dy: f64,
+    v120_x: i32,
+    v120_y: i32,
+    stop_x: bool,
+    stop_y: bool,
+    has_data: bool,
+}
+
+struct EisClient {
+    id: u64,
+    role: EisRole,
+    token: Option<RegistrationToken>,
+    connection: Option<Connection>,
+    seat: Option<Seat>,
+    keyboard: Option<Device>,
+    pointer: Option<Device>,
+    pointer_abs: Option<Device>,
+    touch: Option<Device>,
+    /// True while a receiver client is receiving captured events (`start_emulating` sent).
+    emulating: bool,
+    /// Evdev keys currently pressed on a receiver client, released on `stop_emulating`.
+    receiver_keys: Vec<u32>,
+    /// Evdev buttons currently pressed on a receiver client, released on `stop_emulating`.
+    receiver_buttons: Vec<u32>,
+    /// Scroll events accumulated within one EIS frame on a sender client.
+    scroll: PendingScroll,
+    /// Pending touch frame on a sender client.
+    touch_dirty: bool,
+}
+
+#[derive(Default)]
+pub struct EisServer {
+    clients: Vec<EisClient>,
+    next_id: u64,
+}
+
+impl EisServer {
+    pub fn has_receiver(&self, session: &str) -> bool {
+        self.clients.iter().any(|c| matches!(&c.role, EisRole::Receiver { session: s, .. } if s == session))
+    }
+}
+
+fn now_micros() -> u64 {
+    let now = Clock::<Monotonic>::new().now();
+    std::time::Duration::from(now).as_micros() as u64
+}
+
+fn seat_capabilities(role: &EisRole) -> BitFlags<DeviceCapability> {
+    let mask = role.bitmask();
+    let mut caps = BitFlags::empty();
+    if mask & DEV_KEYBOARD != 0 {
+        caps |= DeviceCapability::Keyboard;
+    }
+    if mask & DEV_POINTER != 0 {
+        caps |= DeviceCapability::Pointer | DeviceCapability::Button | DeviceCapability::Scroll;
+        if matches!(role, EisRole::Sender { .. }) {
+            caps |= DeviceCapability::PointerAbsolute;
+        }
+    }
+    if mask & DEV_TOUCHSCREEN != 0 && matches!(role, EisRole::Sender { .. }) {
+        caps |= DeviceCapability::Touch;
+    }
+    caps
+}
+
+impl Ri3 {
+    /// Creates an EIS socketpair for a portal session, attaches the server end to calloop, and returns the client fd.
+    pub fn eis_connect(&mut self, role: EisRole) -> Result<OwnedFd, String> {
+        let (server, client) = UnixStream::pair().map_err(|err| format!("socketpair failed: {err}"))?;
+        server.set_nonblocking(true).map_err(|err| format!("nonblocking failed: {err}"))?;
+        let context = eis::Context::new(server).map_err(|err| format!("EIS context failed: {err}"))?;
+        self.eis.next_id += 1;
+        let id = self.eis.next_id;
+        let source = EisRequestSource::new(context, 1);
+        let token = self
+            .loop_handle
+            .insert_source(source, move |event, connection, state| Ok(state.eis_event(id, event, connection)))
+            .map_err(|err| format!("cannot register EIS source: {err}"))?;
+        tracing::info!(id, session = role.session(), "EIS client connected");
+        self.eis.clients.push(EisClient {
+            id,
+            role,
+            token: Some(token),
+            connection: None,
+            seat: None,
+            keyboard: None,
+            pointer: None,
+            pointer_abs: None,
+            touch: None,
+            emulating: false,
+            receiver_keys: Vec::new(),
+            receiver_buttons: Vec::new(),
+            scroll: PendingScroll::default(),
+            touch_dirty: false,
+        });
+        Ok(client.into())
+    }
+
+    /// Disconnects and removes every EIS client belonging to `session`.
+    pub fn eis_disconnect_session(&mut self, session: &str) {
+        let ids: Vec<u64> = self.eis.clients.iter().filter(|c| c.role.session() == session).map(|c| c.id).collect();
+        for id in ids {
+            self.eis_drop_client(id, true);
+        }
+    }
+
+    fn eis_drop_client(&mut self, id: u64, notify: bool) {
+        let Some(pos) = self.eis.clients.iter().position(|c| c.id == id) else { return };
+        let mut client = self.eis.clients.remove(pos);
+        if let Some(token) = client.token.take() {
+            self.loop_handle.remove(token);
+        }
+        if let Some(conn) = client.connection.take()
+            && notify
+        {
+            if client.emulating {
+                Self::stop_emulating_devices(&mut client);
+            }
+            conn.disconnected(DisconnectReason::Disconnected, None);
+            let _ = conn.flush();
+        }
+        if let EisRole::Sender { session, .. } = &client.role {
+            self.remote_desktop_release_held(session);
+        }
+    }
+
+    fn eis_event(
+        &mut self,
+        id: u64,
+        event: Result<EisRequestSourceEvent, reis::Error>,
+        connection: &mut Connection,
+    ) -> PostAction {
+        let event = match event {
+            Ok(event) => event,
+            Err(err) => {
+                tracing::debug!(id, %err, "EIS connection ended");
+                self.eis_drop_client(id, false);
+                return PostAction::Remove;
+            }
+        };
+        match event {
+            EisRequestSourceEvent::Connected => self.eis_connected(id, connection),
+            EisRequestSourceEvent::Request(request) => self.eis_request(id, request, connection),
+        }
+    }
+
+    fn eis_connected(&mut self, id: u64, connection: &mut Connection) -> PostAction {
+        let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) else {
+            return PostAction::Remove;
+        };
+        if connection.context_type() != client.role.expected_context_type() {
+            tracing::warn!(
+                id,
+                got = ?connection.context_type(),
+                expected = ?client.role.expected_context_type(),
+                "EIS client used the wrong context type"
+            );
+            connection.disconnected(DisconnectReason::Protocol, Some("unexpected context_type for this portal"));
+            let _ = connection.flush();
+            self.eis_drop_client(id, false);
+            return PostAction::Remove;
+        }
+        let caps = seat_capabilities(&client.role);
+        let seat = connection.add_seat(Some("default"), caps);
+        let _ = connection.flush();
+        client.connection = Some(connection.clone());
+        client.seat = Some(seat);
+        PostAction::Continue
+    }
+
+    fn eis_request(&mut self, id: u64, request: EisRequest, connection: &mut Connection) -> PostAction {
+        match request {
+            EisRequest::Disconnect => {
+                tracing::info!(id, "EIS client disconnected");
+                self.eis_drop_client(id, false);
+                return PostAction::Remove;
+            }
+            EisRequest::Bind(bind) => {
+                self.eis_bind(id, bind.seat, bind.capabilities, connection);
+            }
+            EisRequest::DeviceClosed(closed) => {
+                closed.device.remove();
+                let _ = connection.flush();
+                if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
+                    if client.keyboard.as_ref() == Some(&closed.device) {
+                        client.keyboard = None;
+                    }
+                    if client.pointer.as_ref() == Some(&closed.device) {
+                        client.pointer = None;
+                    }
+                    if client.pointer_abs.as_ref() == Some(&closed.device) {
+                        client.pointer_abs = None;
+                    }
+                    if client.touch.as_ref() == Some(&closed.device) {
+                        client.touch = None;
+                    }
+                }
+            }
+            EisRequest::DeviceStopEmulating(_) => {
+                if let Some(EisRole::Sender { session, .. }) = self.eis.clients.iter().find(|c| c.id == id).map(|c| c.role.clone()) {
+                    self.remote_desktop_release_held(&session);
+                }
+            }
+            EisRequest::DeviceStartEmulating(_) | EisRequest::Ready(_) | EisRequest::RequestDevice(_) => {}
+            EisRequest::Frame(_) => self.eis_flush_sender_frame(id),
+            EisRequest::PointerMotion(ev) => {
+                if let Some(session) = self.eis_sender_session(id) {
+                    self.remote_desktop_pointer_motion(&session, f64::from(ev.dx), f64::from(ev.dy));
+                }
+            }
+            EisRequest::PointerMotionAbsolute(ev) => {
+                if let Some(session) = self.eis_sender_session(id) {
+                    self.remote_desktop_pointer_motion_absolute_logical(
+                        &session,
+                        f64::from(ev.dx_absolute),
+                        f64::from(ev.dy_absolute),
+                    );
+                }
+            }
+            EisRequest::Button(ev) => {
+                if let Some(session) = self.eis_sender_session(id) {
+                    self.remote_desktop_pointer_button(&session, ev.button, ev.state == EisButtonState::Press);
+                }
+            }
+            EisRequest::ScrollDelta(ev) => {
+                if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
+                    client.scroll.dx += f64::from(ev.dx);
+                    client.scroll.dy += f64::from(ev.dy);
+                    client.scroll.has_data = true;
+                }
+            }
+            EisRequest::ScrollDiscrete(ev) => {
+                if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
+                    client.scroll.v120_x = client.scroll.v120_x.saturating_add(ev.discrete_dx);
+                    client.scroll.v120_y = client.scroll.v120_y.saturating_add(ev.discrete_dy);
+                    client.scroll.has_data = true;
+                }
+            }
+            EisRequest::ScrollStop(ev) => {
+                if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
+                    client.scroll.stop_x |= ev.x;
+                    client.scroll.stop_y |= ev.y;
+                    client.scroll.has_data = true;
+                }
+            }
+            EisRequest::ScrollCancel(ev) => {
+                if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
+                    client.scroll.stop_x |= ev.x;
+                    client.scroll.stop_y |= ev.y;
+                    client.scroll.has_data = true;
+                }
+            }
+            EisRequest::KeyboardKey(ev) => {
+                if let Some(session) = self.eis_sender_session(id) {
+                    self.remote_desktop_keyboard_keycode(&session, ev.key, ev.state == EisKeyState::Press);
+                }
+            }
+            EisRequest::TouchDown(ev) => {
+                if let Some(session) = self.eis_sender_session(id) {
+                    self.remote_desktop_touch_down_logical(&session, ev.touch_id, f64::from(ev.x), f64::from(ev.y));
+                    if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
+                        client.touch_dirty = true;
+                    }
+                }
+            }
+            EisRequest::TouchMotion(ev) => {
+                if let Some(session) = self.eis_sender_session(id) {
+                    self.remote_desktop_touch_motion_logical(&session, ev.touch_id, f64::from(ev.x), f64::from(ev.y));
+                    if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
+                        client.touch_dirty = true;
+                    }
+                }
+            }
+            EisRequest::TouchUp(ev) => {
+                if let Some(session) = self.eis_sender_session(id) {
+                    self.remote_desktop_touch_up(&session, ev.touch_id);
+                    if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
+                        client.touch_dirty = true;
+                    }
+                }
+            }
+            EisRequest::TouchCancel(_) => {
+                if let Some(session) = self.eis_sender_session(id) {
+                    self.remote_desktop_touch_cancel(&session);
+                    if let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) {
+                        client.touch_dirty = false;
+                    }
+                }
+            }
+            EisRequest::TextKeysym(ev) => {
+                if let Some(session) = self.eis_sender_session(id) {
+                    self.remote_desktop_keyboard_keysym(&session, ev.keysym, ev.state == EisKeyState::Press);
+                }
+            }
+            EisRequest::TextUtf8(ev) => {
+                if let Some(session) = self.eis_sender_session(id) {
+                    self.remote_desktop_type_utf8(&session, &ev.text);
+                }
+            }
+        }
+        PostAction::Continue
+    }
+
+    fn eis_sender_session(&self, id: u64) -> Option<String> {
+        self.eis.clients.iter().find(|c| c.id == id).and_then(|c| match &c.role {
+            EisRole::Sender { session, .. } => Some(session.clone()),
+            EisRole::Receiver { .. } => None,
+        })
+    }
+
+    fn eis_flush_sender_frame(&mut self, id: u64) {
+        let Some((session, scroll, touch_dirty)) = self.eis.clients.iter_mut().find(|c| c.id == id).and_then(|c| {
+            let EisRole::Sender { session, .. } = &c.role else { return None };
+            let scroll = std::mem::take(&mut c.scroll);
+            let touch_dirty = std::mem::take(&mut c.touch_dirty);
+            Some((session.clone(), scroll, touch_dirty))
+        }) else {
+            return;
+        };
+        if scroll.has_data {
+            let mut frame = AxisFrame::new(InputTime::now());
+            if scroll.v120_x != 0 || scroll.v120_y != 0 {
+                frame = frame.source(AxisSource::Wheel);
+                if scroll.v120_x != 0 {
+                    frame = frame.v120(Axis::Horizontal, scroll.v120_x).value(Axis::Horizontal, f64::from(scroll.v120_x) * 15.0 / 120.0);
+                }
+                if scroll.v120_y != 0 {
+                    frame = frame.v120(Axis::Vertical, scroll.v120_y).value(Axis::Vertical, f64::from(scroll.v120_y) * 15.0 / 120.0);
+                }
+            } else {
+                frame = frame.source(AxisSource::Finger);
+                if scroll.dx != 0.0 {
+                    frame = frame.value(Axis::Horizontal, scroll.dx);
+                }
+                if scroll.dy != 0.0 {
+                    frame = frame.value(Axis::Vertical, scroll.dy);
+                }
+                if scroll.stop_x {
+                    frame = frame.stop(Axis::Horizontal);
+                }
+                if scroll.stop_y {
+                    frame = frame.stop(Axis::Vertical);
+                }
+            }
+            self.remote_desktop_pointer_axis_frame(&session, frame);
+        }
+        if touch_dirty {
+            self.remote_desktop_touch_frame(&session);
+        }
+    }
+
+    /// Creates/removes EIS virtual devices when the client binds or unbinds seat capabilities.
+    fn eis_bind(&mut self, id: u64, seat: Seat, requested: BitFlags<DeviceCapability>, connection: &mut Connection) {
+        let Some(role) = self.eis.clients.iter().find(|c| c.id == id).map(|c| c.role.clone()) else { return };
+        let allowed = seat_capabilities(&role) & requested;
+        let regions = match &role {
+            EisRole::Sender { session, .. } => self.remote_desktop_regions(session),
+            EisRole::Receiver { .. } => self.eis_output_regions(),
+        };
+        let keymap = self.seat.get_keyboard().map(|k| k.keymap_file());
+
+        let Some(client) = self.eis.clients.iter_mut().find(|c| c.id == id) else { return };
+
+        // Keyboard device.
+        let want_kbd = allowed.contains(DeviceCapability::Keyboard);
+        if want_kbd && client.keyboard.is_none() {
+            let device = seat.add_device(Some("ri3-keyboard"), DeviceType::Virtual, BitFlags::from(DeviceCapability::Keyboard), |dev| {
+                if let Some(kbd) = dev.interface::<eis::Keyboard>()
+                    && let Some(keymap) = &keymap
+                    && let Err(err) = keymap.with_fd(false, |fd, size| kbd.keymap(KeymapType::Xkb, size as u32, fd))
+                {
+                    tracing::warn!(%err, "cannot send keymap to EIS client");
+                }
+            });
+            device.resumed();
+            client.keyboard = Some(device);
+        } else if !want_kbd && let Some(dev) = client.keyboard.take() {
+            dev.remove();
+        }
+
+        // Relative pointer device (Pointer + Button + Scroll).
+        let rel_caps = allowed & (DeviceCapability::Pointer | DeviceCapability::Button | DeviceCapability::Scroll);
+        let want_rel = rel_caps.contains(DeviceCapability::Pointer)
+            || (!allowed.contains(DeviceCapability::PointerAbsolute) && !rel_caps.is_empty());
+        if want_rel && client.pointer.is_none() {
+            let device = seat.add_device(Some("ri3-pointer"), DeviceType::Virtual, rel_caps, |_| {});
+            device.resumed();
+            client.pointer = Some(device);
+        } else if !want_rel && let Some(dev) = client.pointer.take() {
+            dev.remove();
+        }
+
+        // Absolute pointer device (for RemoteDesktop sender clients).
+        let abs_caps = allowed & (DeviceCapability::PointerAbsolute | DeviceCapability::Button | DeviceCapability::Scroll);
+        let want_abs = allowed.contains(DeviceCapability::PointerAbsolute);
+        if want_abs && client.pointer_abs.is_none() {
+            let device = seat.add_device(Some("ri3-pointer-absolute"), DeviceType::Virtual, abs_caps, |dev| {
+                add_regions(dev, &regions);
+            });
+            device.resumed();
+            client.pointer_abs = Some(device);
+        } else if !want_abs && let Some(dev) = client.pointer_abs.take() {
+            dev.remove();
+        }
+
+        // Touchscreen device (for RemoteDesktop sender clients).
+        let want_touch = allowed.contains(DeviceCapability::Touch);
+        if want_touch && client.touch.is_none() {
+            let device = seat.add_device(
+                Some("ri3-touchscreen"),
+                DeviceType::Virtual,
+                BitFlags::from(DeviceCapability::Touch),
+                |dev| add_regions(dev, &regions),
+            );
+            device.resumed();
+            client.touch = Some(device);
+        } else if !want_touch && let Some(dev) = client.touch.take() {
+            dev.remove();
+        }
+
+        let _ = connection.flush();
+    }
+
+    pub fn eis_output_regions(&self) -> Vec<EisRegion> {
+        self.space
+            .outputs()
+            .filter_map(|o| {
+                let geo = self.space.output_geometry(o)?;
+                Some(EisRegion {
+                    offset_x: geo.loc.x.max(0) as u32,
+                    offset_y: geo.loc.y.max(0) as u32,
+                    width: geo.size.w.max(1) as u32,
+                    height: geo.size.h.max(1) as u32,
+                    scale: o.current_scale().fractional_scale() as f32,
+                    mapping_id: None,
+                })
+            })
+            .collect()
+    }
+
+    // ----- Receiver (InputCapture) forwarding -----
+
+    /// Starts sending captured input events to the receiver EIS client of `session`.
+    pub fn eis_start_emulating(&mut self, session: &str, sequence: u32, modifiers: (u32, u32, u32, u32)) {
+        for client in &mut self.eis.clients {
+            if !matches!(&client.role, EisRole::Receiver { session: s, .. } if s == session) {
+                continue;
+            }
+            client.emulating = true;
+            if let Some(kbd) = &client.keyboard {
+                kbd.start_emulating(sequence);
+                if let Some(iface) = kbd.interface::<eis::Keyboard>()
+                    && let Some(conn) = &client.connection
+                {
+                    let (depressed, latched, locked, group) = modifiers;
+                    conn.with_next_serial(|serial| iface.modifiers(serial, depressed, locked, latched, group));
+                }
+            }
+            if let Some(ptr) = &client.pointer {
+                ptr.start_emulating(sequence);
+            }
+            if let Some(conn) = &client.connection {
+                let _ = conn.flush();
+            }
+        }
+    }
+
+    /// Releases any captured keys/buttons and stops emulating on the receiver EIS client of `session`.
+    pub fn eis_stop_emulating(&mut self, session: &str) {
+        for client in &mut self.eis.clients {
+            if !matches!(&client.role, EisRole::Receiver { session: s, .. } if s == session) {
+                continue;
+            }
+            if client.emulating {
+                Self::stop_emulating_devices(client);
+                if let Some(conn) = &client.connection {
+                    let _ = conn.flush();
+                }
+            }
+        }
+    }
+
+    fn stop_emulating_devices(client: &mut EisClient) {
+        let time = now_micros();
+        if !client.receiver_keys.is_empty()
+            && let Some(kbd) = &client.keyboard
+            && let Some(iface) = kbd.interface::<eis::Keyboard>()
+        {
+            for key in client.receiver_keys.drain(..) {
+                iface.key(key, EisKeyState::Released);
+            }
+            kbd.frame(time);
+        }
+        client.receiver_keys.clear();
+        if !client.receiver_buttons.is_empty()
+            && let Some(ptr) = &client.pointer
+            && let Some(iface) = ptr.interface::<eis::Button>()
+        {
+            for button in client.receiver_buttons.drain(..) {
+                iface.button(button, EisButtonState::Released);
+            }
+            ptr.frame(time);
+        }
+        client.receiver_buttons.clear();
+        if let Some(kbd) = &client.keyboard {
+            kbd.stop_emulating();
+        }
+        if let Some(ptr) = &client.pointer {
+            ptr.stop_emulating();
+        }
+        client.emulating = false;
+    }
+
+    /// Forwards a captured keyboard event to the receiver EIS client of `session`.
+    pub fn eis_send_key(&mut self, session: &str, evdev_key: u32, pressed: bool, modifiers: (u32, u32, u32, u32)) {
+        let time = now_micros();
+        for client in &mut self.eis.clients {
+            if !client.emulating || !matches!(&client.role, EisRole::Receiver { session: s, .. } if s == session) {
+                continue;
+            }
+            let Some(kbd) = &client.keyboard else { continue };
+            let Some(iface) = kbd.interface::<eis::Keyboard>() else { continue };
+            if pressed {
+                if !client.receiver_keys.contains(&evdev_key) {
+                    client.receiver_keys.push(evdev_key);
+                }
+            } else {
+                client.receiver_keys.retain(|&k| k != evdev_key);
+            }
+            iface.key(evdev_key, if pressed { EisKeyState::Press } else { EisKeyState::Released });
+            kbd.frame(time);
+            if let Some(conn) = &client.connection {
+                let (depressed, latched, locked, group) = modifiers;
+                conn.with_next_serial(|serial| iface.modifiers(serial, depressed, locked, latched, group));
+                let _ = conn.flush();
+            }
+        }
+    }
+
+    /// Forwards a captured relative pointer motion event to the receiver EIS client of `session`.
+    pub fn eis_send_motion_relative(&mut self, session: &str, dx: f64, dy: f64) {
+        let time = now_micros();
+        for client in &mut self.eis.clients {
+            if !client.emulating || !matches!(&client.role, EisRole::Receiver { session: s, .. } if s == session) {
+                continue;
+            }
+            let Some(ptr) = &client.pointer else { continue };
+            let Some(iface) = ptr.interface::<eis::Pointer>() else { continue };
+            iface.motion_relative(dx as f32, dy as f32);
+            ptr.frame(time);
+            if let Some(conn) = &client.connection {
+                let _ = conn.flush();
+            }
+        }
+    }
+
+    /// Forwards a captured pointer button event to the receiver EIS client of `session`.
+    pub fn eis_send_button(&mut self, session: &str, button: u32, pressed: bool) {
+        let time = now_micros();
+        for client in &mut self.eis.clients {
+            if !client.emulating || !matches!(&client.role, EisRole::Receiver { session: s, .. } if s == session) {
+                continue;
+            }
+            let Some(ptr) = &client.pointer else { continue };
+            let Some(iface) = ptr.interface::<eis::Button>() else { continue };
+            if pressed {
+                if !client.receiver_buttons.contains(&button) {
+                    client.receiver_buttons.push(button);
+                }
+            } else {
+                client.receiver_buttons.retain(|&b| b != button);
+            }
+            iface.button(button, if pressed { EisButtonState::Press } else { EisButtonState::Released });
+            ptr.frame(time);
+            if let Some(conn) = &client.connection {
+                let _ = conn.flush();
+            }
+        }
+    }
+
+    /// Forwards a captured scroll frame to the receiver EIS client of `session`.
+    pub fn eis_send_scroll(&mut self, session: &str, frame: &AxisFrame) {
+        let time = now_micros();
+        for client in &mut self.eis.clients {
+            if !client.emulating || !matches!(&client.role, EisRole::Receiver { session: s, .. } if s == session) {
+                continue;
+            }
+            let Some(ptr) = &client.pointer else { continue };
+            let Some(iface) = ptr.interface::<eis::Scroll>() else { continue };
+            let mut sent = false;
+            if let Some((vx, vy)) = frame.v120
+                && (vx != 0 || vy != 0)
+            {
+                iface.scroll_discrete(vx, vy);
+                sent = true;
+            } else if frame.axis.0 != 0.0 || frame.axis.1 != 0.0 {
+                iface.scroll(frame.axis.0 as f32, frame.axis.1 as f32);
+                sent = true;
+            }
+            if frame.stop.0 || frame.stop.1 {
+                iface.scroll_stop(u32::from(frame.stop.0), u32::from(frame.stop.1), 0);
+                sent = true;
+            }
+            if sent {
+                ptr.frame(time);
+                if let Some(conn) = &client.connection {
+                    let _ = conn.flush();
+                }
+            }
+        }
+    }
+}
+
+fn add_regions(device: &Device, regions: &[EisRegion]) {
+    let raw = device.device();
+    for region in regions {
+        if let Some(mapping_id) = &region.mapping_id {
+            raw.region_mapping_id(mapping_id);
+        }
+        raw.region(region.offset_x, region.offset_y, region.width, region.height, region.scale);
+    }
+}

@@ -2,7 +2,7 @@
 //! asks the user (or restores an earlier choice), starts the PipeWire streams and answers with their nodes.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use futures_channel::oneshot;
 use zbus::{ObjectServer, OwnedObjectPath, OwnedVariant, Variant, interface};
@@ -63,13 +63,13 @@ pub struct StartRequest {
 
 pub struct ScreenCastPortal {
     sessions: Sessions,
-    /// What each session's `SelectSources` asked for, by session handle.
-    sources: Mutex<HashMap<String, SourceOptions>>,
+    /// What each session's `SelectSources` asked for, by session handle (shared with RemoteDesktop).
+    sources: Arc<Mutex<HashMap<String, SourceOptions>>>,
 }
 
 impl ScreenCastPortal {
-    pub fn new(sessions: Sessions) -> ScreenCastPortal {
-        ScreenCastPortal { sessions, sources: Mutex::default() }
+    pub fn new(sessions: Sessions, sources: Arc<Mutex<HashMap<String, SourceOptions>>>) -> ScreenCastPortal {
+        ScreenCastPortal { sessions, sources }
     }
 }
 
@@ -105,10 +105,15 @@ impl ScreenCastPortal {
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<Response> {
         self.sessions.require_frontend(&header).await?;
+        let path = session_handle.to_string();
+        if !self.sessions.is_open(&path) {
+            return Ok((FAILED, Vardict::new()));
+        }
         let mut sources = self.sources.lock().unwrap();
-        let Some(session) = sources.get_mut(session_handle.as_str()) else { return Ok((FAILED, Vardict::new())) };
-        *session = parse_source_options(&options);
-        tracing::debug!(?session, "screen cast sources");
+        sources.retain(|session, _| self.sessions.is_open(session));
+        let parsed = parse_source_options(&options);
+        tracing::debug!(session = %path, ?parsed, "screen cast sources");
+        sources.insert(path, parsed);
         Ok((SUCCESS, Vardict::new()))
     }
 
@@ -166,7 +171,7 @@ impl ScreenCastPortal {
     }
 }
 
-fn stream_properties(stream: &StreamInfo) -> HashMap<String, OwnedVariant> {
+pub fn stream_properties(stream: &StreamInfo) -> HashMap<String, OwnedVariant> {
     let mut props = HashMap::from([
         ("id".to_string(), variant(stream.id.clone())),
         ("size".to_string(), variant(stream.size)),
@@ -200,7 +205,7 @@ pub fn parse_source_options(options: &Vardict) -> SourceOptions {
 }
 
 /// ri3's private data from `restore_data` (`(suv)`): vendor `ri3`, version 1, a string.
-fn restore_payload(value: &OwnedVariant) -> Option<String> {
+pub fn restore_payload(value: &OwnedVariant) -> Option<String> {
     let variant = Variant::try_from(value).ok()?;
     let (vendor, version, data): (String, u32, OwnedVariant) = variant.downcast().ok()?;
     if vendor != "ri3" || version != 1 {

@@ -5,6 +5,8 @@
 //! - ScreenCast, in `screencast/portal.rs`
 //! - Screenshot, in `screenshot/portal.rs`
 //! - GlobalShortcuts, in `app_shortcuts/portal.rs`
+//! - RemoteDesktop, in `remote_desktop/portal.rs`
+//! - InputCapture, in `input_capture/portal.rs`
 //!
 //! The D-Bus side runs on a thread of its own and only translates: requests go to the compositor, which asks the user and
 //! answers.
@@ -24,9 +26,11 @@ use smithay::reexports::calloop::channel::{Channel, Event as ChannelEvent, Sende
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, ObjectServer, OwnedObjectPath, OwnedVariant, Variant, interface};
 
+use crate::app_shortcuts::portal::{self as shortcuts, ShortcutsPortal, ShortcutsRequest};
+use crate::input_capture::portal::{self as input_capture, InputCapturePortal, InputCaptureRequest};
+use crate::remote_desktop::portal::{RemoteDesktopPortal, RemoteDesktopRequest};
 use crate::screencast::portal::{ScreenCastPortal, StartRequest};
 use crate::screenshot::portal::{ColorRequest, ScreenshotPortal, ShotRequest};
-use crate::app_shortcuts::portal::{self as shortcuts, ShortcutsPortal, ShortcutsRequest};
 use crate::state::Ri3;
 
 pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.ri3";
@@ -55,6 +59,8 @@ pub enum ToCompositor {
     Screenshot(ShotRequest),
     Color(ColorRequest),
     Shortcuts(ShortcutsRequest),
+    RemoteDesktop(RemoteDesktopRequest),
+    InputCapture(InputCaptureRequest),
     /// The app (or the frontend) gave up waiting for the answer to this request.
     CancelRequest { handle: String },
     /// The app closed the session, or is gone.
@@ -72,6 +78,7 @@ pub enum ToPortal {
     /// Unexport a session object.
     RemoveSession(String),
     Shortcuts(shortcuts::Signal),
+    InputCapture(input_capture::Signal),
     /// Everything before this was sent.
     Flush(std::sync::mpsc::Sender<()>),
 }
@@ -144,6 +151,8 @@ impl Ri3 {
             ToCompositor::Shortcuts(request) => self.shortcuts_request(request),
             ToCompositor::Screenshot(request) => self.screenshot_request(request),
             ToCompositor::Color(request) => self.color_request(request),
+            ToCompositor::RemoteDesktop(request) => self.remote_desktop_request(request),
+            ToCompositor::InputCapture(request) => self.input_capture_request(request),
             ToCompositor::CancelRequest { handle } => {
                 self.cancel_waiting_screenshots(&handle);
                 self.cancel_questions(|q| q.handle() == handle);
@@ -151,15 +160,23 @@ impl Ri3 {
             ToCompositor::CloseSession { session } => {
                 self.cancel_questions(|q| q.session() == Some(&session));
                 self.close_casts(&session);
+                self.close_remote_desktop(&session);
+                self.close_input_capture(&session);
                 self.app_shortcuts.close_sessions(|s| s.handle == session);
             }
             ToCompositor::FrontendGone { name } => {
                 tracing::info!("xdg-desktop-portal is gone");
                 // Nobody waits for the answers anymore. Screen casts go on: their streams do not need it.
                 self.cancel_questions(|_| true);
+                self.end_all_remote_desktop("xdg-desktop-portal is gone");
+                self.end_all_input_capture("xdg-desktop-portal is gone");
                 self.app_shortcuts.close_sessions(|s| s.frontend == name);
             }
-            ToCompositor::Unavailable => self.app_shortcuts.close_sessions(|_| true),
+            ToCompositor::Unavailable => {
+                self.end_all_remote_desktop("desktop portal unavailable");
+                self.end_all_input_capture("desktop portal unavailable");
+                self.app_shortcuts.close_sessions(|_| true);
+            }
         }
     }
 
@@ -173,6 +190,8 @@ impl Ri3 {
     pub fn end_portals(&mut self) {
         self.release_shortcuts();
         if !self.restarting {
+            self.end_all_remote_desktop("ri3 exits");
+            self.end_all_input_capture("ri3 exits");
             self.end_casts("ri3 exits");
             self.end_shortcut_sessions();
             self.delete_screenshots();
@@ -204,10 +223,13 @@ async fn run(
         frontend: Arc::default(),
         connection: Arc::new(OnceLock::new()),
     };
+    let cast_sources = Arc::default();
     let mut builder = zbus::connection::Builder::session()
-        .serve_at(OBJECT_PATH, ScreenCastPortal::new(sessions.clone()))
+        .serve_at(OBJECT_PATH, ScreenCastPortal::new(sessions.clone(), Arc::clone(&cast_sources)))
         .serve_at(OBJECT_PATH, ScreenshotPortal::new(sessions.clone()))
-        .serve_at(OBJECT_PATH, ShortcutsPortal::new(sessions.clone()));
+        .serve_at(OBJECT_PATH, ShortcutsPortal::new(sessions.clone()))
+        .serve_at(OBJECT_PATH, RemoteDesktopPortal::new(sessions.clone(), cast_sources))
+        .serve_at(OBJECT_PATH, InputCapturePortal::new(sessions.clone()));
     for session in &restored {
         builder = builder.serve_at(session.handle.as_str(), sessions.object(&session.handle));
     }
@@ -263,6 +285,7 @@ async fn run(
             }
             ToPortal::RemoveSession(path) => sessions.remove(connection.object_server(), &path).await,
             ToPortal::Shortcuts(signal) => shortcuts::emit(&connection, signal).await,
+            ToPortal::InputCapture(signal) => input_capture::emit(&connection, signal).await,
             ToPortal::Flush(done) => drop(done.send(())),
         }
     }

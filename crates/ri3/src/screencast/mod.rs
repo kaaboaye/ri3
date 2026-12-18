@@ -55,6 +55,21 @@ use crate::state::Ri3;
 /// How long a new stream may take to show up in PipeWire.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Pending `Start` reply waiting for PipeWire to assign a node ID.
+enum CastReply {
+    ScreenCast {
+        reply: oneshot::Sender<StartOutcome>,
+        info: StreamInfo,
+        persist_mode: u32,
+        restore: Option<String>,
+    },
+    RemoteDesktop {
+        approved: crate::remote_desktop::ApprovedCast,
+        info: StreamInfo,
+        cast_restore: Option<String>,
+    },
+}
+
 /// A running screen cast: one PipeWire stream.
 struct Cast {
     id: u64,
@@ -78,7 +93,7 @@ struct Cast {
     /// Frames sent.
     frames: u64,
     /// `Start`'s answer, sent once the stream has a PipeWire node.
-    reply: Option<(oneshot::Sender<StartOutcome>, StreamInfo, u32, Option<String>)>,
+    reply: Option<CastReply>,
     started: Instant,
     label: String,
     app_id: String,
@@ -132,6 +147,10 @@ impl ScreenCast {
     /// Whether a cast draws the pointer into its frames.
     pub fn shows_cursor(&self) -> bool {
         self.casts.iter().any(|cast| cast.cursor)
+    }
+
+    pub fn instance(&self) -> &str {
+        &self.instance
     }
 }
 
@@ -245,7 +264,8 @@ impl Ri3 {
 
     /// Starts streaming `target` for `request`; `Start` is answered once PipeWire knows the stream.
     pub fn begin_cast(&mut self, request: StartRequest, target: Target) {
-        let id = match self.create_cast(&request, target.clone()) {
+        let cursor = request.options.cursor_mode & portal::CURSOR_EMBEDDED != 0;
+        let id = match self.create_cast(&request.session, &request.app_id, cursor, target.clone()) {
             Ok(id) => id,
             Err(err) => {
                 tracing::warn!(%err, "screen cast cannot start");
@@ -258,12 +278,74 @@ impl Ri3 {
         let restore = (request.options.persist_mode != 0)
             .then(|| target::restore_data(&self.tree, &target, &self.screencast.instance));
         if let Some(cast) = self.screencast.casts.iter_mut().find(|c| c.id == id) {
-            cast.reply = Some((request.reply, info, request.options.persist_mode, restore));
+            cast.reply = Some(CastReply::ScreenCast {
+                reply: request.reply,
+                info,
+                persist_mode: request.options.persist_mode,
+                restore,
+            });
         }
         self.check_casts();
     }
 
-    fn create_cast(&mut self, request: &StartRequest, target: Target) -> Result<u64, String> {
+    /// Starts streaming `target` for a combined RemoteDesktop + ScreenCast session.
+    pub fn create_cast_for_remote_desktop(
+        &mut self,
+        session: String,
+        app_id: String,
+        options: portal::SourceOptions,
+        target: Target,
+        approved: crate::remote_desktop::ApprovedCast,
+        cast_restore: Option<String>,
+    ) {
+        let cursor = options.cursor_mode & portal::CURSOR_EMBEDDED != 0;
+        let id = match self.create_cast(&session, &app_id, cursor, target) {
+            Ok(id) => id,
+            Err(err) => {
+                tracing::warn!(%err, "remote desktop cast cannot start");
+                let _ = approved.request.reply.send(crate::remote_desktop::portal::StartOutcome::Failed(err));
+                return;
+            }
+        };
+        tracing::info!(id, session = %session, "remote desktop screen cast starting");
+        let info = self.cast_stream_info(id);
+        if let Some(cast) = self.screencast.casts.iter_mut().find(|c| c.id == id) {
+            cast.reply = Some(CastReply::RemoteDesktop { approved, info, cast_restore });
+        }
+        self.check_casts();
+    }
+
+    /// Logical rectangle of a PipeWire stream node belonging to `session`, for mapping absolute remote coordinates.
+    pub fn cast_rect_for_node(&self, session: &str, node_id: u32) -> Option<Rect> {
+        let cast = self
+            .screencast
+            .casts
+            .iter()
+            .find(|c| c.session == session && c.stream.node_id() == Some(node_id))?;
+        Some(self.cast_source(&cast.target).map_or(cast.geometry.rect, |(_, g)| g.rect))
+    }
+
+    /// EIS absolute coordinate regions for the casts belonging to `session`.
+    pub fn cast_regions_for_session(&self, session: &str) -> Vec<crate::eis::EisRegion> {
+        self.screencast
+            .casts
+            .iter()
+            .filter(|c| c.session == session)
+            .map(|c| {
+                let geo = self.cast_source(&c.target).map_or(c.geometry, |(_, g)| g);
+                crate::eis::EisRegion {
+                    offset_x: geo.rect.x.max(0) as u32,
+                    offset_y: geo.rect.y.max(0) as u32,
+                    width: geo.rect.width.max(1) as u32,
+                    height: geo.rect.height.max(1) as u32,
+                    scale: geo.scale as f32,
+                    mapping_id: Some(c.id.to_string()),
+                }
+            })
+            .collect()
+    }
+
+    fn create_cast(&mut self, session: &str, app_id: &str, cursor: bool, target: Target) -> Result<u64, String> {
         let (_, geometry) = self.cast_source(&target).ok_or("nothing to show")?;
         if self.screencast.pipewire.as_ref().is_none_or(|(pw, _)| pw.failed.get()) {
             if let Some((_, token)) = self.screencast.pipewire.take() {
@@ -292,9 +374,9 @@ impl Ri3 {
         )?;
         self.screencast.casts.push(Cast {
             id,
-            session: request.session.clone(),
+            session: session.to_string(),
             target,
-            cursor: request.options.cursor_mode & portal::CURSOR_EMBEDDED != 0,
+            cursor,
             stream,
             picture: None,
             unfinished: None,
@@ -307,7 +389,7 @@ impl Ri3 {
             reply: None,
             started: Instant::now(),
             label,
-            app_id: request.app_id.clone(),
+            app_id: app_id.to_string(),
         });
         // From now on layouts include what the cast shows.
         self.apply_layout();
@@ -379,19 +461,28 @@ impl Ri3 {
     }
 
     /// Answers `Start` for streams that got their node, and ends casts whose stream or target is gone.
-    fn check_casts(&mut self) {
+    pub fn check_casts(&mut self) {
         let mut ended = Vec::new();
+        let mut ready_rd = Vec::new();
         for cast in &mut self.screencast.casts {
             let state = cast.stream.state();
             if let Some(node) = cast.stream.node_id()
                 && cast.reply.is_some()
                 && matches!(state, State::Paused | State::Streaming)
             {
-                let (reply, mut info, persist_mode, restore) = cast.reply.take().expect("checked");
-                info.node_id = node;
-                tracing::info!(id = cast.id, node, target = %cast.label, app = %cast.app_id, "screen cast started");
-                if reply.send(StartOutcome::Started { streams: vec![info], persist_mode, restore }).is_err() {
-                    ended.push((cast.id, "the app stopped waiting".to_string()));
+                match cast.reply.take().expect("checked") {
+                    CastReply::ScreenCast { reply, mut info, persist_mode, restore } => {
+                        info.node_id = node;
+                        tracing::info!(id = cast.id, node, target = %cast.label, app = %cast.app_id, "screen cast started");
+                        if reply.send(StartOutcome::Started { streams: vec![info], persist_mode, restore }).is_err() {
+                            ended.push((cast.id, "the app stopped waiting".to_string()));
+                        }
+                    }
+                    CastReply::RemoteDesktop { approved, mut info, cast_restore } => {
+                        info.node_id = node;
+                        tracing::info!(id = cast.id, node, target = %cast.label, app = %cast.app_id, "remote desktop cast started");
+                        ready_rd.push((approved, info, cast_restore));
+                    }
                 }
             }
             if let State::Gone(why) = &state {
@@ -399,6 +490,9 @@ impl Ri3 {
             } else if cast.reply.is_some() && cast.started.elapsed() >= START_TIMEOUT {
                 ended.push((cast.id, "PipeWire did not set up the stream".into()));
             }
+        }
+        for (approved, info, cast_restore) in ready_rd {
+            self.activate_remote_desktop(approved.request, vec![info], approved.remember, cast_restore);
         }
         for (id, why) in ended {
             self.end_cast(id, Some(&why));
@@ -417,11 +511,21 @@ impl Ri3 {
         let Some(i) = self.screencast.casts.iter().position(|c| c.id == id) else { return };
         let cast = self.screencast.casts.remove(i);
         tracing::info!(id, target = %cast.label, reason = reason.unwrap_or("closed by the app"), "screen cast ended");
-        if let Some((reply, ..)) = cast.reply {
-            let _ = reply.send(StartOutcome::Failed(reason.unwrap_or("closed").to_string()));
+        if let Some(reply) = cast.reply {
+            let msg = reason.unwrap_or("closed").to_string();
+            match reply {
+                CastReply::ScreenCast { reply, .. } => drop(reply.send(StartOutcome::Failed(msg))),
+                CastReply::RemoteDesktop { approved, .. } => {
+                    drop(approved.request.reply.send(crate::remote_desktop::portal::StartOutcome::Failed(msg)));
+                }
+            }
         }
         if reason.is_some() && !self.screencast.casts.iter().any(|c| c.session == cast.session) {
-            self.tell_portal(ToPortal::SessionClosed(cast.session));
+            if let Some(rd_id) = self.remote_desktop.sessions.iter().find(|s| s.session == cast.session).map(|s| s.id) {
+                self.end_remote_desktop_by_id(rd_id, reason);
+            } else {
+                self.tell_portal(ToPortal::SessionClosed(cast.session));
+            }
         }
         // Nothing to keep between casts: the PipeWire connection, its thread and cursor images go.
         drop(cast.stream);

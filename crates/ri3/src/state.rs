@@ -113,6 +113,12 @@ pub struct Ri3 {
     pub screenshots: crate::screenshot::Screenshots,
     /// Shortcuts of apps that work everywhere.
     pub app_shortcuts: crate::app_shortcuts::AppShortcuts,
+    /// Emulated Input Server (EIS / libei) connections for RemoteDesktop and InputCapture.
+    pub eis: crate::eis::EisServer,
+    /// RemoteDesktop portal sessions.
+    pub remote_desktop: crate::remote_desktop::RemoteDesktop,
+    /// InputCapture portal sessions.
+    pub input_capture: crate::input_capture::InputCapture,
     /// Questions on the screen.
     pub prompts: crate::prompt::Prompts,
 
@@ -231,6 +237,7 @@ impl Ri3 {
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(Default::default(), 600, 25)?;
         seat.add_pointer();
+        seat.add_touch();
 
         let display_name = options.supervisor.map(crate::agent::display_name);
         let socket_name = Self::listen_wayland(display, &loop_handle, keeper.as_ref(), display_name.as_deref())?;
@@ -336,6 +343,9 @@ impl Ri3 {
             screencast: Default::default(),
             screenshots: Default::default(),
             app_shortcuts: Default::default(),
+            eis: Default::default(),
+            remote_desktop: Default::default(),
+            input_capture: Default::default(),
             prompts: Default::default(),
             compositor_state,
             xdg_shell_state,
@@ -464,6 +474,7 @@ impl Ri3 {
     }
 
     pub fn scene(&mut self) -> (Scene<'_>, &mut Backend) {
+        self.sync_portal_indicators();
         let pointer = self.seat.get_pointer().unwrap().current_location();
         (
             Scene {

@@ -145,6 +145,8 @@ impl Ri3 {
             Some(MessageType::Ri3ScreenCast) => json(&self.handle_screencast_ipc(payload)),
             Some(MessageType::Ri3Screenshot) => json(&self.handle_screenshot_ipc(payload)),
             Some(MessageType::Ri3Shortcuts) => json(&self.handle_shortcuts_ipc(payload)),
+            Some(MessageType::Ri3RemoteDesktop) => json(&self.handle_remote_desktop_ipc(payload)),
+            Some(MessageType::Ri3InputCapture) => json(&self.handle_input_capture_ipc(payload)),
             Some(MessageType::Ri3Timings) => self.timings_reply(payload),
             // SYNC is an X11 mechanism.
             Some(MessageType::Sync) | None => json(&reply::Success { success: false }),

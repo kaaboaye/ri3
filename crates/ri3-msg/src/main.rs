@@ -20,7 +20,7 @@ fn help() -> ExitCode {
          Runs an i3 command in ri3 (`ri3-msg 'workspace 3'`) or asks for something:\n\
          \x20 -t get_tree | get_workspaces | get_outputs | get_marks | get_config | get_version |\n\
          \x20    get_bar_config | get_binding_modes | get_binding_state | send_tick | screencast |\n\
-         \x20    screenshot | shortcuts | timings\n\
+         \x20    screenshot | shortcuts | remote-desktop | input-capture | timings\n\
          \x20 -t subscribe -m '[\"window\",\"workspace\"]'    follow events{}",
         ri3_ipc::guide_hint()
     );
@@ -48,6 +48,10 @@ fn message_type(name: &str) -> Option<u32> {
         "shortcuts" => Ri3Shortcuts,
         // ri3 extension: apps that want a screenshot or a color.
         "screenshot" => Ri3Screenshot,
+        // ri3 extension: RemoteDesktop portal sessions and consent prompt.
+        "remote-desktop" => Ri3RemoteDesktop,
+        // ri3 extension: InputCapture portal sessions and consent prompt.
+        "input-capture" => Ri3InputCapture,
         // ri3 extension: how long the last changes took to get on screen, and what they waited for.
         "timings" => Ri3Timings,
         _ => return None,

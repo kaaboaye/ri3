@@ -155,8 +155,15 @@ impl Ri3 {
         self.user_activity(true);
         self.restore_pointer_cursor_from_tablet();
         self.pointer_used();
+        if !self.remote_desktop.injecting && !self.lock.locked && self.input_capture.is_capturing() {
+            self.input_capture_forward_motion(delta.x, delta.y);
+            return;
+        }
         let pointer = self.seat.get_pointer().unwrap();
         let current = pointer.current_location();
+        if !self.remote_desktop.injecting && self.input_capture_check_barrier(current, current + delta) {
+            return;
+        }
         let target = self.clamp_to_outputs(current, current + delta);
         if self.mouse.drag.is_some() || self.lock.locked {
             return self.pointer_moved(target, time);
@@ -297,6 +304,10 @@ impl Ri3 {
         }
         self.user_activity(pressed);
         self.pointer_used();
+        if !self.remote_desktop.injecting && !self.lock.locked && self.input_capture.is_capturing() {
+            self.input_capture_forward_button(button, pressed);
+            return;
+        }
         if !pressed {
             self.release_shortcut_input(&Input::Button(i3_button(button)), time);
         }
@@ -329,6 +340,21 @@ impl Ri3 {
         if self.prompts.is_open() {
             self.mouse.consumed.push(button);
             return self.prompt_click(location);
+        }
+        if pressed
+            && !self.remote_desktop.injecting
+            && let Some(target) = self.prompts.indicator.hit_stop(location)
+        {
+            match target {
+                crate::prompt::indicator::StopTarget::RemoteDesktop(id) => {
+                    self.end_remote_desktop_by_id(id, Some("stopped by the user"));
+                }
+                crate::prompt::indicator::StopTarget::InputCapture(id) => {
+                    self.end_input_capture_by_id(id, Some("stopped by the user"));
+                }
+            }
+            self.mouse.consumed.push(button);
+            return;
         }
         if pressed && self.outside_popup_grab(location) == Some(true) {
             self.mouse.consumed.push(button);
@@ -441,6 +467,10 @@ impl Ri3 {
     pub fn pointer_axis(&mut self, frame: AxisFrame) {
         self.user_activity(true);
         self.pointer_used();
+        if !self.remote_desktop.injecting && !self.lock.locked && self.input_capture.is_capturing() {
+            self.input_capture_forward_axis(&frame);
+            return;
+        }
         let pointer = self.seat.get_pointer().unwrap();
         if self.mouse.drag.is_some() || (self.prompts.is_open() && !self.lock.locked) {
             return;

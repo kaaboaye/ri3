@@ -1819,6 +1819,7 @@ dependencies = [
  "pipewire",
  "png",
  "regex",
+ "reis",
  "ri3-config",
  "ri3-icons",
  "ri3-ipc",

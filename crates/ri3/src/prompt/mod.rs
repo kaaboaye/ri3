@@ -2,7 +2,9 @@
 //! it gets all keys and clicks, and no binding runs. Nothing is asked while the session is locked; locking takes open
 //! questions back.
 
+pub mod consent;
 pub mod draw;
+pub mod indicator;
 
 use std::collections::VecDeque;
 
@@ -21,6 +23,9 @@ use crate::screenshot::color::ColorPicker;
 use crate::screenshot::portal::{ColorRequest, Outcome, ShotRequest};
 use crate::app_shortcuts::question::{Asked, KeyList};
 use crate::app_shortcuts::trigger::Trigger;
+use crate::input_capture::portal::{StartOutcome as CaptureOutcome, StartRequest as CaptureRequest};
+use crate::remote_desktop::ApprovedCast;
+use crate::remote_desktop::portal::{StartOutcome as RemoteOutcome, StartRequest as RemoteRequest};
 use crate::state::Ri3;
 use crate::text::Text;
 
@@ -34,6 +39,12 @@ pub enum Question {
     Color(ColorRequest),
     /// Which keys an app gets.
     Shortcuts(Asked),
+    /// Whether an app may remotely control the desktop.
+    RemoteDesktop(RemoteRequest),
+    /// What to share for a combined RemoteDesktop + ScreenCast session.
+    RemoteDesktopCast(ApprovedCast),
+    /// Whether an app may capture input at screen edges.
+    InputCapture(CaptureRequest),
 }
 
 impl Question {
@@ -44,6 +55,9 @@ impl Question {
             Question::Screenshot(request) => &request.handle,
             Question::Color(request) => &request.handle,
             Question::Shortcuts(asked) => asked.request.as_ref().map_or("", |r| &r.handle),
+            Question::RemoteDesktop(request) => &request.handle,
+            Question::RemoteDesktopCast(approved) => &approved.request.handle,
+            Question::InputCapture(request) => &request.handle,
         }
     }
 
@@ -51,6 +65,9 @@ impl Question {
         match self {
             Question::Cast(request) => Some(&request.session),
             Question::Shortcuts(asked) => asked.request.as_ref().map(|r| r.session.as_str()),
+            Question::RemoteDesktop(request) => Some(&request.session),
+            Question::RemoteDesktopCast(approved) => Some(&approved.request.session),
+            Question::InputCapture(request) => Some(&request.session),
             Question::Screenshot(_) | Question::Color(_) => None,
         }
     }
@@ -67,6 +84,7 @@ pub enum View {
     Picker(screencast::Picker),
     Color(ColorPicker),
     KeyList(KeyList),
+    Consent(consent::Consent),
 }
 
 /// What a key or click did.
@@ -85,8 +103,10 @@ pub enum Action {
     Move(i32, i32),
     /// These keys were pressed for the shortcut being changed.
     Keys(Trigger),
-    /// The app gets the shortcuts as listed.
+    /// The app gets the shortcuts as listed, or one-shot portal consent.
     Allow,
+    /// Portal consent granted with explicit user choice to remember (`restore_token`).
+    AllowPersist,
     /// The app gets nothing and need not ask again.
     Never,
 }
@@ -107,6 +127,8 @@ pub struct Prompts {
     open: Option<(Question, View)>,
     waiting: VecDeque<Question>,
     solids: Solids,
+    pub indicator: indicator::Indicator,
+    pub indicator_pills: Vec<indicator::Pill>,
 }
 
 impl Prompts {
@@ -133,7 +155,7 @@ impl Prompts {
         }
     }
 
-    /// The elements of the open question on an output, front to back.
+    /// The elements of the open question (and active portal indicator pills) on an output, front to back.
     pub fn elements<R>(
         &mut self,
         renderer: &mut R,
@@ -147,12 +169,26 @@ impl Prompts {
         R: Renderer + ImportAll + ImportMem,
         R::TextureId: Send + Clone + Texture + 'static,
     {
-        let Some((_, view)) = &mut self.open else { return Vec::new() };
+        if self.open.is_none() && self.indicator_pills.is_empty() {
+            self.indicator.clear();
+            return Vec::new();
+        }
         let mut canvas = Canvas::new(output, rect, origin, font, text, &mut self.solids);
-        match view {
-            View::Picker(picker) => picker.draw(&mut canvas),
-            View::Color(picker) => picker.draw(&mut canvas),
-            View::KeyList(list) => list.draw(&mut canvas),
+        if let Some((_, view)) = &mut self.open {
+            match view {
+                View::Picker(picker) => picker.draw(&mut canvas),
+                View::Color(picker) => picker.draw(&mut canvas),
+                View::KeyList(list) => list.draw(&mut canvas),
+                View::Consent(consent) => consent.draw(&mut canvas),
+            }
+            if !self.indicator_pills.is_empty() {
+                canvas.behind();
+            }
+        }
+        if !self.indicator_pills.is_empty() {
+            self.indicator.draw(&mut canvas, &self.indicator_pills);
+        } else {
+            self.indicator.clear();
         }
         canvas.elements(renderer)
     }
@@ -180,6 +216,9 @@ impl Ri3 {
                     Some(View::Color(ColorPicker::new(app, at)))
                 }
                 Question::Shortcuts(asked) => Some(View::KeyList(self.shortcuts_list(asked))),
+                Question::RemoteDesktop(request) => Some(View::Consent(self.remote_desktop_consent(request))),
+                Question::RemoteDesktopCast(approved) => self.remote_desktop_cast_picker(approved).map(View::Picker),
+                Question::InputCapture(request) => Some(View::Consent(self.input_capture_consent(request))),
             };
             let Some(view) = view else {
                 self.refuse(question);
@@ -217,6 +256,9 @@ impl Ri3 {
             Question::Screenshot(request) => drop(request.reply.send(Outcome::Cancelled)),
             Question::Color(request) => drop(request.reply.send(Outcome::Cancelled)),
             Question::Shortcuts(asked) => self.refuse_shortcuts(asked, false),
+            Question::RemoteDesktop(request) => drop(request.reply.send(RemoteOutcome::Cancelled)),
+            Question::RemoteDesktopCast(approved) => drop(approved.request.reply.send(RemoteOutcome::Cancelled)),
+            Question::InputCapture(request) => drop(request.reply.send(CaptureOutcome::Cancelled)),
         }
     }
 
@@ -251,7 +293,13 @@ impl Ri3 {
             }
             Action::Keys(trigger) => return self.change_listed_keys(trigger),
             Action::Move(dx, dy) => return self.nudge_pointer(dx, dy),
-            Action::Cancel | Action::Choose(_) | Action::Area(_) | Action::Point(_) | Action::Allow | Action::Never => {}
+            Action::Cancel
+            | Action::Choose(_)
+            | Action::Area(_)
+            | Action::Point(_)
+            | Action::Allow
+            | Action::AllowPersist
+            | Action::Never => {}
         }
         let Some((question, view)) = self.prompts.open.take() else { return };
         // The window under the pointer changes it as it likes.
@@ -268,6 +316,21 @@ impl Ri3 {
             (Question::Color(request), _, Action::Point(at)) => self.answer_color(request, at),
             (Question::Shortcuts(asked), View::KeyList(list), Action::Allow) => self.allow_shortcuts(asked, list),
             (Question::Shortcuts(asked), _, Action::Never) => self.refuse_shortcuts(asked, true),
+            (Question::RemoteDesktop(request), View::Consent(_), Action::Allow) => {
+                self.allow_remote_desktop(request, false);
+            }
+            (Question::RemoteDesktop(request), View::Consent(_), Action::AllowPersist) => {
+                self.allow_remote_desktop(request, true);
+            }
+            (Question::RemoteDesktopCast(approved), View::Picker(picker), Action::Choose(i)) => {
+                self.begin_remote_desktop_cast(approved, picker.candidates[i].target.clone());
+            }
+            (Question::InputCapture(request), View::Consent(_), Action::Allow) => {
+                self.allow_input_capture(request, false);
+            }
+            (Question::InputCapture(request), View::Consent(_), Action::AllowPersist) => {
+                self.allow_input_capture(request, true);
+            }
             (question, ..) => self.refuse(question),
         }
         self.ask_next();
@@ -279,6 +342,7 @@ impl Ri3 {
             Some((_, View::Picker(picker))) => picker.key(key.sym),
             Some((_, View::Color(picker))) => picker.key(key.sym),
             Some((_, View::KeyList(list))) => list.key(key),
+            Some((_, View::Consent(consent))) => consent.key(key.sym),
             None => Action::None,
         };
         self.prompt_action(action);
@@ -297,6 +361,7 @@ impl Ri3 {
             Some((_, View::Picker(picker))) => picker.click(at),
             Some((_, View::Color(_))) => Action::Point(at),
             Some((_, View::KeyList(list))) => list.click(at),
+            Some((_, View::Consent(consent))) => consent.click(at),
             None => Action::None,
         };
         self.prompt_action(action);
@@ -319,5 +384,37 @@ impl Ri3 {
             let action = picker.release(at);
             self.prompt_action(action);
         }
+    }
+
+    /// Refreshes the on-screen status pills for active RemoteDesktop and InputCapture sessions.
+    pub fn sync_portal_indicators(&mut self) {
+        if !self.remote_desktop.is_active() && !self.input_capture.has_enabled() {
+            self.prompts.indicator_pills.clear();
+            return;
+        }
+        let mut pills = Vec::new();
+        for s in &self.remote_desktop.sessions {
+            let app = if s.app_id.is_empty() { "an app" } else { &s.app_id };
+            pills.push(indicator::Pill {
+                label: format!("Remote control: {app} · Super+Esc to stop"),
+                urgent: true,
+                stop: indicator::StopTarget::RemoteDesktop(s.id),
+            });
+        }
+        let active_capture = self.input_capture.active_session();
+        for s in &self.input_capture.sessions {
+            if !s.started || !s.enabled {
+                continue;
+            }
+            let app = if s.app_id.is_empty() { "an app" } else { &s.app_id };
+            let capturing = active_capture == Some(s.session.as_str());
+            let label = if capturing {
+                format!("Input captured: {app} · Super+Esc to release")
+            } else {
+                format!("Input capture armed: {app}")
+            };
+            pills.push(indicator::Pill { label, urgent: capturing, stop: indicator::StopTarget::InputCapture(s.id) });
+        }
+        self.prompts.indicator_pills = pills;
     }
 }
