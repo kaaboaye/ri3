@@ -110,8 +110,8 @@ impl WaylandDndGrabHandler for Ri3 {
 }
 
 impl DndGrabHandler for Ri3 {
-    fn dropped(&mut self, _: Option<DndTarget<'_, Self>>, validated: bool, _: Seat<Self>, location: Point<f64, Logical>) {
-        self.toplevel_drag_dropped(validated, location);
+    fn dropped(&mut self, _: Option<DndTarget<'_, Self>>, _: bool, _: Seat<Self>, location: Point<f64, Logical>) {
+        self.toplevel_drag_dropped(location);
         self.drag_ended();
     }
 

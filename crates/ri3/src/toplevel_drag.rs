@@ -6,9 +6,11 @@
 //!
 //! When the user drops the window outside an accepting drop target (such as empty workspace or another application),
 //! the compositor emits `wl_data_source.dnd_drop_performed` before `wl_data_source.cancelled` (so the client keeps the
-//! detached window rather than reverting it) and tiles the window where i3 would place a new window under the pointer,
-//! unless it was already floating before the drag. When dropped onto an accepting target (such as the browser's tab bar),
-//! the target handles the drop and absorbs or closes the dragged window. When the drag is cancelled without a drop
+//! detached window rather than reverting it). Whenever the dragged window is still mapped at drop time — whether the
+//! drop target rejected the offer or accepted it without absorbing the window (e.g. dropping a Chromium tab over its
+//! own web content area) — ri3 tiles it where i3 would place a new window under the pointer, unless it was already
+//! floating before the drag. When dropped onto a target that absorbs or closes the dragged window (such as the
+//! browser's tab bar), the target unmaps or destroys the dragged window. When the drag is cancelled without a drop
 //! (Escape, screen lock), `wl_data_source.cancelled` is emitted without `dnd_drop_performed` so the client reverts, and
 //! an existing window dragged from a tile returns to tiling (or its previous floating position).
 
@@ -61,7 +63,7 @@ pub struct ToplevelDrag {
 }
 
 enum PendingEnd {
-    Drop { attached: Attached, validated: bool, location: Point<f64, Logical> },
+    Drop { attached: Attached, location: Point<f64, Logical> },
     Cancel { attached: Attached },
 }
 
@@ -351,9 +353,8 @@ impl Ri3 {
         self.toplevel_drag.prune();
         if let Some(end) = self.toplevel_drag.pending_end.take() {
             match end {
-                PendingEnd::Drop { attached, validated, location } => {
-                    if !validated
-                        && !attached.was_floating
+                PendingEnd::Drop { attached, location } => {
+                    if !attached.was_floating
                         && let Some(con) = self.surface_con(&attached.surface)
                     {
                         let (x, y) = (location.x.floor() as i32, location.y.floor() as i32);
@@ -396,15 +397,15 @@ impl Ri3 {
         }
     }
 
-    /// Finishes an active toplevel drag on drop (`validated` says whether a drop target accepted the offer).
+    /// Finishes an active toplevel drag on drop.
     /// Runs while smithay holds the pointer lock, so layout updates are deferred to [`Ri3::update_toplevel_drag`].
-    pub fn toplevel_drag_dropped(&mut self, validated: bool, location: Point<f64, Logical>) {
+    pub fn toplevel_drag_dropped(&mut self, location: Point<f64, Logical>) {
         let Some(active_id) = self.toplevel_drag.active.take() else { return };
         let Some(entry) = self.toplevel_drag.drags.get_mut(&active_id) else { return };
         entry.phase = DragPhase::Ended;
         entry.has_attached.store(false, Ordering::Relaxed);
         if let Some(attached) = entry.attached.take() {
-            self.toplevel_drag.pending_end = Some(PendingEnd::Drop { attached, validated, location });
+            self.toplevel_drag.pending_end = Some(PendingEnd::Drop { attached, location });
         }
     }
 
