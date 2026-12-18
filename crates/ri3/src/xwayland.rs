@@ -230,6 +230,11 @@ fn latest_configure(surface: &X11Surface) -> Rectangle<i32, Logical> {
     surface.buffered_configure().or(surface.pending_configure()).unwrap_or(surface.last_configure())
 }
 
+/// Whether configuring `surface` to `rect` changes its size.
+pub fn will_resize(surface: &X11Surface, rect: Rect) -> bool {
+    rect.width > 0 && rect.height > 0 && latest_configure(surface).size != (rect.width, rect.height).into()
+}
+
 /// What [`configure`] asked an X11 window for.
 pub struct Configured {
     pub serial: u32,
@@ -561,12 +566,21 @@ impl Ri3 {
 
     /// Configures a new X11 window to its container's geometry while still unmapped, then maps it. Returns `false` if
     /// mapping failed and the window was dropped.
-    pub(crate) fn map_x11_in_place(&mut self, id: ri3_tree::WindowId, con: ConId) -> bool {
+    pub(crate) fn map_x11_in_place(&mut self, id: ri3_tree::WindowId, con: ConId, hold_commits: bool) -> bool {
         let Some(x11) = self.windows.get(id).and_then(|w| w.x11_surface()).cloned() else { return true };
         let usable = self.usable_areas();
         self.tree.render(&usable);
         let c = self.tree.get(con);
         let rect = Rect::new(c.rect.x + c.window_rect.x, c.rect.y + c.window_rect.y, c.window_rect.width, c.window_rect.height);
+        let output = self.tree.output_of(con).map(|o| self.tree.get(o).name().to_owned());
+        let visible = self.tree.workspace_of(con).is_some_and(|ws| self.tree.is_visible_workspace(ws));
+        if hold_commits
+            && visible
+            && !x11.sync_request_supported()
+            && let Some(until) = self.x11_hold_deadline(std::time::Instant::now(), output.as_deref())
+        {
+            self.hold_x11_commits(id, until);
+        }
         if rect.width > 0 && rect.height > 0 {
             let geometry = Rectangle::new((rect.x, rect.y).into(), (rect.width, rect.height).into());
             if latest_configure(&x11) != geometry {

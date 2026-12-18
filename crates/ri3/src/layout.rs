@@ -53,6 +53,12 @@ use crate::windows::Windows;
 
 /// How long windows may take to draw themselves at a new size before the layout is shown without them.
 const TIMEOUT: Duration = Duration::from_millis(30);
+/// How long to hold back commits of a resized or newly mapped X11 window without `_NET_WM_SYNC_REQUEST` so the
+/// client finishes clearing and redrawing before Xwayland commits the buffer. On monitors in step with vblank, held
+/// up to [`X11_COMMIT_MARGIN`] before the frame deadline (costing nothing).
+const X11_HOLD_MAX: Duration = Duration::from_millis(5);
+/// Margin before a monitor's vblank render deadline to allow held X11 commits so Xwayland delivers the buffer in time.
+const X11_COMMIT_MARGIN: Duration = Duration::from_millis(2);
 /// Overrides [`TIMEOUT`] in milliseconds, for tests.
 const TIMEOUT_ENV: &str = "RI3_LAYOUT_TIMEOUT_MS";
 /// Where a frame is shown at once, how long windows are waited for to draw a new focus (and how quick they have to be
@@ -87,6 +93,10 @@ pub struct Layouts {
     /// The layout starts right after the one before was shown, with no frame drawn in between: it does not wait for a
     /// new focus, so that a stream of changes cannot hold back the picture for longer than one wait.
     chained: bool,
+    /// X11 windows without `_NET_WM_SYNC_REQUEST` whose commits are held back (`_XWAYLAND_ALLOW_COMMITS = 0`) while
+    /// they redraw a resize or initial map, and the timer that releases them.
+    x11_held_commits: Vec<WindowId>,
+    x11_commit_timer: Option<(RegistrationToken, Instant)>,
 }
 
 /// How many quick answers in a row make a slow window worth waiting for again.
@@ -139,6 +149,8 @@ impl Default for Layouts {
             slow_answers: HashMap::new(),
             held_outputs: Vec::new(),
             chained: false,
+            x11_held_commits: Vec::new(),
+            x11_commit_timer: None,
         }
     }
 }
@@ -217,6 +229,7 @@ impl Ri3 {
                 self.arm_layout_timer();
                 return;
             }
+            self.release_x11_commits();
             self.show_layout();
         }
     }
@@ -320,8 +333,62 @@ impl Ri3 {
     /// The pointer is used: a layout that waits only for windows to draw a new focus is shown now, so that the pointer
     /// meets the windows the user means, not those of the tab or workspace that is about to go.
     pub fn pointer_used(&mut self) {
+        self.release_x11_commits();
         if self.layouts.transactions.stop_waiting_for_answers() {
             self.finish_layout();
+        }
+    }
+
+    /// Until when commits of a non-sync X11 window on `output` may be held back (`_XWAYLAND_ALLOW_COMMITS = 0`) so
+    /// the client finishes drawing its resize or initial map before Xwayland commits. `None`: do not hold.
+    pub(crate) fn x11_hold_deadline(&self, now: Instant, output: Option<&str>) -> Option<Instant> {
+        if self.layouts.chained {
+            return None;
+        }
+        let wait = self.answer_wait(now, output)?;
+        let until = wait.until.checked_sub(X11_COMMIT_MARGIN)?;
+        // On a monitor in step with vblank, holding until shortly before the frame deadline costs nothing.
+        let cap = if wait.costs { X11_HOLD_MAX } else { self.layouts.timeout };
+        let until = until.min(now + cap);
+        (until > now).then_some(until)
+    }
+
+    /// Holds back Xwayland commits for `window` until `until` (or until the layout finishes or the pointer is used).
+    pub(crate) fn hold_x11_commits(&mut self, window: WindowId, until: Instant) {
+        let Some(x11) = self.windows.get(window).and_then(|w| w.x11_surface()).cloned() else { return };
+        if x11.set_commits_allowed(false).is_err() {
+            return;
+        }
+        if !self.layouts.x11_held_commits.contains(&window) {
+            self.layouts.x11_held_commits.push(window);
+        }
+        if let Some((token, at)) = self.layouts.x11_commit_timer.take() {
+            if at <= until {
+                self.layouts.x11_commit_timer = Some((token, at));
+                return;
+            }
+            self.loop_handle.remove(token);
+        }
+        let token = self.loop_handle.insert_source(Timer::from_deadline(until), |_, _, state| {
+            state.layouts.x11_commit_timer = None;
+            state.release_x11_commits();
+            TimeoutAction::Drop
+        });
+        match token {
+            Ok(token) => self.layouts.x11_commit_timer = Some((token, until)),
+            Err(_) => self.release_x11_commits(),
+        }
+    }
+
+    /// Allows Xwayland commits again for every X11 window that was held back.
+    pub(crate) fn release_x11_commits(&mut self) {
+        if let Some((token, _)) = self.layouts.x11_commit_timer.take() {
+            self.loop_handle.remove(token);
+        }
+        for id in std::mem::take(&mut self.layouts.x11_held_commits) {
+            if let Some(x11) = self.windows.get(id).and_then(|w| w.x11_surface()) {
+                let _ = x11.set_commits_allowed(true);
+            }
         }
     }
 
@@ -390,6 +457,12 @@ impl Ri3 {
         self.layouts.slow.remove(&window);
         self.layouts.focus_told.remove(&window);
         self.layouts.slow_answers.retain(|(id, _), _| *id != window);
+        self.layouts.x11_held_commits.retain(|id| *id != window);
+        if self.layouts.x11_held_commits.is_empty()
+            && let Some((token, _)) = self.layouts.x11_commit_timer.take()
+        {
+            self.loop_handle.remove(token);
+        }
         if self.layouts.transactions.forget(window, Instant::now()) {
             self.finish_layout_soon();
         } else {
@@ -407,6 +480,7 @@ impl Ri3 {
     /// Applies all held commits and shows the layout they belong to.
     fn finish_layout(&mut self) {
         self.layouts.finishing = false;
+        self.release_x11_commits();
         if let Some((timer, _)) = self.layouts.timer.take() {
             self.loop_handle.remove(timer);
         }
@@ -487,12 +561,20 @@ impl Ri3 {
         // A window gains or loses the focus that cannot be waited for (see below).
         let mut unwaited_focus = false;
         for p in &layout.windows {
-            let Some(window) = self.windows.get(p.window) else { continue };
+            let Some(window) = self.windows.get(p.window).cloned() else { continue };
             let seen = layout.is_seen(p);
             let revealed = seen && !previous.placement(p.window).is_some_and(|old| previous.is_seen(old));
             let resized = if seen { Expect::Size } else { Expect::Nothing };
-            let (serial, focus, size_changed) = if let Some(x11) = window.x11_surface() {
-                let Some(cfg) = crate::xwayland::configure(x11, p.rect, p.visible, p.fullscreen, p.focused) else {
+            let (serial, focus, size_changed) = if let Some(x11) = window.x11_surface().cloned() {
+                if seen
+                    && !x11.sync_request_supported()
+                    && !self.layouts.slow.contains(&p.window)
+                    && crate::xwayland::will_resize(&x11, p.rect)
+                    && let Some(until) = self.x11_hold_deadline(now, output_of(layout, p.window))
+                {
+                    self.hold_x11_commits(p.window, until);
+                }
+                let Some(cfg) = crate::xwayland::configure(&x11, p.rect, p.visible, p.fullscreen, p.focused) else {
                     if revealed {
                         woken.push(p.window);
                     }
@@ -511,7 +593,7 @@ impl Ri3 {
                     continue;
                 };
                 let content = self.windows.has_content(p.window);
-                let size_changed = !self.windows.is_unborn(p) && !(content && has_drawn(window, toplevel, p));
+                let size_changed = !self.windows.is_unborn(p) && !(content && has_drawn(&window, toplevel, p));
                 (u32::from(serial), focus, size_changed)
             };
             let content = self.windows.has_content(p.window);
@@ -521,7 +603,7 @@ impl Ri3 {
                 continue;
             // A window that has not drawn the last size it was asked for yet is busy with that first.
             } else if focus && seen && !self.layouts.asked.contains_key(&p.window) {
-                let in_view = self.space.element_location(window).is_some();
+                let in_view = self.space.element_location(&window).is_some();
                 let output = output_of(layout, p.window);
                 let wait = match answer_waits.iter().find(|(o, _)| *o == output) {
                     Some(&(_, wait)) => wait,
