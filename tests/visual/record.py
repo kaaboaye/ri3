@@ -6,6 +6,7 @@ See README.md.
     ./dev tests/visual/record.py                              all scenarios, into target/visual/TIME
     ./dev tests/visual/record.py --scenarios foot,x11
     ./dev tests/visual/record.py --before target/old          side by side with a ri3 built earlier
+    ./dev tests/visual/record.py --mouse                      also focus that follows the mouse
     ./dev tests/visual/record.py --analyze target/visual/…    again, recordings kept with --keep
 """
 import argparse
@@ -44,15 +45,18 @@ SCENARIOS = {
     "gtk-x11": ("foot and gtk3-demo on X11 (through Xwayland)", [FOOT, GTK_X11], GTK_X11, 0.6),
     "slow": ("a window that needs 150 ms to draw next to foot", [SLOW, FOOT], FOOT, 0.6),
 }
+# Moves the pointer as a mouse does (wlr-virtual-pointer), to thousandths of the screen.
+POINTER = "exec --no-startup-id /src/target/release/examples/protocols_client vpointer abs {x} {y}"
 
 
 class Recorder(latency.Bench):
     """latency.py's operations, noting when each command was sent instead of timing it."""
 
-    def __init__(self, desktop):
+    def __init__(self, desktop, mouse=False):
         super().__init__(desktop, emit=None)
         # What is on the screen between one mark and the next belongs to the first.
         self.marks = []
+        self.mouse = mouse
 
     def mark(self, operation=None, commands=()):
         self.marks.append({"operation": operation, "commands": list(commands), "sent": time.monotonic_ns()})
@@ -74,6 +78,11 @@ class Recorder(latency.Bench):
         self.still()
         self.mark(operation, commands)
         self.desktop.watcher.watch(commands, 0.03, self.quiet)
+        if self.mouse and operation == "six quick keys":
+            # Onto the left window and back onto the right one. ri3 does not wait for a window to draw its new focus
+            # then, as the next motion would end the wait anyway: its border can change a frame before its contents.
+            for x in (250, 750):
+                self.measure("focus by mouse", POINTER.format(x=x, y=500))
 
 
 def record(options, programs, scenario, directory):
@@ -90,7 +99,7 @@ def record(options, programs, scenario, directory):
     with open(f"{runtime}/config.d/glib-2.0/settings/keyfile", "a") as file:
         file.write("cursor-blink=false\n")
     os.environ["RI3_HEADLESS_RECORD"] = directory
-    recorder = Recorder(desktop)
+    recorder = Recorder(desktop, options.mouse)
     try:
         desktop.start()
         recorder.run(scenario, rounds=options.rounds)
@@ -119,11 +128,15 @@ def main():
     parser.add_argument("--program", default="ri3-session", help="or ri3, without the process that keeps apps")
     parser.add_argument("--size", default="1920x1080", help="of the screen")
     parser.add_argument("--config", default="", help="more lines for ri3's config")
+    parser.add_argument("--mouse", action="store_true",
+                        help="also focus by mouse (focus_follows_mouse; build the examples too: cargo build --examples)")
     parser.add_argument("--keep", action="store_true", help="keep the recordings (gigabytes) for --analyze")
     parser.add_argument("--frames", action="store_true", help="also save each operation's frames at full size")
     parser.add_argument("--no-video", action="store_true")
     parser.add_argument("--analyze", metavar="DIR", help="only analyze what was recorded there with --keep")
     options = parser.parse_args()
+    if options.mouse:
+        options.config += "\nfocus_follows_mouse yes\n"
 
     out = options.analyze or options.out or f"/src/target/visual/{time.strftime('%Y%m%d-%H%M%S')}"
     scenarios = options.scenarios.split(",")

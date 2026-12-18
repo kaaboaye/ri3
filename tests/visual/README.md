@@ -5,6 +5,7 @@ glitches (about four minutes):
     ./dev tests/visual/record.py                                all scenarios, into target/visual/TIME
     ./dev tests/visual/record.py --scenarios x11,slow --rounds 3
     ./dev tests/visual/record.py --before target/old            side by side with a ri3 built earlier
+    ./dev tests/visual/record.py --mouse                        also the focus following the mouse (needs --examples)
     ./dev tests/visual/record.py --help
 
 Run it after changes to rendering or to when things happen (frame scheduling, transactions), **and look at the sheets**:
