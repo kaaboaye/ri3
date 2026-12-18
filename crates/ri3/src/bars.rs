@@ -29,13 +29,28 @@ pub struct Bars {
     shown_by_modifier: Vec<String>,
 }
 
+impl Bars {
+    fn collect_saved(&mut self, verify: bool, mut check: impl FnMut(Pid) -> bool) -> Vec<SavedBar> {
+        if verify {
+            for bar in &mut self.processes {
+                bar.is_ri3_bar = check(bar.pid);
+            }
+        }
+        self.processes
+            .iter()
+            .filter(|bar| bar.is_ri3_bar)
+            .map(|bar| SavedBar { pid: bar.pid.as_raw_nonzero().get(), config: bar.config.clone() })
+            .collect()
+    }
+}
+
 struct Bar {
     pid: Pid,
     /// Not for bars the previous ri3 started: they are not ri3's to wait for.
     child: Option<Child>,
     /// Its config as JSON, as it got it.
     config: String,
-    /// Whether this bar was started as `ri3-bar` (survives restarts without checking `/proc` on every save).
+    /// Cached result of `runs_ri3_bar || starts_ri3_bar` from the last verified save, so routine saves avoid `/proc`.
     is_ri3_bar: bool,
 }
 
@@ -163,15 +178,6 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// Whether `bar` starts `ri3-bar` directly.
-fn bar_uses_ri3_bar(bar: &BarConfig) -> bool {
-    let Some(command) = bar.i3bar_command.as_deref() else { return true };
-    let rest = command.strip_prefix("exec ").map_or(command, str::trim_start);
-    ["i3bar", "ri3-bar"].iter().any(|name| {
-        rest.strip_prefix(name).is_some_and(|args| args.is_empty() || args.starts_with(char::is_whitespace))
-    })
-}
-
 /// The shell command that starts a bar, like i3's `"%s %s --bar_id=%s --socket=\"%s\""`.
 fn bar_command_line(bar: &BarConfig, ri3_bar: &str, socket: &Path) -> String {
     let program = match bar.i3bar_command.as_deref() {
@@ -222,13 +228,10 @@ impl Ri3 {
         self.broadcast_json(EventType::BarconfigUpdate, &json);
     }
 
-    /// Bars that go on without this ri3. When `verify` is false (routine saves), uses what was known at startup
-    /// instead of reading `/proc` on every layout change; the next ri3 checks `/proc` again when inheriting them.
-    pub fn bars_to_save(&self, verify: bool) -> Vec<SavedBar> {
-        let lasting = self.bars.processes.iter().filter(|bar| {
-            if verify { runs_ri3_bar(bar.pid) || starts_ri3_bar(bar.pid) } else { bar.is_ri3_bar }
-        });
-        lasting.map(|bar| SavedBar { pid: bar.pid.as_raw_nonzero().get(), config: bar.config.clone() }).collect()
+    /// Bars that go on without this ri3. When `verify` is true (startup and restart), checks `/proc` and caches
+    /// the result in `Bar::is_ri3_bar`; routine saves reuse that cached result without reading `/proc`.
+    pub fn bars_to_save(&mut self, verify: bool) -> Vec<SavedBar> {
+        self.bars.collect_saved(verify, |pid| runs_ri3_bar(pid) || starts_ri3_bar(pid))
     }
 
     /// Bars the previous ri3 left.
@@ -255,9 +258,8 @@ impl Ri3 {
             let mut cmd = self.session_command(&line);
             // Own process group, so stopping the bar also stops its status command.
             cmd.process_group(0);
-            let is_ri3_bar = bar_uses_ri3_bar(bar);
             match cmd.spawn() {
-                Ok(child) => self.bars.processes.push(Bar { pid: Pid::from_child(&child), child: Some(child), config, is_ri3_bar }),
+                Ok(child) => self.bars.processes.push(Bar { pid: Pid::from_child(&child), child: Some(child), config, is_ri3_bar: false }),
                 Err(err) => tracing::warn!(?err, command = %line, "failed to start bar"),
             }
         }
@@ -420,5 +422,28 @@ mod tests {
         assert!(bar_command_line(&b, "ri3-bar", socket).starts_with("exec ri3-bar -V"));
         b.i3bar_command = Some("i3bar-wrapper".into());
         assert!(bar_command_line(&b, "ri3-bar", socket).starts_with("i3bar-wrapper -V"));
+    }
+
+    #[test]
+    fn routine_saves_reuse_verified_ri3_bar_status() {
+        let mut bars = Bars::default();
+        bars.processes.push(Bar { pid: Pid::from_raw(10).unwrap(), child: None, config: "a".into(), is_ri3_bar: false });
+        bars.processes.push(Bar { pid: Pid::from_raw(20).unwrap(), child: None, config: "b".into(), is_ri3_bar: false });
+
+        let mut probes = 0;
+        let saved = bars.collect_saved(true, |pid| {
+            probes += 1;
+            pid.as_raw_nonzero().get() == 10
+        });
+        assert_eq!(probes, 2);
+        assert_eq!(saved.iter().map(|b| b.pid).collect::<Vec<_>>(), vec![10]);
+
+        // Routine save reuses the cached verification result without probing again.
+        let saved = bars.collect_saved(false, |_| {
+            probes += 1;
+            false
+        });
+        assert_eq!(probes, 2);
+        assert_eq!(saved.iter().map(|b| b.pid).collect::<Vec<_>>(), vec![10]);
     }
 }

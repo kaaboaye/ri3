@@ -507,6 +507,7 @@ impl Ri3 {
             let app_id = self.tree.get(con).window.as_ref().and_then(|w| w.class.clone());
             Some(SavedWindow { id: id.0, place, app_id, shortcuts: self.shortcuts.decision(id) })
         }));
+        let bars = self.bars_to_save(verify_bars);
         let saved = SavedRef {
             tree: self.tree.saved(),
             windows: &windows,
@@ -519,7 +520,7 @@ impl Ri3 {
             lost_output: self.keeper.as_ref().is_some_and(|k| k.lost_output),
             areas: self.areas_to_save(),
             pointer: self.seat.get_pointer().map(|p| p.current_location().into()),
-            bars: self.bars_to_save(verify_bars),
+            bars,
             keep_picture: self.lock.allows_picture(),
             off: self.output_power.names_off(),
             key_locks: self.seat.get_keyboard().map(|k| k.modifier_state()).map(|m| (m.num_lock, m.caps_lock)),
