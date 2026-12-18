@@ -13,6 +13,7 @@ Goal for speed: no action slower than on i3 without a compositor, every operatio
 
 | what | where | notes |
 | --- | --- | --- |
+| The rest of Next 1 (layouts that resize windows, xfce4-terminal tabs, opening windows), each of three models on its own, the best measured and recorded one goes in; showing a layout at once with the new part in the window's background (as on X) is tried as an option and judged on recordings | subagents "dogonić i3" (Astra, Neon, Opus) | |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
