@@ -41,9 +41,6 @@ use crate::app_shortcuts::SavedShortcuts;
 use crate::state::{ClientState, Ri3};
 use crate::windows::Windows;
 
-/// How long after a change the layout is saved; more changes meanwhile are saved along.
-const SAVE_DELAY: Duration = Duration::from_millis(500);
-
 /// The next ri3 does not take over while a key or button is down, but waits no longer than this.
 const KEYS_UP: Duration = Duration::from_secs(2);
 const KEY_CHECK: Duration = Duration::from_millis(5);
@@ -80,12 +77,14 @@ pub struct Keeper {
     when_back: bool,
     /// Windows of the previous ri3 that are not back yet.
     expected: Vec<SavedWindow>,
-    save_scheduled: bool,
+    save_pending: bool,
+    /// Reused across saves: 8-byte length prefix followed by the serialized JSON.
+    save_buffer: Vec<u8>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Saved {
-    tree: serde_json::Value,
+    tree: ri3_tree::SavedTree,
     windows: Vec<SavedWindow>,
     next_window: u64,
     /// Event serials go on from here: some clients (Chromium) expect them to grow.
@@ -115,6 +114,26 @@ struct Saved {
     #[serde(default)]
     lost_output: bool,
     #[serde(default)]
+    app_shortcuts: SavedShortcuts,
+}
+
+#[derive(Serialize)]
+struct SavedRef<'a> {
+    tree: ri3_tree::SavedTreeRef<'a>,
+    windows: &'a [SavedWindow],
+    next_window: u64,
+    serial: u32,
+    binding_mode: &'a str,
+    locked: bool,
+    sessions: Vec<SavedSession>,
+    env_before: &'a SharedEnv,
+    areas: HashMap<String, SavedArea>,
+    pointer: Option<(f64, f64)>,
+    bars: Vec<SavedBar>,
+    keep_picture: bool,
+    off: Vec<String>,
+    key_locks: Option<(bool, bool)>,
+    lost_output: bool,
     app_shortcuts: SavedShortcuts,
 }
 
@@ -193,7 +212,8 @@ impl Keeper {
             replacing: false,
             when_back: false,
             expected: Vec::new(),
-            save_scheduled: false,
+            save_pending: false,
+            save_buffer: Vec::new(),
         })
     }
 
@@ -288,7 +308,7 @@ impl Ri3 {
                 return false;
             }
         };
-        if let Err(err) = self.tree.restore(saved.tree) {
+        if let Err(err) = self.tree.restore_saved(saved.tree) {
             tracing::warn!(err, "cannot use the previous layout");
             return false;
         }
@@ -423,29 +443,32 @@ impl Ri3 {
         answered
     }
 
-    /// Something changed that the next ri3 should know.
+    /// Something changed that the next ri3 should know. Written at the end of this event loop turn, after clients
+    /// have received their messages.
     pub fn save_soon(&mut self) {
-        let Some(keeper) = &mut self.keeper else { return };
-        if std::mem::replace(&mut keeper.save_scheduled, true) {
-            return;
-        }
-        let saving = self.loop_handle.insert_source(Timer::from_duration(SAVE_DELAY), |_, _, state| {
-            if let Some(keeper) = &mut state.keeper {
-                keeper.save_scheduled = false;
-            }
-            state.save();
-            state.session_management.save_if_dirty();
-            TimeoutAction::Drop
-        });
-        if saving.is_err() {
-            self.save();
+        if let Some(keeper) = &mut self.keeper {
+            keeper.save_pending = true;
         }
     }
 
-    pub fn save(&self) {
-        let Some(keeper) = &self.keeper else { return };
+    /// Writes pending state to the keeper's memory file.
+    pub fn save_if_needed(&mut self) {
+        if self.keeper.as_ref().is_some_and(|k| k.save_pending) {
+            self.save_state(false);
+            self.session_management.save_if_dirty();
+        }
+    }
+
+    pub fn save(&mut self) {
+        self.save_state(true);
+    }
+
+    fn save_state(&mut self, verify_bars: bool) {
+        if self.keeper.is_none() {
+            return;
+        }
         // Windows that are still on their way keep their places.
-        let mut windows = keeper.expected.clone();
+        let mut windows = self.keeper.as_ref().unwrap().expected.clone();
         windows.extend(self.windows.all().filter_map(|window: &Window| {
             let place = self.place_of(window)?;
             let id = Windows::id_of(window)?;
@@ -453,28 +476,36 @@ impl Ri3 {
             let app_id = self.tree.get(con).window.as_ref().and_then(|w| w.class.clone());
             Some(SavedWindow { id: id.0, place, app_id, shortcuts: self.shortcuts.decision(id) })
         }));
-        let saved = Saved {
-            tree: self.tree.save(),
-            windows,
+        let saved = SavedRef {
+            tree: self.tree.saved(),
+            windows: &windows,
             next_window: self.windows.last_id(),
             serial: SERIAL_COUNTER.next_serial().into(),
-            binding_mode: self.binding_mode.clone(),
+            binding_mode: &self.binding_mode,
             locked: self.lock.locked,
             sessions: self.sessions.save(),
-            env_before: self.env_before.clone(),
+            env_before: &self.env_before,
             lost_output: self.keeper.as_ref().is_some_and(|k| k.lost_output),
             areas: self.areas_to_save(),
             pointer: self.seat.get_pointer().map(|p| p.current_location().into()),
-            bars: self.bars_to_save(),
+            bars: self.bars_to_save(verify_bars),
             keep_picture: self.lock.allows_picture(),
             off: self.output_power.names_off(),
             key_locks: self.seat.get_keyboard().map(|k| k.modifier_state()).map(|m| (m.num_lock, m.caps_lock)),
             app_shortcuts: self.app_shortcuts.save(),
         };
-        let text = serde_json::to_string(&saved).expect("plain data");
-        if let Err(err) = state::write(&keeper.state, &text) {
+        let mut buffer = std::mem::take(&mut self.keeper.as_mut().unwrap().save_buffer);
+        buffer.clear();
+        buffer.extend_from_slice(&[0u8; 8]);
+        serde_json::to_writer(&mut buffer, &saved).expect("plain data");
+        let len = (buffer.len() - 8) as u64;
+        buffer[..8].copy_from_slice(&len.to_ne_bytes());
+        let keeper = self.keeper.as_mut().unwrap();
+        keeper.save_pending = false;
+        if let Err(err) = state::write_framed(&keeper.state, &buffer) {
             tracing::warn!(%err, "cannot save the layout");
         }
+        keeper.save_buffer = buffer;
     }
 
     /// The `restart` command. Without a keeper the apps would end with ri3, so then it only reloads, like sway.

@@ -10,7 +10,7 @@ use crate::con::{Con, ConId, ConKind, Owner, WindowId};
 use crate::tree::Tree;
 
 #[derive(Serialize, Deserialize)]
-struct Saved {
+pub struct SavedTree {
     cons: Vec<Con>,
     next_id: u64,
     root: ConId,
@@ -20,7 +20,19 @@ struct Saved {
     urgency_clock: u64,
 }
 
-impl Saved {
+/// Borrowed view of the tree for direct serialization without cloning containers or building a `Value`.
+#[derive(Serialize)]
+pub struct SavedTreeRef<'a> {
+    cons: Vec<&'a Con>,
+    next_id: u64,
+    root: ConId,
+    scratch_workspace: ConId,
+    focused: Vec<(&'a Owner, ConId)>,
+    previous_workspace: Vec<(&'a Owner, &'a str)>,
+    urgency_clock: u64,
+}
+
+impl SavedTree {
     /// Whether every container is where its parent says, so the tree can be walked without surprises.
     fn is_sound(&self) -> bool {
         let cons: HashMap<ConId, &Con> = self.cons.iter().map(|c| (c.id, c)).collect();
@@ -48,25 +60,34 @@ impl Saved {
 }
 
 impl Tree {
-    pub fn save(&self) -> Value {
-        let mut cons: Vec<Con> = self.all().cloned().collect();
+    /// A borrowed snapshot of the tree that serializes in the same JSON format as [`Tree::save`].
+    pub fn saved(&self) -> SavedTreeRef<'_> {
+        let mut cons: Vec<&Con> = self.all().collect();
         cons.sort_by_key(|c| c.id);
-        let saved = Saved {
+        SavedTreeRef {
             cons,
             next_id: self.next_id,
             root: self.root,
             scratch_workspace: self.scratch_workspace,
-            focused: self.focused.iter().map(|(owner, con)| (owner.clone(), *con)).collect(),
-            previous_workspace: self.previous_workspace.iter().map(|(o, name)| (o.clone(), name.clone())).collect(),
+            focused: self.focused.iter().map(|(owner, con)| (owner, *con)).collect(),
+            previous_workspace: self.previous_workspace.iter().map(|(o, name)| (o, name.as_str())).collect(),
             urgency_clock: self.urgency_clock,
-        };
-        serde_json::to_value(saved).expect("containers are plain data")
+        }
+    }
+
+    pub fn save(&self) -> Value {
+        serde_json::to_value(self.saved()).expect("containers are plain data")
     }
 
     /// Takes over a saved tree. Outputs have to be added and removed as usual afterwards. On an error this tree
     /// stays as it is.
     pub fn restore(&mut self, saved: Value) -> Result<(), String> {
-        let saved: Saved = serde_json::from_value(saved).map_err(|err| err.to_string())?;
+        let saved: SavedTree = serde_json::from_value(saved).map_err(|err| err.to_string())?;
+        self.restore_saved(saved)
+    }
+
+    /// Like [`Tree::restore`], from an already deserialized [`SavedTree`].
+    pub fn restore_saved(&mut self, saved: SavedTree) -> Result<(), String> {
         if !saved.is_sound() {
             return Err("the containers do not fit together".into());
         }
@@ -128,9 +149,11 @@ mod tests {
     fn a_restored_tree_is_the_same() {
         let tree = busy_tree();
         let text = tree.save().to_string();
+        let direct = serde_json::to_string(&tree.saved()).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&direct).unwrap(), serde_json::from_str::<Value>(&text).unwrap());
         let mut other = Tree::new(Settings::default());
         other.add_output("C", Rect::new(0, 0, 100, 100), Owner::User);
-        other.restore(serde_json::from_str(&text).unwrap()).unwrap();
+        other.restore_saved(serde_json::from_str(&direct).unwrap()).unwrap();
         assert_eq!(other.dump_node(other.root), tree.dump_node(tree.root));
         other.render(&[]);
         assert_eq!(other.snapshot(&[]), tree.snapshot(&[]));

@@ -35,6 +35,8 @@ struct Bar {
     child: Option<Child>,
     /// Its config as JSON, as it got it.
     config: String,
+    /// Whether this bar was started as `ri3-bar` (survives restarts without checking `/proc` on every save).
+    is_ri3_bar: bool,
 }
 
 /// A bar that goes on when ri3 restarts.
@@ -161,6 +163,15 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// Whether `bar` starts `ri3-bar` directly.
+fn bar_uses_ri3_bar(bar: &BarConfig) -> bool {
+    let Some(command) = bar.i3bar_command.as_deref() else { return true };
+    let rest = command.strip_prefix("exec ").map_or(command, str::trim_start);
+    ["i3bar", "ri3-bar"].iter().any(|name| {
+        rest.strip_prefix(name).is_some_and(|args| args.is_empty() || args.starts_with(char::is_whitespace))
+    })
+}
+
 /// The shell command that starts a bar, like i3's `"%s %s --bar_id=%s --socket=\"%s\""`.
 fn bar_command_line(bar: &BarConfig, ri3_bar: &str, socket: &Path) -> String {
     let program = match bar.i3bar_command.as_deref() {
@@ -211,9 +222,12 @@ impl Ri3 {
         self.broadcast_json(EventType::BarconfigUpdate, &json);
     }
 
-    /// Bars that go on without this ri3.
-    pub fn bars_to_save(&self) -> Vec<SavedBar> {
-        let lasting = self.bars.processes.iter().filter(|bar| runs_ri3_bar(bar.pid) || starts_ri3_bar(bar.pid));
+    /// Bars that go on without this ri3. When `verify` is false (routine saves), uses what was known at startup
+    /// instead of reading `/proc` on every layout change; the next ri3 checks `/proc` again when inheriting them.
+    pub fn bars_to_save(&self, verify: bool) -> Vec<SavedBar> {
+        let lasting = self.bars.processes.iter().filter(|bar| {
+            if verify { runs_ri3_bar(bar.pid) || starts_ri3_bar(bar.pid) } else { bar.is_ri3_bar }
+        });
         lasting.map(|bar| SavedBar { pid: bar.pid.as_raw_nonzero().get(), config: bar.config.clone() }).collect()
     }
 
@@ -233,7 +247,7 @@ impl Ri3 {
             let same = inherited.iter().position(|b| b.config == config && Pid::from_raw(b.pid).is_some_and(runs_ri3_bar));
             if let Some(pid) = same.and_then(|i| Pid::from_raw(inherited.swap_remove(i).pid)) {
                 tracing::info!(id = %bar.id, "the bar goes on");
-                self.bars.processes.push(Bar { pid, child: None, config });
+                self.bars.processes.push(Bar { pid, child: None, config, is_ri3_bar: true });
                 continue;
             }
             let line = bar_command_line(bar, &program, &self.ipc_socket);
@@ -241,8 +255,9 @@ impl Ri3 {
             let mut cmd = self.session_command(&line);
             // Own process group, so stopping the bar also stops its status command.
             cmd.process_group(0);
+            let is_ri3_bar = bar_uses_ri3_bar(bar);
             match cmd.spawn() {
-                Ok(child) => self.bars.processes.push(Bar { pid: Pid::from_child(&child), child: Some(child), config }),
+                Ok(child) => self.bars.processes.push(Bar { pid: Pid::from_child(&child), child: Some(child), config, is_ri3_bar }),
                 Err(err) => tracing::warn!(?err, command = %line, "failed to start bar"),
             }
         }

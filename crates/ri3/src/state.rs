@@ -432,6 +432,7 @@ impl Ri3 {
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!(?err, "failed to flush clients");
         }
+        self.save_if_needed();
         if self.needs_redraw || !self.damaged_outputs.is_empty() {
             self.update_glass();
             self.damage_casts();

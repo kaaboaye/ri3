@@ -99,9 +99,9 @@ open new "sleep 100" 208080
 check "windows open and close" "$(tree | grep -oE ' (counter|two|three|hidden|floating|x11|new|keep \(agent\)) ' | tr -d '\n')" \
     " counter  two  three  new  hidden  x11  keep (agent) "
 
-# A crash.
+# A crash right after a layout change (no delay waiting for a save timer).
+$M 'mark instant' >/dev/null
 tree >"$E/restart-tree-3"
-sleep 0.7
 old=$(ri3_pid)
 kill -ABRT "$old"
 wait_restart "$old"

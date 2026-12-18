@@ -5,12 +5,19 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 
-/// Replaces the text. Until that is complete the file counts as empty.
+/// Replaces the text. Uses a single write from offset 0 so an external crash never leaves the file empty.
 pub fn write(file: &File, text: &str) -> io::Result<()> {
-    file.write_all_at(&0u64.to_ne_bytes(), 0)?;
-    file.write_all_at(text.as_bytes(), 8)?;
-    file.set_len(8 + text.len() as u64)?;
-    file.write_all_at(&(text.len() as u64).to_ne_bytes(), 0)
+    let mut framed = Vec::with_capacity(8 + text.len());
+    framed.extend_from_slice(&(text.len() as u64).to_ne_bytes());
+    framed.extend_from_slice(text.as_bytes());
+    write_framed(file, &framed)
+}
+
+/// Writes an already framed buffer (`[len: u64][payload]`), where `framed.len() == 8 + len`.
+pub fn write_framed(file: &File, framed: &[u8]) -> io::Result<()> {
+    debug_assert!(framed.len() >= 8);
+    file.write_all_at(framed, 0)?;
+    file.set_len(framed.len() as u64)
 }
 
 pub fn read(file: &File) -> Option<String> {

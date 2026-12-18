@@ -27,6 +27,7 @@ pub use commands::{CommandOutcome, Effect};
 pub use con::{ConId, ConKind, Dock, Layout, Owner, ReservedEdges, WindowId, WindowInfo};
 pub use event::IpcEvent;
 pub use rect::Rect;
+pub use saved::{SavedTree, SavedTreeRef};
 pub use settings::Settings;
 pub use tree::Tree;
 
