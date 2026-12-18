@@ -30,7 +30,11 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::backend::renderer::element::RenderElement;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::utils::{Buffer, Physical, Point, Rectangle, Size, Transform};
+use smithay::backend::renderer::utils::{RendererSurfaceStateUserData, import_surface};
+use smithay::wayland::compositor::{TraversalAction, get_role, is_sync_subsurface, with_surface_tree_upward};
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
+use smithay::wayland::seat::CURSOR_IMAGE_ROLE;
+use smithay::wayland::selection::data_device::DND_ICON_ROLE;
 
 use crate::closing::ClosingWindow;
 use crate::render::Scene;
@@ -195,6 +199,52 @@ impl Backend {
         if let Some(gpus) = self.gpus() {
             gpus.early_import(surface);
         }
+    }
+
+    /// Copies what a surface and its synchronized subsurfaces just committed in shared memory into the renderer's
+    /// textures (only the damage), and gives the client those buffers back at once instead of when it commits the
+    /// next ones. A client then draws its next frame into the same buffer, as an X11 client draws into its window,
+    /// instead of taking another one: GTK 3 makes a new buffer for every frame it cannot draw into the last, foot
+    /// one for every second. Each new buffer costs the client a page fault for each 4 KiB it draws (a window of
+    /// 1920x1080 about 2000), ri3 the mapping of the new pool, and both the freeing of the old one.
+    ///
+    /// Not pointer images and drag icons: a monitor may show those from the client's buffer (cursor plane). Nor
+    /// where a second GPU draws pictures from the buffers itself (see [`udev::Udev::primary_draws_all`]).
+    pub fn release_shm_buffers(&mut self, surface: &WlSurface) {
+        if is_sync_subsurface(surface) || matches!(get_role(surface), Some(CURSOR_IMAGE_ROLE | DND_ICON_ROLE)) {
+            return;
+        }
+        if let Backend::Udev(b) = self
+            && !b.primary_draws_all()
+        {
+            return;
+        }
+        struct Job<'a>(&'a WlSurface);
+        impl RendererJob for Job<'_> {
+            type Output = ();
+            fn run<R: AnyRenderer<T>, T: 'static>(self, renderer: &mut R) {
+                let context = renderer.context_id();
+                with_surface_tree_upward(
+                    self.0,
+                    (),
+                    |_, _, _| TraversalAction::DoChildren(()),
+                    |_, states, _| {
+                        if let Err(err) = import_surface(renderer, states) {
+                            tracing::debug!(?err, "could not import a buffer at its commit");
+                            return;
+                        }
+                        let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
+                        let mut data = data.lock().unwrap();
+                        // Only what the renderer has a copy of.
+                        if data.texture(context.clone()).is_some() {
+                            data.release_shm_buffer();
+                        }
+                    },
+                    |_, _, _| true,
+                );
+            }
+        }
+        let _ = self.with_renderer(Job(surface));
     }
 
     /// The last contents of a window that is closing.

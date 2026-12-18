@@ -91,6 +91,7 @@ impl CompositorHandler for Ri3 {
     fn commit(&mut self, surface: &WlSurface) {
         self.backend.early_import(surface);
         on_commit_buffer_handler::<Self>(surface);
+        self.backend.release_shm_buffers(surface);
         // Before a commit that takes a window off the screen is handled: only the one after it announces it again.
         self.toplevel_announced(surface);
         let mut root = surface.clone();

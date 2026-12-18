@@ -21,6 +21,13 @@ upstream. Cargo.toml names the commit.
 | `egl: Skip redundant eglMakeCurrent when context and surfaces match` | each GLES frame called `eglMakeCurrent` several times even when the same context and surfaces were already current | not submitted |
 | `renderer/gles: Cache texture FBOs, skip single-context sync fences and redundant frame GL state` | binding a `GlesTexture` or `Dmabuf` created, validated (`glCheckFramebufferStatus`) and deleted an FBO on every frame; single-context GLES also created/waited `GLsync` fences on every texture draw and re-issued redundant blend, program, filter and projection state (note for upstream: textures uploaded before a shared context is later created via `EGLContext::new_shared` have no `TextureSync` fence until written in shared mode) | not submitted |
 | `renderer, xdg, space: Avoid per-frame allocations in solid elements, toplevel state, Space::refresh and single_renderer` | per-frame heap allocations in `SolidColorRenderElement::opaque_regions`, `ToplevelState` (`ToplevelStateSet`/`WmCapabilitySet`), `Space::refresh` and single-GPU `GpuManager::single_renderer` | not submitted |
+| `renderer/pixman: Copy shm buffers into images of the renderer's own` | the pixman renderer drew from the client's buffer itself, so it could not give the buffer back before the next one came | not submitted |
+| `renderer/utils: Allow releasing shm buffers once they are imported` | smithay kept every buffer until the client attached the next one: GTK 3 took a new buffer and pool for nearly every frame, foot a second one; 2000 page faults for a window of 1920x1080 (`RendererSurfaceState::release_shm_buffer`, which ri3 calls at each commit, `Backend::release_shm_buffers`) | not submitted |
+
+To try out a change, commit it on a branch of `refs/smithay` (from `ri3` of the fork) and build ri3 against that checkout
+with a `[patch."https://github.com/kaaboaye/smithay"]` section in the root Cargo.toml naming `refs/smithay` and
+`refs/smithay/smithay-drm-extras`. Once the commit is on `ri3` of the fork, the section goes and `crates/ri3/Cargo.toml`
+names the commit.
 
 Other things ri3 does differently from smithay live in ri3 itself, for example text input and input methods
 (`crates/ri3/src/text_input.rs`, `input_method.rs`) and layout transactions.

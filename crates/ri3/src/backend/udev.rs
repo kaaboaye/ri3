@@ -583,6 +583,12 @@ impl Udev {
         }
     }
 
+    /// Whether the primary GPU draws all windows. A GPU that renders for its own monitors draws their first picture
+    /// after a restart itself ([`Ri3::show_first_picture`]), from the clients' buffers.
+    pub fn primary_draws_all(&self) -> bool {
+        self.devices.values().all(|d| d.render_node.is_none_or(|node| node == self.gpus.primary))
+    }
+
     /// Whether a monitor still shows the previous ri3's last picture.
     pub fn keeps_a_picture(&self) -> bool {
         self.devices.values().flat_map(|d| d.connectors.values()).any(|c| c.kept.is_some())
