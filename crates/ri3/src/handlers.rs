@@ -111,7 +111,16 @@ impl CompositorHandler for Ri3 {
                     }
                 }
             } else if !crate::xwayland::is_managed_x11(&root) {
-                self.needs_redraw = true;
+                let is_cursor = matches!(
+                    &self.backend,
+                    crate::backend::Backend::Udev(u)
+                        if matches!(&u.cursor_status, CursorImageStatus::Surface(s) if *s == root)
+                );
+                if is_cursor {
+                    self.cursor_image_dirty = true;
+                } else {
+                    self.needs_redraw = true;
+                }
             }
         }
     }

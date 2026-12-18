@@ -25,7 +25,7 @@ use smithay::backend::allocator::Modifier;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::SwapBuffersError;
-use smithay::backend::drm::compositor::{FrameFlags, PrimaryPlaneElement, RenderFrameError};
+use smithay::backend::drm::compositor::{CursorUpdateResult, FrameFlags, PrimaryPlaneElement, RenderFrameError};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
 use smithay::backend::drm::{
@@ -57,7 +57,7 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::utils::{DeviceFd, IsAlive, Logical, Point, Rectangle, Size};
-use smithay::wayland::compositor::with_states;
+use smithay::wayland::compositor::{get_children, with_states};
 use smithay_drm_extras::display_info;
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 
@@ -162,8 +162,17 @@ struct Connector {
     pace: Pace,
     changes: super::tearing::Changes,
     asynchronous: bool,
-    /// Something changed since the last frame.
+    /// Something in the scene changed since the last frame (requires full scene composition).
     redraw: bool,
+    /// Only the pointer moved on this monitor since the last frame (eligible for hardware cursor fast path).
+    cursor_redraw: bool,
+    /// The cursor image changed since the last frame.
+    cursor_image_dirty: bool,
+    /// The last full frame had the cursor on the hardware cursor plane.
+    cursor_on_plane: bool,
+    /// The last full frame rendered the cursor into the primary plane (software cursor);
+    /// cannot take the cursor-plane fast path until a full frame removes it.
+    cursor_on_primary: bool,
     /// Turned off through output power management: not drawn until it is turned on again.
     powered_off: bool,
     /// Clients waiting to hear when the queued frame reaches the screen (`presentation-time`).
@@ -172,6 +181,12 @@ struct Connector {
     locked_frame: bool,
     /// The CRTC's index, by which the kernel tells when it had its last vblank.
     pipe: Option<u32>,
+}
+
+impl Connector {
+    fn needs_redraw(&self) -> bool {
+        self.redraw || self.cursor_redraw || self.cursor_image_dirty
+    }
 }
 
 mod frame_schedule {
@@ -326,8 +341,12 @@ struct OutputId {
 enum RenderOutcome {
     Skipped,
     /// How each surface got on screen: drawn by ri3, or scanned out directly.
-    Queued(RenderElementStates),
+    Queued { states: RenderElementStates, primary_rendered: bool, cursor_on_plane: bool },
+    /// Presented by updating only the hardware cursor plane (zero scene/GLES work).
+    CursorOnlyQueued,
     NoDamage,
+    /// Cursor-only fast path found no pixel change; no client frame callbacks needed.
+    CursorNoDamage,
     Failed,
 }
 
@@ -472,6 +491,8 @@ impl Udev {
                             tracing::info!(output = %name, mode = ?drm_mode, "mode changed");
                             output.change_current_state(Some(wl_mode), None, None, None);
                             conn.redraw = true;
+                            conn.cursor_on_plane = false;
+                            conn.cursor_on_primary = false;
                             conn.pace = Pace::default();
                         }
                         Err(err) => tracing::error!(output = %name, mode = ?drm_mode, ?err, "could not change mode"),
@@ -547,6 +568,8 @@ impl Udev {
                 conn.global.get_or_insert_with(|| output.create_global::<Ri3>(dh));
                 conn.frame.set_idle(&self.loop_handle);
                 conn.redraw = true;
+                conn.cursor_on_plane = false;
+                conn.cursor_on_primary = false;
                 conn.pace = Pace::default();
                 true
             }
@@ -586,6 +609,8 @@ impl Udev {
             // The next frame is drawn in full and turns the CRTC back on.
             surface.reset_buffers();
             conn.redraw = true;
+            conn.cursor_on_plane = false;
+            conn.cursor_on_primary = false;
         } else if let Err(err) = surface.with_compositor(|c| c.clear()) {
             tracing::warn!(output = %output.name(), ?err, "could not turn the monitor off");
         }
@@ -668,6 +693,99 @@ impl Udev {
         self.devices.get_mut(&id.node)?.connectors.get_mut(&id.crtc)
     }
 
+    /// Fast path: updates only the DRM cursor plane without building the scene or touching GLES.
+    /// Returns `None` when a full `render` is required.
+    fn try_render_cursor_only(
+        &mut self,
+        id: OutputId,
+        geometry: Rectangle<i32, Logical>,
+        pointer: Point<f64, Logical>,
+    ) -> Option<RenderOutcome> {
+        if !self.session.is_active() || self.interrupted || self.planes == PlaneUse::None {
+            return None;
+        }
+        let Udev { devices, gpus, cursor_status, cursor_theme, planes, loop_handle, .. } = self;
+        let device = devices.get_mut(&id.node)?;
+        let render_node = device.render_node.unwrap_or(gpus.primary);
+        let conn = device.connectors.get_mut(&id.crtc)?;
+        let surface = conn.surface.as_mut()?;
+        if conn.powered_off || !conn.frame.is_idle() {
+            return Some(RenderOutcome::Skipped);
+        }
+        if conn.redraw || conn.cursor_on_primary {
+            return None;
+        }
+        let output = conn.output.clone();
+
+        // Case 1: only pointer position changed on an already-active cursor plane — zero renderer/GLES work.
+        let update = if !conn.cursor_image_dirty && conn.cursor_on_plane {
+            let loc = pointer_physical_location(&output, geometry, pointer, cursor_status, cursor_theme)?;
+            surface.with_compositor(|c| c.try_reposition_cursor(loc))
+        } else {
+            // Case 2: cursor image changed (or cursor re-entering output) — update cursor plane only.
+            let mut renderer = gpus.renderer_for(render_node, surface.format()).ok()?;
+            let elems = pointer_elements(&mut renderer, &output, geometry, pointer, cursor_status, cursor_theme);
+            if elems.is_empty() {
+                if !conn.cursor_on_plane {
+                    conn.cursor_redraw = false;
+                    conn.cursor_image_dirty = false;
+                    return Some(RenderOutcome::CursorNoDamage);
+                }
+                return None; // Cursor left output or hid; full frame disables the cursor plane.
+            }
+            if elems.len() != 1 {
+                return None;
+            }
+            surface.with_compositor(|c| c.try_update_cursor(&mut renderer, &elems[0], planes.frame_flags()))
+        };
+
+        match update {
+            Ok(CursorUpdateResult::Unchanged) => {
+                conn.cursor_redraw = false;
+                conn.cursor_image_dirty = false;
+                Some(RenderOutcome::CursorNoDamage)
+            }
+            Ok(CursorUpdateResult::Fallback) => None,
+            Ok(CursorUpdateResult::Updated) => {
+                let mut reset = false;
+                let outcome = match surface.with_compositor(|c| c.queue_frame(())) {
+                    Ok(()) => {
+                        conn.asynchronous = false;
+                        conn.frame.set_queued(loop_handle);
+                        conn.cursor_redraw = false;
+                        conn.cursor_image_dirty = false;
+                        conn.cursor_on_plane = true;
+                        RenderOutcome::CursorOnlyQueued
+                    }
+                    Err(err) => {
+                        let err = SwapBuffersError::from(err);
+                        reset = test_failed(&err);
+                        if not_permitted(&err) {
+                            tracing::debug!(output = %output.name(), "another VT took over during cursor frame");
+                        } else {
+                            tracing::warn!(output = %output.name(), ?err, "could not queue cursor frame");
+                        }
+                        conn.redraw = true;
+                        RenderOutcome::Failed
+                    }
+                };
+                if reset {
+                    tracing::warn!(%id.node, "resetting the display state");
+                    if let Err(err) = device.drm.device_mut().reset_state() {
+                        tracing::error!(?err, "could not reset the display state");
+                    }
+                    for conn in device.connectors.values_mut() {
+                        conn.redraw = true;
+                        conn.cursor_on_plane = false;
+                        conn.cursor_on_primary = false;
+                    }
+                }
+                Some(outcome)
+            }
+            Err(_) => None,
+        }
+    }
+
     /// Renders and queues one frame for a connector, if it is idle.
     fn render(
         &mut self,
@@ -694,6 +812,8 @@ impl Udev {
             return RenderOutcome::Skipped;
         }
         conn.redraw = false;
+        conn.cursor_redraw = false;
+        conn.cursor_image_dirty = false;
 
         let mut renderer = match gpus.renderer_for(render_node, surface.format()) {
             Ok(renderer) => renderer,
@@ -706,6 +826,7 @@ impl Udev {
 
         let output = conn.output.clone();
         let mut elements = pointer_elements(&mut renderer, &output, geometry, pointer, cursor_status, cursor_theme);
+        let had_pointer = !elements.is_empty();
         elements.extend(scene.output_elements(&mut renderer, &output).into_iter().map(UdevElements::Scene));
 
         let mut reset = false;
@@ -714,6 +835,10 @@ impl Udev {
         let drawn = counts.rendered(&output.name(), rendered.as_ref().ok().filter(|r| !r.is_empty), started.elapsed());
         let outcome = match rendered {
             Ok(result) if !result.is_empty => {
+                let cursor_on_plane = result.cursor_element.is_some();
+                let primary_rendered = result.primary_plane_rendered;
+                conn.cursor_on_plane = cursor_on_plane;
+                conn.cursor_on_primary = had_pointer && !cursor_on_plane;
                 // Where the kernel cannot wait for the GPU to finish the picture, ri3 has to.
                 if result.needs_sync()
                     && let PrimaryPlaneElement::Swapchain(element) = &result.primary_element
@@ -740,7 +865,7 @@ impl Udev {
                         if window_tears {
                             tracing::debug!(target: "ri3::frames", output = output.name(), asynchronous, "a window that asked to tear");
                         }
-                        RenderOutcome::Queued(result.states)
+                        RenderOutcome::Queued { states: result.states, primary_rendered, cursor_on_plane }
                     }
                     Err(err) => {
                         let err = SwapBuffersError::from(err);
@@ -754,7 +879,12 @@ impl Udev {
                     }
                 }
             }
-            Ok(_) => RenderOutcome::NoDamage,
+            Ok(result) => {
+                let cursor_on_plane = result.cursor_element.is_some();
+                conn.cursor_on_plane = cursor_on_plane;
+                conn.cursor_on_primary = had_pointer && !cursor_on_plane;
+                RenderOutcome::NoDamage
+            }
             Err(err) => {
                 let err = match err {
                     RenderFrameError::PrepareFrame(err) => Some(SwapBuffersError::from(err)),
@@ -767,7 +897,7 @@ impl Udev {
             }
         };
         match &outcome {
-            RenderOutcome::Queued(_) => conn.frame.set_queued(&self.loop_handle),
+            RenderOutcome::Queued { .. } => conn.frame.set_queued(&self.loop_handle),
             // Try again after the throttle period, damage or not.
             RenderOutcome::Failed => conn.redraw = true,
             _ => {}
@@ -782,6 +912,8 @@ impl Udev {
             }
             for conn in device.connectors.values_mut() {
                 conn.redraw = true;
+                conn.cursor_on_plane = false;
+                conn.cursor_on_primary = false;
             }
         }
         outcome
@@ -913,6 +1045,39 @@ fn available_modes(info: &connector::Info) -> (Vec<usize>, Vec<AvailableMode>) {
             (i, mode)
         })
         .unzip()
+}
+
+/// Output-local physical top-left of the cursor element when it can be repositioned directly on the
+/// hardware cursor plane (without building a `RenderElement` or touching the GPU renderer).
+fn pointer_physical_location(
+    output: &Output,
+    geometry: Rectangle<i32, Logical>,
+    pointer: Point<f64, Logical>,
+    status: &mut CursorImageStatus,
+    theme: &mut CursorTheme,
+) -> Option<Point<i32, smithay::utils::Physical>> {
+    if !geometry.to_f64().contains(pointer) {
+        return None;
+    }
+    let scale = output.current_scale().fractional_scale();
+    let relative = pointer - geometry.loc.to_f64();
+    match status {
+        CursorImageStatus::Hidden => None,
+        CursorImageStatus::Named(icon) => {
+            let hotspot = theme.hotspot(icon.name(), scale);
+            let hotspot = Point::<f64, smithay::utils::Physical>::from((hotspot.0 as f64, hotspot.1 as f64));
+            Some((relative.to_physical(scale) - hotspot).to_i32_round())
+        }
+        CursorImageStatus::Surface(surface) => {
+            if !surface.alive() || !get_children(surface).is_empty() {
+                return None;
+            }
+            let hotspot = with_states(surface, |states| {
+                states.data_map.get::<Mutex<CursorImageAttributes>>().map(|a| a.lock().unwrap().hotspot).unwrap_or_default()
+            });
+            Some((relative - hotspot.to_f64()).to_physical(scale).to_i32_round())
+        }
+    }
 }
 
 /// The pointer, if it is on this output: a client's cursor surface or a cursor from the theme.
@@ -1272,6 +1437,10 @@ impl Ri3 {
             changes: Default::default(),
             asynchronous: false,
             redraw: true,
+            cursor_redraw: false,
+            cursor_image_dirty: false,
+            cursor_on_plane: false,
+            cursor_on_primary: false,
             powered_off: asleep,
             feedback: None,
             locked_frame: false,
@@ -1478,6 +1647,8 @@ impl Ri3 {
                     for conn in device.connectors.values_mut() {
                         conn.frame.set_idle(&self.loop_handle);
                         conn.redraw = true;
+                        conn.cursor_on_plane = false;
+                        conn.cursor_on_primary = false;
                         conn.pace = Pace::default();
                         if let Some(surface) = &conn.surface {
                             surface.reset_buffers();
@@ -1508,20 +1679,25 @@ impl Ri3 {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let mark_all = std::mem::take(&mut self.needs_redraw);
         let damaged = std::mem::take(&mut self.damaged_outputs);
+        let cursor_damaged = std::mem::take(&mut self.cursor_damaged_outputs);
+        let cursor_image = std::mem::take(&mut self.cursor_image_dirty);
         let at_once = std::mem::take(&mut self.layout_changed);
         if !udev.session.is_active() || udev.interrupted {
             return; // Resuming redraws everything.
         }
+        let any_held = self.layouts.holds_frames();
         let mut ready = Vec::new();
         for (&node, device) in &mut udev.devices {
             for (&crtc, conn) in &mut device.connectors {
-                conn.redraw |= mark_all || damaged.contains(&conn.output);
+                conn.redraw |= mark_all || (!damaged.is_empty() && damaged.contains(&conn.output));
+                conn.cursor_redraw |= !cursor_damaged.is_empty() && cursor_damaged.contains(&conn.output);
+                conn.cursor_image_dirty |= cursor_image;
                 if at_once && conn.frame.is_retrying() {
                     conn.frame.set_idle(&self.loop_handle);
                 }
                 // A monitor whose frame waits for the layout is drawn when the layout is shown.
-                let held = self.layouts.holds_frames_on(&conn.output.name());
-                if conn.redraw && conn.surface.is_some() && !conn.powered_off && conn.frame.is_idle() && !held {
+                let held = any_held && self.layouts.holds_frames_on(&conn.output.name());
+                if conn.needs_redraw() && conn.surface.is_some() && !conn.powered_off && conn.frame.is_idle() && !held {
                     ready.push(OutputId { node, crtc });
                 }
             }
@@ -1576,13 +1752,33 @@ impl Ri3 {
         let Some(geometry) = self.space.output_geometry(&output) else { return };
         let pointer = self.seat.get_pointer().map(|p| p.current_location()).unwrap_or_default();
 
+        if !self.drag.has_icon() {
+            let Backend::Udev(udev) = &mut self.backend else { return };
+            if let Some(outcome) = udev.try_render_cursor_only(id, geometry, pointer) {
+                match outcome {
+                    RenderOutcome::CursorOnlyQueued => {
+                        self.timings.record_frame(false, true);
+                        self.send_cursor_frame_callback(&output);
+                    }
+                    RenderOutcome::CursorNoDamage => {
+                        self.timings.record_no_damage();
+                    }
+                    RenderOutcome::Failed => {
+                        self.schedule_retry(id, &output);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+        }
+
         let action = self.frame_clock.last_action.filter(|_| self.config.config.tearing_on_input);
         let tears = self.tearing_window_on(&output);
         let (mut scene, backend) = self.scene();
         let Backend::Udev(udev) = backend else { return };
         let started = frame_time();
         let outcome = udev.render(&mut scene, id, geometry, pointer, action, tears);
-        if matches!(outcome, RenderOutcome::Queued(_))
+        if matches!(outcome, RenderOutcome::Queued { .. })
             && let Some(conn) = udev.connector(id)
         {
             conn.pace.queued(started, frame_time(), paced);
@@ -1602,8 +1798,9 @@ impl Ri3 {
         }
 
         match outcome {
-            RenderOutcome::Skipped => {}
-            RenderOutcome::Queued(states) => {
+            RenderOutcome::Skipped | RenderOutcome::CursorOnlyQueued | RenderOutcome::CursorNoDamage => {}
+            RenderOutcome::Queued { states, primary_rendered, cursor_on_plane } => {
+                self.timings.record_frame(primary_rendered, !primary_rendered && cursor_on_plane);
                 self.timings.rendered(true);
                 let feedback = self.take_presentation_feedback(&output, &states);
                 self.send_buffer_hints(id, &output, &states);
@@ -1621,6 +1818,7 @@ impl Ri3 {
                 self.send_frame_callbacks(&output);
             }
             RenderOutcome::NoDamage => {
+                self.timings.record_no_damage();
                 self.timings.rendered(false);
                 // The monitor already shows this picture. Defer frame callbacks by one refresh so clients committing
                 // invisible frames are throttled without blocking real damage (typing, pointer motion) on this monitor.
@@ -1642,12 +1840,26 @@ impl Ri3 {
                     self.lock_frame_done(&output);
                 }
                 self.send_frame_callbacks(&output);
-                let due = Instant::now() + refresh_period(&output);
-                let Backend::Udev(udev) = &mut self.backend else { return };
-                if let Some(conn) = udev.connector(id) {
-                    conn.frame.wait(&self.loop_handle, due, Wait::Retry);
-                }
+                self.schedule_retry(id, &output);
             }
+        }
+    }
+
+    /// Renders again about one refresh period from now, damage or not.
+    fn schedule_retry(&mut self, id: OutputId, output: &Output) {
+        let due = Instant::now() + refresh_period(output);
+        let Backend::Udev(udev) = &mut self.backend else { return };
+        if let Some(conn) = udev.connector(id) {
+            conn.frame.wait(&self.loop_handle, due, Wait::Retry);
+        }
+    }
+
+    fn send_cursor_frame_callback(&self, output: &Output) {
+        if let Backend::Udev(udev) = &self.backend
+            && let CursorImageStatus::Surface(surface) = &udev.cursor_status
+            && surface.is_alive()
+        {
+            send_frames_surface_tree(surface, output, frame_time(), Some(Duration::ZERO), |_, _| Some(output.clone()));
         }
     }
 
@@ -1677,6 +1889,7 @@ impl Ri3 {
 
     /// A frame reached the monitor at `time` (the kernel's timestamp of the vblank).
     fn on_vblank(&mut self, id: OutputId, metadata: Option<DrmEventMetadata>) {
+        self.needs_refresh = true;
         let Backend::Udev(udev) = &mut self.backend else { return };
         let Some(conn) = udev.connector(id) else { return };
         if let Some(surface) = conn.surface.as_mut()
@@ -1697,7 +1910,7 @@ impl Ri3 {
             let timing = timing(conn);
             conn.pace.presented(time, timing);
         }
-        let (feedback, output, redraw) = (conn.feedback.take(), conn.output.clone(), conn.redraw);
+        let (feedback, output, redraw) = (conn.feedback.take(), conn.output.clone(), conn.needs_redraw());
         let locked = std::mem::take(&mut conn.locked_frame);
         if let Some(feedback) = feedback {
             self.presented(&output, feedback, vblank.map(|(time, sequence)| (time.into(), sequence)));
@@ -1714,7 +1927,7 @@ impl Ri3 {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let Some(conn) = udev.connector(id) else { return };
         let paced = conn.frame.take_wait() == Some(Wait::Pace);
-        if conn.redraw && !self.layouts.holds_frames_on(&conn.output.name()) {
+        if conn.needs_redraw() && !self.layouts.holds_frames_on(&conn.output.name()) {
             self.render_connector(id, paced);
         }
     }

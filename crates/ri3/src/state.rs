@@ -89,6 +89,10 @@ pub struct Ri3 {
     pub needs_redraw: bool,
     /// Outputs that specifically changed since the last frame (avoids waking unrelated monitors).
     pub damaged_outputs: Vec<smithay::output::Output>,
+    /// Outputs where only the pointer moved since the last frame (eligible for hardware cursor fast path).
+    pub cursor_damaged_outputs: Vec<smithay::output::Output>,
+    /// The cursor image changed (client `set_cursor`, drag icon, or cursor surface commit).
+    pub cursor_image_dirty: bool,
     /// A new layout is to be drawn: this does not wait for the pace of clients that draw nothing new.
     pub layout_changed: bool,
     /// Rectangles drawn above everything (drop target and resize indicators while dragging), absolute logical.
@@ -336,6 +340,8 @@ impl Ri3 {
             closing: Default::default(),
             needs_redraw: true,
             damaged_outputs: Vec::new(),
+            cursor_damaged_outputs: Vec::new(),
+            cursor_image_dirty: false,
             layout_changed: false,
             overlays: Vec::new(),
             frame_clock,
@@ -460,26 +466,39 @@ impl Ri3 {
         }
         self.update_shortcuts();
         self.update_surfaces_above();
-        let draw_pending = self.needs_redraw || !self.damaged_outputs.is_empty();
+        let scene_pending = self.needs_redraw || !self.damaged_outputs.is_empty();
+        let cursor_pending = self.cursor_image_dirty || !self.cursor_damaged_outputs.is_empty();
         // Configures, the keyboard focus and frame callbacks go out before drawing, so that clients draw their answers
         // meanwhile, in time for the frame after a short wait, or for the next one.
-        if (draw_pending || self.layout_changed)
+        if (scene_pending || self.layout_changed)
             && let Err(err) = self.display_handle.flush_clients()
         {
             tracing::warn!(?err, "failed to flush clients");
         }
-        if draw_pending {
-            self.update_glass();
-            self.damage_casts();
+        if scene_pending || cursor_pending {
+            if scene_pending || self.prompts.color_picker().is_some() {
+                self.update_glass();
+            }
+            if scene_pending || (cursor_pending && self.screencast.shows_cursor()) {
+                self.damage_casts();
+            }
             match &mut self.backend {
                 Backend::Udev(_) => {}
                 Backend::Winit(b) => {
                     self.damaged_outputs.clear();
-                    b.request_redraw();
+                    self.cursor_damaged_outputs.clear();
+                    self.cursor_image_dirty = false;
+                    if scene_pending {
+                        b.request_redraw();
+                    }
                 }
                 Backend::Headless(_) | Backend::Nested(_) => {
                     self.damaged_outputs.clear();
-                    self.schedule_render();
+                    self.cursor_damaged_outputs.clear();
+                    self.cursor_image_dirty = false;
+                    if scene_pending {
+                        self.schedule_render();
+                    }
                 }
             }
         }
@@ -588,9 +607,9 @@ impl Ri3 {
         }
     }
 
-    /// Marks every output within `margin` logical pixels of `pos` (so a cursor image overlapping a monitor edge
-    /// updates on both monitors without waking unrelated ones).
-    pub fn damage_outputs_near(&mut self, pos: Point<f64, Logical>, margin: f64) {
+    /// Marks outputs within `margin` logical pixels of `pos` as having pointer movement only
+    /// (allowing the udev backend to update the hardware cursor plane without redrawing the scene).
+    pub fn damage_cursor_near(&mut self, pos: Point<f64, Logical>, margin: f64) {
         for output in self.space.outputs() {
             let near = self.space.output_geometry(output).is_some_and(|g| {
                 let g = g.to_f64();
@@ -599,8 +618,8 @@ impl Ri3 {
                     && pos.y >= g.loc.y - margin
                     && pos.y <= g.loc.y + g.size.h + margin
             });
-            if near && !self.damaged_outputs.contains(output) {
-                self.damaged_outputs.push(output.clone());
+            if near && !self.cursor_damaged_outputs.contains(output) {
+                self.cursor_damaged_outputs.push(output.clone());
             }
         }
     }
@@ -619,8 +638,8 @@ impl Ri3 {
         if self.drag.has_icon() {
             self.needs_redraw = true;
         } else if self.draws_pointer() {
-            self.damage_outputs_near(previous, 64.0);
-            self.damage_outputs_near(location, 64.0);
+            self.damage_cursor_near(previous, 64.0);
+            self.damage_cursor_near(location, 64.0);
         }
         self.prompt_motion(location);
     }

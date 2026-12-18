@@ -25,8 +25,8 @@ pub struct CursorTheme {
     size: u32,
     /// Cursor files by name; `None` if the theme has no such cursor.
     files: HashMap<String, Option<Vec<Image>>>,
-    /// Images by name and nominal size.
-    images: HashMap<(String, u32), CursorImage>,
+    /// Images by name and nominal size (small cache, scanned without allocating on hit).
+    images: Vec<(String, u32, CursorImage)>,
 }
 
 impl CursorTheme {
@@ -34,15 +34,14 @@ impl CursorTheme {
         let name = std::env::var("XCURSOR_THEME").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "default".into());
         let size = std::env::var("XCURSOR_SIZE").ok().and_then(|s| s.parse().ok()).filter(|&s| s > 0).unwrap_or(24);
         tracing::info!(theme = %name, size, "cursor theme");
-        CursorTheme { theme: xcursor::CursorTheme::load(&name), size, files: HashMap::new(), images: HashMap::new() }
+        CursorTheme { theme: xcursor::CursorTheme::load(&name), size, files: HashMap::new(), images: Vec::new() }
     }
 
     /// The cursor called `name` (an xcursor / CSS cursor name like `default` or `text`) for an output at
     /// `scale`. Falls back to `default`, `left_ptr` and finally a built-in arrow.
     pub fn image(&mut self, name: &str, scale: f64) -> CursorImage {
         let nominal = ((self.size as f64) * scale).round().max(1.0) as u32;
-        let key = (name.to_string(), nominal);
-        if let Some(image) = self.images.get(&key) {
+        if let Some((_, _, image)) = self.images.iter().find(|(n, s, _)| *s == nominal && n == name) {
             return image.clone();
         }
         let mut image = None;
@@ -55,8 +54,17 @@ impl CursorTheme {
             }
         }
         let image = image.unwrap_or_else(fallback_arrow);
-        self.images.insert(key, image.clone());
+        self.images.push((name.to_string(), nominal, image.clone()));
         image
+    }
+
+    /// Hotspot in physical pixels for `name` at `scale`, without cloning the buffer.
+    pub fn hotspot(&mut self, name: &str, scale: f64) -> (i32, i32) {
+        let nominal = ((self.size as f64) * scale).round().max(1.0) as u32;
+        if let Some((_, _, image)) = self.images.iter().find(|(n, s, _)| *s == nominal && n == name) {
+            return image.hotspot;
+        }
+        self.image(name, scale).hotspot
     }
 
     fn file(&mut self, name: &str) -> Option<&Vec<Image>> {

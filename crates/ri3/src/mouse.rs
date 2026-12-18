@@ -138,7 +138,7 @@ impl Ri3 {
         self.screencast.cursor_image = image.clone();
         self.backend.set_cursor(image);
         // Called from inside smithay's pointer lock, so do not lock `PointerHandle` here.
-        self.needs_redraw |= self.draws_pointer();
+        self.cursor_image_dirty |= self.draws_pointer();
     }
 
     pub fn mouse_dragging(&self) -> bool {
@@ -238,8 +238,8 @@ impl Ri3 {
         let previous = pointer.current_location();
         let serial = SERIAL_COUNTER.next_serial();
         if self.draws_pointer() {
-            self.damage_outputs_near(previous, 64.0);
-            self.damage_outputs_near(location, 64.0);
+            self.damage_cursor_near(previous, 64.0);
+            self.damage_cursor_near(location, 64.0);
         }
         pointer.motion(self, None, &MotionEvent { location, serial, time });
         pointer.frame(self);
@@ -274,8 +274,8 @@ impl Ri3 {
         if self.drag.has_icon() {
             self.needs_redraw = true;
         } else if self.draws_pointer() {
-            self.damage_outputs_near(previous, 64.0);
-            self.damage_outputs_near(location, 64.0);
+            self.damage_cursor_near(previous, 64.0);
+            self.damage_cursor_near(location, 64.0);
         }
         if self.mouse.drag.is_some() {
             // Clients do not see the pointer during a drag (i3 grabs it).
@@ -683,6 +683,7 @@ impl Ri3 {
         pointer.motion(self, None, &event);
         pointer.frame(self);
         self.backend.set_cursor(CursorImageStatus::Named(icon));
+        self.cursor_image_dirty |= self.draws_pointer();
         self.drag_motion(start);
     }
 
@@ -778,6 +779,7 @@ impl Ri3 {
     fn end_mouse_drag(&mut self) {
         self.overlays.clear();
         self.backend.set_cursor(CursorImageStatus::default_named());
+        self.cursor_image_dirty |= self.draws_pointer();
         self.apply_layout();
         // What is under the pointer now counts as entered, without focusing it (no EnterNotify in i3 either).
         let (x, y) = point(self.seat.get_pointer().unwrap().current_location());
