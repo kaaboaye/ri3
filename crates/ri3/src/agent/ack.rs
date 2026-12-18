@@ -204,6 +204,14 @@ impl Acks {
         self.gone.take().or_else(|| self.crash.take())
     }
 
+    /// The next time what is known here changes by time alone, without an answer: input stops counting as recent
+    /// ([`RECENT`]), for [`Acks::pending`] and for the apps [`Ri3::agent_probe`] waits for. Answers come as events, which
+    /// have the waits looked at again anyway.
+    pub fn next_change(&self, now: Instant) -> Option<Instant> {
+        let since = self.recipients.iter().flat_map(|r| [Some(r.touched_at), r.owing_since.filter(|_| r.unconfirmed() > 0)]);
+        since.flatten().map(|at| at + RECENT).filter(|&at| at >= now).min()
+    }
+
     /// Whether every app that got input lately was asked `rounds` times in a row without new input in between.
     fn quiet_for(&self, rounds: u8) -> bool {
         self.recipients.iter().filter(|r| r.recent()).all(|r| r.unconfirmed() == 0 && r.quiet_rounds >= rounds)

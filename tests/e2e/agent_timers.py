@@ -7,16 +7,25 @@ out of the loop while its event is already queued in the same turn: an app's ans
 the input ends a wait_for_idle in the turn its timer fired. That happened once per round below, in this ri3 (an agent
 session, frames on a timer) and in a session started from it (frames when the host asks), and was the most frequent
 warning in the log of a desktop where agents work.
+
+A wait that has nothing left but an app's answer does not keep ri3's event loop turning: wait_for_idle on an app that is
+stopped for a while once made it turn some 50000 times a second, a whole core, until the app answered.
 """
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 AGENT = "/src/target/debug/ri3-agent"
+MSG = "/src/target/debug/ri3-msg"
 LOG = "/src/target/e2e/agent-timers.log"
+# Turns of the event loop a second that a wait for an answer may cost: a window that keeps still costs a few.
+TURNS = 50
 WORK = tempfile.mkdtemp(prefix="ri3-agent-timers.", dir="/tmp")
 ROUNDS = 3
 fails = 0
@@ -37,6 +46,26 @@ def agent(session, *args, stdin=None):
         return json.loads(reply.stdout)
     except json.JSONDecodeError:
         return {"success": False, "error": reply.stdout + reply.stderr}
+
+
+def turns(socket):
+    reply = subprocess.run([MSG, "-s", socket, "-t", "frames"], capture_output=True, text=True)
+    try:
+        return json.loads(reply.stdout)["turns"]
+    except (ValueError, KeyError):
+        return None
+
+
+def process_of(*words):
+    """The process whose command line has all of these words."""
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            args = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace").split("\0")
+        except OSError:
+            continue
+        if all(word in args for word in words):
+            return int(pid)
+    return None
 
 
 def complaints():
@@ -67,13 +96,22 @@ win.connect("destroy", Gtk.main_quit)
 win.show_all()
 Gtk.main()
 """)
+# Says in its title when it got a key.
+LATE = gtk_app("late", r"""
+win = Gtk.Window(title="late")
+win.add(Gtk.Label(label="late"))
+win.connect("key-press-event", lambda *_: win.set_title("late: a key") or False)
+win.connect("destroy", Gtk.main_quit)
+win.show_all()
+Gtk.main()
+""")
 
 
 def waits(session):
     """Waits of every kind, ended by a timer and by an event, after input and without, on a still window and on one
     that keeps drawing."""
     for title, path in ("still", STILL), ("spinner", SPINNER):
-        agent(session, "launch", f"python3 {path}")
+        agent(session, "launch", f"python3 {path} {session}")
         agent(session, "wait_for_window", "--title", title, "--timeout", "10")
     # Tabbed, so that the spinner draws only while it is shown.
     agent(session, "i3_command", "layout tabbed")
@@ -102,16 +140,43 @@ def waits(session):
         ]}))
 
 
+def late_answer(session, socket):
+    """wait_for_idle after input to an app that took it, and then answers the question whether it went through what it
+    queued for itself only 1.5 s later."""
+    agent(session, "launch", f"python3 {LATE} {session}")
+    agent(session, "wait_for_window", "--title", "late", "--timeout", "10")
+    agent(session, "i3_command", '[title="^late$"] focus')
+    app = process_of(LATE, session)
+    agent(session, "key", "a")
+    # It answered the question about the key before it showed it.
+    agent(session, "wait_for_window", "--title", "late: a key", "--timeout", "5")
+    os.kill(app, signal.SIGSTOP)
+    go_on = threading.Timer(1.5, os.kill, (app, signal.SIGCONT))
+    go_on.start()
+    try:
+        before, started = turns(socket), time.monotonic()
+        reply = agent(session, "wait_for_idle", "--timeout", "5")
+        per_second = (turns(socket) - before) / (time.monotonic() - started)
+    finally:
+        go_on.join()
+    check(f"{session}: waits for an app that answers late", (reply.get("success"), reply.get("waited_ms", 0) >= 1400),
+          (True, True))
+    check(f"{session}: and the event loop does not keep turning meanwhile",
+          f"under {TURNS} a second" if per_second < TURNS else f"{per_second:.0f} a second", f"under {TURNS} a second")
+
+
 print("== in this ri3 (frames on a timer)")
 before = complaints()
 waits("agent-timers")
+late_answer("agent-timers", os.environ.get("I3SOCK", ""))
 check("no event for a timer that is gone", complaints() - before, 0)
 
 print("== in a session (frames when the host asks)")
-started = subprocess.run([AGENT, "session", "start", "inner"], capture_output=True, text=True).stdout
-check("the session starts", json.loads(started or "{}").get("success"), True)
+started = json.loads(subprocess.run([AGENT, "session", "start", "inner"], capture_output=True, text=True).stdout or "{}")
+check("the session starts", started.get("success"), True)
 before = complaints()
 waits("inner")
+late_answer("inner", started.get("socket", ""))
 check("no event for a timer that is gone", complaints() - before, 0)
 subprocess.run([AGENT, "session", "stop", "inner"], capture_output=True)
 

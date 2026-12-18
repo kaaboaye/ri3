@@ -348,7 +348,7 @@ impl Ri3 {
             message_type,
             kind: WaitKind::Window(WindowWait { started: now, deadline: now + timeout, timeout_s, matcher }),
         });
-        self.arm_agent_wait_timer();
+        self.arm_agent_wait_timer(now);
         None
     }
 
@@ -396,7 +396,7 @@ impl Ri3 {
                 needs_check: false,
             }),
         });
-        self.arm_agent_wait_timer();
+        self.arm_agent_wait_timer(now);
         None
     }
 
@@ -457,7 +457,7 @@ impl Ri3 {
             return Some(self.finish_settled_shot(&wait, settled, 0));
         }
         self.agent.waits.pending.push(PendingWait { client_id, message_type, kind: WaitKind::Settle(wait) });
-        self.arm_agent_wait_timer();
+        self.arm_agent_wait_timer(now);
         None
     }
 
@@ -531,11 +531,12 @@ impl Ri3 {
     }
 
     fn start_input_wait(&mut self, client_id: u64, message_type: u32, wait: InputWait) -> Option<Value> {
-        if let Some(reply) = self.input_wait_reply(&wait, Instant::now()) {
+        let now = Instant::now();
+        if let Some(reply) = self.input_wait_reply(&wait, now) {
             return Some(reply);
         }
         self.agent.waits.pending.push(PendingWait { client_id, message_type, kind: WaitKind::Input(wait) });
-        self.arm_agent_wait_timer();
+        self.arm_agent_wait_timer(now);
         None
     }
 
@@ -612,7 +613,7 @@ impl Ri3 {
             return Some(reply);
         }
         self.agent.waits.pending.push(PendingWait { client_id, message_type, kind: WaitKind::Idle(wait) });
-        self.arm_agent_wait_timer();
+        self.arm_agent_wait_timer(now);
         None
     }
 
@@ -742,11 +743,15 @@ impl Ri3 {
         for (client_id, message_type, reply) in replies {
             self.reply_ipc(client_id, message_type, &reply);
         }
-        self.arm_agent_wait_timer();
+        self.arm_agent_wait_timer(now);
     }
 
-    fn arm_agent_wait_timer(&mut self) {
-        let now = Instant::now();
+    /// Arms the timer for the first moment a wait may end by time alone, as the waits were looked at `now`. Answers,
+    /// frames, requests and the like are events: they wake the event loop, which looks at the waits after every turn.
+    fn arm_agent_wait_timer(&mut self, now: Instant) {
+        // Input that stops counting as recent: an app that does not answer is no longer waited for.
+        let ages = self.agent.acks.next_change(now);
+        let or_ages = |at: Instant| ages.map_or(at, |ages| at.min(ages));
         let next = self
             .agent
             .waits
@@ -754,7 +759,7 @@ impl Ri3 {
             .iter()
             .map(|wait| match &wait.kind {
                 WaitKind::Settle(settle) => match self.evaluate_settle(settle, now) {
-                    Decision::Until(at) => at,
+                    Decision::Until(at) => or_ages(at),
                     Decision::Done(_) => now,
                 },
                 WaitKind::Window(win_wait) => win_wait.deadline,
@@ -762,9 +767,13 @@ impl Ri3 {
                 WaitKind::Input(input) => {
                     let acks = &self.agent.acks;
                     let owing = if input.all { acks.owing(input.since) } else { acks.behind(input.action) };
-                    owing.map_or(now + super::ack::PATIENCE, |since| since + super::ack::PATIENCE)
+                    or_ages(owing.map_or(now + super::ack::PATIENCE, |since| since + super::ack::PATIENCE))
                 }
-                WaitKind::Idle(idle) => idle.deadline.min((idle.quiet_since + idle.quiet).max(now)),
+                // Once the window was still for long enough, what is left are the apps' answers (events).
+                WaitKind::Idle(idle) => {
+                    let quiet = idle.quiet_since + idle.quiet;
+                    or_ages(if quiet > now { idle.deadline.min(quiet) } else { idle.deadline })
+                }
             })
             .min();
         let Some(due) = next else {
