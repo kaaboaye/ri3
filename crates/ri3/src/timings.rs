@@ -135,9 +135,7 @@ impl Timings {
         for (id, class) in windows {
             let class = class.unwrap_or("");
             let label = match self.window_names.get(&id) {
-                Some(cached)
-                    if cached.as_bytes().get(class.len()) == Some(&b'#') && cached.starts_with(class) =>
-                {
+                Some(cached) if cached.rfind('#').is_some_and(|i| &cached[..i] == class) => {
                     cached.clone()
                 }
                 _ => {
@@ -259,5 +257,16 @@ mod tests {
         }
         t.drew(A);
         assert!(t.changes.iter().all(|c| c.windows[0].drew.is_some()));
+    }
+
+    #[test]
+    fn window_label_updates_when_class_with_hash_shortens() {
+        let mut t = Timings::default();
+        t.queued();
+        t.asked([(A, Some("a#b"))]);
+        assert_eq!(t.changes[0].windows[0].window.as_ref(), "a#b#1");
+        t.queued();
+        t.asked([(A, Some("a"))]);
+        assert_eq!(t.changes[1].windows[0].window.as_ref(), "a#1");
     }
 }
