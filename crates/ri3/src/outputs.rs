@@ -133,13 +133,30 @@ impl Ri3 {
     }
 
     /// Tells every window and layer surface the scale of the output it is on, for `wp-fractional-scale-v1` (and
-    /// the integer `wl_surface.preferred_buffer_scale`), so clients draw at the right resolution.
+    /// the integer `wl_surface.preferred_buffer_scale`), so clients draw at the right resolution. New windows not
+    /// mapped in the space yet also get `wl_surface.enter`, so `wl_surface < v6` clients (like GTK 3) know their
+    /// output's scale and refresh rate before drawing their first frame.
     pub fn update_surface_scales(&self) {
         for con in self.tree.all_windows() {
             let c = self.tree.get(con);
-            let Some(window) = c.window.as_ref().and_then(|w| w.id).and_then(|id| self.windows.get(id)) else { continue };
+            let Some(id) = c.window.as_ref().and_then(|w| w.id) else { continue };
+            let Some(window) = self.windows.get(id) else { continue };
             let Some(output) = self.output_of_con(con) else { continue };
-            window.with_surfaces(|surface, states| tell_scale(&output, surface, states));
+            let pre_enter = !self.windows.has_content(id) && self.space.element_location(window).is_none();
+            let visible = pre_enter && self.tree.workspace_of(con).is_some_and(|ws| self.tree.is_visible_workspace(ws));
+            window.with_surfaces(|surface, states| {
+                tell_scale(&output, surface, states);
+                if pre_enter {
+                    for other in self.space.outputs() {
+                        if !visible || *other != output {
+                            other.leave(surface);
+                        }
+                    }
+                    if visible {
+                        output.enter(surface);
+                    }
+                }
+            });
         }
         for output in self.space.outputs() {
             for layer in layer_map_for_output(output).layers() {
