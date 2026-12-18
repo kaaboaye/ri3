@@ -5,6 +5,7 @@ How quickly ri3 answers, next to the real i3 (release builds, about a minute):
     ./dev tests/perf/latency.py --load --clients slow  while other programs keep the processors busy
     ./dev tests/perf/latency.py --size 3840x2160 --clients xfce4,chromium
     ./dev tests/perf/latency.py --before target/old    also a ri3 built earlier (a copy of target/release)
+    ./dev tests/perf/latency.py --details --json target/latency.json
     ./dev tests/perf/latency.py --help
 
 It sends both the same commands over IPC, with the same programs on the screen, and watches the picture change. Each
@@ -19,6 +20,13 @@ operation has two times: until something changes at all, and until nothing chang
   with either. ri3 draws at most 60 times a second here, as on a monitor; X11 draws at any time.
 - The picture is looked at about every 0.5 ms, in every eighth row.
 - `fast` compares foot with xterm, because foot needs Wayland. The other programs are the same on both sides.
+
+`--details` keeps watching the framebuffer and adds ri3's `changes` to each result in the JSON file. It asks for
+them after the picture settles. Each change starts about `at` ms after the first command (estimated from the IPC
+round trip). The other times count from that change: `asked` when ri3 asked the windows, each window's `drew`
+when ri3 got its answer, `shown` when the layout was ready and `presented` when its first frame was on screen.
+For `open`, `at` includes the time it took the program to announce its window. The framebuffer may still change
+after `presented`, for example when a terminal adds its text.
 
 `--backend headless-gpu --only ri3` draws with the GPU. Its memory cannot be watched, so the times are what ri3 says
 itself: `ri3-msg -t timings`. That works on any running ri3, also on real hardware, where it includes the wait for the

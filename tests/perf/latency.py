@@ -7,6 +7,7 @@
     latency.py --here                                                 the ri3 this runs in (opens windows!)
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import mmap
 import os
@@ -81,6 +82,7 @@ class Framebuffer:
 
     def __init__(self, path, size, ipc):
         self.ipc = ipc
+        self.details = False
         width, height = map(int, size.split("x"))
         # ri3 may take its IPC socket a moment before its screen, more so on a busy machine.
         for _ in range(200):
@@ -101,8 +103,11 @@ class Framebuffer:
     def watch(self, commands, pause, quiet):
         """Sends commands; returns when the picture first changed after the first one, and when it changed last, counted
         from the last one (in ms)."""
+        if self.details:
+            self.ipc.request(TIMINGS, "clear")
         picture = self.look()
         begun = sent = time.monotonic()
+        self.begun = begun
         pending = list(commands)
         self.ipc.send(RUN_COMMAND, pending.pop(0))
         first = last = None
@@ -250,8 +255,17 @@ class Bench:
         return "exec --no-startup-id " + command.format(text=self.desktop.text, chromium=self.desktop.chromium)
 
     def measure(self, operation, *commands):
-        times = self.desktop.watcher.watch(commands, 0.03, self.quiet)
-        self.emit({"desktop": self.desktop.which, "clients": self.clients, "operation": operation, "times": times})
+        watcher = self.desktop.watcher
+        times = watcher.watch(commands, 0.03, self.quiet)
+        result = {"desktop": self.desktop.which, "clients": self.clients, "operation": operation, "times": times}
+        if isinstance(watcher, Framebuffer) and watcher.details:
+            # Ask after the picture settled. The midpoint of the round trip approximates when ri3 measured "ago".
+            start = time.monotonic()
+            result["changes"] = self.desktop.ipc.request(TIMINGS)
+            elapsed = ((start + time.monotonic()) / 2 - watcher.begun) * 1000
+            for change in result["changes"]:
+                change["at"] = round(elapsed - change.pop("ago"), 1)
+        self.emit(result)
 
     def run(self, clients, rounds):
         self.clients = clients
@@ -336,6 +350,8 @@ def child(options):
     desktop = Desktop(options.child, options, directory)
     try:
         desktop.start()
+        if options.details and desktop.which != "i3" and isinstance(desktop.watcher, Framebuffer):
+            desktop.watcher.details = True
         for _ in range(BUSY_LOOPS if options.load else 0):
             desktop.run(["sh", "-c", "while :; do :; done"])
         bench = Bench(desktop, lambda result: print(json.dumps(result), flush=True))
@@ -375,9 +391,12 @@ def main():
     parser.add_argument("--config", default="", help="more lines for the config")
     parser.add_argument("--timings", action="store_true", help="by ri3's own account")
     parser.add_argument("--json", help="also write all results to this file")
+    parser.add_argument("--details", action="store_true", help="include ri3 layout timings alongside headless framebuffer times in --json")
     parser.add_argument("--here", action="store_true", help="the ri3 this runs in, by its own account")
     parser.add_argument("--child", help=argparse.SUPPRESS)
     options = parser.parse_args()
+    if options.details and (not options.json or options.timings or options.here or options.backend != "headless" or options.only == "i3"):
+        parser.error("--details needs --json and a headless ri3 watched through its framebuffer")
     if options.child:
         return child(options)
     results = []
@@ -389,9 +408,14 @@ def main():
     else:
         desktops = [options.only] if options.only else ["i3", "ri3"] + ["before"] * bool(options.before)
         arguments = [sys.executable, os.path.abspath(__file__), *sys.argv[1:], "--child"]
-        children = [subprocess.Popen([*arguments, desktop], stdout=subprocess.PIPE, text=True) for desktop in desktops]
+        # Drain all pipes at once. In long runs a full pipe would stop one desktop until another finished.
+        def measure(desktop):
+            return subprocess.run([*arguments, desktop], stdout=subprocess.PIPE, text=True)
+
+        with ThreadPoolExecutor(max_workers=len(desktops)) as pool:
+            children = list(pool.map(measure, desktops))
         for process in children:
-            results += map(json.loads, process.communicate()[0].splitlines())
+            results += map(json.loads, process.stdout.splitlines())
         if any(process.returncode for process in children):
             print("not everything was measured", file=sys.stderr)
     if options.json:
