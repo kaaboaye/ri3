@@ -206,16 +206,25 @@ fn latest_configure(surface: &X11Surface) -> Rectangle<i32, Logical> {
     surface.buffered_configure().or(surface.pending_configure()).unwrap_or(surface.last_configure())
 }
 
+/// What [`configure`] asked an X11 window for.
+pub struct Configured {
+    pub serial: u32,
+    /// It was asked for a new size (or its first one).
+    pub resized: bool,
+    /// It gained or lost the focus.
+    pub focus: bool,
+}
+
 /// Pushes the tree's layout to a managed X11 window. Configures are only sent when something changed: X11
-/// configures are not idempotent like Wayland's pending state. Returns the serial of the configure if it asks for a
-/// new size, which the window answers with a buffer of that size (see [`Ri3::before_x11_commit`]).
+/// configures are not idempotent like Wayland's pending state. Returns a serial if it asked for a new size or focus,
+/// which the window answers with a buffer of that size (see [`Ri3::before_x11_commit`]).
 ///
 /// A window that supports `_NET_WM_SYNC_REQUEST` (GTK, Qt, Chromium, Firefox) is asked to say when it has drawn its
 /// new size, and Xwayland shows nothing of it before that: it would be the new part of the window without anything
 /// drawn in it yet, black or garbage for apps without a background of their own. Windows nobody sees are not asked,
 /// some apps do not draw then.
-pub fn configure(surface: &X11Surface, rect: Rect, visible: bool, fullscreen: bool, activated: bool) -> Option<u32> {
-    let mut serial = None;
+pub fn configure(surface: &X11Surface, rect: Rect, visible: bool, fullscreen: bool, activated: bool) -> Option<Configured> {
+    let mut resized = false;
     if rect.width > 0 && rect.height > 0 {
         let geometry = Rectangle::new((rect.x, rect.y).into(), (rect.width, rect.height).into());
         let latest = latest_configure(surface);
@@ -229,21 +238,28 @@ pub fn configure(surface: &X11Surface, rect: Rect, visible: bool, fullscreen: bo
         let asked = asked(surface);
         if latest.size != geometry.size || asked.size.get().is_none() {
             asked.size.set(Some(geometry.size));
-            serial = Some(asked.serial.get().wrapping_add(1));
-            asked.serial.set(serial.unwrap_or_default());
+            resized = true;
         }
     }
     if surface.is_fullscreen() != fullscreen {
         let _ = surface.set_fullscreen(fullscreen);
     }
-    if surface.is_activated() != activated {
+    let focus = surface.is_activated() != activated;
+    if focus {
         let _ = surface.set_activated(activated);
     }
     // i3 marks windows on hidden workspaces and in background tabs as hidden.
     if surface.is_hidden() == visible {
         let _ = surface.set_hidden(!visible);
     }
-    serial
+    if resized || focus {
+        let asked = asked(surface);
+        let serial = asked.serial.get().wrapping_add(1);
+        asked.serial.set(serial);
+        Some(Configured { serial, resized, focus })
+    } else {
+        None
+    }
 }
 
 /// Override-redirect windows that overlap `output` (in global coordinates), front to back, as the output at `origin`
@@ -416,17 +432,18 @@ impl Ri3 {
     fn before_x11_commit(&mut self, surface: &WlSurface) {
         let Some(window) = self.windows.find_by_surface(surface) else { return };
         let (Some(id), Some(x11)) = (Windows::id_of(&window), window.x11_surface()) else { return };
-        let (drawn, removed) = with_states(surface, |states| {
+        let (drawn, removed, damaged) = with_states(surface, |states| {
             let mut attributes = states.cached_state.get::<SurfaceAttributes>();
             let pending = attributes.pending();
+            let damaged = !pending.damage.is_empty();
             match &pending.buffer {
-                Some(BufferAssignment::Removed) => (None, true),
+                Some(BufferAssignment::Removed) => (None, true, damaged),
                 Some(BufferAssignment::NewBuffer(buffer)) => {
                     let size = buffer_dimensions(buffer)
                         .map(|d| d.to_logical(pending.buffer_scale, pending.buffer_transform.into()));
-                    (size, false)
+                    (size, false, damaged)
                 }
-                None => (None, false),
+                None => (None, false, damaged),
             }
         });
         if removed {
@@ -438,10 +455,14 @@ impl Ri3 {
         }
         let asked = asked(x11);
         let Some(size) = asked.size.get() else { return };
+        let matches_size = drawn == Some(size) || (drawn.is_none() && damaged && x11.bbox().size == size);
         let serial = asked.serial.get();
         // Only the first answer says how quick the window is, but while a layout waits all are held back.
-        if drawn == Some(size) && (asked.answered.replace(Some(serial)) != Some(serial) || !self.layouts.is_settled()) {
-            self.x11_window_answered(id, serial, surface);
+        if matches_size {
+            self.answered_focus(id, serial);
+            if asked.answered.replace(Some(serial)) != Some(serial) || !self.layouts.is_settled() {
+                self.x11_window_answered(id, serial, surface);
+            }
         }
     }
 

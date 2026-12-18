@@ -16,8 +16,7 @@
 //! quicker answer is worth the wait. Most windows draw their new state within a millisecond or two, so the first frame
 //! of a change of focus, tab or workspace shows it complete instead of the windows one refresh later. Where waiting
 //! delays the picture, a window that took longer than that is not waited for, until it was quick three times in a row,
-//! and neither is a window still busy with a new size; then no window is, nor when an X11 window gains or loses the
-//! focus (X11 does not say when it drew that): the first frame would not be complete anyway. Meanwhile nothing is drawn,
+//! and neither is a window still busy with a new size; then no window is: the first frame would not be complete anyway. Meanwhile nothing is drawn,
 //! so that the first frame is the complete one. The pointer does not wait: using it shows the layout at once, so that it meets the windows the user
 //! means, not those of a tab or workspace that is about to go.
 //!
@@ -327,7 +326,7 @@ impl Ri3 {
     }
 
     /// A window committed after it acknowledged the configure `serial`: if that told it about its focus, it drew that.
-    fn answered_focus(&mut self, window: WindowId, serial: u32) {
+    pub(crate) fn answered_focus(&mut self, window: WindowId, serial: u32) {
         let Some(&told) = self.layouts.focus_told.get(&window) else { return };
         if serial.wrapping_sub(told.serial) >= u32::MAX / 2 {
             return;
@@ -416,7 +415,7 @@ impl Ri3 {
             tracing::debug!(?unanswered, "layout shown without the focus drawn");
             // Not drawn before the next refresh says nothing yet, but longer than waiting is worth does.
             let told = unanswered.into_iter().filter_map(|id| Some((id, *self.layouts.focus_told.get(&id)?)));
-            let slow = told.filter(|(_, told)| told.since.elapsed() > told.worth).map(|(id, told)| ((id, told.in_view), QUICK_AGAIN));
+            let slow = told.filter(|(_, told)| told.since.elapsed() >= told.worth).map(|(id, told)| ((id, told.in_view), QUICK_AGAIN));
             self.layouts.slow_answers.extend(slow.collect::<Vec<_>>());
         }
         if !self.layouts.transactions.complete() {
@@ -492,28 +491,31 @@ impl Ri3 {
             let seen = layout.is_seen(p);
             let revealed = seen && !previous.placement(p.window).is_some_and(|old| previous.is_seen(old));
             let resized = if seen { Expect::Size } else { Expect::Nothing };
-            if let Some(x11) = window.x11_surface() {
-                // X11 has no acknowledgement of a new focus, only of a new size.
-                unwaited_focus |= seen && x11.is_activated() != p.focused;
-                let serial = crate::xwayland::configure(x11, p.rect, p.visible, p.fullscreen, p.focused);
-                if let Some(serial) = serial {
-                    configured.push((p.window, serial, resized));
+            let (serial, focus, size_changed) = if let Some(x11) = window.x11_surface() {
+                let Some(cfg) = crate::xwayland::configure(x11, p.rect, p.visible, p.fullscreen, p.focused) else {
+                    if revealed {
+                        woken.push(p.window);
+                    }
+                    continue;
+                };
+                if cfg.resized {
+                    self.layouts.focus_told.remove(&p.window);
                 }
-                if seen && (serial.is_some() || revealed) {
-                    woken.push(p.window);
-                }
-                continue;
-            }
-            let Some(toplevel) = window.toplevel() else { continue };
-            let Some((serial, focus)) = configure_toplevel(toplevel, p) else {
-                if revealed {
-                    woken.push(p.window);
-                }
-                continue;
+                (cfg.serial, cfg.focus, cfg.resized)
+            } else {
+                let Some(toplevel) = window.toplevel() else { continue };
+                let Some((serial, focus)) = configure_toplevel(toplevel, p) else {
+                    if revealed {
+                        woken.push(p.window);
+                    }
+                    continue;
+                };
+                let content = self.windows.has_content(p.window);
+                let size_changed = !self.windows.is_unborn(p) && !(content && has_drawn(window, toplevel, p));
+                (u32::from(serial), focus, size_changed)
             };
-            let serial = u32::from(serial);
             let content = self.windows.has_content(p.window);
-            let expect = if !self.windows.is_unborn(p) && !(content && has_drawn(window, toplevel, p)) {
+            let expect = if size_changed {
                 resized
             } else if !content {
                 continue;
