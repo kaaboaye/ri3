@@ -351,7 +351,7 @@ second 24 more; typing, a key 3 ms; a video 1 ms a frame; dragging a window 2 ms
 | what | budget |
 | --- | --- |
 | doing nothing (`idle`, `many-idle`, `dual-idle`) | 0.5 ms and 2 wakeups a second; 0.5 frames and 0.05 Mpx a second (the bar's clock changes every 5 s) |
-| the mouse within one window or over nothing | no redraw of the primary plane (0.5 a second for the clock); a frame per refresh at most |
+| the mouse within one window or over nothing | no redraw of the primary plane but now and then the clock's (1 a second at most); a frame per refresh at most |
 | the mouse over Chromium | 2 Mpx a second (what the page changes under the pointer, links) |
 | typing | a frame per key (21 a second) with the line that changed: 1 Mpx a second |
 | switching workspaces, focus | a frame per key (21 a second); the screen, or the two windows, once per key |

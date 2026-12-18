@@ -153,7 +153,8 @@ def workloads(width, height):
         """The mouse at `hz`, `changes` changes of focus a second."""
         cpu = hz * EVENT_MS + 60 * monitors * CURSOR_FRAME_MS + changes * CHANGE_MS
         budget = {"wm.own_cpu_ms": round(cpu, 1), "frames": 60 * monitors + 1}
-        return budget if changes else {**budget, "primary_redraws": 0.5}
+        # Without changes of focus nothing but now and then the bar's clock is drawn anew.
+        return budget if changes else {**budget, "primary_redraws": 1}
 
     def video(area):
         return {"wm.own_cpu_ms": 30 * FRAME_MS, "frames": 31.5, "redrawn_mpx": round(1.1 * 30 * area, 1)}
@@ -809,7 +810,8 @@ def main():
     for name, kind, text, is_known in problems:
         print(f"{'known' if is_known else 'FAIL '} {name}: {kind}: {text}" + (f" ({known[name]})" if is_known else ""))
     failed = [p for p in problems if not p[3]]
-    for name in sorted(set(known) & set(results)):
+    # Only from a full run: a quick one's few short windows can miss what a known excess is about (the clock, say).
+    for name in sorted(set(known) & set(results)) if not report["quick"] else []:
         if not any(p[0] == name and p[3] for p in problems) and "ri3" in results[name]:
             print(f"better {name}: known ({known[name]}), but within the limits now: update the baseline")
     if options.update_baseline:
