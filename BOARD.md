@@ -59,6 +59,9 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
+- e2e `restart` ("the same tree after a crash") fails about once in five, also alone: a crash right after `mark` loses
+  the mark when the layout was saved less than 100 ms before (saves are rate-limited, `SAVE_INTERVAL`), so the saved
+  layout is that much older. Seen 2026-12-18.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
   `display_manager` watches for it.
 - `Failed to render texture …, import for wrong devices` in the log now and then: a window's contents were not drawn for a
