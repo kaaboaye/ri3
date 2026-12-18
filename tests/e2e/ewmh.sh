@@ -12,7 +12,8 @@ msg() { $M -s "$SOCK" "$@"; }
 win() { xdotool search --name "^$1\$" 2>/dev/null | head -1; }
 # Generous: a busy machine may take seconds to start an xterm, and a workspace left empty is gone.
 wait_win() { for _ in $(seq 200); do [ -n "$(win "$1")" ] && return; sleep 0.1; done; }
-settle() { sleep 0.6; }
+# Until the window manager handled what came before (i3's I3_SYNC, which ri3 answers too), and its changes are written.
+settle() { $W --sync >/dev/null; sleep 0.2; }
 # Where a window is, as the tree says: workspace, output, floating, sticky, fullscreen, urgent.
 where() {
     msg -t get_tree | python3 -c '
@@ -34,6 +35,7 @@ active() { xprop -root _NET_ACTIVE_WINDOW | awk '{print $NF}' | xargs printf '%d
 
 # The same for both window managers; prints one line per answer.
 steps() {
+    echo "I3_SYNC: $($W --sync)"
     msg 'workspace 1' >/dev/null
     xterm -T ewmh-a -e sleep 600 &
     wait_win ewmh-a
@@ -71,6 +73,7 @@ steps() {
     echo "a pager activates a in the scratchpad: $(where ewmh-a)"
     # Without a border of its own, which i3 keeps and ri3 does not.
     $W ewmh-c >/dev/null &
+    helpers="$helpers $!"
     wait_win ewmh-c
     msg '[title="^ewmh-c$"] floating enable' >/dev/null && settle
     wmctrl -r ewmh-c -e 0,100,120,400,300 && settle
@@ -91,16 +94,20 @@ steps() {
     echo "wmctrl -c b: $(where ewmh-b)"
     echo "frame extents: $($W --frame-extents)"
     $W ewmh-fs --geometry 1024x768+1280+0 --state FULLSCREEN >/dev/null &
+    helpers="$helpers $!"
     wait_win ewmh-fs && settle
     echo "opens fullscreen on the second monitor: $(where ewmh-fs)"
     msg '[title="^ewmh-fs$"] kill' >/dev/null
     $W ewmh-d --desktop 2 >/dev/null &
+    helpers="$helpers $!"
     wait_win ewmh-d && settle
     echo "opens on desktop 2: $(where ewmh-d)"
     $W ewmh-modal --state MODAL STICKY >/dev/null &
+    helpers="$helpers $!"
     wait_win ewmh-modal && settle
     echo "opens modal and sticky: $(where ewmh-modal)"
     $W ewmh-all --desktop -1 >/dev/null &
+    helpers="$helpers $!"
     wait_win ewmh-all && settle
     echo "opens on all desktops: $(where ewmh-all)"
 }
@@ -123,8 +130,10 @@ for _ in $(seq 100); do SOCK=$(env -u I3SOCK i3 --get-socketpath 2>/dev/null) &&
 [ -S "$SOCK" ] || echo "FAIL i3 did not start on $DISPLAY, see target/e2e/ewmh-i3.log"
 xprop -root _NET_SUPPORTED | tr -d ',' | tr ' ' '\n' | grep '^_' | sort >"$DIR/supported.i3"
 steps >"$DIR/i3" 2>&1
+# Only this scenario's: others run at the same time.
+kill $helpers 2>/dev/null
+helpers=""
 pkill -f "xterm -T ewmh-" 2>/dev/null
-pkill -f x11_window.py 2>/dev/null
 kill $i3 $xvfb 2>/dev/null
 
 export DISPLAY=$ri3_display SOCK=$ri3_socket
@@ -147,7 +156,7 @@ for n in range(max(len(i3), len(ri3))):
         fails += 1
 print(f"{fails} difference(s) from i3")
 PY
-pkill -f "x11_window.py" 2>/dev/null
+kill $helpers 2>/dev/null
 pkill -f "xterm -T ewmh-" 2>/dev/null
 rm -rf "$DIR"
 $M -s "$ri3_socket" exit >/dev/null

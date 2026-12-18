@@ -8,7 +8,8 @@
 //! - Requests: switching desktops (`_NET_CURRENT_DESKTOP`), closing (`_NET_CLOSE_WINDOW`), moving and resizing
 //!   floating windows (`_NET_MOVERESIZE_WINDOW` like a configure request, `_NET_WM_MOVERESIZE` with the pointer),
 //!   activation from pagers (`_NET_ACTIVE_WINDOW` with source 2 always focuses, other sources follow
-//!   `focus_on_window_activation`), the frame's size before mapping (`_NET_REQUEST_FRAME_EXTENTS`, Java asks).
+//!   `focus_on_window_activation`), the frame's size before mapping (`_NET_REQUEST_FRAME_EXTENTS`, Java asks), and
+//!   i3's own `I3_SYNC`, answered once everything that came before is done (tests wait for the window manager so).
 //!   Requests smithay decodes arrive in [`crate::xwayland`]: sticky, desktops, iconic state, modal.
 //! - `_NET_SUPPORTED` lists what i3 lists, and what smithay does on its own (ping, sync), not what ri3 ignores.
 //!
@@ -75,6 +76,7 @@ smithay::reexports::x11rb::atom_manager! {
         _NET_WORKAREA,
         WM_STATE,
         UTF8_STRING,
+        I3_SYNC,
     }
 }
 
@@ -268,7 +270,20 @@ impl Ri3 {
         } else if kind == a._NET_ACTIVE_WINDOW {
             let Some(con) = con else { return };
             self.x11_activation(con, data[0] == SOURCE_PAGER);
+        } else if kind == a.I3_SYNC {
+            // After the rest of this round, in which smithay's window manager handles its copies of earlier requests.
+            let (window, random) = (data[0], data[1]);
+            self.loop_handle.insert_idle(move |state| state.x11_sync_answer(window, random));
         }
+    }
+
+    /// i3's answer to `I3_SYNC`: the same message, to the window that asked.
+    fn x11_sync_answer(&mut self, window: Window, random: u32) {
+        let Some(x) = self.xwayland.conn.as_ref() else { return };
+        let Some(ewmh) = x.ewmh.as_ref() else { return };
+        let answer = ClientMessageEvent::new(32, window, ewmh.atoms.I3_SYNC, [window, random, 0, 0, 0]);
+        let _ = x.conn.send_event(false, window, EventMask::NO_EVENT, answer);
+        let _ = x.conn.flush();
     }
 
     fn x11_surface_by_id(&self, window: Window) -> Option<X11Surface> {

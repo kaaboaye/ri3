@@ -5,6 +5,7 @@ exactly that on request). Prints its id and stays until killed:
     x11_window.py TITLE [--geometry WxH+X+Y] [--state NAME…] [--desktop N]
     x11_window.py --frame-extents     asks for _NET_REQUEST_FRAME_EXTENTS and prints the answer
     x11_window.py --send TYPE WINDOW DATA…   sends a client message to the window manager, e.g. _NET_ACTIVE_WINDOW
+    x11_window.py --sync              waits until the window manager handled what came before (i3's I3_SYNC)
 
 --state takes _NET_WM_STATE atoms without their prefix (FULLSCREEN, STICKY, MODAL).
 """
@@ -34,6 +35,8 @@ x.XGetWindowProperty.argtypes = [ctypes.c_void_p, ulong, ulong, ctypes.c_long, c
                                  ctypes.POINTER(ulong), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ulong),
                                  ctypes.POINTER(ulong), ctypes.POINTER(ctypes.c_void_p)]
 x.XSendEvent.argtypes = [ctypes.c_void_p, ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+x.XPending.argtypes = [ctypes.c_void_p]
+x.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 
 XA_ATOM, XA_CARDINAL = 4, 6
 SUBSTRUCTURE_NOTIFY, SUBSTRUCTURE_REDIRECT = 1 << 19, 1 << 20
@@ -84,11 +87,27 @@ def main():
     parser.add_argument("--desktop", type=lambda v: int(v) & 0xFFFFFFFF)
     parser.add_argument("--frame-extents", action="store_true")
     parser.add_argument("--send", nargs="+", metavar="TYPE WINDOW DATA")
+    parser.add_argument("--sync", action="store_true")
     options = parser.parse_args()
     display = x.XOpenDisplay(None)
     if not display:
         sys.exit("cannot open the display")
     root = x.XDefaultRootWindow(display)
+    if options.sync:
+        window = x.XCreateSimpleWindow(display, root, 0, 0, 1, 1, 0, 0, 0)
+        random = int(time.time() * 1000) & 0x7FFFFFFF
+        send(display, root, "I3_SYNC", window, [window, random])
+        event = Event()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            while x.XPending(display):
+                x.XNextEvent(display, ctypes.byref(event))
+                if event.client.type == 33 and event.client.data[1] == random:
+                    print("synced")
+                    return
+            time.sleep(0.01)
+        print("no answer")
+        return
     if options.send:
         send(display, root, options.send[0], int(options.send[1], 0), [int(v, 0) for v in options.send[2:]])
         return
