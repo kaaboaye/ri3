@@ -16,7 +16,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | The rest of Next 1, put together from two agents: frames that answer a key tear at once for 100 ms (finished picture xfce4 resize 24 → 11 ms, foot open 33 → 19), hidden windows configured after the layout is shown (xfce4 tabs 18.6 → 9 ms), the window's background color where it has not drawn yet instead of stretched edges, one option to show layouts at once like X | subagent "dogonić i3" (Opus) | Neon's and Opus's branches; recorded before it goes live |
 | The benchmark counts CPU work too (perf counters: instructions, cycles, CPU time over all threads, context switches, how many cores at once; cache and TLB misses, page faults, allocations, memory growth), for i3 with its X server and ri3 with Xwayland and ri3-session, per operation and idle: ri3 must not be quicker only by using more cores or doing more. Then Astra, Neon and Opus each analyse and optimise with it | subagent "liczniki CPU" (Opus), then three | asked by the developer 2026-12-18 |
-| X11 as on i3, the rest: dock windows (`_NET_WM_STRUT_PARTIAL`, `_NET_WM_WINDOW_TYPE_DOCK`), `_NET_WM_VISIBLE_NAME`, icons from `_NET_WM_ICON`, the defunct `Xwayland` child under ri3-session: done (no difference from i3 left in tests/e2e/ewmh), in review and tests | subagent "X11 reszta" (Neon) | branch x11-i3-parity-docks-icons-zombie |
 | xdg-toplevel-drag (browser tabs dragged out as windows, tried with Chromium), tablets (tablet-v2), xdg-session-management (GTK 4, Qt 6 and Firefox use it): done, in review (does the new ri3 work under the ri3-session of the current login?) and tests | subagent "protokoły 3" (Neon) | branch toplevel-drag-tablet-session-management |
 | Portals RemoteDesktop and InputCapture (libei): done, a security review found what has to be fixed first (Super+Escape can be blocked; unbounded scrolling freezes ri3; held keys at the lock; signed `restore_data` and revoking; and more) | subagent "portale" (Neon) | the session bus check for all portals is on `main` |
 | Restarts and saving: the layout saved half a second late (a crash forgets the last change), a restart that sometimes holds the old picture for a second, a window hidden by an empty buffer that comes back empty, the accessibility bus after the first login, `surface missing from known popups` | subagent "restart i drobne" (Neon) | from Later |
@@ -106,11 +105,9 @@ tell the developer what to try, remove the worktree.
   still holds the only buffer of the new size. With the GLES renderer ri3 could release SHM buffers once uploaded
   (smithay fork).
 - Chromium puts its "press Esc" hint off center when a window in tabs goes fullscreen.
-- Every ri3 that starts under `ri3-session` leaves one defunct `Xwayland` child.
-- X11 dock windows (`_NET_WM_STRUT_PARTIAL`) and `_NET_WM_VISIBLE_NAME` are not handled.
 - Programs started after the first login complain that they cannot reach the accessibility bus: it still belongs to the X
   session before.
-- X11 apps are blurry on scaled monitors. Icons of X11 windows from `_NET_WM_ICON`. Tooltips of tray icons.
+- X11 apps are blurry on scaled monitors. Tooltips of tray icons.
 - Nothing is sent to smithay (no issue, PR or comment) until the developer says so, and only after the README and docs
   were cleaned up. Then: the fixes of the fork (docs/smithay.md), and asking for ri3 in smithay's list of
   compositors as "i3-compatible tiling Wayland compositor with built-in computer use for AI agents".
@@ -149,6 +146,10 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 X11 as on i3: dock windows (polybar, tint2, xfce4-panel) go to the dock area of their monitor and come
+  back after it sleeps, `_NET_WM_VISIBLE_NAME`, X11 window icons from `_NET_WM_ICON` in titlebars (fetched off the main
+  thread, only when shown), no defunct `Xwayland` child under ri3-session (smithay fork). tests/e2e/ewmh finds no
+  difference from i3 left. A running X11 bar becomes a dock once it restarts.
 - 2026-12-18 ri3's portals (screen casting, screenshots, global shortcuts) answer only xdg-desktop-portal, not any program
   on the session bus: a security scan showed a screenshot without asking, a screen cast from forged `restore_data` and
   another app's global shortcut.
