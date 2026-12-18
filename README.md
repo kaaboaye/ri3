@@ -21,7 +21,10 @@ ri3 loads an existing `~/.config/i3/config` as-is, speaks i3's IPC and i3bar pro
 `tests/perf/latency.py` benchmarks ri3 (under `ri3-session`) side by side against i3 on Xvfb, sending identical IPC commands on dedicated CPU cores and measuring framebuffer changes (headless CPU rendering; display refresh latency is excluded on both sides):
 
 - Most layout changes appear within 10 ms, including next to a client that takes 150 ms to redraw (transactions wait at most 30 ms and stop waiting for slow windows).
-- Still behind i3 in `latency.py`: first pixel change takes 5–10 ms vs 1 ms on i3; final frame after a focus, tab or workspace change takes 17 ms vs 2–5 ms; opening a GTK terminal takes 54 ms vs 22 ms.
+- A change of focus, tab or workspace is finished in its first frame: with terminals that draw at once 1.8–3.8 ms (i3: 1.4–3.5 ms), with xfce4-terminal 7 ms for a change of focus (i3: 6 ms). Before, the windows' new state came one frame later, at 17–18 ms.
+- Still behind i3 in `latency.py`: the first change of a layout that resizes windows takes 5–9 ms vs 1 ms on i3 (ri3 shows it once the windows have drawn their new size, so nothing is half-drawn); xfce4-terminal finishes a tab switch in 18.5 ms vs 10 ms; opening a terminal takes 33 ms vs 18 ms (foot vs xterm), xfce4-terminal 70 ms vs 61 ms.
+
+On a monitor, from a key press to the picture (`tests/perf/monitor.sh`: a virtual machine with a 60 Hz vblank, i3 on Xorg without a compositor, everything drawn by the CPU), the middle of the screen shows the first change after 21 ms with ri3 and 8 ms with i3, the finished picture after 24 ms and 10 ms (terminals that draw at once). Most of the difference is waiting for the next refresh: X without a compositor draws into the picture being scanned out, with tearing, and ri3's software rendering there takes 2–5 ms a frame. On GPUs that can flip without waiting for vblank, ri3 lets the first change after a key press tear the same way (`tearing_on_input`); the virtual machine cannot do that, so it is not measured yet.
 
 Run `ri3-msg -t timings` in any live session to inspect per-change timings on real hardware.
 

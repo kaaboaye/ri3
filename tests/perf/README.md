@@ -52,6 +52,28 @@ compositor, in that virtual machine (about 15 minutes with the defaults):
 - vkms and virtio-gpu take no asynchronous page flips (`DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP`), so tearing on purpose cannot
   be tried in this machine.
 
+Where ri3 stands (2026-12-18, `--rounds 10`; ms until the first change | the finished picture, medians):
+
+| operation | `latency.py` i3 | `latency.py` ri3 | `monitor.sh` i3 | `monitor.sh` ri3 |
+| --- | --- | --- | --- | --- |
+| focus | 1.0 \| 1.4 | 1.5 \| 1.8 | 7.6 \| 7.6 | 19.5 \| 22.4 |
+| switch tab | 0.4 \| 3.5 | 3.7 \| 3.8 | 9.0 \| 9.4 | 22.4 \| 27.2 |
+| switch workspace | 0.4 \| 2.5 | 1.1 \| 2.1 | 7.1 \| 7.1 | 20.8 \| 23.6 |
+| resize | 1.1 \| 4.2 | 5.3 \| 6.3 | 12.3 \| 13.7 | 24.5 \| 24.5 |
+| open | 13.5 \| 17.8 | 16.3 \| 33.2 | 60.1 \| 64.2 | 55.2 \| 64.5 |
+
+Terminals that draw at once: foot on ri3, xterm on i3; `monitor.sh` until the middle row of the monitor shows it.
+
+- Headless, ri3 shows a frame as soon as it is drawn, like a monitor that tears. A change of focus, tab or workspace
+  waits up to half a refresh for the windows to draw their new state (`RI3_FOCUS_WAIT_MS`), so the first frame has
+  it: that costs the first change as long as the windows take (foot 0.2–2 ms, xfce4-terminal about 5 ms), and saves the
+  finished picture a refresh. Windows that took longer than that are not waited for.
+- On the virtual monitor ri3 loses most to i3 waiting for the next vblank, half a refresh on average in the middle of
+  the screen, and drawing with llvmpipe (2–5 ms a frame). A frame is drawn as late as it still reaches the next vblank,
+  so what windows draw in answer is in it when they are quick enough; with llvmpipe the last moment is about 9 ms before
+  the vblank, so that often fails here. With a GPU it should be about 4 ms (the blanking interval, a reserve of 2.5 ms
+  and what drawing takes the processor; `RUST_LOG=ri3::frames=debug` shows it).
+
 Resource benchmark: CPU, memory and wakeups of ri3 (release build) in typical situations.
 
     ./dev cargo build --release --workspace
