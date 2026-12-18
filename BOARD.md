@@ -59,6 +59,9 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
+- e2e `pacing` once stalled vkcube for 30 s in a full run under load (3 frames instead of 120; Mesa's FIFO barrier never
+  released) on 2026-12-18, right after idle without wakeups (one-shot timer for hidden windows) went in; it passes alone.
+  Being looked into.
 - e2e `restart` ("the same tree after a crash") fails about once in five, also alone: a crash right after `mark` loses
   the mark when the layout was saved less than 100 ms before (saves are rate-limited, `SAVE_INTERVAL`), so the saved
   layout is that much older. Seen 2026-12-18.
@@ -143,6 +146,11 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 ri3 does less for each operation: IPC events are built only for types somebody subscribed to and written
+  straight into the buffer, in i3's key order (checked against i3 4.25.1, a golden test keeps it); no allocations in
+  criteria matching, tree walks, titles and decorations; fewer GL calls (no redundant `eglMakeCurrent`, cached FBOs, no
+  fences within one context, GL state kept, smithay fork). ri3 now allocates 21–88 % less than i3 for every operation
+  (switch workspace 2306 → 288, i3 638); on the GPU swap 0.70 → 0.56 ms CPU, switch workspace −7 to −19 %.
 - 2026-12-18 Idle means no wakeups, like i3: ri3, ri3-session, ri3-bar and Xwayland 0 a second (were 1.2, 0.4, 0, 0).
   The hidden windows' timer fires only for a frame callback or FIFO barrier that waits; the session no longer pings ri3
   every 5 s: ri3 tells it when one turn of its loop takes over 3 s (also for keys), and a stopped or ended ri3 is seen
