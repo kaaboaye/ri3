@@ -161,6 +161,21 @@ impl FullscreenMode {
     }
 }
 
+/// Whether the window of a fullscreen container asked for it, and so is told that it is fullscreen (the state of a
+/// Wayland `xdg_toplevel`). The `fullscreen` command gives the container the whole output and leaves the window as
+/// it is, so apps keep their tabs and toolbars, as X11 apps did under i3 (Chromium). Only a window that asks itself
+/// (F11, a video's fullscreen button) goes into its own fullscreen. X11 windows are told either way, as in i3.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppFullscreen {
+    /// It did not ask: its container is not fullscreen, or by a command.
+    #[default]
+    No,
+    /// It asked for fullscreen: leaving it ends the container's.
+    Asked,
+    /// It asked while a command had made its container fullscreen: leaving it gets back to that.
+    AskedInCommand,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FloatingState {
     AutoOff,
@@ -297,6 +312,8 @@ pub struct Con {
     /// -1 means the configured default.
     pub border_width: i32,
     pub fullscreen: FullscreenMode,
+    /// Whether its window asked for that fullscreen; `No` whenever it is not fullscreen.
+    pub app_fullscreen: AppFullscreen,
     pub floating: FloatingState,
     pub scratchpad: ScratchpadState,
     pub sticky: bool,
@@ -357,6 +374,7 @@ impl Con {
             border_style: BorderStyle::Normal,
             border_width: -1,
             fullscreen: FullscreenMode::None,
+            app_fullscreen: AppFullscreen::No,
             floating: FloatingState::AutoOff,
             scratchpad: ScratchpadState::None,
             sticky: false,
@@ -383,6 +401,11 @@ impl Con {
 
     pub fn name(&self) -> &str {
         self.name.as_deref().unwrap_or("")
+    }
+
+    /// Whether its window is told that it is fullscreen (see [`AppFullscreen`]).
+    pub fn tells_fullscreen(&self) -> bool {
+        self.fullscreen != FullscreenMode::None && self.app_fullscreen != AppFullscreen::No
     }
 
     /// A leaf: no tiling children (a window, or an empty container).

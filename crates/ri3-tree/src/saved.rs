@@ -102,6 +102,7 @@ mod tests {
     use super::*;
     use crate::Rect;
     use crate::settings::Settings;
+    use crate::con::{AppFullscreen, FullscreenMode};
     use crate::{Layout, WindowInfo};
 
     /// Two outputs, two workspaces, a tabbed container, a mark, a floating and a scratchpad window.
@@ -175,6 +176,38 @@ mod tests {
         other.restore(tree.save()).unwrap();
         other.update_window(con, |w| w.title = Some("w1 changed".into()));
         assert!(!other.is_floating(con), "the user took it back");
+    }
+
+    /// Whether a window asked for its fullscreen decides what it is told, before a restart and after.
+    #[test]
+    fn who_made_a_window_fullscreen() {
+        let mut tree = Tree::new(Settings::default());
+        tree.add_output("A", Rect::new(0, 0, 1000, 600), Owner::User);
+        let wishes = [Some(AppFullscreen::Asked), None, Some(AppFullscreen::AskedInCommand)];
+        let mut cons = Vec::new();
+        for (n, wish) in (1..).zip(wishes) {
+            tree.run_commands(&CommandList::parse(&format!("workspace {n}")), &Owner::User);
+            let con = tree.manage(WindowInfo { id: Some(WindowId(n)), ..Default::default() });
+            tree.run_commands(&CommandList::parse("fullscreen enable"), &Owner::User);
+            if let Some(wish) = wish {
+                tree.set_app_fullscreen(con, wish);
+            }
+            cons.push(con);
+        }
+        let told = |tree: &Tree| cons.iter().map(|&c| tree.get(c).app_fullscreen).collect::<Vec<_>>();
+        let wished = [AppFullscreen::Asked, AppFullscreen::No, AppFullscreen::AskedInCommand];
+        assert_eq!(told(&tree), wished);
+        let mut other = Tree::new(Settings::default());
+        other.restore(tree.save()).unwrap();
+        assert_eq!(told(&other), wished);
+        // An older ri3 did not save it: the window is no longer told it is fullscreen.
+        let mut saved = tree.save();
+        for con in saved["cons"].as_array_mut().unwrap() {
+            con.as_object_mut().unwrap().remove("app_fullscreen");
+        }
+        other.restore(saved).unwrap();
+        assert_eq!(told(&other), [AppFullscreen::No; 3]);
+        assert!(cons.iter().all(|&c| other.get(c).fullscreen == FullscreenMode::Output));
     }
 
     #[test]

@@ -28,7 +28,12 @@ pub struct Placement {
     pub natural_size: bool,
     pub visible: bool,
     pub floating: bool,
+    /// Its container is fullscreen.
     pub fullscreen: bool,
+    /// It is told that it is fullscreen: it asked for it (see [`AppFullscreen`]).
+    ///
+    /// [`AppFullscreen`]: crate::con::AppFullscreen
+    pub app_fullscreen: bool,
     pub focused: bool,
 }
 
@@ -138,6 +143,7 @@ impl Tree {
             visible: self.is_window_visible(con),
             floating: self.is_floating(con),
             fullscreen: c.fullscreen != FullscreenMode::None,
+            app_fullscreen: c.tells_fullscreen(),
             focused: self.focused(&Owner::User) == Some(con),
         })
     }

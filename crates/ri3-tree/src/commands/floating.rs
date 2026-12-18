@@ -107,9 +107,31 @@ impl Tree {
         self.set_fullscreen_mode(con, FullscreenMode::None);
     }
 
+    /// Its window has not asked for the new mode (see [`AppFullscreen`]).
     fn set_fullscreen_mode(&mut self, con: ConId, mode: FullscreenMode) {
-        self.get_mut(con).fullscreen = mode;
+        let c = self.get_mut(con);
+        c.fullscreen = mode;
+        c.app_fullscreen = AppFullscreen::No;
         self.push_event(Event::window("fullscreen_mode", con));
+    }
+
+    /// What [`Con::app_fullscreen`] of `con` becomes when its window asks for fullscreen, asked before the
+    /// container is made fullscreen for it: whether a command had made it fullscreen before.
+    ///
+    /// [`Con::app_fullscreen`]: crate::con::Con::app_fullscreen
+    pub fn app_fullscreen_asked(&self, con: ConId) -> AppFullscreen {
+        match (self.get(con).fullscreen, self.get(con).app_fullscreen) {
+            (FullscreenMode::None, _) => AppFullscreen::Asked,
+            (_, AppFullscreen::No) => AppFullscreen::AskedInCommand,
+            (_, asked) => asked,
+        }
+    }
+
+    /// Remembers whether the window of `con` asked for the fullscreen it is in. Nothing if it is not fullscreen.
+    pub fn set_app_fullscreen(&mut self, con: ConId, app: AppFullscreen) {
+        if self.get(con).fullscreen != FullscreenMode::None {
+            self.get_mut(con).app_fullscreen = app;
+        }
     }
 
     /// `move [absolute] position <x> [px|ppt] <y> [px|ppt]`: ppt are relative to the window's output.

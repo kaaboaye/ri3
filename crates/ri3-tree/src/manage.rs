@@ -78,6 +78,7 @@ impl Tree {
                 self.move_con_to_output(nc, output, false, &owner);
             }
             self.enable_fullscreen(nc, FullscreenMode::Output, &owner);
+            self.set_app_fullscreen(nc, AppFullscreen::Asked);
             fullscreen = None;
         }
         let mut set_focus = false;

@@ -310,3 +310,81 @@ fn windows_that_open_fullscreen() {
     open(&mut f, "tiled", None);
     assert_eq!(shown_on(&mut f, "OUT-2"), "tiled (tiled)");
 }
+
+/// Whether `window`'s container is fullscreen, and whether the window is told so.
+fn told(f: &mut Fixture, window: &str) -> (bool, bool) {
+    let snapshot = snapshot(f);
+    let id = f.tree.get(con(f, window)).window.as_ref().unwrap().id.unwrap();
+    let placement = snapshot.placement(id).unwrap();
+    (placement.fullscreen, placement.app_fullscreen)
+}
+
+/// What the compositor does when a window asks for fullscreen itself (`xdg_toplevel.set_fullscreen`).
+fn window_asks(f: &mut Fixture, window: &str) {
+    let con = con(f, window);
+    let asked = f.tree.app_fullscreen_asked(con);
+    f.ok(&format!("[con_id={}] fullscreen enable", con.0));
+    f.tree.set_app_fullscreen(con, asked);
+}
+
+/// The command gives a window the whole output without telling it that it is fullscreen, like X11 windows in i3,
+/// which keep their tabs and toolbars. Only one that asks for it is told.
+#[test]
+fn only_windows_that_ask_are_told() {
+    let mut f = Fixture::new();
+    f.build("a T[b c*]");
+    let c = con(&f, "c");
+    f.ok("fullscreen toggle");
+    assert_covers(&mut f, "OUT-1", "c", OUTPUT);
+    assert_eq!(told(&mut f, "c"), (true, false));
+    // Asking in the command's fullscreen, and leaving it, gets back there.
+    window_asks(&mut f, "c");
+    assert_eq!((told(&mut f, "c"), f.tree.get(c).app_fullscreen), ((true, true), AppFullscreen::AskedInCommand));
+    f.tree.set_app_fullscreen(c, AppFullscreen::No);
+    assert_eq!(told(&mut f, "c"), (true, false));
+    // The command ends both, like in i3.
+    window_asks(&mut f, "c");
+    f.ok("fullscreen toggle");
+    assert_eq!((told(&mut f, "c"), f.tree.get(c).app_fullscreen), ((false, false), AppFullscreen::No));
+    // Asking on its own.
+    window_asks(&mut f, "c");
+    assert_covers(&mut f, "OUT-1", "c", OUTPUT);
+    assert_eq!((told(&mut f, "c"), f.tree.get(c).app_fullscreen), ((true, true), AppFullscreen::Asked));
+    f.ok("fullscreen enable");
+    assert_eq!(told(&mut f, "c"), (true, true), "nothing to do, as in i3");
+    f.ok("fullscreen enable global");
+    assert_eq!(told(&mut f, "c"), (true, false), "the command's now");
+    f.ok("fullscreen disable");
+    f.tree.set_app_fullscreen(c, AppFullscreen::Asked);
+    assert_eq!((told(&mut f, "c"), f.tree.get(c).app_fullscreen), ((false, false), AppFullscreen::No));
+}
+
+/// Whatever ends a window's fullscreen, it is no longer told it is fullscreen when it gets it again by the command.
+#[test]
+fn other_ways_out_forget_that_it_asked() {
+    let mut f = Fixture::new();
+    f.build("a T[b c*]");
+    window_asks(&mut f, "c");
+    f.ok("[title=^b$] fullscreen enable");
+    assert_eq!((told(&mut f, "b"), told(&mut f, "c")), ((true, false), (false, false)));
+    window_asks(&mut f, "c");
+    f.ok("[title=^a$] focus");
+    assert_eq!(told(&mut f, "c"), (false, false), "focusing another window ends it, as in i3");
+    f.ok("[title=^c$] fullscreen enable");
+    assert_eq!(told(&mut f, "c"), (true, false));
+    window_asks(&mut f, "c");
+    f.ok("move scratchpad");
+    f.ok("scratchpad show");
+    assert_eq!(f.tree.get(con(&f, "c")).app_fullscreen, AppFullscreen::No);
+}
+
+/// A window that asks for fullscreen before it is there asked for it.
+#[test]
+fn windows_that_open_fullscreen_asked() {
+    let mut f = Fixture::new();
+    f.build("a");
+    let mut info = f.window_info("b");
+    info.fullscreen = true;
+    f.tree.manage(info);
+    assert_eq!(told(&mut f, "b"), (true, true));
+}
