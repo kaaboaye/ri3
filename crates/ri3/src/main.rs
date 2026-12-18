@@ -53,6 +53,7 @@ mod text;
 mod tearing_control;
 mod text_input;
 mod timings;
+mod toplevel_drag;
 mod security;
 mod virtual_keyboard;
 mod virtual_pointer;

@@ -701,6 +701,7 @@ impl Ri3 {
         let superseded = queued.is_some_and(|p| asked != Some((p.rect.width, p.rect.height).into()));
         let size = window.geometry().size;
         if asked == latest && !superseded && self.tree.window_drew(con, size.w, size.h) {
+            self.reposition_dragged_toplevel(con);
             self.apply_layout();
         }
     }

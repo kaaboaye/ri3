@@ -185,6 +185,7 @@ impl Ri3 {
         pointer.frame(self);
         let (x, y) = point(location);
         self.tree.set_pointer_position(&Owner::User, x, y);
+        self.toplevel_drag_motion(location);
         self.focus_follows_mouse_at(location);
         self.prompt_motion(location);
     }

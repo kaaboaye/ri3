@@ -712,6 +712,10 @@ impl Connection {
             }
             return;
         }
+        if object.is("xdg_toplevel_drag_v1") {
+            object.lost.set(true);
+            return;
+        }
         if self.drag.take_if(|source| Rc::ptr_eq(source, object)).is_some() {
             self.event(object, "cancelled", &[]);
         }

@@ -32,8 +32,8 @@ use wayland_protocols::wp::{
 use wayland_protocols::xdg::{
     activation::v1::client::xdg_activation_v1, decoration::zv1::client::zxdg_decoration_manager_v1,
     dialog::v1::client::xdg_wm_dialog_v1, foreign::zv2::client as foreign, shell::client::xdg_wm_base,
-    system_bell::v1::client::xdg_system_bell_v1, toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1,
-    xdg_output::zv1::client::zxdg_output_manager_v1,
+    system_bell::v1::client::xdg_system_bell_v1, toplevel_drag::v1::client::xdg_toplevel_drag_manager_v1,
+    toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1, xdg_output::zv1::client::zxdg_output_manager_v1,
 };
 use wayland_protocols::xwayland::{
     keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_manager_v1, shell::v1::client::xwayland_shell_v1,
@@ -100,6 +100,7 @@ fn globals() -> &'static [&'static Interface] {
             xwayland_shell_v1::XwaylandShellV1::interface(),
             zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1::interface(),
             xdg_system_bell_v1::XdgSystemBellV1::interface(),
+            xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1::interface(),
             xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1::interface(),
             zxdg_output_manager_v1::ZxdgOutputManagerV1::interface(),
             org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager::interface(),
@@ -160,6 +161,7 @@ pub fn keep(interface: &str, request: &'static str) -> Keep {
         // Belong to the event they answer.
         ("wl_pointer", "set_cursor") | ("wp_cursor_shape_device_v1", "set_shape") => Keep::Nothing,
         ("wl_data_device", "start_drag") | ("wl_data_offer" | "zwp_primary_selection_offer_v1", _) => Keep::Nothing,
+        ("xdg_toplevel_drag_v1", _) => Keep::Nothing,
         // Keeping the pipe in `receive` would hide from the client that it has read everything.
         ("ext_data_control_offer_v1" | "zwlr_data_control_offer_v1", _) => Keep::Nothing,
         ("wl_data_device" | "zwp_primary_selection_device_v1", "set_selection") => Keep::Nothing,

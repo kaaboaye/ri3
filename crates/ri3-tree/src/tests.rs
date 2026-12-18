@@ -360,3 +360,37 @@ fn dock_criteria_reconfigure_output_and_remove_output() {
     restored.render(&[]);
     assert_eq!(restored.get(r_dock).rect, Rect::new(0, 0, 1000, 30));
 }
+
+#[test]
+fn tile_at_places_floating_window_next_to_tile_under_cursor() {
+    let (mut tree, out) = tree_with_output();
+    let a = tree.manage(window(1));
+    let b = tree.manage(window(2));
+    let c = tree.manage(window(3));
+    tree.floating_enable(c, false, &Owner::User);
+    tree.render(&[]);
+    assert!(tree.is_floating(c));
+    // Drop over window `a` (left half: x = 0..500): places `c` right after `a`.
+    assert!(tree.tile_at(c, 100, 200, &Owner::User));
+    assert!(!tree.is_floating(c));
+    let ws = tree.visible_workspace(out).unwrap();
+    assert_eq!(tree.get(ws).nodes, vec![a, c, b]);
+    assert_eq!(tree.focused(&Owner::User), Some(c));
+}
+
+#[test]
+fn floating_move_window_to_tracks_cursor_across_workspaces() {
+    let (mut tree, _) = tree_with_output();
+    let a = tree.manage(window(1));
+    tree.floating_enable(a, false, &Owner::User);
+    tree.render(&[]);
+    assert!(tree.floating_move_window_to(a, 120, 80, 160, 100, &Owner::User));
+    tree.render(&[]);
+    let r = tree.get(a).rect;
+    let w = tree.get(a).window_rect;
+    assert_eq!((r.x + w.x, r.y + w.y), (120, 80));
+    let ws2 = tree.get_or_create_workspace("2", &Owner::User);
+    tree.show_workspace(ws2, &Owner::User);
+    assert!(tree.floating_move_window_to(a, 200, 150, 240, 170, &Owner::User));
+    assert_eq!(tree.workspace_of(a), Some(ws2));
+}

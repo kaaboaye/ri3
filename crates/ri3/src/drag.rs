@@ -85,9 +85,24 @@ impl WaylandDndGrabHandler for Ri3 {
             None => any.downcast_ref::<WlSurface>().map(|window| Origin::Window(window.clone())),
         };
         // Ends a drag that may still be going on, so it comes first.
-        pointer.set_grab(self, DnDGrab::new_pointer(&self.display_handle, start, source, seat), serial, Focus::Keep);
-        self.drag.origin = origin;
-        self.drag.icon = icon.map(|surface| Icon { surface, offset: Point::default() });
+        let toplevel_drag = match &origin {
+            Some(Origin::Source(wl_source)) => self.toplevel_drag.start(wl_source),
+            _ => None,
+        };
+        if let Some((wrapped, dropping)) = toplevel_drag {
+            let grab = crate::toplevel_drag::ToplevelDndGrab::new(
+                DnDGrab::new_pointer(&self.display_handle, start, wrapped, seat),
+                dropping,
+            );
+            pointer.set_grab(self, grab, serial, Focus::Keep);
+            self.drag.origin = origin;
+            self.drag.icon = icon.map(|surface| Icon { surface, offset: Point::default() });
+            self.toplevel_drag_started();
+        } else {
+            pointer.set_grab(self, DnDGrab::new_pointer(&self.display_handle, start, source, seat), serial, Focus::Keep);
+            self.drag.origin = origin;
+            self.drag.icon = icon.map(|surface| Icon { surface, offset: Point::default() });
+        }
         self.needs_redraw = true;
         // The window under the pointer hears of the drag right away, not only once the pointer moves.
         self.refresh_pointer_focus();
@@ -95,11 +110,13 @@ impl WaylandDndGrabHandler for Ri3 {
 }
 
 impl DndGrabHandler for Ri3 {
-    fn dropped(&mut self, _: Option<DndTarget<'_, Self>>, _validated: bool, _: Seat<Self>, _: Point<f64, Logical>) {
+    fn dropped(&mut self, _: Option<DndTarget<'_, Self>>, validated: bool, _: Seat<Self>, location: Point<f64, Logical>) {
+        self.toplevel_drag_dropped(validated, location);
         self.drag_ended();
     }
 
     fn cancelled(&mut self, _: Seat<Self>, _: Point<f64, Logical>) {
+        self.toplevel_drag_cancelled();
         self.drag_ended();
     }
 }

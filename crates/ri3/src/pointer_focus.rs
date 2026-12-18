@@ -164,7 +164,7 @@ impl DndFocus<Ri3> for PointerFocusTarget {
         serial: &Serial,
     ) -> Option<Offer<S>> {
         let any: &dyn Any = &*source;
-        if !any.is::<WlDataSource>() && !any.is::<WlSurface>() {
+        if !any.is::<WlDataSource>() && !any.is::<WlSurface>() && !any.is::<crate::toplevel_drag::ToplevelDragSource>() {
             // smithay starts drags of X11 apps on its own.
             data.drag.started_by_x11();
         }

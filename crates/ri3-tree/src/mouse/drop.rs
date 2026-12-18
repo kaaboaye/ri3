@@ -77,7 +77,7 @@ impl Tree {
     /// i3's `find_drop_target`: the drop target window at (x, y) (or the fullscreen container covering its
     /// workspace); elsewhere on an output (gaps, panels) the focused tiling container of its visible
     /// workspace, or the workspace if it has none.
-    fn find_drop_target(&self, x: i32, y: i32) -> Option<ConId> {
+    pub(crate) fn find_drop_target(&self, x: i32, y: i32) -> Option<ConId> {
         let owner = &Owner::User;
         for con in self.cons_of(owner) {
             if self.get(con).rect.contains(x, y) && self.is_tiling_drop_target(con) {

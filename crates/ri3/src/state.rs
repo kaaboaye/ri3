@@ -164,6 +164,8 @@ pub struct Ri3 {
     pub shortcuts: crate::shortcuts::Shortcuts,
     /// What apps drag and drop.
     pub drag: crate::drag::Drag,
+    /// `xdg-toplevel-drag-v1`: windows moved along with a drag-and-drop operation.
+    pub toplevel_drag: crate::toplevel_drag::ToplevelDrag,
 }
 
 impl Ri3 {
@@ -200,6 +202,7 @@ impl Ri3 {
         let pacing = crate::pacing::Pacing::new(&dh);
         crate::ext_workspace::create_global(&dh);
         crate::tearing_control::create_global(&dh);
+        crate::toplevel_drag::create_global(&dh);
         let foreign_toplevels = crate::foreign_toplevel::ForeignToplevels::new(&dh);
         let screencopy = crate::screencopy::Screencopy::new(&dh);
         let output_power = crate::output_power::OutputPower::new(&dh);
@@ -346,6 +349,7 @@ impl Ri3 {
             text_fields: Default::default(),
             input_method: Default::default(),
             drag: Default::default(),
+            toplevel_drag: Default::default(),
         })
     }
 
@@ -402,6 +406,7 @@ impl Ri3 {
         self.popups.cleanup();
         self.finish_popup_grab();
         self.update_drag();
+        self.update_toplevel_drag();
         self.update_input_method();
         if self.agent_name.is_some() {
             self.agent_after_dispatch();
@@ -561,6 +566,7 @@ impl Ri3 {
         pointer.motion(self, under, &smithay::input::pointer::MotionEvent { location, serial, time });
         pointer.frame(self);
         self.tree.set_pointer_position(&Owner::User, x, y);
+        self.toplevel_drag_motion(location);
         if self.drag.has_icon() {
             self.needs_redraw = true;
         } else if self.draws_pointer() {
@@ -627,7 +633,13 @@ impl Ri3 {
             return Some(hit);
         }
         let layout = self.layouts.current();
+        let dragged = self.toplevel_drag.attached_surface();
         let under = self.space.elements().rev().find_map(|window| {
+            if let Some(dragged) = dragged
+                && window.toplevel().is_some_and(|t| t.wl_surface() == dragged)
+            {
+                return None;
+            }
             let location = self.space.element_location(window)? - window.geometry().loc;
             let place = Windows::id_of(window).and_then(|id| layout.placement(id)).map(|p| p.rect);
             let outside = |r: &Rect| !r.contains(pos.x.floor() as i32, pos.y.floor() as i32);

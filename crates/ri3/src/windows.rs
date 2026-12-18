@@ -275,6 +275,9 @@ impl Ri3 {
         info.opens_unfocused = info.class.as_deref() == Some(crate::agent::APP_ID);
         let con = self.tree.manage(info);
         tracing::debug!(?id, ?con, "managed window");
+        if let Some(surface) = self.windows.get(id).and_then(|w| w.wl_surface()).map(|s| s.into_owned()) {
+            self.toplevel_drag_managed(con, &surface);
+        }
         if !self.map_x11_in_place(id, con, true) {
             return;
         }
@@ -298,6 +301,7 @@ impl Ri3 {
     }
 
     pub fn remove_toplevel(&mut self, surface: &ToplevelSurface) {
+        self.toplevel_drag_unmapped(surface.wl_surface());
         self.windows.announced.remove(&surface.xdg_toplevel().id());
         self.windows.pending.retain(|w| w.toplevel().is_none_or(|t| t != surface));
         self.windows.new.retain(|w| w.toplevel().is_none_or(|t| t != surface));
@@ -318,6 +322,9 @@ impl Ri3 {
 
     /// Takes a closed window out of the tree.
     pub fn unmanage(&mut self, window: &Window) {
+        if let Some(surface) = window.wl_surface() {
+            self.toplevel_drag_unmapped(&surface);
+        }
         let Some(id) = Windows::id_of(window) else { return };
         if self.windows.by_id.remove(&id).is_none() {
             return;

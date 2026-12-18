@@ -214,6 +214,83 @@ impl Tree {
         true
     }
 
+    /// Puts a floating window into the tiling layout where i3 would place a new window at `(x, y)`:
+    /// next to the visible tiling window under `(x, y)`, or onto the visible workspace there if empty.
+    /// Used when dropping an `xdg-toplevel-drag` window outside an accepting target. Returns whether it changed.
+    pub fn tile_at(&mut self, con: ConId, x: i32, y: i32, owner: &Owner) -> bool {
+        if !self.exists(con) || !self.get(con).floating.is_on() {
+            return false;
+        }
+        let Some(target) = self.find_drop_target(x, y) else {
+            return self.floating_disable(con, owner);
+        };
+        let Some(target_ws) = self.workspace_of(target) else { return false };
+        if self.get(target_ws).is_internal() {
+            return false;
+        }
+        if self.get(target).kind == ConKind::Workspace {
+            let fc = self.get(con).parent.expect("floating window without floating container");
+            self.detach(con);
+            self.close_recursive(fc);
+            self.attach(con, target, false);
+            self.get_mut(con).percent = 0.0;
+            let parent = self.get(con).parent.unwrap();
+            self.fix_percent(parent);
+        } else {
+            self.insert_con_into(con, target, true);
+        }
+        self.get_mut(con).floating = FloatingState::UserOff;
+        self.push_event(Event::window("floating", con));
+        if let Some(ws) = self.workspace_of(con) {
+            self.show_workspace(ws, owner);
+            self.activate(con, owner);
+        }
+        self.announce_focus();
+        true
+    }
+
+    /// Moves a floating window so its content area starts at `(window_x, window_y)`, keeping it on the
+    /// visible workspace of the output containing `(cursor_x, cursor_y)` and raised above other floating windows.
+    pub fn floating_move_window_to(
+        &mut self,
+        con: ConId,
+        window_x: i32,
+        window_y: i32,
+        cursor_x: i32,
+        cursor_y: i32,
+        owner: &Owner,
+    ) -> bool {
+        let Some(fc) = self.floating_con_of(con) else { return false };
+        let border = self.border_rect(con);
+        let new_x = window_x - border.x;
+        let new_y = window_y - border.y;
+        let before_rect = self.get(fc).rect;
+        let before_ws = self.workspace_of(fc);
+        {
+            let r = &mut self.get_mut(fc).rect;
+            r.x = new_x;
+            r.y = new_y;
+        }
+        if let Some(output) = self.output_containing(cursor_x, cursor_y, owner)
+            && let Some(target_ws) = self.visible_workspace(output)
+            && self.workspace_of(fc) != Some(target_ws)
+        {
+            self.move_con_to_workspace(fc, target_ws, false, true, owner);
+        }
+        self.raise_floating(fc);
+        self.get(fc).rect != before_rect || self.workspace_of(fc) != before_ws
+    }
+
+    /// Sets the content size of a floating window's container (plus its borders), clamped by size limits.
+    pub fn floating_resize_window(&mut self, con: ConId, width: i32, height: i32) {
+        let Some(fc) = self.floating_con_of(con) else { return };
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let border = self.border_rect(con);
+        self.floating_resize(fc, width - border.width, height - border.height);
+    }
+
     /// `floating toggle` (i3's `toggle_floating_mode`).
     pub(crate) fn toggle_floating(&mut self, con: ConId, automatic: bool, owner: &Owner) {
         if self.get(con).kind == ConKind::FloatingCon {

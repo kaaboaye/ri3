@@ -334,6 +334,9 @@ where
         if state.answers_an_answered_size(client, resource, &request) {
             return;
         }
+        if state.toplevel_drag_check_data_device(resource, &request) {
+            return;
+        }
         data.request(state, client, resource, request, dhandle, data_init);
     }
 
