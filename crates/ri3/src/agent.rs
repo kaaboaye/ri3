@@ -5,6 +5,7 @@
 //! Computer Use actions on the session's own seat. Action names and parameters follow Anthropic's computer-use toolset;
 //! coordinates are pixels of the session's screenshots.
 
+mod ack;
 pub mod control;
 mod launch;
 mod services;
@@ -66,6 +67,8 @@ pub struct AgentState {
     waits: wait::Waits,
     /// Cached keymap lookup table, invalidated whenever the seat's keymap changes.
     key_table: Option<(KeymapFileId, Rc<typing::KeyTable>)>,
+    /// What the apps confirmed of the agent's input (see [`ack`]).
+    acks: ack::Acks,
 }
 
 impl AgentState {
@@ -90,6 +93,7 @@ impl Default for AgentState {
             last_action: None,
             waits: Default::default(),
             key_table: None,
+            acks: Default::default(),
         }
     }
 }
@@ -321,6 +325,7 @@ impl Ri3 {
             self.agent.changed = Instant::now();
         }
         self.type_queued(false);
+        self.agent_ask();
         if !self.agent.waits.is_empty() {
             self.poll_agent_waits();
         }
@@ -475,6 +480,25 @@ impl Ri3 {
                 | "expect_focus"
                 | "wait_for_window"
                 | "wait_for_change"
+                | "wait_for_idle"
+                | "sync"
+        );
+        // Input for the apps: it waits for them (see [`ack`]).
+        let input = matches!(
+            action,
+            "mouse_move"
+                | "left_click"
+                | "right_click"
+                | "middle_click"
+                | "double_click"
+                | "triple_click"
+                | "left_mouse_down"
+                | "left_mouse_up"
+                | "left_click_drag"
+                | "scroll"
+                | "type"
+                | "key"
+                | "key_down"
         );
         // What was typed before comes first, also for a client that does not wait until it is.
         self.type_queued(mutating && action != "type");
@@ -487,23 +511,32 @@ impl Ri3 {
                 control::idle_limit().as_secs()
             )));
         }
-        if action == "screenshot" && r["settle"] == true && self.agent_name.is_some() {
+        // A window that went away with input it never took: the agent hears of it before it goes on.
+        if input && let Some(note) = self.agent.acks.take_gone() {
+            return Some(error("window_gone", note));
+        }
+        let settle = match wait::SettleMode::parse(&r["settle"]) {
+            Ok(settle) => settle.filter(|_| self.agent_name.is_some()),
+            Err(failure) => return Some(failure.reply()),
+        };
+        if let (Some(mode), "screenshot") = (settle, action) {
             return match Self::parse_scale(&r["scale"]) {
-                Ok(scale) => self.start_settled_shot(client_id, message_type, wait::ShotKind::Screenshot { scale }),
+                Ok(scale) => self.start_settled_shot(client_id, message_type, wait::ShotKind::Screenshot { scale }, mode),
                 Err(failure) => Some(failure.reply()),
             };
         }
-        if action == "zoom" && r["settle"] == true && self.agent_name.is_some() {
+        if let (Some(mode), "zoom") = (settle, action) {
             return match self.parse_region(&r["region"], "zoom") {
-                Ok(region) => self.start_settled_shot(client_id, message_type, wait::ShotKind::Zoom(region)),
+                Ok(region) => self.start_settled_shot(client_id, message_type, wait::ShotKind::Zoom(region), mode),
                 Err(failure) => Some(failure.reply()),
             };
         }
-        if action == "wait_for_window" {
-            return self.start_wait_for_window(client_id, message_type, r);
-        }
-        if action == "wait_for_change" {
-            return self.start_wait_for_change(client_id, message_type, r);
+        match action {
+            "wait_for_window" => return self.start_wait_for_window(client_id, message_type, r),
+            "wait_for_change" => return self.start_wait_for_change(client_id, message_type, r),
+            "wait_for_idle" => return self.start_wait_for_idle(client_id, message_type, r),
+            "sync" => return self.start_sync(client_id, message_type),
+            _ => {}
         }
         let result: Result<Value, Failure> = match action {
             "screenshot" => Self::parse_scale(&r["scale"]).and_then(|scale| self.agent_screenshot(scale)),
@@ -599,7 +632,8 @@ impl Ri3 {
                     if !typing::needs_text_input(text) {
                         self.type_queued(false);
                     }
-                    json!({ "success": true, "typing": self.agent.typing.pending() })
+                    // `paced`: typing waits for the app, so the agent need not pause between parts of a long text.
+                    json!({ "success": true, "typing": self.agent.typing.pending(), "paced": true })
                 }).map_err(Failure::from),
                 (None, _) => Err("type needs text".into()),
             },
@@ -640,6 +674,11 @@ impl Ri3 {
         if (mutating || action == "key_up") && reply["success"] == true {
             self.agent.record_action();
         }
+        // The reply waits while the app is behind: the agent goes at its pace. `wait`: until the text is typed.
+        let typed = action == "type" && r["wait"] == true;
+        if input && reply["success"] == true && (typed || self.agent.acks.backlogged()) {
+            return self.defer_input_reply(client_id, message_type, reply, typed);
+        }
         Some(reply)
     }
 
@@ -647,11 +686,13 @@ impl Ri3 {
 
     fn pointer_to(&mut self, location: Point<f64, Logical>) {
         self.pointer_motion_to(location, InputTime::now());
+        self.agent_input(ack::Device::Pointer, 2);
     }
 
     fn button(&mut self, button: u32, pressed: bool) {
         let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
         self.pointer_button(button, state, InputTime::now());
+        self.agent_input(ack::Device::Pointer, 2);
     }
 
     fn scroll(&mut self, horizontal: f64, vertical: f64) {
@@ -663,11 +704,13 @@ impl Ri3 {
             }
         }
         self.pointer_axis(frame);
+        self.agent_input(ack::Device::Pointer, 4);
     }
 
     fn key(&mut self, keycode: u32, pressed: bool) {
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
         self.handle_key(keycode.into(), state, InputTime::now());
+        self.agent_input(ack::Device::Keyboard, 1);
     }
 
     /// Holds `mods` down around `f`.

@@ -1,8 +1,15 @@
-//! Asynchronous waits for agent requests (settling after actions, waiting for windows or screen changes).
+//! Asynchronous waits for agent requests (settling after actions, waiting for windows, screen changes, apps that take
+//! their input, or idle windows).
 //!
 //! Nothing here blocks the compositor: a request that cannot be answered at once is stored here, woken by the
 //! event it waits for (a rendered frame, a client pong, a window change) or a single calloop timer, and replied to
 //! over its IPC connection once ready.
+//!
+//! Settling: a picture after an action shows the app's reaction to it. The app first has to take the input (it
+//! confirms that, see [`super::ack`]) and draw; some react later still, after a timer, a request or a dialog that
+//! opens, so the picture waits [`ACTION_WINDOW`] after the app took the input (`settle: "reaction"`, the default), or
+//! only [`INPUT_WINDOW`] for what it draws at once (`settle: "input"`), and then for the picture to be still for a
+//! moment.
 
 use std::time::{Duration, Instant};
 
@@ -11,17 +18,25 @@ use ri3_tree::Owner;
 use serde_json::{Value, json};
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay::utils::{Physical, Rectangle, SERIAL_COUNTER};
+use smithay::utils::{Physical, Rectangle};
 use smithay::wayland::shell::xdg::ShellClient;
 
 use super::Failure;
 use crate::state::Ri3;
 
-/// Minimum window after a mutating action during which settling stays open for delayed reactions
-/// (e.g. a fast `:active`/menu-close frame followed by a SPA re-render or GTK dialog).
+/// Minimum window after the app took the input of a mutating action during which settling stays open for delayed
+/// reactions (e.g. a fast `:active`/menu-close frame followed by a SPA re-render or GTK dialog).
 pub const ACTION_WINDOW: Duration = Duration::from_millis(260);
-/// How long the picture must stay still after the last rendered frame (and after a client pong).
+/// How long the picture must stay still after the last rendered frame.
 pub const QUIET_AFTER_FRAME: Duration = Duration::from_millis(80);
+/// `settle: "input"`: what an app draws for input it took comes within a frame or two (Chromium's renderer and GPU
+/// process take two), and the picture is still that long after it.
+pub const INPUT_WINDOW: Duration = Duration::from_millis(50);
+pub const QUIET_AFTER_INPUT: Duration = Duration::from_millis(40);
+/// `wait_for_idle`: the window with the focus drew nothing for this long after it took all input. Apps check what was
+/// typed in the background, and only take a submit once they are done: GTK's file chooser ignores Return and its Save
+/// button for ~0.2 s after a name was typed, and shows nothing of that.
+const IDLE_QUIET: Duration = Duration::from_millis(250);
 /// Maximum time settling waits (e.g. during continuous animations or an unresponsive client).
 pub const STILL_AT_MOST: Duration = Duration::from_secs(2);
 /// Default timeout for `wait_for_window` and `wait_for_change`.
@@ -44,6 +59,46 @@ pub enum ShotKind {
     Zoom([f64; 4]),
 }
 
+/// How long a picture waits after the last action.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SettleMode {
+    /// Until the app took the input, drew, and did not react later within [`ACTION_WINDOW`].
+    Reaction,
+    /// Until the app took the input and drew what it draws at once.
+    Input,
+}
+
+impl SettleMode {
+    /// `settle` of a request: `true` or `"reaction"`, `"input"`; nothing for none.
+    pub fn parse(v: &Value) -> Result<Option<SettleMode>, Failure> {
+        match v {
+            Value::Null | Value::Bool(false) => Ok(None),
+            Value::Bool(true) => Ok(Some(SettleMode::Reaction)),
+            Value::String(s) => match s.as_str() {
+                "reaction" => Ok(Some(SettleMode::Reaction)),
+                "input" => Ok(Some(SettleMode::Input)),
+                "none" => Ok(None),
+                _ => Err(Failure::from(format!("settle must be \"reaction\", \"input\" or \"none\", not {s:?}"))),
+            },
+            _ => Err(Failure::from("settle must be \"reaction\", \"input\" or \"none\"")),
+        }
+    }
+
+    fn window(self) -> Duration {
+        match self {
+            SettleMode::Reaction => ACTION_WINDOW,
+            SettleMode::Input => INPUT_WINDOW,
+        }
+    }
+
+    fn quiet(self) -> Duration {
+        match self {
+            SettleMode::Reaction => QUIET_AFTER_FRAME,
+            SettleMode::Input => QUIET_AFTER_INPUT,
+        }
+    }
+}
+
 struct PendingWait {
     client_id: u64,
     message_type: u32,
@@ -54,18 +109,39 @@ enum WaitKind {
     Settle(SettleWait),
     Window(WindowWait),
     Change(ChangeWait),
+    Input(InputWait),
+    Idle(IdleWait),
 }
 
 struct SettleWait {
     started: Instant,
     deadline: Instant,
-    /// When the last mutating action ran, if still within [`ACTION_WINDOW`].
-    action_at: Option<Instant>,
-    /// Wayland shell client pinged to ensure it has processed the action before settling finishes.
-    ping: Option<ShellClient>,
-    /// When the ping was answered (or the client disconnected), so we still wait [`QUIET_AFTER_FRAME`] after it.
-    pong_at: Option<Instant>,
+    mode: SettleMode,
     shot: ShotKind,
+}
+
+/// The reply to an input action, held back until the apps took enough of the input (see [`super::ack`]).
+struct InputWait {
+    reply: Value,
+    /// Also until everything given to `type` is typed.
+    typed: bool,
+    /// Until the apps took all of it, not only all but [`super::ack::LIMIT`] events.
+    all: bool,
+}
+
+struct IdleWait {
+    started: Instant,
+    deadline: Instant,
+    timeout_s: f64,
+    /// How long nothing may be drawn.
+    quiet: Duration,
+    /// Before Return after typing (`ri3-agent` does that on its own): only dialogs wait for quiet, and not getting it
+    /// is no failure.
+    submit: bool,
+    /// The window with the focus, where on the screen it is, and since when it drew nothing.
+    focus: Option<ri3_tree::ConId>,
+    rect: Option<Rectangle<i32, Physical>>,
+    quiet_since: Instant,
 }
 
 struct WindowWait {
@@ -321,15 +397,24 @@ impl Ri3 {
     pub(super) fn mark_change_waits_for_damage(&mut self, damage: &[Rectangle<i32, Physical>]) {
         let cur_size = self.primary_output_physical_size();
         let scale = self.scale_to_screenshot_width(cur_size.0.max(1) as u32);
+        let now = Instant::now();
         for wait in &mut self.agent.waits.pending {
-            if let WaitKind::Change(chg) = &mut wait.kind {
-                if chg.output_size != cur_size {
-                    chg.phys_region = super::region_to_physical_rect(chg.region, cur_size, scale);
-                    chg.output_size = cur_size;
-                    chg.needs_check = true;
-                } else if damage.is_empty() || damage.iter().any(|d| d.overlaps(chg.phys_region)) {
-                    chg.needs_check = true;
+            match &mut wait.kind {
+                WaitKind::Change(chg) => {
+                    if chg.output_size != cur_size {
+                        chg.phys_region = super::region_to_physical_rect(chg.region, cur_size, scale);
+                        chg.output_size = cur_size;
+                        chg.needs_check = true;
+                    } else if damage.is_empty() || damage.iter().any(|d| d.overlaps(chg.phys_region)) {
+                        chg.needs_check = true;
+                    }
                 }
+                WaitKind::Idle(idle)
+                    if damage.is_empty() || idle.rect.is_none_or(|rect| damage.iter().any(|d| d.overlaps(rect))) =>
+                {
+                    idle.quiet_since = now;
+                }
+                _ => {}
             }
         }
     }
@@ -355,46 +440,37 @@ impl Ri3 {
         client_id: u64,
         message_type: u32,
         shot: ShotKind,
+        mode: SettleMode,
     ) -> Option<Value> {
         let now = Instant::now();
-        let action_at = self.agent.last_action.filter(|&at| now.saturating_duration_since(at) < ACTION_WINDOW);
-        let mut wait = SettleWait {
-            started: now,
-            deadline: now + STILL_AT_MOST,
-            action_at,
-            ping: None,
-            pong_at: None,
-            shot,
-        };
+        let wait = SettleWait { started: now, deadline: now + STILL_AT_MOST, mode, shot };
         if let Decision::Done(settled) = self.evaluate_settle(&wait, now) {
             return Some(self.finish_settled_shot(&wait, settled, 0));
-        }
-        // Ask the focused Wayland client to acknowledge events already sent before settling finishes.
-        if wait.action_at.is_some()
-            && let Some(shell_client) = self.focused_shell_client()
-            && shell_client.send_ping(SERIAL_COUNTER.next_serial()).is_ok()
-        {
-            wait.ping = Some(shell_client);
         }
         self.agent.waits.pending.push(PendingWait { client_id, message_type, kind: WaitKind::Settle(wait) });
         self.arm_agent_wait_timer();
         None
     }
 
-    fn focused_shell_client(&self) -> Option<ShellClient> {
-        let con = self.tree.focused(&Owner::User)?;
-        let id = self.tree.get(con).window.as_ref()?.id?;
-        let window = self.windows.get(id)?;
-        Some(window.toplevel()?.client())
-    }
-
-    fn evaluate_settle(&self, wait: &SettleWait, now: Instant) -> Decision {
-        let busy = self.agent.typing.pending() > 0
+    /// Whether the picture may change any moment: something is typed, drawn, or input not taken yet.
+    fn busy(&self) -> bool {
+        self.agent.typing.pending() > 0
             || self.layouts.holds_frames()
             || self.needs_redraw
             || !self.damaged_outputs.is_empty()
-            || self.frame_clock.is_scheduled();
-        settle_decision(now, wait.deadline, busy, wait.ping.is_some(), self.agent.changed, wait.action_at, wait.pong_at)
+            || self.frame_clock.is_scheduled()
+            || self.agent.acks.outstanding()
+    }
+
+    fn evaluate_settle(&self, wait: &SettleWait, now: Instant) -> Decision {
+        // Reactions count from when the app took the input, if it said so after the action.
+        let action = self.agent.last_action;
+        let reaction_from = match (action, self.agent.acks.confirmed_at()) {
+            (Some(action), Some(taken)) => Some(action.max(taken)),
+            (action, _) => action,
+        };
+        let (window, quiet) = (wait.mode.window(), wait.mode.quiet());
+        settle_decision(now, wait.deadline, self.busy(), self.agent.changed, reaction_from, window, quiet)
     }
 
     fn finish_settled_shot(&mut self, wait: &SettleWait, settled: bool, settle_us: u64) -> Value {
@@ -405,6 +481,10 @@ impl Ri3 {
         .unwrap_or_else(Failure::reply);
         if reply["success"] == true {
             reply["settled"] = json!(settled);
+            // The picture shows what is left of a window that went away with input it did not take.
+            if let Some(note) = self.agent.acks.take_gone() {
+                reply["window_gone"] = json!(note);
+            }
             if let Some(timings) = reply.get_mut("_timings").and_then(Value::as_object_mut) {
                 timings.insert("settle_us".into(), json!(settle_us));
             }
@@ -412,22 +492,145 @@ impl Ri3 {
         reply
     }
 
-    /// Called when a Wayland shell client answered a ping (or disconnected).
+    /// Called when a Wayland shell client answered a ping, or went away.
     pub fn agent_client_pong(&mut self, client: &ShellClient) {
-        let mut woke = false;
-        let now = Instant::now();
-        for wait in &mut self.agent.waits.pending {
-            if let WaitKind::Settle(settle) = &mut wait.kind
-                && settle.ping.as_ref() == Some(client)
-            {
-                settle.ping = None;
-                settle.pong_at = Some(now);
-                woke = true;
+        if client.alive() {
+            self.agent_pong(client);
+        } else {
+            self.agent_shell_gone(client);
+        }
+        self.after_agent_answer();
+    }
+
+    /// Holds back the reply to an input action until the apps took enough of the input, or the text is typed.
+    pub(super) fn defer_input_reply(&mut self, client_id: u64, message_type: u32, reply: Value, typed: bool) -> Option<Value> {
+        self.start_input_wait(client_id, message_type, InputWait { reply, typed, all: false })
+    }
+
+    /// `sync`: answers once the apps took all of the agent's input. A batch ends with it.
+    pub(super) fn start_sync(&mut self, client_id: u64, message_type: u32) -> Option<Value> {
+        self.start_input_wait(client_id, message_type, InputWait { reply: json!({ "success": true }), typed: true, all: true })
+    }
+
+    fn start_input_wait(&mut self, client_id: u64, message_type: u32, wait: InputWait) -> Option<Value> {
+        if let Some(reply) = self.input_wait_reply(&wait, Instant::now()) {
+            return Some(reply);
+        }
+        self.agent.waits.pending.push(PendingWait { client_id, message_type, kind: WaitKind::Input(wait) });
+        self.arm_agent_wait_timer();
+        None
+    }
+
+    /// The reply, once it can go.
+    fn input_wait_reply(&mut self, wait: &InputWait, now: Instant) -> Option<Value> {
+        if let Some(note) = self.agent.acks.take_gone() {
+            return Some(Failure::new("window_gone", note).reply());
+        }
+        if wait.typed
+            && let Some(message) = self.agent.typing.take_failure()
+        {
+            return Some(Failure::new("no_text_field", message).reply());
+        }
+        let acks = &self.agent.acks;
+        let behind = if wait.all { acks.outstanding() } else { acks.backlogged() };
+        let typing = wait.typed && self.agent.typing.pending() > 0;
+        if !behind && !typing {
+            return Some(wait.reply.clone());
+        }
+        let owing = acks.owing_since().filter(|_| behind);
+        if owing.is_some_and(|since| now >= since + super::ack::PATIENCE) {
+            let left = self.agent.typing.pending();
+            let mut message = format!(
+                "the window has not taken the input it got for {} s: its app is busy or hangs. Nothing more was sent",
+                super::ack::PATIENCE.as_secs()
+            );
+            if wait.typed && left > 0 {
+                self.agent.typing.clear();
+                message.push_str(&format!(" and {left} parts of the text were not typed"));
             }
+            return Some(Failure::new("not_responding", message).reply());
         }
-        if woke {
-            self.poll_agent_waits();
+        None
+    }
+
+    /// Starts `wait_for_idle`: until the apps took all input, the window with the focus went through what it queued for
+    /// itself and drew nothing for [`IDLE_QUIET`].
+    pub(super) fn start_wait_for_idle(&mut self, client_id: u64, message_type: u32, r: &Value) -> Option<Value> {
+        let timeout_s = match parse_timeout(&r["timeout"], DEFAULT_WAIT_TIMEOUT) {
+            Ok(t) => t,
+            Err(f) => return Some(f.reply()),
+        };
+        let quiet = match &r["quiet"] {
+            Value::Null => IDLE_QUIET,
+            v => match v.as_f64() {
+                Some(s) if (0.0..=5.0).contains(&s) => Duration::from_secs_f64(s),
+                _ => return Some(Failure::from("quiet must be a number of seconds between 0 and 5").reply()),
+            },
+        };
+        let submit = r["submit"] == true;
+        let dialog = self.tree.focused(&Owner::User).is_some_and(|con| self.tree.is_floating(con));
+        let now = Instant::now();
+        let mut wait = IdleWait {
+            started: now,
+            deadline: now + Duration::from_secs_f64(timeout_s),
+            timeout_s,
+            quiet: if submit && !dialog { Duration::ZERO } else { quiet },
+            submit,
+            focus: None,
+            rect: None,
+            quiet_since: now,
+        };
+        self.track_idle_focus(&mut wait, now);
+        // A frame drawn just before counts: the picture may not be still yet.
+        wait.quiet_since = self.agent.changed.min(now);
+        // An answer now goes back as the reply; one that has to wait comes through the IPC client's deferred reply.
+        if let Some(reply) = self.idle_decision(&mut wait, now) {
+            return Some(reply);
         }
+        self.agent.waits.pending.push(PendingWait { client_id, message_type, kind: WaitKind::Idle(wait) });
+        self.arm_agent_wait_timer();
+        None
+    }
+
+    /// Follows the window with the focus: another one starts the quiet anew.
+    fn track_idle_focus(&self, wait: &mut IdleWait, now: Instant) {
+        let focus = self.tree.focused(&Owner::User);
+        let rect = focus.and_then(|con| self.window_json(con)).and_then(|w| {
+            let r: Vec<f64> = w["rect"].as_array()?.iter().filter_map(Value::as_f64).collect();
+            Some(self.region_physical_rect([r[0], r[1], r[0] + r[2], r[1] + r[3]]).0)
+        });
+        if focus != wait.focus || rect != wait.rect {
+            wait.focus = focus;
+            wait.rect = rect;
+            wait.quiet_since = now;
+        }
+    }
+
+    fn idle_decision(&mut self, wait: &mut IdleWait, now: Instant) -> Option<Value> {
+        if let Some(note) = self.agent.acks.take_gone() {
+            return Some(Failure::new("window_gone", note).reply());
+        }
+        self.track_idle_focus(wait, now);
+        let busy = self.agent.typing.pending() > 0 || self.layouts.holds_frames() || self.agent.acks.outstanding();
+        if busy {
+            wait.quiet_since = wait.quiet_since.max(self.agent.acks.owing_since().unwrap_or(now).min(now));
+        }
+        // Asked twice since its last input: it also went through what it queued for itself.
+        let answered = !busy && self.agent_probe(2);
+        let waited_ms = now.saturating_duration_since(wait.started).as_millis() as u64;
+        if answered && now >= wait.quiet_since + wait.quiet {
+            return Some(json!({ "success": true, "waited_ms": waited_ms }));
+        }
+        if now >= wait.deadline && wait.submit {
+            return Some(json!({ "success": true, "idle": false, "waited_ms": waited_ms }));
+        }
+        if now >= wait.deadline {
+            return Some(Failure::new("timeout", format!(
+                "the window with the focus did not become idle within {} s: it keeps drawing or does not answer",
+                wait.timeout_s
+            )).reply());
+        }
+        None
     }
 
     /// Drops any pending waits belonging to a disconnected IPC client.
@@ -501,6 +704,14 @@ impl Ri3 {
                         remaining.push(wait);
                     }
                 }
+                WaitKind::Input(input) => match self.input_wait_reply(input, now) {
+                    Some(reply) => replies.push((wait.client_id, wait.message_type, reply)),
+                    None => remaining.push(wait),
+                },
+                WaitKind::Idle(idle) => match self.idle_decision(idle, now) {
+                    Some(reply) => replies.push((wait.client_id, wait.message_type, reply)),
+                    None => remaining.push(wait),
+                },
             }
         }
         self.agent.waits.pending = remaining;
@@ -524,6 +735,10 @@ impl Ri3 {
                 },
                 WaitKind::Window(win_wait) => win_wait.deadline,
                 WaitKind::Change(chg) => chg.deadline,
+                WaitKind::Input(_) => {
+                    self.agent.acks.owing_since().map_or(now + super::ack::PATIENCE, |since| since + super::ack::PATIENCE)
+                }
+                WaitKind::Idle(idle) => idle.deadline.min((idle.quiet_since + idle.quiet).max(now)),
             })
             .min();
         let Some(due) = next else {
@@ -550,27 +765,26 @@ impl Ri3 {
     }
 }
 
+/// Whether a picture is settled: nothing busy, the reaction window after the input was taken over, and the picture
+/// still for `quiet` after the last frame.
 fn settle_decision(
     now: Instant,
     deadline: Instant,
     busy: bool,
-    ping_pending: bool,
     changed: Instant,
-    action_at: Option<Instant>,
-    pong_at: Option<Instant>,
+    reaction_from: Option<Instant>,
+    window: Duration,
+    quiet: Duration,
 ) -> Decision {
     if now >= deadline {
         return Decision::Done(false);
     }
-    if busy || ping_pending {
+    if busy {
         return Decision::Until(deadline);
     }
-    let mut until = changed + QUIET_AFTER_FRAME;
-    if let Some(at) = action_at {
-        until = until.max(at + ACTION_WINDOW);
-    }
-    if let Some(at) = pong_at {
-        until = until.max(at + QUIET_AFTER_FRAME);
+    let mut until = changed + quiet;
+    if let Some(at) = reaction_from {
+        until = until.max(at + window);
     }
     let until = until.min(deadline);
     if now < until { Decision::Until(until) } else { Decision::Done(true) }
@@ -611,41 +825,53 @@ mod tests {
     }
 
     #[test]
-    fn settle_keeps_action_window_after_minor_frame_and_waits_after_late_pong() {
+    fn settle_keeps_the_reaction_window_after_a_minor_frame_and_counts_it_from_when_the_input_was_taken() {
         let t0 = Instant::now();
         let deadline = t0 + STILL_AT_MOST;
         let ms = |n| t0 + Duration::from_millis(n);
+        let reaction = |now, changed, from| settle_decision(now, deadline, false, changed, from, ACTION_WINDOW, QUIET_AFTER_FRAME);
 
         // Idle screen: already past QUIET_AFTER_FRAME and no recent action -> immediate Done(true).
-        assert!(matches!(settle_decision(ms(500), deadline, false, false, t0, None, None), Decision::Done(true)));
+        assert!(matches!(reaction(ms(500), t0, None), Decision::Done(true)));
 
-        // Fast minor frame at +15ms after action at t0 does NOT end ACTION_WINDOW early.
-        match settle_decision(ms(100), deadline, false, false, ms(15), Some(t0), Some(ms(2))) {
+        // Fast minor frame at +15ms after the input was taken at t0 does NOT end ACTION_WINDOW early.
+        match reaction(ms(100), ms(15), Some(t0)) {
             Decision::Until(at) => assert_eq!(at, t0 + ACTION_WINDOW),
             Decision::Done(_) => panic!("settled too early after minor frame"),
         }
 
         // Real reaction frame at +210ms extends quiet until +210 + QUIET_AFTER_FRAME.
-        match settle_decision(ms(260), deadline, false, false, ms(210), Some(t0), Some(ms(2))) {
+        match reaction(ms(260), ms(210), Some(t0)) {
             Decision::Until(at) => assert_eq!(at, ms(210) + QUIET_AFTER_FRAME),
             Decision::Done(_) => panic!("did not wait QUIET_AFTER_FRAME after late frame"),
         }
-        assert!(matches!(
-            settle_decision(ms(210) + QUIET_AFTER_FRAME, deadline, false, false, ms(210), Some(t0), Some(ms(2))),
-            Decision::Done(true)
-        ));
+        assert!(matches!(reaction(ms(210) + QUIET_AFTER_FRAME, ms(210), Some(t0)), Decision::Done(true)));
 
-        // Busy client answers pong late at +300ms (past ACTION_WINDOW): still waits QUIET_AFTER_FRAME after pong.
-        match settle_decision(ms(300), deadline, false, false, t0, Some(t0), Some(ms(300))) {
-            Decision::Until(at) => assert_eq!(at, ms(300) + QUIET_AFTER_FRAME),
-            Decision::Done(_) => panic!("returned immediately on late pong"),
+        // A busy app takes the input late, at +300 ms: its reactions count from then.
+        match reaction(ms(310), t0, Some(ms(300))) {
+            Decision::Until(at) => assert_eq!(at, ms(300) + ACTION_WINDOW),
+            Decision::Done(_) => panic!("returned before the late app could react"),
         }
-        assert!(matches!(
-            settle_decision(ms(300) + QUIET_AFTER_FRAME, deadline, false, false, t0, Some(t0), Some(ms(300))),
-            Decision::Done(true)
-        ));
 
-        // Timeout returns Done(false).
-        assert!(matches!(settle_decision(deadline, deadline, true, false, deadline, Some(t0), None), Decision::Done(false)));
+        // "input": only what is drawn at once.
+        let input = |now, changed, from| settle_decision(now, deadline, false, changed, from, INPUT_WINDOW, QUIET_AFTER_INPUT);
+        assert!(matches!(input(ms(10), t0, Some(t0)), Decision::Until(at) if at == t0 + INPUT_WINDOW));
+        assert!(matches!(input(ms(55), ms(20), Some(t0)), Decision::Until(at) if at == ms(20) + QUIET_AFTER_INPUT));
+        assert!(matches!(input(ms(60), ms(10), Some(t0)), Decision::Done(true)));
+
+        // Timeout returns Done(false), also while busy.
+        assert!(matches!(
+            settle_decision(deadline, deadline, true, deadline, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME),
+            Decision::Done(false)
+        ));
+    }
+
+    #[test]
+    fn settle_modes() {
+        assert_eq!(SettleMode::parse(&json!(true)).unwrap(), Some(SettleMode::Reaction));
+        assert_eq!(SettleMode::parse(&json!("input")).unwrap(), Some(SettleMode::Input));
+        assert_eq!(SettleMode::parse(&json!("none")).unwrap(), None);
+        assert_eq!(SettleMode::parse(&Value::Null).unwrap(), None);
+        assert_eq!(SettleMode::parse(&json!("fast")).err().unwrap().code, "invalid_params");
     }
 }

@@ -72,6 +72,17 @@ impl TextFields {
         self.fields.iter().filter_map(move |f| Some((&f.object, surface.filter(|s| of(s, f))?)))
     }
 
+    /// Whether the app with the keyboard has text fields, which it enables once the text cursor is in one.
+    pub fn focused_app_has_fields(&self) -> bool {
+        self.focused().next().is_some()
+    }
+
+    /// Whether the keyboard is with an X11 window, whose app does not speak text-input itself.
+    pub fn surface_client_is_xwayland(&self) -> bool {
+        let client = self.focus.as_ref().and_then(|surface| surface.client());
+        client.is_some_and(|client| client.get_data::<smithay::xwayland::XWaylandClientData>().is_some())
+    }
+
     /// How often the app committed the active field: it answers what it was written that way.
     pub fn active_commits(&self) -> Option<u32> {
         self.fields.iter().find(|f| Some(&f.object) == self.active.as_ref()).map(|f| f.commits)

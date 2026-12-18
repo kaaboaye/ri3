@@ -13,7 +13,13 @@
 //! What is to be typed goes out at the end of the event loop iteration, when ri3 has read everything the apps said
 //! until then. Text crossing a message of the app would be dropped by some (see [`crate::text_input`]), so text for a
 //! field also waits until the app answered what it got before and has not said anything for a moment. `ri3-agent` waits
-//! until everything is typed before it goes on.
+//! until everything is typed before it goes on. Typing also waits while the app has not taken enough of what it got
+//! (see [`super::ack`]): an app that does not keep up would lose its connection.
+//!
+//! Text with characters beyond U+FFFF right after a click: the app has not enabled the field yet, Chromium only once
+//! its renderer (another process) has put the text cursor there. Such text waits until the app took the click and
+//! enabled a field, as keys would cut those characters. If none is enabled within [`FIELD`], it is not typed at all
+//! (`no_text_field`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -32,6 +38,8 @@ const COMMIT: usize = 1000;
 const ANSWER: Duration = Duration::from_millis(150);
 const QUIET: Duration = Duration::from_millis(40);
 const LOOK: Duration = Duration::from_millis(5);
+/// How long text that needs a text field waits for the app to enable one.
+const FIELD: Duration = Duration::from_secs(1);
 
 /// Whether text has characters that do not arrive intact as keys everywhere.
 pub(super) fn needs_text_input(text: &str) -> bool {
@@ -178,12 +186,27 @@ pub struct Typing {
     seen: Option<(Option<u32>, Instant)>,
     /// A timer looks again.
     waiting: bool,
+    /// Since when text waits for the app to enable a text field.
+    field_wait: Option<Instant>,
+    /// Why what was left was not typed, until the agent hears it.
+    failure: Option<String>,
 }
 
 impl Typing {
     /// How much is still to be typed.
     pub fn pending(&self) -> usize {
         self.queue.len()
+    }
+
+    /// Forgets what is still to be typed.
+    pub fn clear(&mut self) {
+        self.queue.clear();
+        self.field_wait = None;
+    }
+
+    /// Why the rest of the text was not typed, once.
+    pub fn take_failure(&mut self) -> Option<String> {
+        self.failure.take()
     }
 }
 
@@ -268,6 +291,7 @@ impl Ri3 {
     /// the text has characters that cannot be typed.
     pub fn type_text(&mut self, text: &str) -> Result<(), String> {
         keysyms(text)?;
+        self.agent.typing.failure = None;
         self.agent.typing.queue.extend(pieces(text));
         Ok(())
     }
@@ -276,16 +300,42 @@ impl Ri3 {
     /// what would have to wait for the app.
     pub fn type_queued(&mut self, hurry: bool) {
         while let Some(piece) = self.agent.typing.queue.pop_front() {
+            // The app takes what it got before first; an answer goes on.
+            if self.agent.acks.backlogged() && !hurry {
+                self.agent.typing.queue.push_front(piece);
+                return;
+            }
             let commits = self.text_fields.active_commits();
             let typing = &mut self.agent.typing;
             if typing.seen.is_none_or(|(seen, _)| seen != commits) {
                 typing.seen = Some((commits, Instant::now()));
             }
             let result = match piece {
+                Piece::Text(text) if commits.is_none() && needs_text_input(&text) && !hurry => match self.await_field() {
+                    Some(true) => {
+                        self.agent.typing.queue.push_front(Piece::Text(text));
+                        return self.look_again();
+                    }
+                    Some(false) => {
+                        let left = self.agent.typing.queue.len() + 1;
+                        self.agent.typing.clear();
+                        self.agent.typing.failure = Some(format!(
+                            "no text field has the text cursor: the window did not enable one within {} s, and \
+                             characters beyond U+FFFF (most emoji) would arrive wrong as keys. Nothing was typed from \
+                             {:?} on ({left} parts). Click into a text field first",
+                            FIELD.as_secs(),
+                            text.chars().take(20).collect::<String>()
+                        ));
+                        return;
+                    }
+                    None => keysyms(&text).and_then(|syms| self.type_with_keys(&syms)),
+                },
                 Piece::Text(mut text) if commits.is_some() && needs_text_input(&text) => {
                     let answered = typing.sent.is_none_or(|(before, at)| before != commits || at.elapsed() >= ANSWER);
                     let quiet = typing.seen.is_none_or(|(_, at)| at.elapsed() >= QUIET);
-                    if !(answered && quiet) && !hurry {
+                    // After a click, the text goes to the field the click put the text cursor in.
+                    let taken = !self.agent.acks.outstanding();
+                    if !(answered && quiet && taken) && !hurry {
                         self.agent.typing.queue.push_front(Piece::Text(text));
                         return self.look_again();
                     }
@@ -303,11 +353,29 @@ impl Ri3 {
             let now = Instant::now();
             self.agent.typing.sent = Some((commits, now));
             self.agent.typing.seen = Some((commits, now));
+            self.agent.typing.field_wait = None;
             self.agent.record_action();
             if let Err(err) = result {
                 tracing::warn!(err, "cannot type");
             }
         }
+    }
+
+    /// Whether text that needs a text field waits for one: `Some(true)` while the app may still enable one,
+    /// `Some(false)` when it did not in time, `None` if the app has none (keys work there: GTK without text-input,
+    /// X11 apps).
+    fn await_field(&mut self) -> Option<bool> {
+        let x11 = self.text_fields.surface_client_is_xwayland();
+        if !self.text_fields.focused_app_has_fields() || x11 {
+            self.agent.typing.field_wait = None;
+            return None;
+        }
+        // First the app takes the click that may have put the text cursor into a field.
+        if self.agent.acks.outstanding() {
+            return Some(true);
+        }
+        let since = *self.agent.typing.field_wait.get_or_insert_with(Instant::now);
+        Some(since.elapsed() < FIELD)
     }
 
     fn look_again(&mut self) {
@@ -333,6 +401,7 @@ impl Ri3 {
                 let saved = original.get_or_insert_with(|| self.keymap_string());
                 replaced = keymap.is_some();
                 result = keyboard.set_keymap_from_string(self, keymap.unwrap_or_else(|| saved.clone()));
+                self.agent_input(super::ack::Device::Keyboard, super::ack::KEYMAP);
                 if result.is_err() {
                     break;
                 }
@@ -352,6 +421,7 @@ impl Ri3 {
             && let Some(saved) = original
         {
             result = result.and(keyboard.set_keymap_from_string(self, saved));
+            self.agent_input(super::ack::Device::Keyboard, super::ack::KEYMAP);
         }
         result.map_err(|err| format!("cannot use a keymap for this text: {err:?}"))
     }

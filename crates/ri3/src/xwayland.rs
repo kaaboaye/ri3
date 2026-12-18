@@ -940,6 +940,11 @@ impl XwmHandler for Ri3 {
         self.forget_x11(&surface);
     }
 
+    /// The window confirmed an agent's input (`crate::agent::ack`).
+    fn ping_acked(&mut self, _xwm: XwmId, surface: X11Surface, _timestamp: u32) {
+        self.agent_x11_pong(&surface);
+    }
+
     fn configure_request(
         &mut self,
         _xwm: XwmId,
