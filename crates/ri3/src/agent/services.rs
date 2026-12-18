@@ -15,6 +15,7 @@ use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::settings;
 
@@ -70,6 +71,9 @@ pub fn bus_address(socket: &Path) -> String {
     format!("unix:path={}", socket.as_os_str().as_bytes().iter().map(escape).collect::<String>())
 }
 
+/// The session's bus. Messages are at most 32 MiB (dbus-daemon's own default; its configuration for sessions allows 1 GB):
+/// what apps and portals send over a session bus is small, and an app should not make another one (`ri3-agent` reading
+/// the accessibility tree) take in a gigabyte.
 fn bus_configuration(address: &str, services: &Path) -> String {
     let services = services.display().to_string().replace('&', "&amp;").replace('<', "&lt;");
     format!(
@@ -88,7 +92,7 @@ fn bus_configuration(address: &str, services: &Path) -> String {
   </policy>
   <limit name="max_incoming_bytes">1000000000</limit>
   <limit name="max_outgoing_bytes">1000000000</limit>
-  <limit name="max_message_size">1000000000</limit>
+  <limit name="max_message_size">33554432</limit>
   <limit name="max_connections_per_user">100000</limit>
   <limit name="max_names_per_connection">50000</limit>
   <limit name="max_match_rules_per_connection">50000</limit>
@@ -131,6 +135,31 @@ fn private_data(state: &Path) -> String {
     let quote = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
     let home = quote(&state.join("data").display().to_string());
     format!("/usr/bin/env \"XDG_DATA_HOME={home}\" \"XDG_DATA_DIRS={}\" ", quote(&dirs.to_string_lossy()))
+}
+
+/// Enables the AT-SPI accessibility bus on the agent session's private session bus (`org.a11y.Status.IsEnabled`,
+/// and `ScreenReaderEnabled` on versions of `at-spi2-core` that still expose it). Only called inside an isolated
+/// agent session, never on the user's bus.
+pub fn enable_accessibility() {
+    let Ok(address) = std::env::var("DBUS_SESSION_BUS_ADDRESS") else { return };
+    if address.is_empty() {
+        return;
+    }
+    let result: zbus::Result<()> = zbus::block_on(async {
+        let conn = zbus::connection::Builder::address(address.as_str())
+            .method_timeout(Duration::from_secs(3))
+            .build()
+            .await?;
+        let props = zbus::Proxy::new(&conn, "org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties").await?;
+        let _: () = props.call("Set", &("org.a11y.Status", "IsEnabled", zbus::Variant::from(true))).await?;
+        // Removed in at-spi2-core 2.60+, still read by older Chromium/Firefox on older distros.
+        let _: zbus::Result<()> =
+            props.call("Set", &("org.a11y.Status", "ScreenReaderEnabled", zbus::Variant::from(true))).await;
+        Ok(())
+    });
+    if let Err(err) = result {
+        tracing::warn!(%err, "could not enable AT-SPI accessibility on the agent session bus");
+    }
 }
 
 #[cfg(test)]

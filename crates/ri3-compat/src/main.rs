@@ -107,6 +107,28 @@ fn run_first(variables: &[&str], fallbacks: &[&str], args: impl Iterator<Item = 
     }
 }
 
+/// Runs a Chromium-family browser in an agent session with `--force-renderer-accessibility` so web page DOMs are
+/// exposed over AT-SPI even on `at-spi2-core` versions without `ScreenReaderEnabled`.
+fn chromium_a11y(name: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
+    let Some(program) = find_real(name) else {
+        eprintln!("{name}: not installed");
+        return ExitCode::from(127);
+    };
+    let args: Vec<OsString> = args.collect();
+    let skip_flag = args.iter().any(|a| {
+        let s = a.to_string_lossy();
+        s == "--force-renderer-accessibility"
+            || s.starts_with("--force-renderer-accessibility=")
+            || matches!(s.as_ref(), "--version" | "--product-version" | "--help" | "-h")
+    });
+    let mut command = Command::new(program);
+    if !skip_flag {
+        command.arg("--force-renderer-accessibility");
+    }
+    command.args(args);
+    exec(command)
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let name = args.next().unwrap_or_default();
@@ -140,6 +162,14 @@ fn main() -> ExitCode {
         }
         Some("nm-applet") => tray::nm_applet(args),
         Some("pasystray") => tray::pasystray(args),
+        Some(
+            browser @ ("chromium"
+            | "chromium-browser"
+            | "google-chrome"
+            | "google-chrome-stable"
+            | "brave"
+            | "vivaldi-stable"),
+        ) => chromium_a11y(browser, args),
         _ => {
             eprintln!(
                 "ri3-compat stands in for other programs on ri3, depending on the name it is started by:\n\

@@ -8,7 +8,7 @@
 mod ack;
 pub mod control;
 mod launch;
-mod services;
+pub mod services;
 pub mod sessions;
 mod settings;
 mod shared;
@@ -17,6 +17,7 @@ mod typing;
 mod wait;
 pub use typing::KeyTable;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
@@ -30,10 +31,10 @@ use smithay::reexports::rustix::process::{Pid, Signal, getppid, kill_process};
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Logical, Physical, Point, Rectangle};
 
-use crate::backend::{Backend, RgbImage};
+use crate::backend::{Backend, RgbImage, Screenshot};
 use ri3_config::command::KillMode;
 use ri3_ipc::runtime_dir;
-use ri3_tree::Owner;
+use ri3_tree::{ConId, Owner, WindowId};
 
 use crate::state::Ri3;
 
@@ -49,6 +50,26 @@ pub const APP_ID: &str = "ri3-agent";
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
+
+/// What the tree, and so everything that tells of windows, has as the title of one whose title is hidden.
+pub const HIDDEN_TITLE: &str = "(hidden: a secret was typed into this app)";
+
+/// A window a secret was typed into (`type` with `secret`). While there is one, every picture of the session covers the
+/// windows of its process (see [`Ri3::covered_windows`]), and their titles are hidden: the page may show what was typed,
+/// also later and in another window of its app (a tab dragged out, a page back from the cache). A page's guard lasts
+/// while its app runs; one outside a browser goes with its window. The agent can lift it on purpose, and `ri3-agent`
+/// lifts it once it has seen the page replaced (`secret_guard_lift`), into a retired guard, which ends when it sees the
+/// page gone for good.
+#[derive(Clone, Debug)]
+pub struct SecretGuard {
+    pub serial: u64,
+    pub window: u64,
+    /// The process of the window, when the guard was made.
+    pub pid: Option<u32>,
+    /// What `ri3-agent` needs to tell later whether the page is gone (AT-SPI ids), as it gave it. Kept for it, as every
+    /// call of its CLI is a process of its own.
+    pub page: Value,
+}
 
 /// What a ri3 that is an agent session knows about that.
 pub struct AgentState {
@@ -69,6 +90,16 @@ pub struct AgentState {
     key_table: Option<(KeymapFileId, Rc<typing::KeyTable>)>,
     /// What the apps confirmed of the agent's input (see [`ack`]).
     acks: ack::Acks,
+    /// Windows secrets were typed into, see [`SecretGuard`].
+    secret_guards: Vec<SecretGuard>,
+    secret_serial: u64,
+    /// Guards lifted because their pages were gone, for `ri3-agent` to see whether a page came back (a browser keeps a
+    /// page it left for a while, and going back shows it again with what was typed).
+    retired_guards: Vec<SecretGuard>,
+    /// Until when a look in the background has the guards (see `secret_verify_claim`).
+    verifying_until: Option<Instant>,
+    /// The own titles of windows whose title is hidden (see [`Ri3::title_for_tree`]).
+    hidden_titles: HashMap<WindowId, Option<String>>,
 }
 
 impl AgentState {
@@ -94,6 +125,11 @@ impl Default for AgentState {
             waits: Default::default(),
             key_table: None,
             acks: Default::default(),
+            secret_guards: Vec::new(),
+            secret_serial: 0,
+            retired_guards: Vec::new(),
+            verifying_until: None,
+            hidden_titles: HashMap::new(),
         }
     }
 }
@@ -293,24 +329,227 @@ impl Ri3 {
         ((f64::from(area.loc.x + area.size.w) * s).round(), (f64::from(area.loc.y + area.size.h) * s).round())
     }
 
-    /// What `status` tells: who is in control, whether the picture is still, which window has the focus.
-    fn status(&self) -> Value {
+    /// The windows secrets were typed into that are still there.
+    fn secret_guards(&mut self) -> &[SecretGuard] {
+        let windows = self.tree.all_windows();
+        let has_window = |guard: &SecretGuard| windows.iter().any(|con| con.0 == guard.window);
+        // A page can go on in another window of its app, or come back in one; something outside a browser cannot.
+        let runs = |guard: &SecretGuard| guard.pid.is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists());
+        self.agent.secret_guards.retain(|guard| has_window(guard) || (!guard.page.is_null() && runs(guard)));
+        self.agent.retired_guards.retain(|guard| has_window(guard) || runs(guard));
+        &self.agent.secret_guards
+    }
+
+    /// The processes and windows pictures cover and titles are hidden of: those of guards, kept and retired, but for
+    /// guards a `release` names (`serials`: `ri3-agent` saw their pages gone; `retired`: lifted pages it just saw still
+    /// away), while the keyboard focus is as it was when it looked.
+    fn protected(&mut self, release: &Value) -> (Vec<u32>, Vec<u64>) {
+        self.secret_guards();
+        let focus_same = !release.is_null() && release["focus_serial"].as_u64() == Some(self.sync_focus_serial());
+        let named = |key: &str| -> Vec<u64> {
+            match focus_same {
+                true => release[key].as_array().into_iter().flatten().filter_map(Value::as_u64).collect(),
+                false => Vec::new(),
+            }
+        };
+        let (released, looked_at) = (named("serials"), named("retired"));
+        let kept = self.agent.secret_guards.iter().filter(|g| !released.contains(&g.serial));
+        let retired = self.agent.retired_guards.iter().filter(|g| !looked_at.contains(&g.serial));
+        let (mut pids, mut windows) = (Vec::new(), Vec::new());
+        for guard in kept.chain(retired) {
+            match guard.pid {
+                Some(pid) => pids.push(pid),
+                None => windows.push(guard.window),
+            }
+        }
+        (pids, windows)
+    }
+
+    fn is_protected(&self, con: ConId, (pids, windows): &(Vec<u32>, Vec<u64>)) -> bool {
+        windows.contains(&con.0) || self.window_pid(con).is_some_and(|pid| pids.contains(&pid))
+    }
+
+    /// A window that opens while its process has one a secret was typed into: the page may have opened it to show the
+    /// secret, so it is one too, until it closes or the agent unlocks pictures.
+    pub fn guard_new_window(&mut self, con: ConId) {
+        if self.agent.secret_guards.is_empty() {
+            return;
+        }
+        if self.window_pid(con).is_some_and(|pid| self.guarded_pids().contains(&pid)) {
+            self.agent.secret_serial += 1;
+            let serial = self.agent.secret_serial;
+            let guard = SecretGuard { serial, window: con.0, pid: self.window_pid(con), page: Value::Null };
+            self.agent.secret_guards.push(guard);
+        }
+    }
+
+    /// The windows a picture covers, of those it shows, with where they are in the logical coordinates of the output that
+    /// starts at `origin` (their tile, and what they show outside it: popups, menus of X11 apps):
+    /// - every window of a process with a guard, and every window with one (a process id may be missing), but for guards
+    ///   a request's `release` names (`serials`): `ri3-agent` saw their pages gone;
+    /// - every window with a lifted guard (one ri3 keeps as retired), as a browser can bring the page back from its
+    ///   cache, but for those `release` names (`retired`): `ri3-agent` just saw the page still away.
+    ///
+    /// A `release` counts only while the keyboard focus is as it was when `ri3-agent` looked; pictures others take
+    /// (screencopy) have none. Windows count as shown when the layout on screen or the newest one shows them.
+    pub fn covered_windows(&mut self, release: &Value, origin: Point<i32, Logical>) -> Vec<(u64, Rectangle<i32, Logical>)> {
+        if self.agent_name.is_none() {
+            return Vec::new();
+        }
+        let protected = self.protected(release);
+        if protected.0.is_empty() && protected.1.is_empty() {
+            return Vec::new();
+        }
+        let current = self.layouts.current();
+        let mut covered = Vec::new();
+        for con in self.tree.all_windows() {
+            if !self.is_protected(con, &protected) {
+                continue;
+            }
+            let id = self.tree.get(con).window.as_ref().and_then(|w| w.id);
+            let placed = id.and_then(|id| current.placement(id)).filter(|p| p.visible).map(|p| p.rect);
+            let in_tree = self.tree.is_window_visible(con).then(|| self.tree.get(con).rect);
+            let mut areas = placed.into_iter().chain(in_tree).map(|r| Rectangle::new((r.x, r.y).into(), (r.width, r.height).into()));
+            let Some(mut area) = areas.next() else { continue };
+            area = areas.fold(area, |a, b| a.merge(b));
+            if let Some(window) = id.and_then(|id| self.windows.get(id))
+                && let Some(at) = self.space.element_location(window)
+            {
+                let mut shown = window.bbox_with_popups();
+                shown.loc += at;
+                area = area.merge(shown);
+            }
+            area.loc -= origin;
+            covered.push((con.0, area));
+        }
+        for window in &self.windows.unmanaged {
+            let Some(surface) = window.x11_surface() else { continue };
+            if surface.pid().is_some_and(|pid| protected.0.contains(&pid)) {
+                let mut area = Rectangle::new(surface.last_configure().loc, surface.bbox().size);
+                area.loc -= origin;
+                covered.push((0, area));
+            }
+        }
+        covered
+    }
+
+    /// Whether a picture of the window alone is withheld: it has a guard, kept or retired, or its process has one.
+    pub fn window_withheld(&mut self, con: ConId) -> bool {
+        if self.agent_name.is_none() {
+            return false;
+        }
+        let protected = self.protected(&Value::Null);
+        self.is_protected(con, &protected)
+    }
+
+    /// The processes of windows secrets were typed into whose pages may still show them.
+    fn guarded_pids(&self) -> Vec<u32> {
+        self.agent.secret_guards.iter().filter_map(|guard| guard.pid).collect()
+    }
+
+    /// The title a window has in the tree. While its process has a window a secret was typed into, a placeholder: a page
+    /// can put what was typed into its title, and the tree is where IPC (`get_tree`, events), foreign-toplevel lists,
+    /// titlebars and the screen-cast picker take titles from. The own title is kept for `ri3-agent` (`own_titles`).
+    pub fn title_for_tree(&mut self, id: WindowId, title: Option<String>) -> Option<String> {
+        if self.agent.secret_guards.is_empty() && self.agent.retired_guards.is_empty() && self.agent.hidden_titles.is_empty() {
+            return title;
+        }
+        let con = self.tree.find_window(id);
+        let pid = con.and_then(|con| self.window_pid(con)).or_else(|| self.pid_of_window(id));
+        let (pids, windows) = self.protected(&Value::Null);
+        if pid.is_some_and(|pid| pids.contains(&pid)) || con.is_some_and(|con| windows.contains(&con.0)) {
+            self.agent.hidden_titles.insert(id, title);
+            Some(HIDDEN_TITLE.into())
+        } else {
+            self.agent.hidden_titles.remove(&id);
+            title
+        }
+    }
+
+    /// Hides and shows titles as windows secrets were typed into come and go (see [`Ri3::title_for_tree`]).
+    pub fn sync_hidden_titles(&mut self) {
+        if self.agent.secret_guards.is_empty() && self.agent.retired_guards.is_empty() && self.agent.hidden_titles.is_empty() {
+            return;
+        }
+        let protected = self.protected(&Value::Null);
+        for con in self.tree.all_windows() {
+            let Some(id) = self.tree.get(con).window.as_ref().and_then(|w| w.id) else { continue };
+            let hide = self.is_protected(con, &protected);
+            match (hide, self.agent.hidden_titles.contains_key(&id)) {
+                (true, false) => {
+                    let own = self.tree.get(con).window.as_ref().and_then(|w| w.title.clone());
+                    self.agent.hidden_titles.insert(id, own);
+                    self.tree.update_window(con, |w| w.title = Some(HIDDEN_TITLE.into()));
+                }
+                (false, true) => {
+                    let own = self.agent.hidden_titles.remove(&id).flatten();
+                    self.tree.update_window(con, |w| w.title = own);
+                }
+                _ => {}
+            }
+        }
+        let windows = &self.windows;
+        self.agent.hidden_titles.retain(|id, _| windows.get(*id).is_some());
+    }
+
+    /// A window's title as the agent may see it: none while it is hidden, its own one when `ri3-agent` asks for that.
+    fn shown_title(&self, con: ConId, own: bool) -> (Option<String>, bool) {
+        let Some(window) = self.tree.get(con).window.as_ref() else { return (None, false) };
+        match window.id.and_then(|id| self.agent.hidden_titles.get(&id)) {
+            Some(title) if own => (title.clone(), true),
+            Some(_) => (None, true),
+            None => (window.title.clone(), false),
+        }
+    }
+
+    /// What `status` tells: who is in control, whether the picture is still, which window has the focus. `own_titles`:
+    /// with hidden titles, for `ri3-agent`'s checks (no security boundary, see the guards' requests); `release`: with
+    /// those of windows it releases (see [`Ri3::protected`]).
+    fn status(&mut self, own_titles: bool, release: &Value) -> Value {
+        let focus_serial = self.sync_focus_serial();
+        let guard = |g: &SecretGuard| json!({ "serial": g.serial, "window": g.window, "pid": g.pid, "page": g.page });
+        let secret_guards: Vec<Value> = self.secret_guards().iter().map(guard).collect();
+        let retired: Vec<Value> = self.agent.retired_guards.iter().map(guard).collect();
+        let protected = self.protected(release);
         let control = &self.agent.control;
         let in_control = control.is_active();
         let (w, h) = self.screenshot_size();
+        let s = self.screenshot_scale();
         let focused = self.tree.focused(&Owner::User).and_then(|con| {
-            let window = self.tree.get(con).window.as_ref()?;
-            Some(json!({ "id": con.0, "app_id": window.class, "title": window.title }))
+            let c = self.tree.get(con);
+            let window = c.window.as_ref()?;
+            let (ox, oy) = self.window_surface_origin(con, s);
+            let (title, hidden) = self.shown_title(con, own_titles || !self.is_protected(con, &protected));
+            Some(json!({
+                "id": con.0,
+                "app_id": window.class,
+                "title": title,
+                "secret_protected": hidden && !own_titles && self.is_protected(con, &protected),
+                "pid": self.window_pid(con),
+                "x11": window.x11_id.is_some(),
+                "surface_origin": [ox, oy],
+            }))
         });
         let mut reply = json!({
             "success": true,
             "user_in_control": in_control,
             "screen": [w as u32, h as u32],
+            "scale": s,
             "still_ms": self.agent.changed.elapsed().as_millis() as u64,
             "focused": focused,
+            "focus_serial": focus_serial,
             "windows": self.tree.all_windows().len(),
             "typing": self.agent.typing.pending(),
+            "typing_aborted": self.agent.typing.was_aborted(),
+            "secret_guards": secret_guards,
+            "retired_guards": retired,
         });
+        if let Some(supervisor) = self.agent.supervisor {
+            reply["supervisor_pid"] = json!(supervisor);
+            if let Some(bus) = isolated_session_bus() {
+                reply["dbus_address"] = json!(bus);
+            }
+        }
         if in_control {
             let idle = control.idle(Instant::now());
             reply["user_idle_s"] = json!(idle.as_secs());
@@ -324,11 +563,13 @@ impl Ri3 {
         if self.needs_redraw || !self.damaged_outputs.is_empty() {
             self.agent.changed = Instant::now();
         }
+        self.sync_focus_serial();
         self.type_queued(false);
         self.agent_ask();
         if !self.agent.waits.is_empty() {
             self.poll_agent_waits();
         }
+        self.sync_hidden_titles();
     }
 
     /// Called right after `render()` finishes on a session output.
@@ -360,9 +601,16 @@ impl Ri3 {
     }
 
     /// Reads the current output pixels into an [`RgbImage`], directly from the backend's CPU framebuffer when
-    /// available (avoiding an offscreen re-render) and falling back to offscreen rendering otherwise.
-    fn capture_rgb(&mut self, region: Option<[f64; 4]>, scale_factor: f64) -> Result<RgbImage, Failure> {
+    /// available (avoiding an offscreen re-render) and falling back to offscreen rendering otherwise. `covered`: areas
+    /// (logical pixels of the output) painted over in the picture, see [`cover_pixels`].
+    fn capture_rgb(
+        &mut self,
+        region: Option<[f64; 4]>,
+        scale_factor: f64,
+        covered: &[Rectangle<i32, Logical>],
+    ) -> Result<RgbImage, Failure> {
         let output = self.space.outputs().next().cloned().ok_or(Failure::new("failed", "no output"))?;
+        let desktop_width = f64::from(self.desktop_size().0);
         // Never bypass layout frame holds or scheduled frame pacing by forcing a direct `render()`.
         if self.backend.has_cpu_framebuffer(&output)
             && !self.layouts.holds_frames()
@@ -379,8 +627,16 @@ impl Ri3 {
                 let pixels = unsafe { std::slice::from_raw_parts(img.data().cast::<u8>(), stride * h) };
                 let s = self.scale_to_screenshot_width(w as u32);
                 return Ok(match region {
-                    Some([x0, y0, x1, y1]) => crop_to_rgb(pixels, w, h, stride, bgra, x0 / s, y0 / s, x1 / s, y1 / s),
-                    None => scale_to_rgb(pixels, w, h, stride, bgra, s * scale_factor),
+                    Some([x0, y0, x1, y1]) => {
+                        let (mut image, at) = crop_to_rgb(pixels, w, h, stride, bgra, x0 / s, y0 / s, x1 / s, y1 / s);
+                        cover_rgb(&mut image, covered, w as f64 / desktop_width, at, 1.0);
+                        image
+                    }
+                    None => {
+                        let mut image = scale_to_rgb(pixels, w, h, stride, bgra, s * scale_factor);
+                        cover_rgb(&mut image, covered, w as f64 / desktop_width, (0, 0), s * scale_factor);
+                        image
+                    }
                 });
             }
         }
@@ -389,23 +645,44 @@ impl Ri3 {
         let s = self.scale_to_screenshot_width(shot.width);
         let (w, h) = (shot.width as usize, shot.height as usize);
         Ok(match region {
-            Some([x0, y0, x1, y1]) => crop_to_rgb(&shot.rgba, w, h, w * 4, false, x0 / s, y0 / s, x1 / s, y1 / s),
-            None => scale_to_rgb(&shot.rgba, w, h, w * 4, false, s * scale_factor),
+            Some([x0, y0, x1, y1]) => {
+                let (mut image, at) = crop_to_rgb(&shot.rgba, w, h, w * 4, false, x0 / s, y0 / s, x1 / s, y1 / s);
+                cover_rgb(&mut image, covered, w as f64 / desktop_width, at, 1.0);
+                image
+            }
+            None => {
+                let mut image = scale_to_rgb(&shot.rgba, w, h, w * 4, false, s * scale_factor);
+                cover_rgb(&mut image, covered, w as f64 / desktop_width, (0, 0), s * scale_factor);
+                image
+            }
         })
     }
 
-    pub(super) fn agent_screenshot(&mut self, scale: f64) -> Result<Value, Failure> {
-        let t = timings_enabled().then(Instant::now);
-        let image = self.capture_rgb(None, scale)?;
-        let capture_us = t.map(|s| s.elapsed().as_micros() as u64);
-        Ok(image_reply(&image, capture_us))
+    /// A picture of the session, or of `region` of it, with the windows it may not show covered (see
+    /// [`Ri3::covered_windows`]; `release` as there), and which those are.
+    fn capture(&mut self, region: Option<[f64; 4]>, scale_factor: f64, release: &Value) -> Result<(RgbImage, Vec<u64>), Failure> {
+        let origin = self.space.outputs().next().and_then(|o| self.space.output_geometry(o)).map(|g| g.loc).unwrap_or_default();
+        let covered = self.covered_windows(release, origin);
+        let areas: Vec<Rectangle<i32, Logical>> = covered.iter().map(|(_, area)| *area).collect();
+        let image = self.capture_rgb(region, scale_factor, &areas)?;
+        let mut ids: Vec<u64> = covered.into_iter().map(|(id, _)| id).filter(|&id| id != 0).collect();
+        ids.dedup();
+        Ok((image, ids))
     }
 
-    pub(super) fn agent_zoom(&mut self, region: [f64; 4]) -> Result<Value, Failure> {
+    /// `release`: see [`Ri3::covered_windows`].
+    pub(super) fn agent_screenshot(&mut self, scale: f64, release: &Value) -> Result<Value, Failure> {
         let t = timings_enabled().then(Instant::now);
-        let image = self.capture_rgb(Some(region), 1.0)?;
+        let (image, covered) = self.capture(None, scale, release)?;
         let capture_us = t.map(|s| s.elapsed().as_micros() as u64);
-        Ok(image_reply(&image, capture_us))
+        Ok(redacted_reply(image_reply(&image, capture_us), covered))
+    }
+
+    pub(super) fn agent_zoom(&mut self, region: [f64; 4], release: &Value) -> Result<Value, Failure> {
+        let t = timings_enabled().then(Instant::now);
+        let (image, covered) = self.capture(Some(region), 1.0, release)?;
+        let capture_us = t.map(|s| s.elapsed().as_micros() as u64);
+        Ok(redacted_reply(image_reply(&image, capture_us), covered))
     }
 
     fn parse_scale(v: &Value) -> Result<f64, Failure> {
@@ -440,7 +717,8 @@ impl Ri3 {
                 return Ok(hash_region_u64(pixels, w, h, stride, x0 / s, y0 / s, x1 / s, y1 / s));
             }
         }
-        let img = self.capture_rgb(Some(region), 1.0)?;
+        // Only compared, never shown: nothing needs covering.
+        let img = self.capture_rgb(Some(region), 1.0, &[])?;
         Ok(hash_bytes_u64(&img.rgb))
     }
 
@@ -482,6 +760,13 @@ impl Ri3 {
                 | "wait_for_change"
                 | "wait_for_idle"
                 | "sync"
+                | "settle"
+                | "secret_guard_clear"
+                | "secret_guard_lift"
+                | "secret_verify_claim"
+                | "secret_verify_done"
+                | "secret_guard_rearm"
+                | "secret_guard_forget"
         );
         // Input for the apps: it waits for them (see [`ack`]).
         let input = matches!(
@@ -522,15 +807,25 @@ impl Ri3 {
             Ok(settle) => settle.filter(|_| self.agent_name.is_some()),
             Err(failure) => return Some(failure.reply()),
         };
+        // A picture's `release` counts when it is taken (see [`Ri3::covered_windows`]).
+        let release = r["release"].clone();
         if let (Some(mode), "screenshot") = (settle, action) {
             return match Self::parse_scale(&r["scale"]) {
-                Ok(scale) => self.start_settled_shot(client_id, message_type, wait::ShotKind::Screenshot { scale }, mode),
+                Ok(scale) => {
+                    self.start_settled_shot(client_id, message_type, wait::ShotKind::Screenshot { scale }, mode, release)
+                }
                 Err(failure) => Some(failure.reply()),
             };
         }
+        // Only the settling of a picture: `ri3-agent` looks at pages a secret was typed into after it, before it takes
+        // the picture.
+        if action == "settle" {
+            let mode = settle.unwrap_or(wait::SettleMode::Reaction);
+            return self.start_settled_shot(client_id, message_type, wait::ShotKind::Nothing, mode, Value::Null);
+        }
         if let (Some(mode), "zoom") = (settle, action) {
             return match self.parse_region(&r["region"], "zoom") {
-                Ok(region) => self.start_settled_shot(client_id, message_type, wait::ShotKind::Zoom(region), mode),
+                Ok(region) => self.start_settled_shot(client_id, message_type, wait::ShotKind::Zoom(region), mode, release),
                 Err(failure) => Some(failure.reply()),
             };
         }
@@ -542,8 +837,8 @@ impl Ri3 {
             _ => {}
         }
         let result: Result<Value, Failure> = match action {
-            "screenshot" => Self::parse_scale(&r["scale"]).and_then(|scale| self.agent_screenshot(scale)),
-            "zoom" => self.parse_region(&r["region"], "zoom").and_then(|region| self.agent_zoom(region)),
+            "screenshot" => Self::parse_scale(&r["scale"]).and_then(|scale| self.agent_screenshot(scale, &release)),
+            "zoom" => self.parse_region(&r["region"], "zoom").and_then(|region| self.agent_zoom(region, &release)),
             "expect_focus" => self.expect_focus(r),
             "mouse_move" => match self.place(r, "coordinate") {
                 Ok(Some(p)) => {
@@ -625,21 +920,75 @@ impl Ri3 {
                 self.scroll(h, v);
                 Ok(json!({ "success": true }))
             }
-            "type" => match (r["text"].as_str(), r["window"].as_u64()) {
-                // Text meant for another window, such as a password, is not typed.
-                (Some(_), Some(window)) if self.tree.focused(&Owner::User).map(|con| con.0) != Some(window) => {
-                    Err(Failure::new("focus_changed", "another window has the focus now; nothing was typed"))
+            "type" => match r["text"].as_str() {
+                Some(text) => match r["secret"] == true {
+                    true => self.type_secret(text, r),
+                    // Text meant for another window, such as a password, is not typed.
+                    false => self
+                        .type_text_guarded(text, r["window"].as_u64(), r["focus_serial"].as_u64(), false)
+                        .map(|()| json!({ "success": true })),
                 }
-                (Some(text), _) => self.type_text(text).map(|()| {
-                    // Plain keyboard text does not wait on text-input commits and can go out at once.
+                .map(|mut reply| {
+                    // Plain keyboard text does not wait on text-input commits and can go out at once; it still goes at
+                    // the pace of the app (see [`Ri3::type_queued`]).
                     if !typing::needs_text_input(text) {
                         self.type_queued(false);
                     }
                     // `paced`: typing waits for the app, so the agent need not pause between parts of a long text.
-                    json!({ "success": true, "typing": self.agent.typing.pending(), "paced": true })
-                }).map_err(Failure::from),
-                (None, _) => Err("type needs text".into()),
+                    reply["typing"] = json!(self.agent.typing.pending());
+                    reply["paced"] = json!(true);
+                    reply
+                }),
+                None => Err("type needs text".into()),
             },
+            // The guards' requests (`secret_guard_*`, a picture's `release`, `own_titles`) are ri3-agent's own, and no
+            // security boundary: any client of this socket can lift a guard or read the hidden titles. Only native
+            // programs of the user's reach the socket, which could as well run `op read` themselves; a web page cannot,
+            // and the agent, also one misled by a page, has `unlock_screenshots` anyway. Guards keep a secret from coming
+            // back by accident and from pages, not from programs in the session.
+            "secret_guard_lift" => {
+                // ri3-agent saw these pages gone before and after a picture. They are kept for it to see whether one comes
+                // back: a browser keeps a page it left, and going back shows it again.
+                let named: Vec<u64> = r["serials"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                let (lifted, kept): (Vec<SecretGuard>, Vec<SecretGuard>) =
+                    std::mem::take(&mut self.agent.secret_guards).into_iter().partition(|g| named.contains(&g.serial));
+                self.agent.secret_guards = kept;
+                let count = lifted.len();
+                self.agent.retired_guards.extend(lifted.into_iter().filter(|g| !g.page.is_null()));
+                Ok(json!({ "success": true, "count": count }))
+            }
+            "secret_verify_claim" => {
+                // One look in the background at a time (see ri3-agent's `verify_pages`), for at most so long.
+                let now = Instant::now();
+                let free = self.agent.verifying_until.is_none_or(|until| until <= now);
+                if free {
+                    self.agent.verifying_until = Some(now + std::time::Duration::from_secs(10));
+                }
+                Ok(json!({ "success": true, "claimed": free }))
+            }
+            "secret_verify_done" => {
+                self.agent.verifying_until = None;
+                Ok(json!({ "success": true }))
+            }
+            "secret_guard_rearm" | "secret_guard_forget" => {
+                let named: Vec<u64> = r["serials"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                let (back, kept): (Vec<SecretGuard>, Vec<SecretGuard>) =
+                    std::mem::take(&mut self.agent.retired_guards).into_iter().partition(|g| named.contains(&g.serial));
+                self.agent.retired_guards = kept;
+                let count = back.len();
+                if action == "secret_guard_rearm" {
+                    self.agent.secret_guards.extend(back);
+                }
+                Ok(json!({ "success": true, "count": count }))
+            }
+            "secret_guard_clear" => {
+                let named: Vec<u64> = r["serials"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                let before = self.agent.secret_guards.len() + self.agent.retired_guards.len();
+                self.agent.secret_guards.retain(|guard| !named.contains(&guard.serial));
+                self.agent.retired_guards.retain(|guard| !named.contains(&guard.serial));
+                let after = self.agent.secret_guards.len() + self.agent.retired_guards.len();
+                Ok(json!({ "success": true, "cleared": before - after }))
+            }
             "key" | "key_down" | "key_up" => match r["text"].as_str() {
                 Some(combo) => {
                     let repeat = r["repeat"].as_u64().unwrap_or(1).clamp(1, 100);
@@ -664,14 +1013,16 @@ impl Ri3 {
                 None => Err("i3_command needs command".into()),
             },
             "windows" => {
-                let windows = self.windows_list();
+                let protected = self.protected(&r["release"]);
+                let windows = self.windows_list(r["own_titles"] == true, &protected);
                 Ok(json!({ "success": true, "user_in_control": self.agent.control.is_active(), "windows": windows }))
             }
-            "status" => Ok(self.status()),
+            "status" => Ok(self.status(r["own_titles"] == true, &r["release"])),
             "close_windows" => Ok(self.close_windows()),
             "wait" => Ok(json!({ "success": true })),
             other => Err(Failure::new("unknown_action", format!("unknown action {other:?}"))),
         };
+        self.sync_hidden_titles();
         self.apply_layout();
         let reply = result.unwrap_or_else(Failure::reply);
         if (mutating || action == "key_up") && reply["success"] == true {
@@ -811,7 +1162,43 @@ impl Ri3 {
         window.is_some_and(|w| w.x11_id.is_some() || w.id.is_some_and(|id| self.windows.has_content(id)))
     }
 
+    /// A window as the waits tell of it: a hidden title is not given (see [`Ri3::title_for_tree`]).
     pub(super) fn window_json(&self, con: ri3_tree::ConId) -> Option<Value> {
+        self.window_entry(con, false)
+    }
+
+    fn window_pid(&self, con: ConId) -> Option<u32> {
+        self.pid_of_window(self.tree.get(con).window.as_ref()?.id?)
+    }
+
+    fn pid_of_window(&self, id: WindowId) -> Option<u32> {
+        let window = self.windows.get(id)?;
+        if let Some(x11) = window.x11_surface() {
+            x11.pid()
+        } else {
+            let client = window.toplevel()?.wl_surface().client()?;
+            client.get_credentials(&self.display_handle).ok().map(|c| c.pid as u32)
+        }
+    }
+
+    /// Top-left corner of the window's surface in screenshot pixels (accounting for CSD shadow margins such as
+    /// Chromium's 10 px offset, so AT-SPI extents map accurately to screenshot pixels).
+    fn window_surface_origin(&self, con: ConId, scale: f64) -> (f64, f64) {
+        let c = self.tree.get(con);
+        let (rx, ry) = (c.rect.x + c.window_rect.x, c.rect.y + c.window_rect.y);
+        let offset = c
+            .window
+            .as_ref()
+            .and_then(|w| w.id)
+            .and_then(|id| self.windows.get(id))
+            .filter(|win| win.x11_surface().is_none())
+            .map(|win| win.geometry().loc)
+            .unwrap_or_default();
+        (((rx - offset.x) as f64 * scale).round(), ((ry - offset.y) as f64 * scale).round())
+    }
+
+    /// A window as `windows` tells of it. `title_shown`: with its own title also while that is hidden.
+    fn window_entry(&self, con: ConId, title_shown: bool) -> Option<Value> {
         let s = self.screenshot_scale();
         let focused = self.tree.focused(&Owner::User);
         let c = self.tree.get(con);
@@ -822,20 +1209,84 @@ impl Ri3 {
             c.window_rect.width,
             c.window_rect.height,
         );
+        let (ox, oy) = self.window_surface_origin(con, s);
+        let (title, hidden) = self.shown_title(con, title_shown);
         Some(json!({
             "id": con.0,
             "app_id": w.class,
-            "title": w.title,
+            "title": title,
+            "secret_protected": hidden && !title_shown,
+            "pid": self.window_pid(con),
+            "x11": w.x11_id.is_some(),
             "focused": focused == Some(con),
             "visible": self.tree.is_window_visible(con),
             "floating": self.tree.is_floating(con),
             "rect": [(r.x as f64 * s).round(), (r.y as f64 * s).round(), (r.width as f64 * s).round(), (r.height as f64 * s).round()],
+            "surface_origin": [ox, oy],
         }))
     }
 
-    fn windows_list(&self) -> Vec<Value> {
-        self.tree.all_windows().into_iter().filter_map(|con| self.window_json(con)).collect()
+    /// The session's windows, with titles as [`Ri3::status`] tells them, of windows not `protected` (see
+    /// [`Ri3::protected`]).
+    fn windows_list(&self, own_titles: bool, protected: &(Vec<u32>, Vec<u64>)) -> Vec<Value> {
+        let windows = self.tree.all_windows().into_iter();
+        windows.filter_map(|con| self.window_entry(con, own_titles || !self.is_protected(con, protected))).collect()
     }
+}
+
+/// Returns this process's D-Bus session bus address only if it points to the private socket inside this session's own
+/// `$XDG_RUNTIME_DIR` (never exposing a user's bus).
+fn isolated_session_bus() -> Option<String> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+    let expected = services::address(&dir);
+    let actual = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok()?;
+    (actual == expected && dir.join("bus").exists()).then_some(actual)
+}
+
+/// A picture's reply, saying which windows it covers.
+fn redacted_reply(mut reply: Value, covered: Vec<u64>) -> Value {
+    if !covered.is_empty() {
+        reply["redacted"] = json!(covered);
+    }
+    reply
+}
+
+/// Paints over `areas` (`[x0, y0, x1, y1]` in pixels of the picture) of a picture with `channels` bytes per pixel, RGB
+/// first: dark grey with lighter stripes, so that it is plain that something is hidden there.
+fn cover_pixels(pixels: &mut [u8], width: u32, height: u32, channels: usize, areas: impl Iterator<Item = [f64; 4]>) {
+    let (width, height) = (i64::from(width), i64::from(height));
+    for [x0, y0, x1, y1] in areas {
+        // Partly covered pixels are covered.
+        let (x0, y0) = ((x0.floor() as i64).clamp(0, width), (y0.floor() as i64).clamp(0, height));
+        let (x1, y1) = ((x1.ceil() as i64).clamp(0, width), (y1.ceil() as i64).clamp(0, height));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let shade = if (x + y) % 24 < 4 { 0x40 } else { 0x20 };
+                let at = (y * width + x) as usize * channels;
+                pixels[at..at + 3].fill(shade);
+                if channels == 4 {
+                    pixels[at + 3] = 0xff;
+                }
+            }
+        }
+    }
+}
+
+/// Covers `areas` (logical pixels of the desktop) of a picture drawn `scale` times as large.
+pub fn cover(shot: &mut Screenshot, areas: impl Iterator<Item = Rectangle<i32, Logical>>, scale: f64) {
+    let px = |v: i32| f64::from(v) * scale;
+    let areas = areas.map(|a| [px(a.loc.x), px(a.loc.y), px(a.loc.x + a.size.w), px(a.loc.y + a.size.h)]);
+    cover_pixels(&mut shot.rgba, shot.width, shot.height, 4, areas);
+}
+
+/// Covers `areas` (logical pixels of the desktop) of a picture made of a drawn one with `drawn` pixels per logical pixel:
+/// cut out from drawn pixel `at` on, then scaled by `scale`.
+fn cover_rgb(image: &mut RgbImage, areas: &[Rectangle<i32, Logical>], drawn: f64, at: (usize, usize), scale: f64) {
+    let px = |v: i32, from: usize| (f64::from(v) * drawn - from as f64) * scale;
+    let areas = areas.iter().map(|a| {
+        [px(a.loc.x, at.0), px(a.loc.y, at.1), px(a.loc.x + a.size.w, at.0), px(a.loc.y + a.size.h, at.1)]
+    });
+    cover_pixels(&mut image.rgb, image.width, image.height, 3, areas);
 }
 
 fn timings_enabled() -> bool {
@@ -937,7 +1388,8 @@ fn scale_to_rgb(pixels: &[u8], src_w: usize, src_h: usize, stride: usize, bgra: 
     RgbImage { width: dst_w as u32, height: dst_h as u32, rgb }
 }
 
-/// Crops a 4-byte-per-pixel buffer directly into packed RGB without copying the rest of the frame.
+/// Crops a 4-byte-per-pixel buffer directly into packed RGB without copying the rest of the frame. Also returns where
+/// the crop starts in the buffer.
 #[allow(clippy::too_many_arguments)]
 fn crop_to_rgb(
     pixels: &[u8],
@@ -949,7 +1401,7 @@ fn crop_to_rgb(
     y0: f64,
     x1: f64,
     y1: f64,
-) -> RgbImage {
+) -> (RgbImage, (usize, usize)) {
     let clamp = |v: f64, max: usize| (v.round().max(0.0) as usize).min(max);
     let (lo_x, hi_x) = (x0.min(x1), x0.max(x1));
     let (lo_y, hi_y) = (y0.min(y1), y0.max(y1));
@@ -968,7 +1420,7 @@ fn crop_to_rgb(
             dst[2] = src[b_i];
         }
     }
-    RgbImage { width: w as u32, height: h as u32, rgb }
+    (RgbImage { width: w as u32, height: h as u32, rgb }, (x0, y0))
 }
 
 pub(super) fn region_to_physical_rect([x0, y0, x1, y1]: [f64; 4], (pw, ph): (i32, i32), scale: f64) -> Rectangle<i32, Physical> {
@@ -1058,6 +1510,38 @@ fn hash_region_u64(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covered_areas_are_painted_over_in_crops_and_scaled_pictures() {
+        let grey = |image: &RgbImage, x: u32, y: u32| {
+            let at = ((y * image.width + x) * 3) as usize;
+            matches!(image.rgb[at], 0x20 | 0x40)
+        };
+        let area = [Rectangle::<i32, Logical>::new((1, 0).into(), (2, 2).into())];
+        // Drawn twice as large (pixels 2..6 x 0..4), cut out from drawn pixel 2, 1 on.
+        let mut crop = RgbImage { width: 6, height: 4, rgb: vec![0xff; 6 * 4 * 3] };
+        cover_rgb(&mut crop, &area, 2.0, (2, 1), 1.0);
+        let row = |image: &RgbImage, y| (0..image.width).map(|x| grey(image, x, y)).collect::<Vec<_>>();
+        assert!((0..3).all(|y| row(&crop, y) == [true, true, true, true, false, false]));
+        assert_eq!(row(&crop, 3), [false; 6]);
+        // The same, scaled to half: pixels 1..3 x 0..2.
+        let mut small = RgbImage { width: 4, height: 2, rgb: vec![0xff; 4 * 2 * 3] };
+        cover_rgb(&mut small, &area, 2.0, (0, 0), 0.5);
+        assert!((0..2).all(|y| row(&small, y) == [false, true, true, false]));
+    }
+
+    #[test]
+    fn covered_areas_are_painted_over_in_the_picture_size() {
+        let mut shot = Screenshot { width: 8, height: 4, rgba: vec![0xff; 8 * 4 * 4] };
+        // Logical 1,0 2x2 in a picture drawn twice as large: pixels 2..6 x 0..4.
+        cover(&mut shot, std::iter::once(Rectangle::new((1, 0).into(), (2, 2).into())), 2.0);
+        let white = |shot: &Screenshot, x: usize, y: usize| shot.rgba[(y * 8 + x) * 4] == 0xff;
+        let row = |shot: &Screenshot, y| [0, 1, 2, 5, 6, 7].map(|x| white(shot, x, y));
+        assert!((0..4).all(|y| row(&shot, y) == [true, true, false, false, true, true]));
+        // Areas beyond the picture are cut off.
+        cover(&mut shot, std::iter::once(Rectangle::new((3, 1).into(), (100, 100).into())), 2.0);
+        assert!(!white(&shot, 7, 3));
+    }
 
     #[test]
     fn window_titles_lead_back_to_the_session() {

@@ -28,6 +28,20 @@ pub struct TextFields {
     focus: Option<WlSurface>,
     /// The field the user writes in.
     active: Option<ZwpTextInputV3>,
+    /// Content hint and purpose of the active field, when reported by the app.
+    active_content: Option<(ContentHint, ContentPurpose)>,
+}
+
+/// Snapshot of the currently active text-input field and its reported content type.
+///
+/// Compared at dispatch boundaries (`agent::typing::sync_focus_serial`) so routine per-keystroke
+/// `Disable` -> `Enable` resets with identical `(field, hint, purpose)` within a single flush do not
+/// trigger false aborts, while real blur, field-type changes (e.g. `Password` -> `Normal` or `Url`),
+/// destruction, or surface changes immediately bump `focus_serial` and abort guarded typing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextFieldFocus {
+    active: Option<ZwpTextInputV3>,
+    content: Option<(ContentHint, ContentPurpose)>,
 }
 
 struct Field {
@@ -83,6 +97,15 @@ impl TextFields {
         client.is_some_and(|client| client.get_data::<smithay::xwayland::XWaylandClientData>().is_some())
     }
 
+    /// Snapshot of the active text-input field and its reported `(ContentHint, ContentPurpose)`.
+    pub fn focus_state(&self) -> TextFieldFocus {
+        let alive = self.focus.as_ref().is_some_and(WlSurface::is_alive);
+        TextFieldFocus {
+            active: alive.then(|| self.active.clone()).flatten(),
+            content: if alive && self.active.is_some() { self.active_content } else { None },
+        }
+    }
+
     /// How often the app committed the active field: it answers what it was written that way.
     pub fn active_commits(&self) -> Option<u32> {
         self.fields.iter().find(|f| Some(&f.object) == self.active.as_ref()).map(|f| f.commits)
@@ -123,6 +146,7 @@ impl Ri3 {
         if self.text_fields.active.take().is_some() {
             self.input_method.deactivate();
         }
+        self.text_fields.active_content = None;
         self.text_fields.focus = focus;
         for (field, surface) in self.text_fields.focused() {
             field.enter(surface);
@@ -135,6 +159,15 @@ impl Ri3 {
             return;
         }
         let is_active = fields.active.as_ref() == Some(field);
+        // Only agent sessions bind typing to the kind of field (see `crate::agent::typing`).
+        if self.agent_name.is_some() {
+            match change.enable {
+                Some(true) if is_active || fields.active.is_none() => fields.active_content = change.content,
+                Some(false) if is_active => fields.active_content = None,
+                None if is_active && change.content.is_some() => fields.active_content = change.content,
+                _ => {}
+            }
+        }
         match change.enable {
             // One at a time: the app has to switch the other one off first.
             Some(true) if is_active || fields.active.is_none() => {
@@ -236,6 +269,7 @@ impl Dispatch2<ZwpTextInputV3, Ri3> for TextFieldData {
     fn destroyed(&self, state: &mut Ri3, _client: ClientId, object: &ZwpTextInputV3) {
         state.text_fields.fields.retain(|f| f.object != *object);
         if state.text_fields.active.take_if(|active| active == object).is_some() {
+            state.text_fields.active_content = None;
             state.input_method.deactivate();
         }
     }

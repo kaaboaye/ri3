@@ -249,6 +249,9 @@ impl Ri3 {
     pub fn session_program(&self, program: &Path) -> Command {
         let mut cmd = Command::new(program);
         cmd.env_remove("DISPLAY").env_remove("AT_SPI_BUS_ADDRESS").envs(self.session_env());
+        if self.agent_name.is_some() {
+            cmd.env_remove("NO_AT_BRIDGE");
+        }
         if let Some(path) = &self.stand_ins_path {
             cmd.env("PATH", path);
         }
@@ -278,6 +281,13 @@ impl Ri3 {
             // Chromium and Chrome run once per profile: with the user's profile they would open the page in the
             // user's running browser instead of here. Kept per session name, so logins survive.
             env.push(("CHROME_CONFIG_HOME", crate::agent::session_state_dir(name).join("config").into()));
+            // Enable AT-SPI accessibility for toolkits inside agent sessions only (not the user's desktop, where
+            // accessibility trees have a runtime cost).
+            env.push(("ACCESSIBILITY_ENABLED", "1".into()));
+            env.push(("GNOME_ACCESSIBILITY", "1".into()));
+            env.push(("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1".into()));
+            env.push(("QT_ACCESSIBILITY", "1".into()));
+            env.push(("GTK_A11Y", "atspi".into()));
         }
         env
     }
@@ -290,7 +300,8 @@ impl Ri3 {
     /// Remembers what the user's services had before, for [`restore_session_env`].
     pub fn export_session_env(&mut self) {
         let systemd = matches!(self.backend, Backend::Udev(_));
-        if !systemd && self.agent.supervisor.is_none() {
+        let is_supervised_agent = self.agent.supervisor.is_some();
+        if !systemd && !is_supervised_agent {
             return;
         }
         // After a restart that is already known: the services have what the previous ri3 gave them.
@@ -319,6 +330,9 @@ impl Ri3 {
                 if should_stop_accessibility_bus_on_start(bus_display.as_ref(), &wayland_display) {
                     stop_accessibility_bus();
                 }
+            }
+            if is_supervised_agent {
+                crate::agent::services::enable_accessibility();
             }
         };
         if self.handover.is_some() {

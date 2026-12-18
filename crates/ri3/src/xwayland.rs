@@ -749,7 +749,10 @@ impl Ri3 {
             .unwrap_or((None, None, None));
         match property {
             WmWindowProperty::Title => {
-                let title = non_empty(surface.title());
+                let mut title = non_empty(surface.title());
+                if let Some(id) = self.tree.get(con).window.as_ref().and_then(|w| w.id) {
+                    title = self.title_for_tree(id, title);
+                }
                 self.tree.update_window(con, |w| w.title = title);
             }
             WmWindowProperty::Class => {

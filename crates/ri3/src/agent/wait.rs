@@ -57,6 +57,8 @@ impl Waits {
 pub enum ShotKind {
     Screenshot { scale: f64 },
     Zoom([f64; 4]),
+    /// Only the settling.
+    Nothing,
 }
 
 /// How long a picture waits after the last action.
@@ -118,6 +120,8 @@ struct SettleWait {
     deadline: Instant,
     mode: SettleMode,
     shot: ShotKind,
+    /// The picture's `release` (see [`Ri3::covered_windows`]), which counts when it is taken.
+    release: Value,
 }
 
 /// The reply to an input action, held back until the apps took enough of the input (see [`super::ack`]).
@@ -445,9 +449,10 @@ impl Ri3 {
         message_type: u32,
         shot: ShotKind,
         mode: SettleMode,
+        release: Value,
     ) -> Option<Value> {
         let now = Instant::now();
-        let wait = SettleWait { started: now, deadline: now + STILL_AT_MOST, mode, shot };
+        let wait = SettleWait { started: now, deadline: now + STILL_AT_MOST, mode, shot, release };
         if let Decision::Done(settled) = self.evaluate_settle(&wait, now) {
             return Some(self.finish_settled_shot(&wait, settled, 0));
         }
@@ -479,8 +484,9 @@ impl Ri3 {
 
     fn finish_settled_shot(&mut self, wait: &SettleWait, settled: bool, settle_us: u64) -> Value {
         let mut reply = match wait.shot {
-            ShotKind::Screenshot { scale } => self.agent_screenshot(scale),
-            ShotKind::Zoom(region) => self.agent_zoom(region),
+            ShotKind::Screenshot { scale } => self.agent_screenshot(scale, &wait.release),
+            ShotKind::Zoom(region) => self.agent_zoom(region, &wait.release),
+            ShotKind::Nothing => Ok(json!({ "success": true })),
         }
         .unwrap_or_else(Failure::reply);
         if reply["success"] == true {
@@ -543,6 +549,11 @@ impl Ri3 {
             && let Some(message) = self.agent.typing.take_failure()
         {
             return Some(Failure::new("no_text_field", message).reply());
+        }
+        // Text bound to a focus (`window`, `focus_serial`) that moved on was let go of.
+        if wait.typed && !wait.all && self.agent.typing.was_aborted() {
+            let message = "the keyboard focus changed while typing; the rest was not typed";
+            return Some(Failure::new("focus_changed", message).reply());
         }
         let acks = &self.agent.acks;
         let owing = if wait.all { acks.owing(wait.since) } else { acks.behind(wait.action) };

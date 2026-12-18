@@ -247,7 +247,7 @@ impl Ri3 {
         // The keeper's process id stays, so scripts find the next ri3 at the same place.
         let process = if keeper.is_some() { std::os::unix::process::parent_id() } else { std::process::id() };
         let ipc_socket = crate::ipc::listen(&loop_handle, options.ipc_socket.as_deref(), process)?;
-        let stand_ins = crate::stand_ins::install(&socket_name);
+        let stand_ins = crate::stand_ins::install(&socket_name, options.agent.is_some());
         let stand_ins_path = stand_ins.as_deref().map(crate::stand_ins::search_path);
         let guide = crate::guide::install();
 

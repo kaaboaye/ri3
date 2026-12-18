@@ -33,7 +33,7 @@ const TURN: Duration = Duration::from_millis(50);
 const SHARE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Variables that lead to the user's session, or that make programs think they belong to it.
-const USERS: [&str; 13] = [
+const USERS: [&str; 14] = [
     "DISPLAY",
     "WAYLAND_DISPLAY",
     "WAYLAND_SOCKET",
@@ -43,6 +43,7 @@ const USERS: [&str; 13] = [
     ri3_ipc::GUIDE_ENV,
     "GNOME_KEYRING_CONTROL",
     "AT_SPI_BUS_ADDRESS",
+    "NO_AT_BRIDGE",
     "SESSION_MANAGER",
     "DESKTOP_STARTUP_ID",
     "XDG_ACTIVATION_TOKEN",

@@ -27,6 +27,17 @@ const STAND_INS: [(&str, &str); 13] = [
     ("ri3-agent", "ri3-agent"),
 ];
 
+/// Chromium-family browsers in agent sessions: wrapped through `ri3-compat` so renderer accessibility is enabled
+/// automatically without affecting the user's own session.
+const AGENT_BROWSERS: [&str; 6] = [
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+    "brave",
+    "vivaldi-stable",
+];
+
 /// A program of ri3's own: next to the running `ri3` (a build tree or an install prefix), else from `PATH`.
 pub fn find_program(name: &str) -> Option<PathBuf> {
     let sibling = crate::program().ok().map(|exe| exe.with_file_name(name));
@@ -34,9 +45,14 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
     sibling.into_iter().chain(std::env::split_paths(&path).map(|dir| dir.join(name))).find(|p| p.is_file())
 }
 
+fn has_in_path(name: &str, skip: &Path) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).filter(|d| d != skip).any(|d| d.join(name).is_file())
+}
+
 /// Creates the links for the ri3 behind `wayland_socket` and returns their directory. Names whose program is not
 /// installed are left out, so the real one is found.
-pub fn install(wayland_socket: &OsStr) -> Option<PathBuf> {
+pub fn install(wayland_socket: &OsStr, agent_session: bool) -> Option<PathBuf> {
     let mut name = OsString::from("bin-");
     name.push(wayland_socket);
     let dir = ri3_ipc::runtime_dir().join(name);
@@ -48,6 +64,15 @@ pub fn install(wayland_socket: &OsStr) -> Option<PathBuf> {
             match find_program(program).and_then(|p| p.canonicalize().ok()) {
                 Some(program) => std::os::unix::fs::symlink(program, &link)?,
                 None => tracing::warn!("{program} is not installed, so ri3 has no {name}"),
+            }
+        }
+        if agent_session && let Some(compat) = find_program("ri3-compat").and_then(|p| p.canonicalize().ok()) {
+            for browser in AGENT_BROWSERS {
+                let link = dir.join(browser);
+                let _ = std::fs::remove_file(&link);
+                if has_in_path(browser, &dir) {
+                    std::os::unix::fs::symlink(&compat, &link)?;
+                }
             }
         }
         Ok(())

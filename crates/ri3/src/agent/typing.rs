@@ -25,11 +25,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use ri3_tree::{ConId, Owner};
 use smithay::input::keyboard::{Keysym, xkb};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 
+use super::Failure;
+use crate::focus::KeyboardFocusTarget;
 use crate::state::Ri3;
-use crate::text_input::Text;
+use crate::text_input::{Text, TextFieldFocus};
 
 /// Text for a field goes out in parts of at most so many bytes, as Wayland's messages are small.
 const COMMIT: usize = 1000;
@@ -176,6 +179,14 @@ fn passages(syms: &[Keysym], layout: &KeyTable) -> Vec<Passage> {
     passages
 }
 
+/// Snapshot of compositor-level keyboard focus (container, Wayland surface / X11 window, and text-input field).
+#[derive(Clone, PartialEq)]
+struct FocusSnapshot {
+    window: Option<ConId>,
+    target: Option<KeyboardFocusTarget>,
+    text_field: TextFieldFocus,
+}
+
 /// Text and keys waiting to be typed.
 #[derive(Default)]
 pub struct Typing {
@@ -190,6 +201,15 @@ pub struct Typing {
     field_wait: Option<Instant>,
     /// Why what was left was not typed, until the agent hears it.
     failure: Option<String>,
+    /// Last observed compositor focus tuple and its monotonic serial.
+    last_focus: Option<FocusSnapshot>,
+    focus_serial: u64,
+    /// When set, queued typing is bound to this exact focus target and aborted immediately if it changes.
+    guard: Option<FocusSnapshot>,
+    /// Set when a guarded typing queue was aborted due to focus change; cleared on the next `type` call.
+    aborted: bool,
+    /// The guarded text is a secret: failures do not quote it.
+    secret: bool,
 }
 
 impl Typing {
@@ -200,14 +220,37 @@ impl Typing {
 
     /// Forgets what is still to be typed.
     pub fn clear(&mut self) {
-        self.queue.clear();
+        wipe(&mut self.queue);
         self.field_wait = None;
+        self.guard = None;
     }
 
     /// Why the rest of the text was not typed, once.
     pub fn take_failure(&mut self) -> Option<String> {
         self.failure.take()
     }
+
+    /// Whether the last guarded typing operation was aborted because focus changed mid-flight.
+    pub fn was_aborted(&self) -> bool {
+        self.aborted
+    }
+
+    fn abort_guarded(&mut self) {
+        wipe(&mut self.queue);
+        self.guard = None;
+        self.aborted = true;
+    }
+}
+
+/// Empties a queue, wiping its text first: it may be part of a secret.
+fn wipe(queue: &mut VecDeque<Piece>) {
+    for piece in queue.iter_mut() {
+        if let Piece::Text(text) = piece {
+            // Safety: zeroing the bytes of an owned String right before it is dropped.
+            unsafe { text.as_bytes_mut().fill(0) };
+        }
+    }
+    queue.clear();
 }
 
 enum Piece {
@@ -292,14 +335,102 @@ impl Ri3 {
     pub fn type_text(&mut self, text: &str) -> Result<(), String> {
         keysyms(text)?;
         self.agent.typing.failure = None;
+        self.agent.typing.secret = false;
         self.agent.typing.queue.extend(pieces(text));
         Ok(())
+    }
+
+    /// Observes live keyboard focus (window, surface/popup/X11 target, and text-input field generation), increments
+    /// `focus_serial` on any change, and immediately aborts any guarded typing queue whose bound focus no longer matches.
+    pub(super) fn sync_focus_serial(&mut self) -> u64 {
+        let live = FocusSnapshot {
+            window: self.tree.focused(&Owner::User),
+            target: self.seat.get_keyboard().and_then(|k| k.current_focus()),
+            text_field: self.text_fields.focus_state(),
+        };
+        if self.agent.typing.last_focus.as_ref() != Some(&live) {
+            self.agent.typing.last_focus = Some(live.clone());
+            self.agent.typing.focus_serial = self.agent.typing.focus_serial.wrapping_add(1).max(1);
+        }
+        if self.agent.typing.guard.as_ref().is_some_and(|g| g != &live) {
+            self.agent.typing.abort_guarded();
+        }
+        self.agent.typing.focus_serial
+    }
+
+    /// Atomically verifies `expected_window` and `expected_focus_serial` (when provided), binds the typing queue to the
+    /// current `(window, surface, text_field)` focus snapshot, and queues `text` to be typed.
+    pub(super) fn type_text_guarded(
+        &mut self,
+        text: &str,
+        expected_window: Option<u64>,
+        expected_focus_serial: Option<u64>,
+        is_secret: bool,
+    ) -> Result<(), Failure> {
+        let live_serial = self.sync_focus_serial();
+        if let Some(window) = expected_window
+            && self.tree.focused(&Owner::User).map(|con| con.0) != Some(window)
+        {
+            return Err(Failure::new("focus_changed", "another window has the focus now; nothing was typed"));
+        }
+        if let Some(serial) = expected_focus_serial
+            && serial != live_serial
+        {
+            return Err(Failure::new("focus_changed", "keyboard focus or text field changed before typing; nothing was typed"));
+        }
+        let guarded = expected_window.is_some() || expected_focus_serial.is_some() || is_secret;
+        if guarded && self.agent.typing.last_focus.as_ref().and_then(|f| f.target.as_ref()).is_none() {
+            return Err(Failure::new("focus_changed", "no surface has keyboard focus; nothing was typed"));
+        }
+        if let Err(err) = keysyms(text) {
+            // The message quotes the character.
+            return Err(if is_secret { Failure::new("invalid_params", "cannot type one of the characters") } else { Failure::from(err) });
+        }
+        self.agent.typing.aborted = false;
+        self.agent.typing.failure = None;
+        self.agent.typing.secret = is_secret;
+        self.agent.typing.guard = if guarded { self.agent.typing.last_focus.clone() } else { None };
+        self.agent.typing.queue.extend(pieces(text));
+        Ok(())
+    }
+
+    /// Types one character of a secret (`ri3-agent` checks the field between them), only into `window` and only while the
+    /// focus is still as it was at `focus_serial`. Accepting it marks the window as one a secret was typed into, before
+    /// anything of it is shown (see [`super::SecretGuard`]); `page` is kept with that for `ri3-agent`.
+    pub(super) fn type_secret(&mut self, text: &str, r: &serde_json::Value) -> Result<serde_json::Value, Failure> {
+        let (Some(window), Some(focus_serial)) = (r["window"].as_u64(), r["focus_serial"].as_u64()) else {
+            return Err("a secret needs window and focus_serial".into());
+        };
+        // Return or Tab would send a form or run a line in a terminal with only part of it.
+        if text.chars().count() != 1 || text.chars().any(char::is_control) {
+            return Err("a secret goes one character at a time, without control characters".into());
+        }
+        // Xwayland keeps an X11 window's own title (`_NET_WM_NAME`), where ri3 cannot hide it from X11 tools.
+        if self.tree.all_windows().into_iter().any(|con| con.0 == window && self.tree.get(con).window.as_ref().is_some_and(|w| w.x11_id.is_some())) {
+            return Err(Failure::new("x11_unsupported", "no secrets into X11 windows"));
+        }
+        self.type_text_guarded(text, Some(window), Some(focus_serial), true)?;
+        let page = r["page"].clone();
+        let known = self.agent.secret_guards.iter().find(|guard| guard.window == window && guard.page == page);
+        let serial = match known {
+            Some(guard) => guard.serial,
+            None => {
+                self.agent.secret_serial += 1;
+                let serial = self.agent.secret_serial;
+                let pid = self.window_pid(ri3_tree::ConId(window));
+                self.agent.secret_guards.push(super::SecretGuard { serial, window, pid, page });
+                serial
+            }
+        };
+        Ok(serde_json::json!({ "success": true, "secret_guard": serial }))
     }
 
     /// Types what is waiting: into a text field with text-input where the focus is in one, else with keys. `hurry`: also
     /// what would have to wait for the app.
     pub fn type_queued(&mut self, hurry: bool) {
-        while let Some(piece) = self.agent.typing.queue.pop_front() {
+        while !self.agent.typing.queue.is_empty() {
+            self.sync_focus_serial();
+            let Some(piece) = self.agent.typing.queue.pop_front() else { break };
             // The app takes what it got before first; an answer goes on.
             if self.agent.acks.backlogged() && !hurry {
                 self.agent.typing.queue.push_front(piece);
@@ -318,13 +449,20 @@ impl Ri3 {
                     }
                     Some(false) => {
                         let left = self.agent.typing.queue.len() + 1;
+                        // A secret is not quoted.
+                        let from = match self.agent.typing.secret {
+                            true => "there".to_string(),
+                            false => format!("{:?}", text.chars().take(20).collect::<String>()),
+                        };
+                        let mut text = text;
+                        // Safety: zeroing the bytes of an owned String right before it is dropped.
+                        unsafe { text.as_bytes_mut().fill(0) };
                         self.agent.typing.clear();
                         self.agent.typing.failure = Some(format!(
                             "no text field has the text cursor: the window did not enable one within {} s, and \
                              characters beyond U+FFFF (most emoji) would arrive wrong as keys. Nothing was typed from \
-                             {:?} on ({left} parts). Click into a text field first",
+                             {from} on ({left} parts). Click into a text field first",
                             FIELD.as_secs(),
-                            text.chars().take(20).collect::<String>()
                         ));
                         return;
                     }
@@ -356,9 +494,14 @@ impl Ri3 {
             self.agent.typing.field_wait = None;
             self.agent.record_action();
             if let Err(err) = result {
-                tracing::warn!(err, "cannot type");
+                if self.agent.typing.guard.is_some() {
+                    tracing::warn!("cannot type guarded text");
+                } else {
+                    tracing::warn!(err, "cannot type");
+                }
             }
         }
+        self.agent.typing.guard = None;
     }
 
     /// Whether text that needs a text field waits for one: `Some(true)` while the app may still enable one,

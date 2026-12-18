@@ -126,9 +126,17 @@ fn copy_to_shm(shot: &Screenshot, region: Rectangle<i32, Physical>, buffer: &WlB
 }
 
 impl Ri3 {
+    /// A picture of the output. In an agent session, windows that may show a secret are covered.
     fn capture_output(&mut self, output: &Output) -> Result<Screenshot, String> {
+        let geometry = self.space.output_geometry(output).unwrap_or_default();
+        let covered = self.covered_windows(&serde_json::Value::Null, geometry.loc);
         let (mut scene, backend) = self.scene();
-        backend.screenshot(&mut scene, output)
+        let mut shot = backend.screenshot(&mut scene, output)?;
+        if !covered.is_empty() {
+            let scale = f64::from(shot.width) / f64::from(geometry.size.w.max(1));
+            crate::agent::cover(&mut shot, covered.into_iter().map(|(_, area)| area), scale);
+        }
+        Ok(shot)
     }
 
     fn now(&self) -> Duration {
@@ -213,6 +221,9 @@ impl Ri3 {
     }
 
     fn capture_window(&mut self, id: WindowId) -> Result<Screenshot, String> {
+        if self.tree.find_window(id).is_some_and(|con| self.window_withheld(con)) {
+            return Err("the window may show a secret".into());
+        }
         let window = self.windows.get(id).cloned().ok_or("the window is gone")?;
         let size = window.geometry().size;
         let scale = self.window_scale(&window);
