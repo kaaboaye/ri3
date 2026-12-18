@@ -84,6 +84,11 @@ impl KeyList {
         }
     }
 
+    /// Whether the next keys are for the selected shortcut.
+    pub fn is_recording(&self) -> bool {
+        self.recording
+    }
+
     pub fn selected(&self) -> &Row {
         &self.rows[self.selected]
     }
@@ -104,6 +109,10 @@ impl KeyList {
                 return Action::Redraw;
             }
             return Action::Keys(Trigger::new(key.modifiers, key.plain));
+        }
+        // No is always heard: the pause only keeps keys typed for another window from saying yes or changing keys.
+        if key.sym == Keysym::Escape {
+            return Action::Cancel;
         }
         if now.duration_since(self.quiet_since) < PAUSE {
             self.quiet_since = now;
@@ -138,10 +147,14 @@ impl KeyList {
     }
 
     fn click_at(&mut self, at: Point<f64, Logical>, now: Instant) -> Action {
+        let target = self.targets.values().find_map(|targets| hit(targets, at));
+        if target == Some(Target::Button(Action::Cancel)) {
+            return Action::Cancel;
+        }
         if now.duration_since(self.quiet_since) < PAUSE {
             return Action::None;
         }
-        match self.targets.values().find_map(|targets| hit(targets, at)) {
+        match target {
             Some(Target::Row(i)) => self.select(i),
             Some(Target::Keys(i)) => self.record(i),
             Some(Target::Button(action)) => action,
@@ -279,6 +292,7 @@ mod tests {
         let mut list = list(start);
         assert_eq!(list.key_at(key(Keysym::Return, 0), at(100)), Action::None, "typed for another window");
         assert_eq!(list.key_at(key(Keysym::Return, 0), at(650)), Action::None, "still typing");
+        assert_eq!(list.key_at(key(Keysym::Escape, 0), at(700)), Action::Cancel, "no is always heard");
         assert_eq!(list.key_at(key(Keysym::Return, 0), at(1300)), Action::Allow);
         assert_eq!(list.key_at(key(Keysym::Escape, 0), at(1300)), Action::Cancel);
         assert_eq!(list.key_at(key(Keysym::n, 0), at(1300)), Action::Never);

@@ -167,7 +167,7 @@ impl Ri3 {
             ToCompositor::FrontendGone { name } => {
                 tracing::info!("xdg-desktop-portal is gone");
                 // Nobody waits for the answers anymore. Screen casts go on: their streams do not need it.
-                self.cancel_questions(|_| true);
+                self.drop_questions(|_| true);
                 self.end_all_remote_desktop("xdg-desktop-portal is gone", false);
                 self.end_all_input_capture("xdg-desktop-portal is gone", false);
                 self.app_shortcuts.close_sessions(|s| s.frontend == name);

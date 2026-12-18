@@ -44,7 +44,8 @@ ic_status() { $M -t input-capture; }
 keys_seen() { tr '\n' ' ' <"$work/keys" | sed 's/ $//'; }
 clear_keys() { : >"$work/keys"; }
 
-register_app org.ri3.CaptureTest
+# An app the user turned down is not asked again for a while: parts after a "no" use apps of their own.
+for app in CaptureTest CaptureDenied CaptureStall CaptureMany CaptureRebind; do register_app "org.ri3.$app"; done
 
 echo "portal InputCapture SupportedCapabilities: $(gdbus call --session --dest org.freedesktop.portal.Desktop \
     --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Properties.Get \
@@ -65,7 +66,7 @@ wait_for "grep -q '^focus' $work/keys" || { fail "local-win did not open"; finis
 clear_keys
 
 # ----- 1. Consent denial -----
-"$IC" --app org.ri3.CaptureTest --capabilities 3 </dev/null >"$work/ic1.out" 2>"$OUT/input-capture-1.log" &
+"$IC" --app org.ri3.CaptureDenied --capabilities 3 </dev/null >"$work/ic1.out" 2>"$OUT/input-capture-1.log" &
 pid1=$!
 wait_for "ic_status | jq -e '.prompt.kind == \"consent\"'" || { fail "consent prompt did not open"; finish; }
 sleep 0.7
@@ -324,7 +325,7 @@ fi
 ptr_win=$!
 wait_for "$M -t get_tree | grep -q '\"name\":\"ptr-win\"'" || { fail "ptr-win did not open"; finish; }
 mkfifo "$work/cmd_stall"
-"$IC" --app org.ri3.CaptureTest --capabilities 3 <"$work/cmd_stall" >"$work/ic_stall.out" 2>"$OUT/input-capture-stall.log" &
+"$IC" --app org.ri3.CaptureStall --capabilities 3 <"$work/cmd_stall" >"$work/ic_stall.out" 2>"$OUT/input-capture-stall.log" &
 pid_stall=$!
 exec 3>"$work/cmd_stall"
 wait_for "ic_status | jq -e '.prompt.kind == \"consent\"'" || { fail "consent for the stalled receiver did not open"; finish; }
@@ -396,7 +397,7 @@ kill "$ptr_win" 2>/dev/null
 
 # ----- 9. SetPointerBarriers with more than 64 barriers is turned away -----
 mkfifo "$work/cmd_many"
-"$IC" --app org.ri3.CaptureTest --capabilities 3 <"$work/cmd_many" >"$work/ic_many.out" 2>"$OUT/input-capture-many.log" &
+"$IC" --app org.ri3.CaptureMany --capabilities 3 <"$work/cmd_many" >"$work/ic_many.out" 2>"$OUT/input-capture-many.log" &
 pid_many=$!
 exec 3>"$work/cmd_many"
 wait_for "ic_status | jq -e '.prompt.kind == \"consent\"'" || { fail "consent for the barrier limit did not open"; finish; }
@@ -428,7 +429,7 @@ rm -f "$work/cmd_many"
 
 # ----- 10. A receiver that keeps binding its seat (each keyboard a keymap descriptor) is disconnected -----
 mkfifo "$work/cmd_rebind"
-"$IC" --app org.ri3.CaptureTest --capabilities 3 <"$work/cmd_rebind" >"$work/ic_rebind.out" 2>"$OUT/input-capture-rebind.log" &
+"$IC" --app org.ri3.CaptureRebind --capabilities 3 <"$work/cmd_rebind" >"$work/ic_rebind.out" 2>"$OUT/input-capture-rebind.log" &
 pid_rebind=$!
 exec 3>"$work/cmd_rebind"
 wait_for "ic_status | jq -e '.prompt.kind == \"consent\"'" || { fail "consent for the rebinding receiver did not open"; finish; }

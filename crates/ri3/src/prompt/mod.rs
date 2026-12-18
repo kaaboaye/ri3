@@ -1,18 +1,25 @@
 //! Questions on the screen: what to share or take a picture of, which keys an app may have. One at a time, the others wait. While one is open
 //! it gets all keys and clicks, and no binding runs. Nothing is asked while the session is locked; locking takes open
 //! questions back.
+//!
+//! An app has at most one question open or waiting; it is turned down for a while after the user says no (see
+//! [`refusals`]); `Shift+Escape` says no and blocks the app until ri3 restarts. `Escape` says no at once, also in the
+//! pause after a question appears.
 
 pub mod consent;
 pub mod draw;
 pub mod indicator;
+pub mod refusals;
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
 use smithay::input::keyboard::Keysym;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::utils::{Logical, Point, Rectangle};
 
+use ri3_config::config::Modifiers;
 use ri3_tree::Rect;
 
 use self::draw::{Canvas, Solids};
@@ -77,6 +84,25 @@ impl Question {
     fn can_wait(&self) -> bool {
         matches!(self, Question::Shortcuts(_))
     }
+
+    /// The app that asks. `None` if ri3 asks by itself.
+    pub fn app_id(&self) -> Option<&str> {
+        match self {
+            Question::Cast(request) => Some(&request.app_id),
+            Question::Screenshot(request) => Some(&request.app_id),
+            Question::Color(request) => Some(&request.app_id),
+            Question::Shortcuts(asked) => asked.request.as_ref().map(|_| asked.app_id.as_str()),
+            Question::RemoteDesktop(request) => Some(&request.app_id),
+            Question::RemoteDesktopCast(approved) => Some(&approved.request.app_id),
+            Question::InputCapture(request) => Some(&request.app_id),
+        }
+    }
+
+    /// Whether the first no in a row costs the app nothing: one may well cancel what to share or take a picture of,
+    /// or which keys, and try again at once. Remote control and input capture are asked for by the app, not the user.
+    fn first_refusal_free(&self) -> bool {
+        !matches!(self, Question::RemoteDesktop(_) | Question::InputCapture(_))
+    }
 }
 
 /// How a question looks and what it does with keys and clicks.
@@ -109,6 +135,8 @@ pub enum Action {
     AllowPersist,
     /// The app gets nothing and need not ask again.
     Never,
+    /// No, and ri3 asks nothing more for this app until it restarts.
+    Block,
 }
 
 /// A key press for a question.
@@ -126,6 +154,7 @@ pub struct Key {
 pub struct Prompts {
     open: Option<(Question, View)>,
     waiting: VecDeque<Question>,
+    refusals: refusals::Refusals,
     solids: Solids,
     pub indicator: indicator::Indicator,
     pub indicator_pills: Vec<indicator::Pill>,
@@ -195,8 +224,21 @@ impl Prompts {
 }
 
 impl Ri3 {
-    /// Asks the user, after the questions before this one.
+    /// Asks the user, after the questions before this one, unless the app has a question already or is turned down.
     pub fn ask(&mut self, question: Question) {
+        if let Some(app) = question.app_id() {
+            let asking = |q: &Question| q.app_id() == Some(app);
+            let why = if self.prompts.open.as_ref().is_some_and(|(q, _)| asking(q)) || self.prompts.waiting.iter().any(asking) {
+                Some("it has a question already".to_string())
+            } else {
+                self.prompts.refusals.turned_down(app, Instant::now())
+            };
+            if let Some(why) = why {
+                tracing::info!(app, why, "not asking the user");
+                self.refuse(question);
+                return;
+            }
+        }
         self.prompts.waiting.push_back(question);
         self.ask_next();
     }
@@ -224,6 +266,7 @@ impl Ri3 {
                 self.refuse(question);
                 continue;
             };
+            tracing::info!(app = question.app_id().unwrap_or("ri3"), "asking the user");
             self.prompts.open = Some((question, view));
             self.cancel_mouse_drag();
             self.prompt_changed();
@@ -271,16 +314,35 @@ impl Ri3 {
         self.cancel_questions(|question| !question.can_wait());
     }
 
-    /// Takes back questions nobody waits for anymore.
+    /// Takes back questions nobody waits for anymore. An open one counts as turned down for its app (see
+    /// [`refusals`]): an app that keeps taking its question back and asking again would take the screen all the same.
     pub fn cancel_questions(&mut self, which: impl Fn(&Question) -> bool) {
+        self.take_back_questions(which, true);
+    }
+
+    /// Takes back questions nobody can answer anymore, without counting it against their apps.
+    pub fn drop_questions(&mut self, which: impl Fn(&Question) -> bool) {
+        self.take_back_questions(which, false);
+    }
+
+    fn take_back_questions(&mut self, which: impl Fn(&Question) -> bool, counts: bool) {
         let waiting = std::mem::take(&mut self.prompts.waiting).into_iter();
         let (cancelled, waiting): (VecDeque<_>, VecDeque<_>) = waiting.partition(&which);
         self.prompts.waiting = waiting;
         for question in cancelled {
             self.refuse(question);
         }
-        if self.prompts.open.as_ref().is_some_and(|(question, _)| which(question)) {
-            self.prompt_action(Action::Cancel);
+        if !self.prompts.open.as_ref().is_some_and(|(question, _)| which(question)) {
+            return;
+        }
+        if counts {
+            return self.prompt_action(Action::Cancel);
+        }
+        if let Some((question, _)) = self.prompts.open.take() {
+            self.set_cursor_image(CursorImageStatus::default_named());
+            self.prompt_changed();
+            self.refuse(question);
+            self.ask_next();
         }
     }
 
@@ -299,12 +361,29 @@ impl Ri3 {
             | Action::Point(_)
             | Action::Allow
             | Action::AllowPersist
-            | Action::Never => {}
+            | Action::Never
+            | Action::Block => {}
         }
         let Some((question, view)) = self.prompts.open.take() else { return };
         // The window under the pointer changes it as it likes.
         self.set_cursor_image(CursorImageStatus::default_named());
         self.prompt_changed();
+        let app = question.app_id().map(str::to_string);
+        let first_free = question.first_refusal_free();
+        if let Some(app) = &app {
+            match action {
+                Action::Cancel | Action::Never => {
+                    let quiet = self.prompts.refusals.refused(app, first_free, Instant::now());
+                    tracing::info!(app, quiet_s = quiet.as_secs(), "the user said no");
+                }
+                Action::Block => {
+                    self.prompts.refusals.block(app);
+                    tracing::warn!(app, "the user blocked the app's questions until ri3 restarts");
+                    self.cancel_questions(|q| q.app_id() == Some(app.as_str()));
+                }
+                _ => self.prompts.refusals.allowed(app),
+            }
+        }
         match (question, view, action) {
             (Question::Cast(request), View::Picker(picker), Action::Choose(i)) => {
                 self.begin_cast(request, picker.candidates[i].target.clone());
@@ -338,6 +417,10 @@ impl Ri3 {
 
     /// A key press while a question is open.
     pub fn prompt_key(&mut self, key: Key) {
+        let recording = self.prompts.open.as_ref().is_some_and(|(_, view)| matches!(view, View::KeyList(list) if list.is_recording()));
+        if key.plain == Keysym::Escape && key.modifiers & Modifiers::SHIFT.bits() != 0 && !recording {
+            return self.prompt_action(Action::Block);
+        }
         let action = match &mut self.prompts.open {
             Some((_, View::Picker(picker))) => picker.key(key.sym),
             Some((_, View::Color(picker))) => picker.key(key.sym),

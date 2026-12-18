@@ -45,7 +45,8 @@ keys_seen() { tr '\n' ' ' <"$work/keys" | sed 's/ $//'; }
 ptr_seen() { cat "$work/ptr"; }
 clear_logs() { : >"$work/keys"; : >"$work/ptr"; }
 
-register_app org.ri3.RemoteTest
+# An app the user turned down is not asked again for a while: parts after a "no" use apps of their own.
+for app in RemoteTest RemoteDenied RemoteEis RemoteFrames Pushy Twice; do register_app "org.ri3.$app"; done
 
 echo "portal RemoteDesktop AvailableDeviceTypes: $(gdbus call --session --dest org.freedesktop.portal.Desktop \
     --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Properties.Get \
@@ -80,7 +81,7 @@ clear_logs
 
 # ----- 1. Unconsented input & denial -----
 mkfifo "$work/cmd1"
-"$RD" --app org.ri3.RemoteTest --devices 7 --try-before-start <"$work/cmd1" >"$work/rd1.out" 2>"$OUT/remote-desktop-1.log" &
+"$RD" --app org.ri3.RemoteDenied --devices 7 --try-before-start <"$work/cmd1" >"$work/rd1.out" 2>"$OUT/remote-desktop-1.log" &
 pid1=$!
 exec 3>"$work/cmd1"
 
@@ -394,7 +395,7 @@ while [ "$ri3_pid" -gt 1 ] && [ "$(cat "/proc/$ri3_pid/comm")" != ri3 ]; do ri3_
 # Descriptors of ri3 that are the memfd the client sends.
 client_fds_in_ri3() { ls -l "/proc/$ri3_pid/fd" | grep -c 'memfd:ri3-e2e-eis-fd'; }
 mkfifo "$work/cmd7"
-"$RD" --app org.ri3.RemoteTest --devices 3 <"$work/cmd7" >"$work/rd7.out" 2>"$OUT/remote-desktop-7.log" &
+"$RD" --app org.ri3.RemoteEis --devices 3 <"$work/cmd7" >"$work/rd7.out" 2>"$OUT/remote-desktop-7.log" &
 pid7=$!
 exec 3>"$work/cmd7"
 wait_for "rd_status | jq -e '.prompt.kind == \"consent\"'" || { fail "consent prompt for the EIS checks did not open"; finish; }
@@ -464,7 +465,7 @@ rm -f "$work/cmd7"
 
 # ----- 7. An EIS client that sends events without ever a frame is disconnected -----
 mkfifo "$work/cmd8"
-"$RD" --app org.ri3.RemoteTest --devices 3 <"$work/cmd8" >"$work/rd8.out" 2>"$OUT/remote-desktop-8.log" &
+"$RD" --app org.ri3.RemoteFrames --devices 3 <"$work/cmd8" >"$work/rd8.out" 2>"$OUT/remote-desktop-8.log" &
 pid8=$!
 exec 3>"$work/cmd8"
 wait_for "rd_status | jq -e '.prompt.kind == \"consent\"'" || { fail "consent prompt for the frame check did not open"; finish; }
@@ -488,5 +489,52 @@ echo quit >&3
 exec 3>&-
 wait "$pid8" 2>/dev/null
 rm -f "$work/cmd8"
+
+
+# ----- 8. An app that asks again and again cannot take the desktop -----
+# It asks 20 times in a row, each time as soon as it is told no. The user is asked once, and Escape says no at once,
+# also right after the question appears, while typing on (when A would do nothing).
+: >"$work/pushy.out"
+(
+    for _ in $(seq 20); do "$RD" --app org.ri3.Pushy --devices 3 </dev/null >>"$work/pushy.out" 2>/dev/null; done
+    echo done >>"$work/pushy.out"
+) &
+pushy=$!
+wait_for "rd_status | jq -e '.prompt.app_id == \"org.ri3.Pushy\"'" || { fail "the pushy app was not asked"; finish; }
+wtype -k x -k Escape
+wait_for "grep -q '^done' $work/pushy.out" 100 \
+    && pass "Escape right after the question appeared says no" \
+    || fail "the pushy app is still waiting: $(rd_status | jq -c .prompt)"
+wait "$pushy" 2>/dev/null
+asked=$(grep -c 'prompt: asking the user app="org.ri3.Pushy"' "$OUT/remote-desktop-ri3.log")
+refused=$(grep -c '^refused 1' "$work/pushy.out")
+[ "$asked" = 1 ] && [ "$refused" = 20 ] \
+    && pass "an app asking 20 times after no is asked once and turned down 20 times" \
+    || fail "the pushy app was asked $asked times, turned down $refused times"
+grep -q 'not asking the user.*org.ri3.Pushy.*quiet for' "$OUT/remote-desktop-ri3.log" \
+    && pass "ri3 logs why it does not ask the pushy app" \
+    || fail "no log line about the pushy app"
+rd_status | jq -e '.prompt == null' >/dev/null && pass "no question is left on the screen" || fail "a question stays: $(rd_status | jq -c .prompt)"
+$M -q '[title="^key-win$"] focus'
+sleep 0.1
+clear_logs
+wtype -k g
+wait_for "grep -q '^key g' $work/keys" && pass "the user has the desktop back" || fail "keys do not reach windows: $(keys_seen)"
+
+# An app has one question at a time; Shift+Escape says no and blocks the app until ri3 restarts.
+"$RD" --app org.ri3.Twice --devices 3 </dev/null >"$work/twice1.out" 2>/dev/null &
+twice1=$!
+wait_for "rd_status | jq -e '.prompt.app_id == \"org.ri3.Twice\"'" || { fail "the app asking twice was not asked"; finish; }
+"$RD" --app org.ri3.Twice --devices 3 </dev/null >"$work/twice2.out" 2>/dev/null
+grep -q '^refused 1' "$work/twice2.out" && rd_status | jq -e '.prompt.app_id == "org.ri3.Twice"' >/dev/null \
+    && pass "a second request while the first is on the screen is turned down at once" \
+    || fail "second request: $(cat "$work/twice2.out"), prompt: $(rd_status | jq -c .prompt)"
+wtype -M shift -k Escape -m shift
+wait "$twice1" 2>/dev/null
+grep -q '^refused 1' "$work/twice1.out" && pass "Shift+Escape says no" || fail "Shift+Escape: $(cat "$work/twice1.out")"
+"$RD" --app org.ri3.Twice --devices 3 </dev/null >"$work/twice3.out" 2>/dev/null
+grep -q '^refused 1' "$work/twice3.out" && grep -q 'not asking the user.*org.ri3.Twice.*blocked' "$OUT/remote-desktop-ri3.log" \
+    && pass "a blocked app is turned down without a question" \
+    || fail "blocked app: $(cat "$work/twice3.out")"
 
 finish
