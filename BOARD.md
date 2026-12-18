@@ -113,6 +113,10 @@ tell the developer what to try, remove the worktree.
 
 ## Decided
 
+- 2026-12-18 A secret typed by an agent (`type` with `from_command`) is guarded against the web page and against coming
+  back to the model by accident (screenshots, titles, error messages), not against native programs in the agent
+  session: they run as the user, like everything on ri3's IPC socket. Guarding must not make anything wait: what is not
+  known to be safe yet is masked in the picture, not waited for.
 - 2026-12-18 Portals guard against sandboxed apps (Flatpak, snap) and ask the user; they are no barrier against the
   user's own unsandboxed programs, which can already do anything through ri3's IPC socket (`exec`, as on i3). Grants
   remembered in files of the user are therefore fine.
