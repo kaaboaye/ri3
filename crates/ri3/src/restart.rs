@@ -39,7 +39,13 @@ use crate::environment::SharedEnv;
 use crate::handover::{Handover, SavedArea};
 use crate::app_shortcuts::SavedShortcuts;
 use crate::state::{ClientState, Ri3};
+use crate::timer::Alarm;
 use crate::windows::Windows;
+
+/// Minimum time between routine saves so a burst of layout changes (such as dragging a floating window
+/// with a 1000 Hz mouse) does not serialize and write on every dispatch. Isolated changes still save
+/// immediately; the final state of a burst saves once this interval elapses.
+const SAVE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The next ri3 does not take over while a key or button is down, but waits no longer than this.
 const KEYS_UP: Duration = Duration::from_secs(2);
@@ -78,6 +84,8 @@ pub struct Keeper {
     /// Windows of the previous ri3 that are not back yet.
     expected: Vec<SavedWindow>,
     save_pending: bool,
+    last_save: Option<Instant>,
+    save_alarm: Option<Alarm>,
     /// Reused across saves: 8-byte length prefix followed by the serialized JSON.
     save_buffer: Vec<u8>,
 }
@@ -213,8 +221,15 @@ impl Keeper {
             when_back: false,
             expected: Vec::new(),
             save_pending: false,
+            last_save: None,
+            save_alarm: None,
             save_buffer: Vec::new(),
         })
+    }
+
+    /// Registers the keeper's reusable alarms on the event loop.
+    pub fn init_timers(&mut self, loop_handle: &smithay::reexports::calloop::LoopHandle<'static, Ri3>) {
+        self.save_alarm = Alarm::new(loop_handle, Ri3::on_save_timer);
     }
 
     /// Waits until the previous ri3 is gone.
@@ -443,16 +458,32 @@ impl Ri3 {
         answered
     }
 
-    /// Something changed that the next ri3 should know. Written at the end of this event loop turn, after clients
-    /// have received their messages.
+    /// Something changed that the next ri3 should know. Written at the end of this event loop turn (after
+    /// rendering), unless another save just ran within [`SAVE_INTERVAL`], in which case an alarm writes the
+    /// final state once the interval elapses.
     pub fn save_soon(&mut self) {
         if let Some(keeper) = &mut self.keeper {
             keeper.save_pending = true;
         }
     }
 
-    /// Writes pending state to the keeper's memory file.
+    /// Writes pending state to the keeper's memory file, rate-limited to [`SAVE_INTERVAL`].
     pub fn save_if_needed(&mut self) {
+        let Some(keeper) = &self.keeper else { return };
+        if !keeper.save_pending {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(wait) = save_cooldown(keeper.last_save, now) {
+            if let Some(alarm) = &keeper.save_alarm {
+                alarm.set_earlier(&self.loop_handle, now + wait);
+            }
+            return;
+        }
+        self.save_state(false);
+    }
+
+    fn on_save_timer(&mut self) {
         if self.keeper.as_ref().is_some_and(|k| k.save_pending) {
             self.save_state(false);
             self.session_management.save_if_dirty();
@@ -502,6 +533,10 @@ impl Ri3 {
         buffer[..8].copy_from_slice(&len.to_ne_bytes());
         let keeper = self.keeper.as_mut().unwrap();
         keeper.save_pending = false;
+        keeper.last_save = Some(Instant::now());
+        if let Some(alarm) = &keeper.save_alarm {
+            alarm.cancel(&self.loop_handle);
+        }
         if let Err(err) = state::write_framed(&keeper.state, &buffer) {
             tracing::warn!(%err, "cannot save the layout");
         }
@@ -577,5 +612,86 @@ impl Ri3 {
         self.end_casts("ri3 restarts");
         self.restarting = true;
         self.loop_signal.stop();
+    }
+}
+
+/// Remaining time before the next routine save may run, or `None` when it may save immediately.
+fn save_cooldown(last_save: Option<Instant>, now: Instant) -> Option<Duration> {
+    let elapsed = now.saturating_duration_since(last_save?);
+    SAVE_INTERVAL.checked_sub(elapsed).filter(|wait| !wait.is_zero())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_cooldown_allows_isolated_changes_immediately_and_throttles_bursts() {
+        let t0 = Instant::now();
+        assert_eq!(save_cooldown(None, t0), None);
+        assert_eq!(save_cooldown(Some(t0), t0), Some(SAVE_INTERVAL));
+        assert_eq!(save_cooldown(Some(t0), t0 + Duration::from_millis(30)), Some(SAVE_INTERVAL - Duration::from_millis(30)));
+        assert_eq!(save_cooldown(Some(t0), t0 + SAVE_INTERVAL), None);
+        assert_eq!(save_cooldown(Some(t0), t0 + SAVE_INTERVAL + Duration::from_millis(5)), None);
+    }
+
+    #[test]
+    fn burst_saves_first_and_last_state_via_alarm() {
+        struct State {
+            value: u32,
+            saved: Vec<u32>,
+            pending: bool,
+            last_save: Option<Instant>,
+            alarm: Alarm,
+            handle: smithay::reexports::calloop::LoopHandle<'static, State>,
+        }
+        impl State {
+            fn save_now(&mut self) {
+                self.pending = false;
+                self.last_save = Some(Instant::now());
+                self.alarm.cancel(&self.handle);
+                self.saved.push(self.value);
+            }
+            fn flush(&mut self) {
+                if !self.pending {
+                    return;
+                }
+                let now = Instant::now();
+                if let Some(wait) = save_cooldown(self.last_save, now) {
+                    self.alarm.set_earlier(&self.handle, now + wait);
+                    return;
+                }
+                self.save_now();
+            }
+        }
+
+        let mut event_loop: smithay::reexports::calloop::EventLoop<'static, State> =
+            smithay::reexports::calloop::EventLoop::try_new().unwrap();
+        let handle = event_loop.handle();
+        let alarm = Alarm::new(&handle, |s: &mut State| {
+            if s.pending {
+                s.save_now();
+            }
+        })
+        .unwrap();
+        let mut state = State { value: 0, saved: Vec::new(), pending: false, last_save: None, alarm, handle };
+
+        // Simulate a burst of 100 rapid updates: only the first saves immediately.
+        for i in 1..=100 {
+            state.value = i;
+            state.pending = true;
+            state.flush();
+        }
+        assert_eq!(state.saved, vec![1]);
+        assert!(state.pending);
+        assert!(state.alarm.is_armed());
+
+        // Once SAVE_INTERVAL passes, the alarm saves the final state (100).
+        let start = Instant::now();
+        while state.saved.len() < 2 && start.elapsed() < Duration::from_millis(400) {
+            event_loop.dispatch(Duration::from_millis(50), &mut state).unwrap();
+        }
+        assert_eq!(state.saved, vec![1, 100]);
+        assert!(!state.pending);
     }
 }

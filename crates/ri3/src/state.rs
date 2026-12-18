@@ -286,6 +286,9 @@ impl Ri3 {
 
         let layouts = crate::layout::Layouts::new(&loop_handle);
         let frame_clock = FrameClock::new(&loop_handle);
+        if let Some(keeper) = &mut keeper {
+            keeper.init_timers(&loop_handle);
+        }
 
         Ok(Ri3 {
             display_handle: dh,
@@ -435,7 +438,6 @@ impl Ri3 {
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!(?err, "failed to flush clients");
         }
-        self.save_if_needed();
         if self.needs_redraw || !self.damaged_outputs.is_empty() {
             self.update_glass();
             self.damage_casts();
@@ -458,6 +460,7 @@ impl Ri3 {
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!(?err, "failed to flush clients");
         }
+        self.save_if_needed();
     }
 
     pub fn scene(&mut self) -> (Scene<'_>, &mut Backend) {
