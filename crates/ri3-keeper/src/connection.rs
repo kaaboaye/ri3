@@ -444,7 +444,19 @@ impl Connection {
                 points.committed.clear();
             }
         }
-        let old = surface.surface(|s| std::mem::replace(&mut s.buffer, buffer)).flatten();
+        let (old, unmapped, shell) = surface
+            .surface(|s| {
+                let old = std::mem::replace(&mut s.buffer, buffer);
+                let unmapped = old.is_some() && s.buffer.is_none();
+                if unmapped {
+                    s.committed = false;
+                }
+                (old, unmapped, s.shell.upgrade())
+            })
+            .unwrap_or((None, false, None));
+        if unmapped && let Some(shell) = shell {
+            shell.kept.borrow_mut().retain(|k| k.key != Some("set_window_geometry"));
+        }
         drop(old);
         self.drop_leftovers();
     }

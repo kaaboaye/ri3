@@ -54,6 +54,9 @@ eventually "a window and a hidden one" 1 ready "$work/hidden"
 restart
 check "the app is still there" "$(grep -c disconnected "$work/hidden")" 0
 check "with its window" "$($M -t get_tree | jq -c '[.. | objects | select(.name? == "main") | .name]')" '["main"]'
+if [ "${1:-restart-windows}" = restart-windows ]; then
+    check "the hidden window stays hidden" "$($M -t get_tree | jq -c '[.. | objects | select(.name? == "spare") | .name]')" '[]'
+fi
 check "the other app too" "$(grep -c disconnected "$work/three")" 0
 
 rm -rf "$work"

@@ -888,3 +888,24 @@ fn uncommitted_sync_points_do_not_attach_to_previous_buffer() {
     assert!(after_commit.iter().any(|l| l.contains("set_acquire_point") && l.contains(", 0, 5)")), "{shown:#?}");
     assert!(after_commit.iter().any(|l| l.contains("set_release_point") && l.contains(", 0, 6)")), "{shown:#?}");
 }
+
+#[test]
+fn window_hidden_by_null_buffer_stays_hidden_across_restart() {
+    let mut w = World::new();
+    w.window();
+    // Hide the window by attaching a null buffer and committing.
+    w.request(9, "attach", &[o(0), n(0), n(0)]);
+    w.request(9, "commit", &[]);
+    w.server();
+    w.client();
+
+    let asked = w.restart();
+    assert!(asked.iter().any(|l| l.contains("get_toplevel")), "object still exists: {asked:#?}");
+    assert!(!asked.iter().any(|l| l.contains(".commit(")), "hidden window must not be committed on restart: {asked:#?}");
+    assert!(w.connection.is_live(), "hidden window must not wait for configure");
+
+    // Showing the window again after the restart works like a fresh initial commit.
+    w.request(9, "commit", &[]);
+    let shown = w.server();
+    assert!(shown.iter().any(|l| l.contains(".commit(")), "{shown:#?}");
+}
