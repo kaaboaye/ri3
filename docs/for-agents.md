@@ -30,9 +30,14 @@ step in. It looks the same to you whatever they do with that window, also while 
     ri3-agent launch chromium https://example.com   # its own browser profile, kept for this NAME. Prints the window it
                                                     # opened, or why it failed
     ri3-agent screenshot                            # prints the path of a PNG to look at (--scale 0.5 for a smaller preview)
+    ri3-agent elements --interactive                # UI elements (id, role, name, states, rect) from AT-SPI
+    ri3-agent click_element --role button --name "Sign in"   # click by accessibility role/name or short id
+    ri3-agent focus_element --role "password text"  # move keyboard focus to a field by role/name or id
+    ri3-agent set_text --name "Username" --text alice        # replace text in a non-password field
     ri3-agent left_click 640 400                    # pixels of the full 1280x800 screenshot
     ri3-agent type 'some text'                      # any text, emoji included
-    ri3-agent type --command op read op://Private/GitHub/password   # a secret, see below
+    ri3-agent type --command --expect-domain github.com --expect-password \
+        op read op://Private/GitHub/password        # a secret, only into a page of that domain (see below)
     ri3-agent key ctrl+l
     ri3-agent windows
     ri3-agent expect_focus --title 'Editor'         # fail with focus_changed if another window has the focus
@@ -73,14 +78,73 @@ step in. It looks the same to you whatever they do with that window, also while 
   alone. Screenshots default to 1280x800; pass `scale` (`--scale`, 0.25–1.0) for a smaller preview — action
   coordinates always stay in 1280x800 pixels.
 - `ri3-agent --help` lists all actions, `ri3-agent mcp` is the same as an MCP server.
+- Accessibility tree (AT-SPI): `elements` inspects the focused (or `--window ID`) window in your session—GTK, Chromium,
+  Qt, Firefox—and returns short stable IDs, roles, names, descriptions, text/values, states and bounding rects in
+  screenshot pixels (filter with `--role`, `--name`, `--interactive`, `--tree`, `--max-elements`, `--max-depth`).
+  `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions where available
+  and falling back to coordinate clicks) and also work inside `batch`. Your session has its own private D-Bus and AT-SPI
+  bus, so you only see windows of your own session.
 - `user_in_control`: the user clicked or typed in your session and is working in it, for example to log in for you.
   Nothing was done. `ri3-agent wait_for_control [SECONDS]` waits until they leave its window, or until two minutes
   without input; take a new screenshot then, as they changed things. Screenshots work meanwhile. `session_status` and
   `windows` say who is in control.
-- Secrets: `type --command PROGRAM ARGS…` (`from_command` in MCP) types what the program prints, without its last line
-  end, into the window that has the focus now, and nothing if another one gets it meanwhile. You never see the output,
-  not even in errors. The program runs with your environment, so `op` can ask the user for approval in 1Password first.
-  Nothing checks which page is open: look at a screenshot before.
+- Secrets: `type --command TARGET PROGRAM ARGS…` (`from_command` in MCP) types what the program prints, without its last
+  line end, into the focused field. You never see it, not even in errors. The program runs with your environment, so
+  `op` can ask the user for approval in 1Password first. TARGET says where it may go, and is required:
+  - A web page: `--expect-domain DOMAIN` (or `--expect-url URL`, whose host, and port and path if given, have to match),
+    usually with `--expect-password`. The field and every frame it is in, up to the tab, have to be `https://` pages of
+    exactly that host; Unicode and punycode names are the same (`münchen.de`, `xn--mnchen-3ya.de`). Subdomains only
+    with `--include-subdomains`, which is refused for public suffixes (`com`, `co.uk`, `github.io`: the list is the one
+    built into this version of `ri3-agent`), IP addresses and `localhost`. `http://` only for `localhost`, `127.0.0.1`
+    and `[::1]`, through `--expect-url http://localhost…` or `--expect-domain localhost --allow-http-localhost`.
+  - An app that is no browser (`sudo` in a terminal, `pinentry`): `--expect-app-id ID` and/or `--expect-title TITLE`
+    (`expect_window: {"app_id": …, "title": …}` in MCP), exactly as `windows` shows them; prefer the app id, as a title
+    can come from what runs in the window. Refused for browsers and for apps that show a web page, and for an app whose
+    accessibility tree is too large to search in full (`a11y_unavailable`).
+  - Not into X11 windows (`x11_unsupported`; `windows` says `"x11": true`): Xwayland keeps their titles for every X11
+    tool (`wmctrl -l`), where a program could put what was typed and ri3 cannot hide it. Run the app on Wayland.
+  - The page is checked through the browser's accessibility tree before the program runs (so `op` does not even ask for
+    a wrong page), again before the first character, and after every character: the same field still has the focus, in
+    the same window, in pages of that domain, and has one character more. Characters go one at a time, each only into
+    the window, surface and text field the check before it saw. Anything unclear refuses: the address bar, a frame of
+    another site, a page that navigated while `op` waited, two windows of the browser with the same title
+    (`ambiguous_window`). Characters already typed cannot be taken back: if the page moves the focus while you type, it
+    gets at most the character on its way (the accessibility tree learns of a move only after the page made it), and
+    `type` stops with `domain_changed` and `typed`, so a `batch` stops before pressing Return or clicking Submit:
+
+        echo '{"actions": [
+          {"action": "set_text", "name": "Username", "text": "alice"},
+          {"action": "focus_element", "role": "password text"},
+          {"action": "type", "from_command": ["op", "read", "op://Private/Example/password"],
+           "expect_domain": "example.com", "expect_password": true},
+          {"action": "click_element", "role": "button", "name": "Sign in"}
+        ], "screenshot": true}' | ri3-agent batch
+
+  - Afterwards the page may show the secret (a "show password" button, a page that repeats what was typed, in its text
+    or its title). So while the window it went into shows that page, `screenshot` and `zoom` come as always but cover
+    that window with grey stripes and list it in `redacted` (also a `batch`'s picture), `elements` gives none of that
+    window's text (`secret_protected`), and its title is hidden: `windows` and `session_status` say `"title": null,
+    "secret_protected": true`, and the session's own `ri3-msg -t get_tree`, its events and window lists show a
+    placeholder. Pictures programs inside the session take (`grim`) are covered the same way. All of that holds for
+    every other window of that browser too, and a window it opens afterwards stays covered until it closes.
+  - That ends by itself once the browser shows another page: a new document that finished loading, with that field and
+    its page gone (a single-page app that only changes its address or content does not count). The next screenshot
+    shows the window then, without waiting; if the browser does not answer within a few hundredths of a second, that
+    picture covers it and a later one shows it. It also ends when the window closes. Else `ri3-agent
+    unlock_screenshots` ends it, which you do only when you know the secret is not shown, e.g. in a terminal that does
+    not echo it. Going back to the page covers it again, and as long as the browser runs and may still bring it back,
+    in any of its windows, pictures that programs inside the session take (`grim`) keep its windows covered and
+    `ri3-msg -t get_tree` keeps their titles hidden; `ri3-agent` looks first, and its screenshots, `windows` and
+    `session_status` show them. `unlock_screenshots` ends that too.
+    Only what a picture shows is covered: another window in front of a covered one's tab stays as it is.
+  - That protects against a secret coming back to you by accident, and against pages; not against programs you run in
+    the session, which can lift it like `unlock_screenshots` (and could run `op read` themselves).
+  - Not caught: a page that sends what was typed on to the next page or to another site; a page that moves the focus
+    while a character is on its way gets that one character; and the user's own screen (a screenshot of it shows the
+    session's window as it is).
+  - `--command` gives the program the time of `--timeout` (120 s) for all of it, its output included; what it leaves
+    running goes with it.
+  - Never pass secrets to `set_text` (it refuses password fields) or pipe them into `type --stdin`: those type anywhere.
 - File choosers and dialogs open inside the session; type a path into them.
 - Your files, `op`, ssh and gpg work in the session as outside. The keyring, `systemctl --user` and notifications do not.
 - Everything you start with `launch` ends with the session.
@@ -89,10 +153,14 @@ step in. It looks the same to you whatever they do with that window, also while 
   text is typed (`no_text_field`) rather than something wrong.
 - Failures say `"success": false` with an `error` for you to read and a `code`: `user_in_control`; `no_session` (start
   it); `out_of_screen` (a coordinate beside the screenshot); `invalid_params`; `not_found`; `unknown_action`;
-  `command_failed` (`launch` or `--command`); `focus_changed` (`expect_focus` failed or a secret was not typed);
-  `window_gone` (the window went away before it took your input: take a screenshot); `not_responding` (the app did not
-  take its input for 10 s; nothing more was sent); `no_text_field`; `timeout`; `session_stopping`; `no_ri3`; `failed`
-  for anything else.
+  `command_failed` (`launch` or `--command`); `focus_changed` (`expect_focus` failed, or a secret was not typed, or only
+  `typed` characters); `window_gone` (the window went away before it took your input: take a screenshot);
+  `not_responding` (the app did not take its input for 10 s; nothing more was sent); `no_text_field`;
+  `a11y_unavailable` (no accessibility tree to look at); `domain_mismatch` (the field is not in a page of the expected
+  domain; nothing was typed); `domain_changed` (the page or field changed while typing; the rest of the batch was not
+  run); `ambiguous_window`; `x11_unsupported`; `not_editable`; `not_password_field`; `not_focused`; `secret_protected`
+  (`elements` of a window whose page may still show a secret); `timeout`; `session_stopping`; `no_ri3`; `failed` for
+  anything else.
 
 ## Which tools work
 
