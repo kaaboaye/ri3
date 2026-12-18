@@ -281,7 +281,7 @@ impl Scene<'_> {
         // Prompts and active-session banners stay in front of drag icons and IM popups so clients cannot cover them.
         if let Some(prompts) = self.prompts.as_deref_mut() {
             let font = self.config.font.as_deref();
-            elements.extend(prompts.elements(renderer, output_name.to_string(), shown.rect, origin, self.text, font));
+            elements.extend(prompts.elements(renderer, output_name, shown.rect, origin, self.text, font));
         }
         for (surface, at) in &self.above {
             let at = (*at - Point::from((f64::from(origin.x), f64::from(origin.y)))).to_physical(origin.scale).to_i32_round();

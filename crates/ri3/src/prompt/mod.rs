@@ -188,7 +188,7 @@ impl Prompts {
     pub fn elements<R>(
         &mut self,
         renderer: &mut R,
-        output: String,
+        output: &str,
         rect: Rect,
         origin: Origin,
         text: &mut Text,
@@ -202,7 +202,7 @@ impl Prompts {
             self.indicator.clear();
             return Vec::new();
         }
-        let mut canvas = Canvas::new(output, rect, origin, font, text, &mut self.solids);
+        let mut canvas = Canvas::new(output.to_string(), rect, origin, font, text, &mut self.solids);
         if let Some((_, view)) = &mut self.open {
             match view {
                 View::Picker(picker) => picker.draw(&mut canvas),
