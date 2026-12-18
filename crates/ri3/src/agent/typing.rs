@@ -418,7 +418,7 @@ impl Ri3 {
                 self.agent.secret_serial += 1;
                 let serial = self.agent.secret_serial;
                 let pid = self.window_pid(ri3_tree::ConId(window));
-                self.agent.secret_guards.push(super::SecretGuard { serial, window, pid, page });
+                self.agent.secret_guards.push(super::SecretGuard::new(serial, window, pid, page));
                 serial
             }
         };

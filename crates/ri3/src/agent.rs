@@ -66,9 +66,41 @@ pub struct SecretGuard {
     pub window: u64,
     /// The process of the window, when the guard was made.
     pub pid: Option<u32>,
+    /// When that process started (see [`process_started`]): a later process can get the same id.
+    pub started: Option<u64>,
     /// What `ri3-agent` needs to tell later whether the page is gone (AT-SPI ids), as it gave it. Kept for it, as every
     /// call of its CLI is a process of its own.
     pub page: Value,
+}
+
+impl SecretGuard {
+    pub fn new(serial: u64, window: u64, pid: Option<u32>, page: Value) -> SecretGuard {
+        SecretGuard { serial, window, pid, started: pid.and_then(process_started), page }
+    }
+
+    /// Whether the process of the window still runs: one with its id that started when it did.
+    fn process_runs(&self) -> bool {
+        let Some(pid) = self.pid else { return false };
+        match self.started {
+            Some(started) => process_started(pid) == Some(started),
+            // Not known: it had ended, or `/proc` could not be read then.
+            None => std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        }
+    }
+}
+
+/// When a process started, in clock ticks after boot: with its id, this tells it apart from a later process that got the
+/// same id.
+fn process_started(pid: u32) -> Option<u64> {
+    start_time(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// The start time in the line of `/proc/PID/stat` (its 22nd field). The program name before it, in parentheses, may have
+/// any characters, also spaces and parentheses.
+fn start_time(stat: &str) -> Option<u64> {
+    let (_, after_name) = stat.rsplit_once(')')?;
+    // The fields after the name start with the third.
+    after_name.split_whitespace().nth(22 - 3)?.parse().ok()
 }
 
 /// What a ri3 that is an agent session knows about that.
@@ -334,9 +366,8 @@ impl Ri3 {
         let windows = self.tree.all_windows();
         let has_window = |guard: &SecretGuard| windows.iter().any(|con| con.0 == guard.window);
         // A page can go on in another window of its app, or come back in one; something outside a browser cannot.
-        let runs = |guard: &SecretGuard| guard.pid.is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists());
-        self.agent.secret_guards.retain(|guard| has_window(guard) || (!guard.page.is_null() && runs(guard)));
-        self.agent.retired_guards.retain(|guard| has_window(guard) || runs(guard));
+        self.agent.secret_guards.retain(|guard| has_window(guard) || (!guard.page.is_null() && guard.process_runs()));
+        self.agent.retired_guards.retain(|guard| has_window(guard) || guard.process_runs());
         &self.agent.secret_guards
     }
 
@@ -375,10 +406,12 @@ impl Ri3 {
         if self.agent.secret_guards.is_empty() {
             return;
         }
+        // Not for a process that only got the id of one that ended.
+        self.secret_guards();
         if self.window_pid(con).is_some_and(|pid| self.guarded_pids().contains(&pid)) {
             self.agent.secret_serial += 1;
             let serial = self.agent.secret_serial;
-            let guard = SecretGuard { serial, window: con.0, pid: self.window_pid(con), page: Value::Null };
+            let guard = SecretGuard::new(serial, con.0, self.window_pid(con), Value::Null);
             self.agent.secret_guards.push(guard);
         }
     }
@@ -1541,6 +1574,24 @@ mod tests {
         // Areas beyond the picture are cut off.
         cover(&mut shot, std::iter::once(Rectangle::new((3, 1).into(), (100, 100).into())), 2.0);
         assert!(!white(&shot, 7, 3));
+    }
+
+    #[test]
+    fn processes_are_told_apart_by_their_start() {
+        // The name may have spaces and parentheses.
+        let stat = "4242 (a) b (c)) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 12345 67 rest";
+        assert_eq!(start_time(stat), Some(987654));
+        assert_eq!(start_time("4242 (cut"), None);
+        let me = std::process::id();
+        let started = process_started(me);
+        assert!(started.is_some());
+        let guard = |started| SecretGuard { serial: 1, window: 1, pid: Some(me), started, page: Value::Null };
+        assert!(guard(started).process_runs());
+        // Another process with the same id.
+        assert!(!guard(started.map(|s| s + 1)).process_runs());
+        assert!(SecretGuard::new(1, 1, Some(me), Value::Null).process_runs());
+        assert!(!SecretGuard::new(1, 1, Some(u32::MAX), Value::Null).process_runs());
+        assert!(!SecretGuard::new(1, 1, None, Value::Null).process_runs());
     }
 
     #[test]
