@@ -320,7 +320,6 @@ impl Scene<'_> {
 
     pub fn finish_frame(&mut self) {
         self.decorations.finish_frame();
-        self.text.finish_frame();
     }
 }
 

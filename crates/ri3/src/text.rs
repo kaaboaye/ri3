@@ -10,7 +10,9 @@ use smithay::utils::Transform;
 
 /// i3's fallback font when none is configured (its X core default, `fixed`, is about this size).
 const DEFAULT_FONT: &str = "monospace 9";
-/// Rendered title buffers kept across frames (LRU) so focus, tab and workspace switches hit the cache.
+/// Rendered title buffers kept across frames so focus, tab and workspace switches hit the cache. The least recently
+/// used one makes room for a new one: frames that draw only the pointer leave the cache as it is, so it cannot wait for
+/// every monitor to have drawn before it forgets something.
 const MAX_CACHED_TEXT: usize = 128;
 /// Measured string widths kept across frames.
 const MAX_CACHED_WIDTHS: usize = 256;
@@ -58,6 +60,7 @@ pub struct TextBuffer {
 struct CachedText {
     key: Key,
     buffer: TextBuffer,
+    /// `Text::uses` when it was last used.
     last_used: u64,
 }
 
@@ -65,7 +68,8 @@ struct CachedText {
 pub struct Text {
     cache: Vec<CachedText>,
     widths: RefCell<Vec<(String, String, i32)>>,
-    frame: u64,
+    /// Counts what was looked up in `cache`.
+    uses: u64,
 }
 
 fn layout_for(font: &pango::FontDescription) -> Option<(cairo::Context, pango::Layout)> {
@@ -123,6 +127,7 @@ impl Text {
         if width <= 0 || height <= 0 || text.is_empty() {
             return None;
         }
+        self.uses += 1;
         let font_str = font.unwrap_or("");
         let color_u8 = color.map(|c| (c * 255.0).round() as u8);
         let scale_key = (scale * 120.0).round() as u32;
@@ -131,7 +136,7 @@ impl Text {
             .iter_mut()
             .find(|e| e.key.matches(text, font_str, color_u8, width, height, scale_key))
         {
-            entry.last_used = self.frame;
+            entry.last_used = self.uses;
             return Some(entry.buffer.clone());
         }
         let key = Key {
@@ -185,18 +190,13 @@ impl Text {
             MemoryRenderBuffer::from_slice(&packed, Fourcc::Argb8888, (buffer_width, buffer_height), 1, Transform::Normal, None)
         };
         let text = TextBuffer { buffer, size: (buffer_width, buffer_height) };
-        self.cache.push(CachedText { key, buffer: text.clone(), last_used: self.frame });
-        Some(text)
-    }
-
-    pub fn finish_frame(&mut self) {
-        self.frame += 1;
-        if self.cache.len() > MAX_CACHED_TEXT {
-            let mut stamps: Vec<u64> = self.cache.iter().map(|e| e.last_used).collect();
-            stamps.sort_unstable();
-            let cutoff = stamps[stamps.len() - MAX_CACHED_TEXT / 2];
-            self.cache.retain(|e| e.last_used >= cutoff);
+        if self.cache.len() >= MAX_CACHED_TEXT
+            && let Some(oldest) = (0..self.cache.len()).min_by_key(|&i| self.cache[i].last_used)
+        {
+            self.cache.swap_remove(oldest);
         }
+        self.cache.push(CachedText { key, buffer: text.clone(), last_used: self.uses });
+        Some(text)
     }
 }
 
@@ -210,10 +210,8 @@ mod tests {
         let white = [1.0, 1.0, 1.0, 1.0];
         let grey = [0.5, 0.5, 0.5, 1.0];
         let a = text.render("foot", None, white, 40, 18, 1.0).unwrap();
-        text.finish_frame();
         // Focus moves away: white is not used in this frame, only grey is.
         let _b = text.render("foot", None, grey, 40, 18, 1.0).unwrap();
-        text.finish_frame();
         // Focus returns: the cached white buffer is still there.
         let a2 = text.render("foot", None, white, 40, 18, 1.0).unwrap();
         assert_eq!(a.size, a2.size);
@@ -228,5 +226,23 @@ mod tests {
         assert!(w1 > 0);
         assert_eq!(w1, w2);
         assert_eq!(text.widths.borrow().len(), 1);
+    }
+
+    /// A title that changes all the time (a terminal, a progress) does not fill the memory, even while no frame is
+    /// finished: one monitor draws titles, the other only the pointer.
+    #[test]
+    fn text_cache_forgets_the_least_recently_used() {
+        let mut text = Text::default();
+        let white = [1.0, 1.0, 1.0, 1.0];
+        text.render("kept", None, white, 80, 18, 1.0).unwrap();
+        for i in 0..MAX_CACHED_TEXT * 3 {
+            text.render(&format!("progress {i}%"), None, white, 80, 18, 1.0).unwrap();
+            assert!(text.cache.len() <= MAX_CACHED_TEXT);
+            // Drawn in every frame, so never the least recently used.
+            text.render("kept", None, white, 80, 18, 1.0).unwrap();
+        }
+        assert!(text.cache.iter().any(|e| e.key.text == "kept"));
+        assert!(!text.cache.iter().any(|e| e.key.text == "progress 0%"));
+        assert!(text.cache.iter().any(|e| e.key.text == format!("progress {}%", MAX_CACHED_TEXT * 3 - 1)));
     }
 }

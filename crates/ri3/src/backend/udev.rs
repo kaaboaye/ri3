@@ -1806,7 +1806,7 @@ impl Ri3 {
             conn.pace.queued(started, frame_time(), paced);
         }
         if !matches!(outcome, RenderOutcome::Skipped) {
-            // Decoration and text buffers not used for a while are dropped once every lit monitor drew a frame.
+            // Decoration buffers not used for a while are dropped once every lit monitor drew a frame.
             udev.rendered_since_cleanup.insert(id);
             let lit: Vec<OutputId> = udev
                 .devices
