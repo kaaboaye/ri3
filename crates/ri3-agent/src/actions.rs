@@ -236,9 +236,12 @@ pub const ACTIONS: &[Action] = &[
     Action {
         name: "wait_for_idle",
         description: "Wait until the window with the focus has taken all input and stopped changing (nothing drawn for \
-                      0.1 s). Use inside batch before a key that submits what was just typed (Return in a file dialog, \
+                      0.25 s). Use inside batch before a key that submits what was just typed (Return in a file dialog, \
                       a form with suggestions), or after opening a dialog, so the app is ready for it.",
-        params: || json!({ "timeout": { "type": "number", "description": "seconds to wait, default 5" } }),
+        params: || json!({
+            "timeout": { "type": "number", "description": "seconds to wait, default 5" },
+            "quiet": { "type": "number", "description": "seconds the window has to draw nothing, default 0.25" },
+        }),
         required: &[],
     },
     Action {

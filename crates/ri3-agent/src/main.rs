@@ -56,7 +56,7 @@ actions (coordinates are pixels of the session's screenshots):
   wait_for_change X0 Y0 X1 Y1 [--timeout S]
                                        wait until pixels in the region change (without one: anything on the screen,
                                        even a blinking text cursor)
-  wait_for_idle [--timeout S]          wait until the focused window took all input and drew nothing for 0.1 s
+  wait_for_idle [--timeout S]          wait until the focused window took all input and drew nothing for 0.25 s
   batch [-o FILE]                      run the actions in the JSON on stdin, in one go; stops at the first that fails:
                                        {\"actions\": [{\"action\": \"key\", \"text\": \"ctrl+l\"}, …], \"screenshot\": true}
                                        (\"settle\": \"input\" for a quicker picture after typing or scrolling)
