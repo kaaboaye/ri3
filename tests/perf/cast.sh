@@ -10,7 +10,7 @@ work=$(mktemp -d)
 
 ticks() { cat /proc/"$RI3"/task/*/stat | awk '{s += $14 + $15} END {print s}'; }
 switches() { cat /proc/"$RI3"/task/*/status | awk '/ctxt_switches/ {s += $2} END {print s}'; }
-private_mb() { awk '/^[0-9a-f]+-[0-9a-f]+ / {shared = substr($2, 4, 1) == "s"} /^Private_(Clean|Dirty):/ && !shared {s += $2} END {printf "%.1f", s / 1024}' "/proc/$RI3/smaps"; }
+private_mb() { awk '/^Anonymous:/ {printf "%.1f", $2 / 1024}' "/proc/$RI3/smaps_rollup"; }
 frames() { $M -t screencast | jq '[.casts[].frames] | add // 0'; }
 report() { # label: CPU, wakeups and frames over 5 s, all threads
     f=$(frames); w=$(switches); t=$(ticks)

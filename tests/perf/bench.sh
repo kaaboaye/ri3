@@ -9,8 +9,9 @@ RI3=$(pgrep -o -x ri3)
 
 ticks() { awk '{print $14 + $15}' "/proc/$1/stat" 2>/dev/null || echo 0; }
 rss_kb() { awk '/^VmRSS/ {print $2}' "/proc/$1/status" 2>/dev/null || echo 0; }
-# Private memory of the process itself, the fair number to compare: shared mappings (clients' buffers) left out.
-private_kb() { awk '/^[0-9a-f]+-[0-9a-f]+ / {shared = substr($2, 4, 1) == "s"} /^Private_(Clean|Dirty):/ && !shared {s += $2} END {print s + 0}' "/proc/$1/smaps" 2>/dev/null || echo 0; }
+# Memory the process allocated itself (heap, stacks, data), the fair number to compare: neither the clients' buffers
+# nor the code of libraries (see ./health).
+private_kb() { awk '/^Anonymous:/ {print $2}' "/proc/$1/smaps_rollup" 2>/dev/null || echo 0; }
 # cpu_pct PID SECONDS
 cpu_pct() {
     a=$(ticks "$1"); sleep "$2"; b=$(ticks "$1")

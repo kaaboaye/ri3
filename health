@@ -54,16 +54,11 @@ def sample(pid):
 
 
 def private_mb(pid):
-    """Memory of the process itself. Shared mappings are left out: those are mostly the windows' and the lock screen's
-    buffers, which count as private while only ri3 touches them (a locked 4K monitor alone is 59 MB)."""
-    total, shared = 0, False
-    for line in open(f"/proc/{pid}/smaps"):
-        head = re.match(r"^[0-9a-f]+-[0-9a-f]+ (\S{4}) ", line)
-        if head:
-            shared = head.group(1)[3] == "s"
-        elif not shared and line.startswith(("Private_Clean:", "Private_Dirty:")):
-            total += int(line.split()[1])
-    return total / 1024
+    """Memory the process allocated itself: heap, stacks and data (Anonymous). Left out are the windows' and the lock
+    screen's buffers, which count as private while only ri3 touches them (a locked 4K monitor alone is 59 MB), and the
+    code of libraries, which would count once per process (Mesa's LLVM alone is 20 MB; i3 never loads it, Xorg does)."""
+    text = open(f"/proc/{pid}/smaps_rollup").read()
+    return int(re.search(r"^Anonymous:\s+(\d+)", text, re.M).group(1)) / 1024
 
 
 def log_lines():
@@ -107,7 +102,7 @@ def main():
         return 0
     first = {name: sample(pid) for name, pid in pids.items()}
     time.sleep(SECONDS)
-    print(f"{'':12} {'CPU':>6} {'wakeups/s':>10} {'private MB':>11}")
+    print(f"{'':12} {'CPU':>6} {'wakeups/s':>10} {'own MB':>11}")
     memory = {}
     for name, pid in pids.items():
         try:
