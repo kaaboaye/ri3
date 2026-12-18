@@ -87,6 +87,28 @@ echo "portal source types: $(gdbus call --session --dest org.freedesktop.portal.
     --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Properties.Get \
     org.freedesktop.portal.ScreenCast AvailableSourceTypes)"
 
+# Direct calls to the backend from another D-Bus client (not xdg-desktop-portal) must be rejected.
+direct_denied() {
+    err=$("$@" 2>&1)
+    rc=$?
+    [ "$rc" -ne 0 ] && echo "$err" | grep -q 'AccessDenied'
+}
+direct_denied gdbus call --session --dest org.freedesktop.impl.portal.desktop.ri3 \
+    --object-path /org/freedesktop/portal/desktop --method org.freedesktop.impl.portal.ScreenCast.CreateSession \
+    /org/freedesktop/portal/desktop/request/rogue/r1 /org/freedesktop/portal/desktop/session/rogue/s1 org.rogue.App "{}" \
+    && pass "direct ScreenCast.CreateSession from non-frontend rejected" \
+    || fail "direct ScreenCast.CreateSession was not rejected with AccessDenied"
+direct_denied gdbus call --session --dest org.freedesktop.impl.portal.desktop.ri3 \
+    --object-path /org/freedesktop/portal/desktop --method org.freedesktop.impl.portal.Screenshot.Screenshot \
+    /org/freedesktop/portal/desktop/request/rogue/r2 org.rogue.App "" "{}" \
+    && pass "direct Screenshot.Screenshot from non-frontend rejected" \
+    || fail "direct Screenshot.Screenshot was not rejected with AccessDenied"
+direct_denied gdbus call --session --dest org.freedesktop.impl.portal.desktop.ri3 \
+    --object-path /org/freedesktop/portal/desktop --method org.freedesktop.impl.portal.GlobalShortcuts.CreateSession \
+    /org/freedesktop/portal/desktop/request/rogue/r3 /org/freedesktop/portal/desktop/session/rogue/s3 org.rogue.App "{}" \
+    && pass "direct GlobalShortcuts.CreateSession from non-frontend rejected" \
+    || fail "direct GlobalShortcuts.CreateSession was not rejected with AccessDenied"
+
 # The developer's layout: workspace 1 split in two, a tabbed group of two terminals on the left (red, green),
 # a terminal on the right (grey).
 open_foot red cc2222
@@ -111,6 +133,12 @@ $msg -t screencast "{\"action\":\"pick\",\"con_id\":$group}" | jq -e .success >/
 wait_for "grep -q '^started' $work/client.out" 100 || { fail "the cast did not start: $(cat "$work/client.out")"; finish; }
 grep '^started' "$work/client.out"
 $msg -t screencast | jq -c '.casts[] | {id, label, state, size}'
+active_session=$($msg -t screencast | jq -r '.casts[0].session')
+direct_denied gdbus call --session --dest org.freedesktop.impl.portal.desktop.ri3 \
+    --object-path "$active_session" --method org.freedesktop.impl.portal.Session.Close \
+    && pass "direct Session.Close on active session from non-frontend rejected" \
+    || fail "direct Session.Close was not rejected with AccessDenied"
+$msg -t screencast | jq -e '.casts | length == 1' >/dev/null || fail "cast ended after rejected Session.Close"
 
 snap initial
 size0=$size

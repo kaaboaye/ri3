@@ -74,17 +74,19 @@ impl ShortcutsPortal {
         _options: Vardict,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(object_server)] server: &ObjectServer,
-    ) -> Response {
+    ) -> zbus::fdo::Result<Response> {
+        self.sessions.require_frontend(&header).await?;
         tracing::info!(session = %session_handle, app = %app_id, "shortcuts session");
         if !self.sessions.add(server, &session_handle).await {
-            return (FAILED, Vardict::new());
+            return Ok((FAILED, Vardict::new()));
         }
         let frontend = header.sender().map(|name| name.to_string()).unwrap_or_default();
         let session = session_handle.to_string();
         self.sessions.tell_compositor(ToCompositor::Shortcuts(ShortcutsRequest::Create { session, app_id, frontend }));
-        (SUCCESS, Vardict::new())
+        Ok((SUCCESS, Vardict::new()))
     }
 
+    #[allow(clippy::too_many_arguments, reason = "D-Bus signature of GlobalShortcuts.BindShortcuts")]
     async fn bind_shortcuts(
         &self,
         handle: OwnedObjectPath,
@@ -92,41 +94,53 @@ impl ShortcutsPortal {
         shortcuts: ShortcutList,
         _parent_window: String,
         _options: Vardict,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(object_server)] server: &ObjectServer,
-    ) -> Response {
+    ) -> zbus::fdo::Result<Response> {
+        self.sessions.require_frontend(&header).await?;
         if !self.sessions.is_open(session_handle.as_str()) {
-            return (FAILED, Vardict::new());
+            return Ok((FAILED, Vardict::new()));
         }
         let shortcuts = wanted(shortcuts);
         let bind = |reply| {
             let (handle, session) = (handle.to_string(), session_handle.to_string());
             ToCompositor::Shortcuts(ShortcutsRequest::Bind(BindRequest { handle, session, shortcuts, reply }))
         };
-        match self.sessions.ask(server, &handle, bind).await {
+        Ok(match self.sessions.ask(server, &handle, bind).await {
             Some(bound) => (SUCCESS, results(bound)),
             None => (CANCELLED, Vardict::new()),
-        }
+        })
     }
 
     async fn list_shortcuts(
         &self,
         handle: OwnedObjectPath,
         session_handle: OwnedObjectPath,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(object_server)] server: &ObjectServer,
-    ) -> Response {
+    ) -> zbus::fdo::Result<Response> {
+        self.sessions.require_frontend(&header).await?;
         if !self.sessions.is_open(session_handle.as_str()) {
-            return (FAILED, Vardict::new());
+            return Ok((FAILED, Vardict::new()));
         }
         let list = |reply| ToCompositor::Shortcuts(ShortcutsRequest::List { session: session_handle.to_string(), reply });
-        match self.sessions.ask(server, &handle, list).await {
+        Ok(match self.sessions.ask(server, &handle, list).await {
             Some(bound) => (SUCCESS, results(bound)),
             None => (FAILED, Vardict::new()),
-        }
+        })
     }
 
-    async fn configure_shortcuts(&self, session_handle: OwnedObjectPath, _parent_window: String, _options: Vardict) {
+    async fn configure_shortcuts(
+        &self,
+        session_handle: OwnedObjectPath,
+        _parent_window: String,
+        _options: Vardict,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.sessions.require_frontend(&header).await?;
         let session = session_handle.to_string();
         self.sessions.tell_compositor(ToCompositor::Shortcuts(ShortcutsRequest::Configure { session }));
+        Ok(())
     }
 
     #[zbus(signal)]

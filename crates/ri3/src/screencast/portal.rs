@@ -81,17 +81,19 @@ impl ScreenCastPortal {
         session_handle: OwnedObjectPath,
         app_id: String,
         _options: Vardict,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(object_server)] server: &ObjectServer,
-    ) -> Response {
+    ) -> zbus::fdo::Result<Response> {
+        self.sessions.require_frontend(&header).await?;
         let path = session_handle.to_string();
         tracing::info!(session = %path, app = %app_id, "screen cast session");
         if !self.sessions.add(server, &session_handle).await {
-            return (FAILED, Vardict::new());
+            return Ok((FAILED, Vardict::new()));
         }
         let mut sources = self.sources.lock().unwrap();
         sources.retain(|session, _| self.sessions.is_open(session));
         sources.insert(path.clone(), SourceOptions::default());
-        (SUCCESS, HashMap::from([("session_id".to_string(), variant(path))]))
+        Ok((SUCCESS, HashMap::from([("session_id".to_string(), variant(path))])))
     }
 
     async fn select_sources(
@@ -100,14 +102,17 @@ impl ScreenCastPortal {
         session_handle: OwnedObjectPath,
         _app_id: String,
         options: Vardict,
-    ) -> Response {
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<Response> {
+        self.sessions.require_frontend(&header).await?;
         let mut sources = self.sources.lock().unwrap();
-        let Some(session) = sources.get_mut(session_handle.as_str()) else { return (FAILED, Vardict::new()) };
+        let Some(session) = sources.get_mut(session_handle.as_str()) else { return Ok((FAILED, Vardict::new())) };
         *session = parse_source_options(&options);
         tracing::debug!(?session, "screen cast sources");
-        (SUCCESS, Vardict::new())
+        Ok((SUCCESS, Vardict::new()))
     }
 
+    #[allow(clippy::too_many_arguments, reason = "D-Bus signature of ScreenCast.Start")]
     async fn start(
         &self,
         handle: OwnedObjectPath,
@@ -115,15 +120,17 @@ impl ScreenCastPortal {
         app_id: String,
         _parent_window: String,
         _options: Vardict,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(object_server)] server: &ObjectServer,
-    ) -> Response {
+    ) -> zbus::fdo::Result<Response> {
+        self.sessions.require_frontend(&header).await?;
         let session = session_handle.to_string();
         let options = self.sources.lock().unwrap().get(&session).cloned();
-        let Some(options) = options.filter(|_| self.sessions.is_open(&session)) else { return (FAILED, Vardict::new()) };
+        let Some(options) = options.filter(|_| self.sessions.is_open(&session)) else { return Ok((FAILED, Vardict::new())) };
         let start = |reply| {
             ToCompositor::Cast(StartRequest { handle: handle.to_string(), session, app_id, options, reply })
         };
-        match self.sessions.ask(server, &handle, start).await.unwrap_or(StartOutcome::Cancelled) {
+        Ok(match self.sessions.ask(server, &handle, start).await.unwrap_or(StartOutcome::Cancelled) {
             StartOutcome::Started { streams, persist_mode, restore } => {
                 let mut results = Vardict::new();
                 let streams: Vec<(u32, HashMap<String, OwnedVariant>)> =
@@ -140,7 +147,7 @@ impl ScreenCastPortal {
                 tracing::warn!(%err, "screen cast failed to start");
                 (FAILED, Vardict::new())
             }
-        }
+        })
     }
 
     #[zbus(property)]

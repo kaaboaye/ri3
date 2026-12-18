@@ -14,15 +14,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_channel::{mpsc, oneshot};
 use futures_core::Stream;
 use smithay::reexports::calloop::channel::{Channel, Event as ChannelEvent, Sender};
 use zbus::object_server::SignalEmitter;
-use zbus::{ObjectServer, OwnedObjectPath, OwnedVariant, Variant, interface};
+use zbus::{Connection, ObjectServer, OwnedObjectPath, OwnedVariant, Variant, interface};
 
 use crate::screencast::portal::{ScreenCastPortal, StartRequest};
 use crate::screenshot::portal::{ColorRequest, ScreenshotPortal, ShotRequest};
@@ -197,7 +197,13 @@ async fn run(
     mut rx: mpsc::UnboundedReceiver<ToPortal>,
     restored: Vec<RestoredSession>,
 ) -> zbus::Result<()> {
-    let sessions = Sessions { to_compositor: to_compositor.clone(), to_self, open: Arc::default() };
+    let sessions = Sessions {
+        to_compositor: to_compositor.clone(),
+        to_self,
+        open: Arc::default(),
+        frontend: Arc::default(),
+        connection: Arc::new(OnceLock::new()),
+    };
     let mut builder = zbus::connection::Builder::session()
         .serve_at(OBJECT_PATH, ScreenCastPortal::new(sessions.clone()))
         .serve_at(OBJECT_PATH, ScreenshotPortal::new(sessions.clone()))
@@ -206,10 +212,15 @@ async fn run(
         builder = builder.serve_at(session.handle.as_str(), sessions.object(&session.handle));
     }
     let connection = builder.name(BUS_NAME).build().await?;
+    let _ = sessions.connection.set(connection.clone());
     tracing::info!(name = BUS_NAME, "desktop portals on the session bus");
 
     let bus = zbus::fdo::DBusProxy::new(&connection).await?;
     let mut owners = bus.receive_name_owner_changed_with_args(&[(0, FRONTEND)]).await?;
+    if let Ok(name) = zbus::names::BusName::try_from(FRONTEND) {
+        let current = bus.get_name_owner(name).await.ok().map(|owner| owner.to_string());
+        sessions.set_frontend(current);
+    }
     for session in &restored {
         // The frontend closes sessions of apps that are gone. It could not while no ri3 was there.
         if !is_connected(&bus, &session.frontend).await || !app_is_connected(&bus, &session.handle).await {
@@ -225,9 +236,12 @@ async fn run(
             }
             while let Poll::Ready(change) = Pin::new(&mut owners).poll_next(cx) {
                 let Some(change) = change else { return Poll::Ready(Event::End) };
-                let gone = change.args().ok().and_then(|args| args.old_owner().as_ref().map(|name| name.to_string()));
-                if let Some(gone) = gone {
-                    return Poll::Ready(Event::FrontendGone(gone));
+                if let Ok(args) = change.args() {
+                    let current = args.new_owner().as_ref().map(|name| name.to_string());
+                    sessions.set_frontend(current);
+                    if let Some(gone) = args.old_owner().as_ref().map(|name| name.to_string()) {
+                        return Poll::Ready(Event::FrontendGone(gone));
+                    }
                 }
             }
             Poll::Pending
@@ -274,15 +288,70 @@ fn app_of_session(handle: &str) -> Option<String> {
     app.split('_').all(digits).then(|| format!(":{}", app.replace('_', ".")))
 }
 
+/// Minimum interval between D-Bus `GetNameOwner` refreshes on a cache miss, so rogue callers cannot amplify D-Bus load.
+const FRONTEND_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
+
+#[derive(Default)]
+struct FrontendOwner {
+    owner: Option<String>,
+    last_refresh: Option<Instant>,
+}
+
 /// The session objects, and the way to the compositor. Shared by the interfaces.
 #[derive(Clone)]
 pub struct Sessions {
     to_compositor: Sender<ToCompositor>,
     to_self: mpsc::UnboundedSender<ToPortal>,
     open: Arc<Mutex<HashSet<String>>>,
+    frontend: Arc<Mutex<FrontendOwner>>,
+    connection: Arc<OnceLock<Connection>>,
 }
 
 impl Sessions {
+    fn set_frontend(&self, owner: Option<String>) {
+        let mut state = self.frontend.lock().unwrap();
+        state.owner = owner.filter(|s| !s.is_empty());
+        state.last_refresh = Some(Instant::now());
+    }
+
+    fn matches_cached_frontend(&self, sender: Option<&str>) -> bool {
+        let Some(sender) = sender else { return false };
+        self.frontend.lock().unwrap().owner.as_deref() == Some(sender)
+    }
+
+    /// Rejects any `org.freedesktop.impl.portal.*` call not sent by the current owner of
+    /// `org.freedesktop.portal.Desktop`. Without this check, any process on the session bus (e.g. a Flatpak with
+    /// `--socket=session-bus`) could call backend methods directly, spoof `app_id`, or close/hijack sessions.
+    pub async fn require_frontend(&self, header: &zbus::message::Header<'_>) -> zbus::fdo::Result<()> {
+        let sender = header.sender().map(|s| s.as_str());
+        if self.matches_cached_frontend(sender) {
+            return Ok(());
+        }
+        // Handle the brief window where xdg-desktop-portal just claimed the name before NameOwnerChanged was read.
+        let should_refresh = {
+            let mut state = self.frontend.lock().unwrap();
+            let due = state.owner.is_none()
+                || state.last_refresh.is_none_or(|at| at.elapsed() >= FRONTEND_REFRESH_INTERVAL);
+            if due {
+                state.last_refresh = Some(Instant::now());
+            }
+            due
+        };
+        if should_refresh
+            && let Some(conn) = self.connection.get()
+            && let Ok(bus) = zbus::fdo::DBusProxy::new(conn).await
+            && let Ok(name) = zbus::names::BusName::try_from(FRONTEND)
+        {
+            let owner = bus.get_name_owner(name).await.ok().map(|n| n.to_string());
+            self.set_frontend(owner);
+            if self.matches_cached_frontend(sender) {
+                return Ok(());
+            }
+        }
+        tracing::warn!(sender = sender.unwrap_or("<none>"), "rejected impl.portal call not from xdg-desktop-portal");
+        Err(zbus::fdo::Error::AccessDenied("only org.freedesktop.portal.Desktop may call portal backends".into()))
+    }
+
     fn object(&self, path: &str) -> PortalSession {
         self.open.lock().unwrap().insert(path.to_string());
         PortalSession { path: path.to_string(), sessions: self.clone() }
@@ -321,7 +390,7 @@ impl Sessions {
         handle: &OwnedObjectPath,
         make: impl FnOnce(oneshot::Sender<T>) -> ToCompositor,
     ) -> Option<T> {
-        let request = PortalRequest { handle: handle.to_string(), to_compositor: self.to_compositor.clone() };
+        let request = PortalRequest { handle: handle.to_string(), sessions: self.clone() };
         let exported = server.at(handle.as_ref(), request).await.is_ok();
         let (reply, answer) = oneshot::channel();
         self.tell_compositor(make(reply));
@@ -341,10 +410,12 @@ struct PortalSession {
 
 #[interface(name = "org.freedesktop.impl.portal.Session")]
 impl PortalSession {
-    async fn close(&self) {
+    async fn close(&self, #[zbus(header)] header: zbus::message::Header<'_>) -> zbus::fdo::Result<()> {
+        self.sessions.require_frontend(&header).await?;
         tracing::info!(session = %self.path, "portal session closed by the app");
         self.sessions.tell_compositor(ToCompositor::CloseSession { session: self.path.clone() });
         let _ = self.sessions.to_self.unbounded_send(ToPortal::RemoveSession(self.path.clone()));
+        Ok(())
     }
 
     #[zbus(signal)]
@@ -359,19 +430,21 @@ impl PortalSession {
 /// A call that waits for the user: closing it takes the question off the screen.
 struct PortalRequest {
     handle: String,
-    to_compositor: Sender<ToCompositor>,
+    sessions: Sessions,
 }
 
 #[interface(name = "org.freedesktop.impl.portal.Request")]
 impl PortalRequest {
-    async fn close(&self) {
-        let _ = self.to_compositor.send(ToCompositor::CancelRequest { handle: self.handle.clone() });
+    async fn close(&self, #[zbus(header)] header: zbus::message::Header<'_>) -> zbus::fdo::Result<()> {
+        self.sessions.require_frontend(&header).await?;
+        self.sessions.tell_compositor(ToCompositor::CancelRequest { handle: self.handle.clone() });
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::app_of_session;
+    use super::*;
 
     #[test]
     fn the_app_behind_a_session() {
@@ -380,5 +453,30 @@ mod tests {
         assert_eq!(app("session/1_42/token/t123"), Some(":1.42".into()));
         assert_eq!(app("session/one/token"), None);
         assert_eq!(app("request/1_42/token"), None);
+    }
+
+    #[test]
+    fn frontend_owner_check_matches_only_current_owner() {
+        let (tx, _rx) = smithay::reexports::calloop::channel::channel();
+        let (to_self, _) = mpsc::unbounded();
+        let sessions = Sessions {
+            to_compositor: tx,
+            to_self,
+            open: Arc::default(),
+            frontend: Arc::default(),
+            connection: Arc::new(OnceLock::new()),
+        };
+        assert!(!sessions.matches_cached_frontend(Some(":1.10")));
+        assert!(!sessions.matches_cached_frontend(None));
+
+        sessions.set_frontend(Some(":1.10".into()));
+        assert!(sessions.matches_cached_frontend(Some(":1.10")));
+        assert!(!sessions.matches_cached_frontend(Some(":1.11")));
+
+        sessions.set_frontend(Some(String::new()));
+        assert!(!sessions.matches_cached_frontend(Some(":1.10")));
+
+        sessions.set_frontend(Some(":1.20".into()));
+        assert!(sessions.matches_cached_frontend(Some(":1.20")));
     }
 }

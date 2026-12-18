@@ -55,12 +55,14 @@ impl ScreenshotPortal {
         app_id: String,
         _parent_window: String,
         options: Vardict,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(object_server)] server: &ObjectServer,
-    ) -> Response {
+    ) -> zbus::fdo::Result<Response> {
+        self.sessions.require_frontend(&header).await?;
         let ask = has_to_ask(&options);
         let request = |reply| ToCompositor::Screenshot(ShotRequest { handle: handle.to_string(), app_id, ask, reply });
         let outcome = self.sessions.ask(server, &handle, request).await;
-        answer(outcome, |uri| ("uri", variant(uri)))
+        Ok(answer(outcome, |uri| ("uri", variant(uri))))
     }
 
     async fn pick_color(
@@ -69,11 +71,13 @@ impl ScreenshotPortal {
         app_id: String,
         _parent_window: String,
         _options: Vardict,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(object_server)] server: &ObjectServer,
-    ) -> Response {
+    ) -> zbus::fdo::Result<Response> {
+        self.sessions.require_frontend(&header).await?;
         let request = |reply| ToCompositor::Color(ColorRequest { handle: handle.to_string(), app_id, reply });
         let outcome = self.sessions.ask(server, &handle, request).await;
-        answer(outcome, |[r, g, b]| ("color", variant((f64::from(r) / 255.0, f64::from(g) / 255.0, f64::from(b) / 255.0))))
+        Ok(answer(outcome, |[r, g, b]| ("color", variant((f64::from(r) / 255.0, f64::from(g) / 255.0, f64::from(b) / 255.0)))))
     }
 
     #[zbus(property, name = "version")]
