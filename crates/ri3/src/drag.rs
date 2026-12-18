@@ -84,19 +84,21 @@ impl WaylandDndGrabHandler for Ri3 {
             Some(source) => Some(Origin::Source(source.clone())),
             None => any.downcast_ref::<WlSurface>().map(|window| Origin::Window(window.clone())),
         };
-        // Ends a drag that may still be going on, so it comes first.
+        // Prepare without overwriting `toplevel_drag.active` yet so `set_grab` can cancel any prior drag first.
         let toplevel_drag = match &origin {
-            Some(Origin::Source(wl_source)) => self.toplevel_drag.start(wl_source),
+            Some(Origin::Source(wl_source)) => self.toplevel_drag.prepare(wl_source),
             _ => None,
         };
-        if let Some((wrapped, dropping)) = toplevel_drag {
+        if let Some((wrapped, dropping, source_id)) = toplevel_drag {
             let grab = crate::toplevel_drag::ToplevelDndGrab::new(
                 DnDGrab::new_pointer(&self.display_handle, start, wrapped, seat),
                 dropping,
+                source_id.clone(),
             );
             pointer.set_grab(self, grab, serial, Focus::Keep);
             self.drag.origin = origin;
             self.drag.icon = icon.map(|surface| Icon { surface, offset: Point::default() });
+            self.toplevel_drag.activate(source_id);
             self.toplevel_drag_started();
         } else {
             pointer.set_grab(self, DnDGrab::new_pointer(&self.display_handle, start, source, seat), serial, Focus::Keep);

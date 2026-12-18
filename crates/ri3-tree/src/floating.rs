@@ -249,6 +249,71 @@ impl Tree {
         true
     }
 
+    /// Returns `(workspace_name, Some((sibling, insert_after)))` for a tiled container so a cancelled
+    /// `xdg-toplevel-drag` can return it to its original workspace and position.
+    pub fn tiling_location(&self, con: ConId) -> (Option<String>, Option<(ConId, bool)>) {
+        let ws = self.workspace_of(con).filter(|&w| !self.get(w).is_internal());
+        let ws_name = ws.map(|w| self.get(w).name().to_string());
+        let neighbor = self.get(con).parent.and_then(|parent| {
+            let nodes = &self.get(parent).nodes;
+            let idx = nodes.iter().position(|&id| id == con)?;
+            if idx > 0 {
+                Some((nodes[idx - 1], true))
+            } else if idx + 1 < nodes.len() {
+                Some((nodes[idx + 1], false))
+            } else {
+                None
+            }
+        });
+        (ws_name, neighbor)
+    }
+
+    /// Returns a floating window back to its pre-drag tiling location (next to `neighbor`, or onto `workspace_name`,
+    /// falling back to the current workspace). Returns whether it changed.
+    pub fn tile_back(
+        &mut self,
+        con: ConId,
+        workspace_name: Option<&str>,
+        neighbor: Option<(ConId, bool)>,
+        owner: &Owner,
+    ) -> bool {
+        if !self.exists(con) || !self.get(con).floating.is_on() {
+            return false;
+        }
+        if let Some((sib, after)) = neighbor
+            && self.exists(sib)
+            && sib != con
+            && !self.is_floating(sib)
+            && self.workspace_of(sib).is_some_and(|w| !self.get(w).is_internal())
+        {
+            self.insert_con_into(con, sib, after);
+        } else if let Some(ws_name) = workspace_name {
+            let target_ws = self.get_or_create_workspace(ws_name, owner);
+            let tiling_focused = self.descend_tiling_focused_for(target_ws, owner);
+            if self.get(tiling_focused).kind == ConKind::Workspace {
+                let fc = self.get(con).parent.expect("floating window without floating container");
+                self.detach(con);
+                self.close_recursive(fc);
+                self.attach(con, tiling_focused, false);
+                self.get_mut(con).percent = 0.0;
+                let parent = self.get(con).parent.unwrap();
+                self.fix_percent(parent);
+            } else {
+                self.insert_con_into(con, tiling_focused, true);
+            }
+        } else {
+            return self.floating_disable(con, owner);
+        }
+        self.get_mut(con).floating = FloatingState::UserOff;
+        self.push_event(Event::window("floating", con));
+        if let Some(ws) = self.workspace_of(con) {
+            self.show_workspace(ws, owner);
+            self.activate(con, owner);
+        }
+        self.announce_focus();
+        true
+    }
+
     /// Moves a floating window so its content area starts at `(window_x, window_y)`, keeping it on the
     /// visible workspace of the output containing `(cursor_x, cursor_y)` and raised above other floating windows.
     pub fn floating_move_window_to(

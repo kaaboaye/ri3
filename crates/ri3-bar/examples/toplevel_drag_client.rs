@@ -75,24 +75,31 @@ struct App {
     detached_window: Option<Window>,
     color: u32,
     active_drag: Option<ActiveDrag>,
+    last_main_size: Option<(i32, i32)>,
+    drag_self: bool,
     error_mode: Option<String>,
     exit: bool,
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (title, color, error_mode) = match args.first().map(String::as_str) {
+    let (title, color, drag_self, error_mode) = match args.first().map(String::as_str) {
         Some("main") => {
             let title = args.get(1).cloned().unwrap_or_else(|| "browser".into());
             let color = args.get(2).map_or(0x20_50_80, |c| u32::from_str_radix(c, 16).expect("RRGGBB"));
-            (title, color, None)
+            (title, color, false, None)
+        }
+        Some("drag-self") => {
+            let title = args.get(1).cloned().unwrap_or_else(|| "self-win".into());
+            let color = args.get(2).map_or(0x40_70_40, |c| u32::from_str_radix(c, 16).expect("RRGGBB"));
+            (title, color, true, None)
         }
         Some("error") => {
             let mode = args.get(1).cloned().expect("error kind");
-            ("err-win".into(), 0x40_40_40, Some(mode))
+            ("err-win".into(), 0x40_40_40, false, Some(mode))
         }
         _ => {
-            eprintln!("usage: toplevel_drag_client main TITLE [COLOR] | error invalid_source|toplevel_attached|ongoing_drag");
+            eprintln!("usage: toplevel_drag_client main|drag-self TITLE [COLOR] | error invalid_source|toplevel_attached|ongoing_drag");
             std::process::exit(2);
         }
     };
@@ -168,6 +175,8 @@ fn main() {
         detached_window: None,
         color,
         active_drag: None,
+        last_main_size: None,
+        drag_self,
         error_mode,
         exit: false,
     };
@@ -223,6 +232,8 @@ fn dummy_app(
         detached_window: None,
         color,
         active_drag: None,
+        last_main_size: None,
+        drag_self: false,
         error_mode: None,
         exit: false,
     }
@@ -247,7 +258,15 @@ impl App {
             toplevel_drag.destroy();
             return;
         }
-        self.active_drag = Some(ActiveDrag { _source: source, toplevel_drag, dropped: false, detached: false });
+        if self.drag_self {
+            toplevel_drag.attach(self.window.xdg_toplevel(), ATTACH_OFFSET.0, ATTACH_OFFSET.1);
+        }
+        self.active_drag = Some(ActiveDrag {
+            _source: source,
+            toplevel_drag,
+            dropped: false,
+            detached: self.drag_self,
+        });
         say("drag started");
     }
 
@@ -385,6 +404,10 @@ impl WindowHandler for App {
             configure.new_size.1.map_or(fallback.1, |h| h.get() as i32),
         );
         let color = if is_detached { 0x80_30_20 } else { self.color };
+        if !is_detached && self.error_mode.is_none() && self.last_main_size != Some(size) {
+            self.last_main_size = Some(size);
+            say(&format!("main_resize {}x{}", size.0, size.1));
+        }
         let surface = window.wl_surface().clone();
         self.fill(&surface, size, color);
         surface.commit();

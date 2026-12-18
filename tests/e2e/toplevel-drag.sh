@@ -121,16 +121,19 @@ f(json.load(sys.stdin))
 $M '[title="detached-tab"] kill' >/dev/null
 check "detached closed" "browser-win right-term" window_order 1
 
-# 3. Drop back onto the browser's tab bar -> reattaches and closes.
+# 3. Drop back onto the browser's tab bar -> reattaches and closes without any intermediate layout change.
 move 200 30; down 200 30
 sleep 0.1
 move 200 150
 check "detached for reattach" "1 user_on 160,130" tree_info detached-tab
 move 200 30
-sleep 0.1
+sleep 0.15
+before_resizes=$(grep -c '^main_resize ' "$work/client" || true)
 up
 check "dropped on tab bar reattaches" "none" tree_info detached-tab
 check "reattached event logged" "yes" sh -c "grep -q '^reattached$' '$work/client' && echo yes || echo no"
+sleep 0.15
+check "no intermediate layout change on reattach" "$before_resizes" sh -c "grep -c '^main_resize ' '$work/client' || true"
 
 # 4. Escape cancels without drop -> client reverts and closes detached window.
 move 200 30; down 200 30
@@ -154,6 +157,23 @@ check "detached followed to workspace 2" "2 user_on 410,280" tree_info detached-
 up
 check "dropped on workspace 2 tiles there" "detached-tab" window_order 2
 $M '[title="detached-tab"] kill; workspace 1' >/dev/null
+
+# 5b. Drag an existing tiled window to workspace 2 and press Escape -> returns to workspace 1 in its original spot.
+$M '[title="browser-win"] focus' >/dev/null
+$C/toplevel_drag_client drag-self self-win 407040 >"$work/self" 2>&1 &
+check "self-win opens between browser-win and right-term" "browser-win self-win right-term" window_order 1
+sleep 0.2
+# self-win is the middle tile (x ~ 426..852); drag from its top bar (x=550, y=30).
+move 550 30; down 550 30
+sleep 0.15
+$M 'workspace 2' >/dev/null
+sleep 0.15
+move 500 250
+check "self-win floats on workspace 2 during drag" "2 user_on 460,230" tree_info self-win
+$A key Escape >/dev/null
+check "Escape returns self-win to workspace 1 in original position" "browser-win self-win right-term" window_order 1
+up; sleep 0.2
+
 $M '[app_id="toplevel_drag_client"] kill; [title="right-term"] kill' >/dev/null
 sleep 0.3
 

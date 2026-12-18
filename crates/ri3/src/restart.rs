@@ -535,6 +535,7 @@ impl Ri3 {
     fn leave(&mut self) {
         tracing::info!("making room for the next ri3");
         self.release_shortcuts();
+        self.cancel_active_toplevel_drag_for_restart();
         self.sync_xdg_sessions();
         self.session_management.save_if_dirty();
         self.save();

@@ -379,6 +379,42 @@ fn tile_at_places_floating_window_next_to_tile_under_cursor() {
 }
 
 #[test]
+fn tile_back_returns_window_to_original_workspace_and_sibling() {
+    let (mut tree, out) = tree_with_output();
+    let a = tree.manage(window(1));
+    let b = tree.manage(window(2));
+    let c = tree.manage(window(3));
+    tree.render(&[]);
+    let (ws_name, neighbor) = tree.tiling_location(b);
+    assert_eq!(ws_name.as_deref(), Some("1"));
+    assert_eq!(neighbor, Some((a, true)));
+
+    // Float `b` and move it onto workspace 2 (as during a cross-workspace drag).
+    tree.floating_enable(b, false, &Owner::User);
+    let ws2 = tree.get_or_create_workspace("2", &Owner::User);
+    tree.show_workspace(ws2, &Owner::User);
+    tree.floating_move_window_to(b, 100, 100, 120, 120, &Owner::User);
+    assert_eq!(tree.workspace_of(b), Some(ws2));
+
+    // Cancelling the drag puts `b` back on workspace 1 right between `a` and `c`.
+    assert!(tree.tile_back(b, ws_name.as_deref(), neighbor, &Owner::User));
+    assert!(!tree.is_floating(b));
+    let ws1 = tree.visible_workspace(out).unwrap();
+    assert_eq!(tree.get(ws1).name(), "1");
+    assert_eq!(tree.get(ws1).nodes, vec![a, b, c]);
+
+    // Also test returning the first child (`a`, whose neighbor is `(b, false)`).
+    let (ws_name_a, neighbor_a) = tree.tiling_location(a);
+    assert_eq!(neighbor_a, Some((b, false)));
+    tree.floating_enable(a, false, &Owner::User);
+    let ws3 = tree.get_or_create_workspace("3", &Owner::User);
+    tree.show_workspace(ws3, &Owner::User);
+    tree.floating_move_window_to(a, 100, 100, 120, 120, &Owner::User);
+    assert!(tree.tile_back(a, ws_name_a.as_deref(), neighbor_a, &Owner::User));
+    assert_eq!(tree.get(ws1).nodes, vec![a, b, c]);
+}
+
+#[test]
 fn floating_move_window_to_tracks_cursor_across_workspaces() {
     let (mut tree, _) = tree_with_output();
     let a = tree.manage(window(1));

@@ -6,19 +6,20 @@
 //!
 //! When the user drops the window outside an accepting drop target (such as empty workspace or another application),
 //! the compositor emits `wl_data_source.dnd_drop_performed` before `wl_data_source.cancelled` (so the client keeps the
-//! detached window rather than reverting it). Whenever the dragged window is still mapped at drop time — whether the
-//! drop target rejected the offer or accepted it without absorbing the window (e.g. dropping a Chromium tab over its
-//! own web content area) — ri3 tiles it where i3 would place a new window under the pointer, unless it was already
-//! floating before the drag. When dropped onto a target that absorbs or closes the dragged window (such as the
-//! browser's tab bar), the target unmaps or destroys the dragged window. When the drag is cancelled without a drop
-//! (Escape, screen lock), `wl_data_source.cancelled` is emitted without `dnd_drop_performed` so the client reverts, and
-//! an existing window dragged from a tile returns to tiling (or its previous floating position).
+//! detached window rather than reverting it). After a drop, ri3 sends `xdg_wm_base.ping` to the attached window's
+//! client and waits for `pong` before tiling it (so a client that absorbs and destroys the dragged window on
+//! `wl_data_device.drop`, such as a browser's tab bar, causes zero intermediate layout changes). If the window is
+//! still mapped once `pong` arrives, ri3 tiles it where i3 would place a new window under the pointer, unless it was
+//! already floating before the drag. When the drag is cancelled without a drop (Escape, screen lock, restart),
+//! `wl_data_source.cancelled` is emitted without `dnd_drop_performed` so the client reverts, and an existing window
+//! dragged from a tile returns to its original workspace and sibling (or its previous floating position).
 
 use std::any::Any;
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use ri3_tree::{ConId, Owner, Rect};
 use smithay::backend::input::ButtonState;
@@ -28,6 +29,8 @@ use smithay::input::pointer::{
     GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData,
     MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
 };
+use smithay::reexports::calloop::RegistrationToken;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_protocols::xdg::toplevel_drag::v1::server::{
     xdg_toplevel_drag_manager_v1::{self, XdgToplevelDragManagerV1},
     xdg_toplevel_drag_v1::{self, XdgToplevelDragV1},
@@ -39,12 +42,17 @@ use smithay::reexports::wayland_server::protocol::{
     wl_surface::WlSurface,
 };
 use smithay::reexports::wayland_server::{Client, DataInit, DisplayHandle, New, Resource};
-use smithay::utils::{IsAlive, Logical, Point};
+use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER};
+use smithay::wayland::shell::PingError;
+use smithay::wayland::shell::xdg::ShellClient;
 use smithay::wayland::{Dispatch2, GlobalDispatch2};
 
 use crate::pointer_focus::PointerFocusTarget;
 use crate::state::Ri3;
 use crate::windows::Windows;
+
+/// Fallback timeout if a client never answers `xdg_wm_base.ping` after a drop.
+const DROP_PING_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub fn create_global(dh: &DisplayHandle) {
     dh.create_global::<Ri3, XdgToplevelDragManagerV1, _>(1, ManagerGlobal);
@@ -58,13 +66,26 @@ pub struct ToplevelDrag {
     drags: HashMap<ObjectId, DragEntry>,
     /// The `wl_data_source` object id of the currently running toplevel drag, if any.
     active: Option<ObjectId>,
+    /// The `wl_data_source` id of the [`ToplevelDndGrab`] currently executing `button`/`unset`, so a replaced
+    /// grab never ends a newer drag.
+    ending_source: Option<ObjectId>,
     /// Deferred layout change after a drag ends (`dropped`/`cancelled` run while smithay holds the pointer lock).
     pending_end: Option<PendingEnd>,
+    /// Dropped window waiting for `xdg_wm_base.pong` before tiling, so a client that destroys it in `drop`
+    /// causes no intermediate relayout.
+    pending_drop: Option<PendingDrop>,
 }
 
 enum PendingEnd {
     Drop { attached: Attached, location: Point<f64, Logical> },
     Cancel { attached: Attached },
+}
+
+struct PendingDrop {
+    client: ShellClient,
+    surface: WlSurface,
+    location: Point<f64, Logical>,
+    timer: Option<RegistrationToken>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +113,9 @@ struct Attached {
     existed_before: bool,
     /// Previous floating rectangle, for reverting an existing floating window on cancel.
     revert_rect: Option<Rect>,
+    /// Original workspace name and tiling sibling for reverting an existing tiled window on cancel.
+    revert_workspace: Option<String>,
+    revert_neighbor: Option<(ConId, bool)>,
 }
 
 /// Wraps a `WlDataSource` during a toplevel drag so releasing the mouse button with an attached toplevel
@@ -115,6 +139,10 @@ impl Source for ToplevelDragSource {
 
     fn metadata(&self) -> Option<SourceMetadata> {
         self.inner.metadata()
+    }
+
+    fn accepted(&self, mime_type: Option<String>) {
+        self.inner.accepted(mime_type);
     }
 
     fn choose_action(&self, action: DndAction) {
@@ -141,15 +169,21 @@ impl Source for ToplevelDragSource {
     }
 }
 
-/// Wraps smithay's `DnDGrab` to distinguish a button-release drop from an external cancel (Escape, lock).
+/// Wraps smithay's `DnDGrab` to distinguish a button-release drop from an external cancel (Escape, lock) and
+/// identify which `wl_data_source` this grab belongs to.
 pub struct ToplevelDndGrab {
     inner: DnDGrab<Ri3, ToplevelDragSource, PointerFocusTarget>,
     dropping: Arc<AtomicBool>,
+    source_id: ObjectId,
 }
 
 impl ToplevelDndGrab {
-    pub fn new(inner: DnDGrab<Ri3, ToplevelDragSource, PointerFocusTarget>, dropping: Arc<AtomicBool>) -> Self {
-        Self { inner, dropping }
+    pub fn new(
+        inner: DnDGrab<Ri3, ToplevelDragSource, PointerFocusTarget>,
+        dropping: Arc<AtomicBool>,
+        source_id: ObjectId,
+    ) -> Self {
+        Self { inner, dropping, source_id }
     }
 }
 
@@ -178,7 +212,9 @@ impl PointerGrab<Ri3> for ToplevelDndGrab {
         if event.state == ButtonState::Released && handle.current_pressed().is_empty() {
             self.dropping.store(true, Ordering::Relaxed);
         }
+        let prev = data.toplevel_drag.ending_source.replace(self.source_id.clone());
         self.inner.button(data, handle, event);
+        data.toplevel_drag.ending_source = prev;
     }
 
     fn axis(&mut self, data: &mut Ri3, handle: &mut PointerInnerHandle<'_, Ri3>, details: AxisFrame) {
@@ -226,7 +262,9 @@ impl PointerGrab<Ri3> for ToplevelDndGrab {
     }
 
     fn unset(&mut self, data: &mut Ri3) {
+        let prev = data.toplevel_drag.ending_source.replace(self.source_id.clone());
         self.inner.unset(data);
+        data.toplevel_drag.ending_source = prev;
     }
 }
 
@@ -238,20 +276,26 @@ impl ToplevelDrag {
         attached.surface.is_alive().then_some(&attached.surface)
     }
 
-    /// Starts a toplevel drag for `source` if an `xdg_toplevel_drag_v1` was created for it.
-    pub fn start(&mut self, source: &WlDataSource) -> Option<(ToplevelDragSource, Arc<AtomicBool>)> {
+    /// Prepares the wrapped source for `source` without changing `active` yet, so `pointer.set_grab` can cancel
+    /// any previously active drag before the new one becomes active.
+    pub fn prepare(&self, source: &WlDataSource) -> Option<(ToplevelDragSource, Arc<AtomicBool>, ObjectId)> {
         let id = source.id();
-        let entry = self.drags.get_mut(&id)?;
-        entry.phase = DragPhase::Active;
-        entry.has_attached.store(entry.attached.is_some(), Ordering::Relaxed);
-        self.active = Some(id);
+        let entry = self.drags.get(&id)?;
         let dropping = Arc::new(AtomicBool::new(false));
         let wrapped = ToplevelDragSource {
             inner: source.clone(),
             dropping: dropping.clone(),
             has_attached: entry.has_attached.clone(),
         };
-        Some((wrapped, dropping))
+        Some((wrapped, dropping, id))
+    }
+
+    /// Marks the prepared toplevel drag active once `pointer.set_grab` has installed its grab.
+    pub fn activate(&mut self, source_id: ObjectId) {
+        let Some(entry) = self.drags.get_mut(&source_id) else { return };
+        entry.phase = DragPhase::Active;
+        entry.has_attached.store(entry.attached.is_some(), Ordering::Relaxed);
+        self.active = Some(source_id);
     }
 
     /// Removes dead `wl_data_source` entries.
@@ -354,28 +398,11 @@ impl Ri3 {
         if let Some(end) = self.toplevel_drag.pending_end.take() {
             match end {
                 PendingEnd::Drop { attached, location } => {
-                    if !attached.was_floating
-                        && let Some(con) = self.surface_con(&attached.surface)
-                    {
-                        let (x, y) = (location.x.floor() as i32, location.y.floor() as i32);
-                        self.tree.tile_at(con, x, y, &Owner::User);
-                        self.apply_layout();
-                    }
+                    self.start_pending_drop(attached, location);
                 }
                 PendingEnd::Cancel { attached } => {
-                    if attached.existed_before
-                        && let Some(con) = self.surface_con(&attached.surface)
-                    {
-                        if attached.was_floating {
-                            if let Some(rect) = attached.revert_rect
-                                && let Some(fc) = self.tree.floating_con_of(con)
-                            {
-                                self.tree.floating_revert(fc, rect);
-                                self.apply_layout();
-                            }
-                        } else if self.tree.floating_disable(con, &Owner::User) {
-                            self.apply_layout();
-                        }
+                    if self.revert_cancelled_toplevel(attached) {
+                        self.apply_layout();
                     }
                 }
             }
@@ -387,8 +414,127 @@ impl Ri3 {
         }
     }
 
+    /// Sends `xdg_wm_base.ping` to the dropped window's client and defers tiling until `pong`, so a client that
+    /// absorbs and destroys the dragged window on `wl_data_device.drop` triggers no intermediate layout change.
+    fn start_pending_drop(&mut self, attached: Attached, location: Point<f64, Logical>) {
+        if attached.was_floating || self.surface_con(&attached.surface).is_none() {
+            return;
+        }
+        self.clear_pending_drop();
+        let shell_client = self
+            .xdg_shell_state
+            .toplevel_surfaces()
+            .iter()
+            .find(|t| t.wl_surface() == &attached.surface)
+            .map(|t| t.client());
+        let Some(client) = shell_client else { return };
+        match client.send_ping(SERIAL_COUNTER.next_serial()) {
+            Ok(()) | Err(PingError::PingAlreadyPending(_)) => {
+                let timer = self
+                    .loop_handle
+                    .insert_source(Timer::from_duration(DROP_PING_TIMEOUT), |_, _, state| {
+                        state.finish_pending_drop();
+                        TimeoutAction::Drop
+                    })
+                    .ok();
+                self.toplevel_drag.pending_drop = Some(PendingDrop {
+                    client,
+                    surface: attached.surface,
+                    location,
+                    timer,
+                });
+            }
+            Err(PingError::DeadSurface) => {}
+        }
+    }
+
+    /// Called from [`XdgShellHandler::client_pong`]: if we were waiting on this client after a toplevel drop,
+    /// tile the window now if it is still mapped.
+    pub fn toplevel_drag_pong(&mut self, client: &ShellClient) {
+        if self.toplevel_drag.pending_drop.as_ref().is_some_and(|p| p.client == *client) {
+            self.finish_pending_drop();
+        }
+    }
+
+    fn finish_pending_drop(&mut self) {
+        let Some(pending) = self.toplevel_drag.pending_drop.take() else { return };
+        if let Some(timer) = pending.timer {
+            self.loop_handle.remove(timer);
+        }
+        if let Some(con) = self.surface_con(&pending.surface) {
+            let (x, y) = (pending.location.x.floor() as i32, pending.location.y.floor() as i32);
+            self.tree.tile_at(con, x, y, &Owner::User);
+            self.apply_layout();
+        }
+    }
+
+    fn clear_pending_drop(&mut self) {
+        if let Some(pending) = self.toplevel_drag.pending_drop.take()
+            && let Some(timer) = pending.timer
+        {
+            self.loop_handle.remove(timer);
+        }
+    }
+
+    fn revert_cancelled_toplevel(&mut self, attached: Attached) -> bool {
+        if !attached.existed_before {
+            return false;
+        }
+        let Some(con) = self.surface_con(&attached.surface) else { return false };
+        if attached.was_floating {
+            if let Some(rect) = attached.revert_rect
+                && let Some(fc) = self.tree.floating_con_of(con)
+            {
+                self.tree.floating_revert(fc, rect);
+                return true;
+            }
+            false
+        } else {
+            self.tree
+                .tile_back(con, attached.revert_workspace.as_deref(), attached.revert_neighbor, &Owner::User)
+        }
+    }
+
+    /// Reverts any in-progress toplevel drag right before `restart::leave()` saves the tree, so a hot restart
+    /// mid-drag does not leave a temporarily-floated window floating in the successor.
+    pub fn cancel_active_toplevel_drag_for_restart(&mut self) {
+        let mut changed = false;
+        if let Some(active_id) = self.toplevel_drag.active.take()
+            && let Some(entry) = self.toplevel_drag.drags.get_mut(&active_id)
+        {
+            entry.phase = DragPhase::Ended;
+            entry.has_attached.store(false, Ordering::Relaxed);
+            if let Some(attached) = entry.attached.take() {
+                changed |= self.revert_cancelled_toplevel(attached);
+            }
+        }
+        if let Some(end) = self.toplevel_drag.pending_end.take() {
+            match end {
+                PendingEnd::Cancel { attached } => changed |= self.revert_cancelled_toplevel(attached),
+                PendingEnd::Drop { attached, location } => {
+                    if !attached.was_floating
+                        && let Some(con) = self.surface_con(&attached.surface)
+                    {
+                        let (x, y) = (location.x.floor() as i32, location.y.floor() as i32);
+                        changed |= self.tree.tile_at(con, x, y, &Owner::User);
+                    }
+                }
+            }
+        }
+        if self.toplevel_drag.pending_drop.is_some() {
+            self.finish_pending_drop();
+        }
+        if changed {
+            let usable = self.usable_areas();
+            self.tree.render(&usable);
+        }
+    }
+
     /// Detaches a toplevel when it is unmapped or destroyed.
     pub fn toplevel_drag_unmapped(&mut self, surface: &WlSurface) {
+        if self.toplevel_drag.pending_drop.as_ref().is_some_and(|p| p.surface == *surface) {
+            self.clear_pending_drop();
+        }
         for entry in self.toplevel_drag.drags.values_mut() {
             if entry.attached.as_ref().is_some_and(|a| a.surface == *surface) {
                 entry.attached = None;
@@ -400,7 +546,7 @@ impl Ri3 {
     /// Finishes an active toplevel drag on drop.
     /// Runs while smithay holds the pointer lock, so layout updates are deferred to [`Ri3::update_toplevel_drag`].
     pub fn toplevel_drag_dropped(&mut self, location: Point<f64, Logical>) {
-        let Some(active_id) = self.toplevel_drag.active.take() else { return };
+        let Some(active_id) = self.take_ending_active_drag() else { return };
         let Some(entry) = self.toplevel_drag.drags.get_mut(&active_id) else { return };
         entry.phase = DragPhase::Ended;
         entry.has_attached.store(false, Ordering::Relaxed);
@@ -412,13 +558,23 @@ impl Ri3 {
     /// Finishes an active toplevel drag on cancellation (Escape, lock, source gone).
     /// Runs while smithay holds the pointer lock, so layout updates are deferred to [`Ri3::update_toplevel_drag`].
     pub fn toplevel_drag_cancelled(&mut self) {
-        let Some(active_id) = self.toplevel_drag.active.take() else { return };
+        let Some(active_id) = self.take_ending_active_drag() else { return };
         let Some(entry) = self.toplevel_drag.drags.get_mut(&active_id) else { return };
         entry.phase = DragPhase::Ended;
         entry.has_attached.store(false, Ordering::Relaxed);
         if let Some(attached) = entry.attached.take() {
             self.toplevel_drag.pending_end = Some(PendingEnd::Cancel { attached });
         }
+    }
+
+    fn take_ending_active_drag(&mut self) -> Option<ObjectId> {
+        if let Some(ending) = self.toplevel_drag.ending_source.as_ref() {
+            if self.toplevel_drag.active.as_ref() == Some(ending) {
+                return self.toplevel_drag.active.take();
+            }
+            return None;
+        }
+        self.toplevel_drag.active.take()
     }
 
     /// Floats and positions an already-managed attached toplevel when the drag starts or `attach` arrives mid-drag.
@@ -432,6 +588,8 @@ impl Ri3 {
         let Some(con) = self.surface_con(&surface) else { return };
         let was_floating = self.tree.is_floating(con);
         let revert_rect = if was_floating { self.tree.floating_con_of(con).map(|fc| self.tree.get(fc).rect) } else { None };
+        let (revert_workspace, revert_neighbor) =
+            if was_floating { (None, None) } else { self.tree.tiling_location(con) };
         let current_size = self.tree.get(con).window_rect;
         if let Some(entry) = self.toplevel_drag.drags.get_mut(&active_id)
             && let Some(attached) = entry.attached.as_mut()
@@ -439,6 +597,8 @@ impl Ri3 {
             attached.was_floating = was_floating;
             attached.existed_before = true;
             attached.revert_rect = revert_rect;
+            attached.revert_workspace = revert_workspace;
+            attached.revert_neighbor = revert_neighbor;
         }
         if !was_floating && self.tree.floating_enable(con, false, &Owner::User) {
             self.tree.floating_resize_window(con, current_size.width, current_size.height);
@@ -566,6 +726,8 @@ impl Dispatch2<XdgToplevelDragV1, Ri3> for ToplevelDragData {
                     was_floating: false,
                     existed_before: false,
                     revert_rect: None,
+                    revert_workspace: None,
+                    revert_neighbor: None,
                 });
                 entry.has_attached.store(true, Ordering::Relaxed);
                 if entry.phase == DragPhase::Active {
