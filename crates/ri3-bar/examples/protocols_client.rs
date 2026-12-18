@@ -83,6 +83,12 @@ use wayland_protocols::wp::pointer_gestures::zv1::client::{
 };
 use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 use wayland_protocols::wp::security_context::v1::client::wp_security_context_manager_v1::WpSecurityContextManagerV1;
+use wayland_protocols::wp::tablet::zv2::client::{
+    zwp_tablet_manager_v2::ZwpTabletManagerV2,
+    zwp_tablet_seat_v2::{self, ZwpTabletSeatV2},
+    zwp_tablet_tool_v2::{self, ZwpTabletToolV2},
+    zwp_tablet_v2::{self, ZwpTabletV2},
+};
 use wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
 use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
 use wayland_protocols_wlr::gamma_control::v1::client::{
@@ -119,6 +125,7 @@ struct App {
     pointer: Option<wl_pointer::WlPointer>,
     warp: Option<(WpPointerWarpV1, f64, f64)>,
     gestures: Option<ZwpPointerGesturesV1>,
+    tablet_seat: Option<ZwpTabletSeatV2>,
     /// `timed`: the timer, how far ahead, and when the picture was sent.
     timer: Option<(WpCommitTimerV1, Duration)>,
     sent: Option<std::time::Instant>,
@@ -171,6 +178,7 @@ fn main() {
         pointer: None,
         warp: None,
         gestures: None,
+        tablet_seat: None,
         timer: None,
         sent: None,
         drawn: false,
@@ -248,6 +256,13 @@ fn main() {
             if let Some(pointer) = app.pointer.clone() {
                 app.follow_gestures(&qh, &pointer);
             }
+        }
+        Some("tablet") => {
+            let manager: ZwpTabletManagerV2 = globals.bind(&qh, 1..=1, Noop).expect("zwp_tablet_manager_v2");
+            let seat = app.seats.seats().next().expect("seat");
+            app.tablet_seat = Some(manager.get_tablet_seat(&seat, &qh, Tablet));
+            let window = app.new_window(&globals, &qh, &arg(1));
+            app.show(window);
         }
         Some("timed") => {
             let window = app.new_window(&globals, &qh, &arg(1));
@@ -722,6 +737,55 @@ impl Dispatch2<ZwpPointerGestureHoldV1, App> for Gesture {
         match event {
             Event::Begin { fingers, .. } => say(&format!("hold begin {fingers}")),
             Event::End { cancelled, .. } => say(&format!("hold end{}", if cancelled != 0 { " cancelled" } else { "" })),
+            _ => {}
+        }
+    }
+}
+
+struct Tablet;
+
+impl Dispatch2<ZwpTabletSeatV2, App> for Tablet {
+    fn event(&self, _: &mut App, _: &ZwpTabletSeatV2, event: zwp_tablet_seat_v2::Event, _: &Connection, _: &QueueHandle<App>) {
+        use zwp_tablet_seat_v2::Event;
+        match event {
+            Event::TabletAdded { .. } => say("tablet added"),
+            Event::ToolAdded { .. } => say("tool added"),
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(App, ZwpTabletSeatV2, [
+        zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE => (ZwpTabletV2, Tablet),
+        zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE => (ZwpTabletToolV2, Tablet),
+    ]);
+}
+
+impl Dispatch2<ZwpTabletV2, App> for Tablet {
+    fn event(&self, _: &mut App, _: &ZwpTabletV2, event: zwp_tablet_v2::Event, _: &Connection, _: &QueueHandle<App>) {
+        use zwp_tablet_v2::Event;
+        match event {
+            Event::Name { name } => say(&format!("tablet name {name}")),
+            Event::Done => say("tablet done"),
+            Event::Removed => say("tablet removed"),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch2<ZwpTabletToolV2, App> for Tablet {
+    fn event(&self, _: &mut App, _: &ZwpTabletToolV2, event: zwp_tablet_tool_v2::Event, _: &Connection, _: &QueueHandle<App>) {
+        use zwp_tablet_tool_v2::Event;
+        match event {
+            Event::Type { tool_type } => say(&format!("tool type {tool_type:?}")),
+            Event::ProximityIn { .. } => say("proximity_in"),
+            Event::ProximityOut => say("proximity_out"),
+            Event::Down { .. } => say("down"),
+            Event::Up => say("up"),
+            Event::Motion { x, y } => say(&format!("motion {:.0} {:.0}", x, y)),
+            Event::Pressure { pressure } => say(&format!("pressure {pressure}")),
+            Event::Tilt { tilt_x, tilt_y } => say(&format!("tilt {:.1} {:.1}", tilt_x, tilt_y)),
+            Event::Button { button, state, .. } => say(&format!("button {button} {state:?}")),
+            Event::Removed => say("tool removed"),
             _ => {}
         }
     }

@@ -60,6 +60,7 @@ use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::pointer_warp::{PointerWarpHandler, PointerWarpManager};
 use smithay::wayland::shell::xdg::ToplevelSurface;
 use smithay::wayland::shell::xdg::dialog::{ToplevelDialogHint, XdgDialogHandler, XdgDialogState};
+use smithay::wayland::tablet_manager::TabletManagerState;
 use smithay::wayland::xdg_system_bell::{XdgSystemBellHandler, XdgSystemBellState};
 use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as ContentType;
 use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
@@ -99,6 +100,7 @@ pub struct Protocols {
     _fixes: FixesState,
     _pointer_warp: PointerWarpManager,
     _pointer_gestures: PointerGesturesState,
+    _tablet_manager: TabletManagerState,
     _security_context: smithay::wayland::security_context::SecurityContextState,
 }
 
@@ -128,6 +130,7 @@ impl Protocols {
             _fixes: FixesState::new::<Ri3>(dh),
             _pointer_warp: PointerWarpManager::new::<Ri3>(dh),
             _pointer_gestures: PointerGesturesState::new::<Ri3>(dh),
+            _tablet_manager: TabletManagerState::new::<Ri3>(dh),
             _security_context: crate::security::create_global(dh),
         }
     }
@@ -145,9 +148,16 @@ impl ext_data_control::DataControlHandler for Ri3 {
     }
 }
 
-/// Needed by cursor-shape (tablet tools may set shapes too); ri3 has no tablet support yet.
 impl smithay::input::tablet::TabletSeatHandler for Ri3 {
     type ToolFocus = WlSurface;
+
+    fn tablet_tool_image(
+        &mut self,
+        _tool: &smithay::backend::input::TabletToolDescriptor,
+        image: smithay::input::pointer::CursorImageStatus,
+    ) {
+        self.set_cursor_image(image);
+    }
 }
 
 impl XdgForeignHandler for Ri3 {

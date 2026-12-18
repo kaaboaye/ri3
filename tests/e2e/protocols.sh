@@ -140,6 +140,10 @@ $P gestures touchpad >"$DIR/gestures" 2>&1 &
 wait_for touchpad
 check "touchpad gestures are offered" "$(node touchpad 1) $(cat "$DIR/gestures" | grep -c 'Error')" "1 0"
 $M '[app_id="protocols_client"] kill' >/dev/null
+$P tablet canvas >"$DIR/tablet" 2>&1 &
+wait_for canvas
+check "tablet-v2 is offered" "$(node canvas 1) $(cat "$DIR/tablet" | grep -c 'Error')" "1 0"
+$M '[app_id="protocols_client"] kill' >/dev/null
 
 rm -rf "$DIR"
 [ $fails = 0 ] && echo "all checks passed"

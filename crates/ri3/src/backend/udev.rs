@@ -1292,6 +1292,10 @@ impl Ri3 {
                     }
                     udev.keyboards.push(device.clone());
                 }
+                if device.has_capability(DeviceCapability::TabletTool) {
+                    use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
+                    self.seat.tablet_seat().add_wp_tablet(&self.display_handle, &TabletDescriptor::from(&*device));
+                }
                 udev.input_devices.push(device.clone());
                 let device = device.clone();
                 self.configure_input_device(device);
@@ -1299,6 +1303,14 @@ impl Ri3 {
             InputEvent::DeviceRemoved { device } => {
                 udev.keyboards.retain(|k| k != device);
                 udev.input_devices.retain(|k| k != device);
+                if device.has_capability(DeviceCapability::TabletTool) {
+                    use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
+                    let tablet_seat = self.seat.tablet_seat();
+                    tablet_seat.remove_tablet(&TabletDescriptor::from(&*device));
+                    if tablet_seat.count_tablets() == 0 {
+                        tablet_seat.clear_tools();
+                    }
+                }
                 udev.removed_inputs.push(device.sysname().to_string());
                 self.check_session_soon();
             }

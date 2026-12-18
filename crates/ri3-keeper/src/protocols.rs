@@ -159,7 +159,7 @@ pub fn keep(interface: &str, request: &'static str) -> Keep {
         ("wl_subsurface", "place_above" | "place_below") => Keep::AllLate,
         ("wl_subsurface", "set_sync" | "set_desync") => Keep::Last("sync"),
         // Belong to the event they answer.
-        ("wl_pointer", "set_cursor") | ("wp_cursor_shape_device_v1", "set_shape") => Keep::Nothing,
+        ("wl_pointer", "set_cursor") | ("wp_cursor_shape_device_v1", "set_shape") | ("zwp_tablet_tool_v2", "set_cursor") => Keep::Nothing,
         ("wl_data_device", "start_drag") | ("wl_data_offer" | "zwp_primary_selection_offer_v1", _) => Keep::Nothing,
         ("xdg_toplevel_drag_v1", _) => Keep::Nothing,
         // Keeping the pipe in `receive` would hide from the client that it has read everything.
@@ -207,6 +207,7 @@ pub fn farewell(interface: &str) -> Option<&'static str> {
         "zwlr_output_head_v1" | "zwlr_output_mode_v1" => "finished",
         "zwlr_output_configuration_v1" => "cancelled",
         "wp_presentation_feedback" => "discarded",
+        "zwp_tablet_v2" | "zwp_tablet_tool_v2" | "zwp_tablet_pad_v2" => "removed",
         _ => return None,
     })
 }
@@ -240,6 +241,7 @@ mod tests {
             "zwlr_output_manager_v1",
             "wp_presentation",
             "ext_workspace_manager_v1",
+            "zwp_tablet_manager_v2",
         ];
         for name in [
             "xdg_popup",
@@ -254,6 +256,9 @@ mod tests {
             "wp_presentation_feedback",
             "ext_workspace_handle_v1",
             "ext_workspace_group_handle_v1",
+            "zwp_tablet_v2",
+            "zwp_tablet_tool_v2",
+            "zwp_tablet_pad_v2",
         ] {
             let interface = managers.iter().find_map(|m| find(global(m).unwrap(), name, &mut Vec::new()));
             let interface = interface.unwrap_or_else(|| panic!("no interface {name}"));

@@ -110,8 +110,12 @@ impl Ri3 {
             InputEvent::GestureHoldEnd { event } => self.gesture(event.time(), |pointer, state, serial, time| {
                 pointer.gesture_hold_end(state, &GestureHoldEndEvent { serial, time, cancelled: event.cancelled() });
             }),
+            InputEvent::TabletToolProximity { event } => self.tablet_tool_proximity::<I>(event),
+            InputEvent::TabletToolAxis { event } => self.tablet_tool_axis::<I>(event),
+            InputEvent::TabletToolTip { event } => self.tablet_tool_tip::<I>(event),
+            InputEvent::TabletToolButton { event } => self.tablet_tool_button::<I>(event),
             // Not handled yet, but the user is there.
-            InputEvent::TouchDown { .. } | InputEvent::TabletToolTip { .. } => self.user_activity(true),
+            InputEvent::TouchDown { .. } => self.user_activity(true),
             _ => {}
         }
     }

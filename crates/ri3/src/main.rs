@@ -49,6 +49,7 @@ mod screenshot;
 mod shortcuts;
 mod stand_ins;
 mod state;
+mod tablet;
 mod text;
 mod tearing_control;
 mod text_input;

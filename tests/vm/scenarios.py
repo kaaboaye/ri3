@@ -803,6 +803,40 @@ def gestures(run):
     run.stop()
 
 
+def tablet(run):
+    """Stylus proximity, motion, pressure, tilt and buttons from a drawing tablet reach the window under the stylus."""
+    run.start()
+    client = "target/debug/examples/protocols_client"
+    run.msg(f"exec '{client} tablet canvas >/tmp/tablet'")
+    run.wait(lambda: "canvas" in run.windows())
+    said = lambda: run.sh("cat /tmp/tablet")
+    run.sh("python3 tests/vm/tablet.py stroke", root=True)
+    run.eventually("tablet announced", lambda: "tablet name ri3 test tablet" in said())
+    run.eventually("tool announced", lambda: "tool added" in said())
+    run.eventually("proximity in and out", lambda: "proximity_in" in said() and "proximity_out" in said())
+    run.eventually("tip down and up", lambda: "down" in said() and "up" in said())
+    run.eventually("motion received", lambda: "motion " in said())
+    run.eventually(
+        "non-zero pressure",
+        lambda: any(
+            line.startswith("pressure ") and int(line.split()[1]) > 0
+            for line in said().splitlines()
+        ),
+    )
+    run.eventually(
+        "non-zero tilt",
+        lambda: any(
+            line.startswith("tilt ") and any(abs(float(v)) > 0.5 for v in line.split()[1:3])
+            for line in said().splitlines()
+        ),
+    )
+    run.eventually(
+        "stylus button pressed and released",
+        lambda: "Pressed" in said() and "Released" in said() and "button 331" in said(),
+    )
+    run.stop()
+
+
 def crash(run):
     """ri3 dies without a chance to clean up."""
     # Plain ri3 also under RI3_VM_PROGRAM=ri3-session, which would start it again (that is `hung`).
@@ -1451,7 +1485,7 @@ END""", root=True)
 
 
 SCENARIOS = [xwayland_stuck, hung, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep, vt_switch,
-             lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, gestures, crash, restart, restart_apps,
+             lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, gestures, tablet, crash, restart, restart_apps,
              restart_apps_old, restart_input, restart_plain, restart_away, restart_never, app_shortcuts, screenshots,
              display_manager, start_errors]
 
