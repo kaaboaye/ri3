@@ -89,9 +89,6 @@ impl Ri3 {
 
     /// Fast path when only focus changed: updates the `activated` flag of affected handles without walking the tree.
     pub fn update_foreign_toplevel_focus(&mut self) {
-        if self.foreign_toplevels.managers.is_empty() {
-            return;
-        }
         let focused = self.tree.focused(&Owner::User).and_then(|con| self.user_window(con));
         for (&id, toplevel) in &mut self.foreign_toplevels.toplevels {
             let activated = focused == Some(id);

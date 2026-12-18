@@ -14,6 +14,9 @@ show() { sleep 0.3; echo "$1:"; $F list | sed 's/^/  /'; }
 
 foot -a editor -T one sh -c 'sleep 60' & sleep 0.7
 foot -a browser -T two sh -c 'sleep 60' & sleep 0.7
+# The pointer moves the focus while no taskbar listens: one that starts then sees that.
+/src/target/debug/examples/protocols_client vpointer abs 250 500 >/dev/null
+echo "a taskbar started after the pointer focused one sees as active: $($F list | sed -n 's/ (.*, activated.*//p')"
 $M 'workspace 2' >/dev/null
 xterm -T x11 -e sleep 60 & sleep 1.5
 show "windows, most recently used first"

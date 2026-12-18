@@ -1,7 +1,8 @@
+a taskbar started after the pointer focused one sees as active: one
 windows, most recently used first:
   x11 (XTerm), activated, on HEADLESS-1
-  two (browser), on HEADLESS-1
   one (editor), on HEADLESS-1
+  two (browser), on HEADLESS-1
   ext list: one, two, x11
 activated one: one has the focus
 fullscreen two:
