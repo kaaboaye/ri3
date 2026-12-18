@@ -16,6 +16,7 @@ upstream. Cargo.toml names the commit.
 | `xwayland/xwm: Set the sync request timeout without waiting for the X server` | each resize of an app with `_NET_WM_SYNC_REQUEST` waited twice for Xwayland's answer, and a stuck Xwayland stopped ri3 there | not reported yet |
 | `xwayland/xwm: Let the compositor hold back commits via _XWAYLAND_ALLOW_COMMITS` | non-sync X11 apps (such as xterm) committed an unredrawn buffer on `ConfigureWindow` and lost a frame to `wl_surface.frame` | not reported yet |
 | `xwayland: Allow creating XWaylandClientData for an externally managed Xwayland` | every ri3 under `ri3-session` left a defunct `Xwayland` stand-in child until Xwayland disconnected | not reported yet |
+| `wayland/shell/xdg: Ignore popup pre-commit hook after xdg_popup is destroyed` | committing a `wl_surface` after destroying its `xdg_popup` (Thunderbird, Chromium) logged `surface missing from known popups` | not reported yet |
 
 Other things ri3 does differently from smithay live in ri3 itself, for example text input and input methods
 (`crates/ri3/src/text_input.rs`, `input_method.rs`) and layout transactions.
