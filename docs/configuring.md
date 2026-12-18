@@ -35,6 +35,8 @@ When a monitor is unplugged or disconnects on sleep (common with DisplayPort), i
 
 `wlr-randr` and `kanshi` work via `wlr-output-management`; runtime changes persist until the next `reload`.
 
+Night light: `exec wlsunset -l LATITUDE -L LONGITUDE` (or `gammastep`, the Wayland successor of redshift) sets the monitors' gamma ramps through `wlr-gamma-control`, one program per monitor. The ramps survive a restart of ri3 and a visit to another console, and are reset when the program ends. Monitors without ramps (often in virtual machines) are left out.
+
 ### Tearing on input
 
 On a physical display, ri3 can show the first change after a key or mouse button press without waiting for the next refresh. This reduces latency but can show parts of two frames at once. The display must have been quiet for 100 ms and the change must follow the action within 100 ms. The first frame of an animation can qualify. Continuous updates use vsync, as do displays that cannot flip asynchronously.
@@ -75,7 +77,11 @@ Mouse interaction matches i3: clicking titlebars or tabs focuses windows, scroll
 
 Any key press cancels a window drag; application drag-and-drop (files, links) is cancelled only by `Escape` so workspace keybindings remain usable mid-drag. Games and 3D apps can lock or confine the pointer.
 
+A floating window follows its own header bar (GTK's, on Wayland and X11) as with `floating_modifier`; tiled windows stay where they are, as in i3. Touchpad swipes, pinches and holds go to the window under the pointer, which may use them (zooming, going back in a browser).
+
 ## Remote desktops and virtual machines
+
+This desktop can also be controlled from elsewhere: `wayvnc` (and other tools using `wlr-virtual-pointer` and a virtual keyboard, like `wlrctl`) move the pointer, click, scroll and type as the user would. Programs started inside an agent session that connect to your desktop instead of their own get neither.
 
 Applications displaying another desktop (such as Remmina or virt-manager) can request all keyboard input—including ri3's bindings—while focused via `keyboard-shortcuts-inhibit` (Wayland) or keyboard grabs (X11).
 
@@ -105,7 +111,7 @@ I3SOCK=$(ls "$XDG_RUNTIME_DIR"/ri3/ipc-socket.*) ri3-msg exec swaylock
 
 ## Screenshots, recording and the clipboard
 
-`grim` (full screen, `grim -o DP-1`, or a region with `grim -g "$(slurp)"`) and `wf-recorder` work via `wlr-screencopy` and `ext-image-copy-capture`. The pointer is not captured.
+`grim` (full screen, `grim -o DP-1`, or a region with `grim -g "$(slurp)"`) and `wf-recorder` work via `wlr-screencopy` and `ext-image-copy-capture`. The pointer is not captured. A single window, also while it is on another workspace or in a background tab: `grim -T ID` with the window's identifier from `ext-foreign-toplevel-list` (as `lswt` prints it); it comes without ri3's border, and not while the screen is locked.
 
 ```
 # Copy full screen or selected region to clipboard (Escape leaves clipboard unchanged)
@@ -155,11 +161,24 @@ Recommended flow: try `zwp_input_method_v2` first and fall back to `zwp_virtual_
 
 See [`crates/ri3-bar/examples/input_method_client.rs`](../crates/ri3-bar/examples/input_method_client.rs) for a working example (`type TEXT`). Known client quirks: `foot` can drop text arriving at the exact instant rapid output moves the cursor (4–9 of 200 insertions at 1000 cursor moves/s), and Chromium only reports an autofocused input field after a click or window focus change.
 
-Neither protocol is exposed inside agent sessions; use `ri3-agent type` there.
+Neither protocol, nor a virtual pointer, is exposed inside agent sessions; use `ri3-agent type` there.
 
 ## Launchers, window switchers and taskbars
 
 `rofi` (2.0 or later), `fuzzel` and `wofi` work as layer-shell overlays with keyboard focus. Window switchers (`rofi -show window`) and external taskbars (such as `waybar`) use `wlr-foreign-toplevel-management` and `ext-foreign-toplevel-list` to focus, close and fullscreen windows. Scratchpad windows appear as minimized, and minimizing a window moves it to the scratchpad. An agent session appears as a single window; windows inside it are not exposed.
+
+Other bars, docks and pagers see the workspaces through `ext-workspace` (waybar's `ext/workspaces`): one group per monitor in i3's order, which workspace each monitor shows and which are urgent. A click shows a workspace; a workspace can be moved to another monitor, and a new one made on a monitor (which shows it, as i3 has no empty hidden workspaces). X11 pagers, `wmctrl` and `xdotool` get the same through EWMH, as from i3. `ext-workspace` needs a `ri3-session` from the next login after the update.
+
+## Apps in a sandbox (Flatpak)
+
+Flatpak gives its apps a Wayland socket of their own (`security-context`). They get what they need for their windows, also all keys while they have the focus (`Super+Escape` takes them back), but nothing that would let them watch or act as you behind the desktop portal's back: no screen capture, no clipboard without a focused window, no list of windows or workspaces, no changes to the monitors (layout, power, gamma), no virtual keyboard, pointer or input method, no lock screen, no panels or other surfaces above windows. Screenshots, screen sharing and global shortcuts go through the portal, which asks. An app that needs one of these groups gets it by its app id:
+
+```
+# layer_shell, screen_capture, clipboard, windows, outputs, input or lock; one per line
+sandbox_allow org.example.Panel layer_shell
+```
+
+It applies to apps that connect after a `reload`. With `ri3-session`, sandboxed apps stay over a restart like others, which needs a `ri3-session` from the next login after the update. Programs started inside an agent session that connect to your desktop instead of their own are treated the same, without exceptions.
 
 ## Agent sessions
 
