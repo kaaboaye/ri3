@@ -8,8 +8,8 @@
 //! So every app that got agent input is asked to confirm it, after it: `xdg_wm_base.ping` on Wayland, which the app
 //! answers with `pong` once it has read everything before it, and `_NET_WM_PING` for X11 windows, which Xwayland
 //! passes on. One question is out per app at a time; what comes meanwhile is asked about when the answer is there.
-//! Replies to the agent's actions wait while an app has more than [`LIMIT`] input events it has not confirmed, so the
-//! agent never runs ahead of the app by more than that. What is typed waits the same way.
+//! Replies to the agent's actions wait while an app that got their input has more than [`LIMIT`] input events it has
+//! not confirmed, so the agent never runs ahead of the app by more than that. What is typed waits the same way.
 //!
 //! An app that ends (crashes, loses its connection) before it confirmed what it got, or with its windows still open
 //! within [`RECENT`] of the agent's input, leaves a note, `window_gone`: the agent hears that instead of success. GTK
@@ -34,9 +34,11 @@ use crate::focus::KeyboardFocusTarget;
 use crate::state::Ri3;
 use crate::windows::root_surface;
 
-/// Input events an app may have unconfirmed before the agent's next action waits: a few dozen key presses. Far below
-/// what fills a socket (each turn of ri3's event loop goes out on its own, which costs the socket ~1 KiB of its ~200).
-pub const LIMIT: u32 = 64;
+/// Input events an app may have unconfirmed before the agent's next action waits: some 60 key presses. Well below what
+/// fills a socket: each turn of ri3's event loop goes out on its own, which costs the socket ~1 KiB of its ~200, and
+/// an action is at least one event. Half as many made a batch of 500 keys to a GTK entry three times slower (139 ms
+/// instead of 46), twice as many gained a quarter.
+pub const LIMIT: u32 = 128;
 /// How long an app may take to confirm its input before the agent hears that it does not answer.
 pub const PATIENCE: Duration = Duration::from_secs(10);
 /// A new keymap (for characters the layout does not have) costs an app like this many events: it compiles it.
