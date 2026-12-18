@@ -486,7 +486,7 @@ impl Ri3 {
         if reply["success"] == true {
             reply["settled"] = json!(settled);
             // The picture shows what is left of a window that went away with input it did not take.
-            if let Some(note) = self.agent.acks.take_gone() {
+            if let Some(note) = self.agent.acks.take_gone_or_crash() {
                 reply["window_gone"] = json!(note);
             }
             if let Some(timings) = reply.get_mut("_timings").and_then(Value::as_object_mut) {
@@ -535,7 +535,8 @@ impl Ri3 {
 
     /// The reply, once it can go.
     fn input_wait_reply(&mut self, wait: &InputWait, now: Instant) -> Option<Value> {
-        if let Some(note) = self.agent.acks.take_gone() {
+        let acks = &mut self.agent.acks;
+        if let Some(note) = if wait.all { acks.take_gone_or_crash() } else { acks.take_gone() } {
             return Some(Failure::new("window_gone", note).reply());
         }
         if wait.typed
@@ -619,7 +620,7 @@ impl Ri3 {
     }
 
     fn idle_decision(&mut self, wait: &mut IdleWait, now: Instant) -> Option<Value> {
-        if let Some(note) = self.agent.acks.take_gone() {
+        if let Some(note) = self.agent.acks.take_gone_or_crash() {
             return Some(Failure::new("window_gone", note).reply());
         }
         self.track_idle_focus(wait, now);

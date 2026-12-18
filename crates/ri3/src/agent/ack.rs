@@ -11,10 +11,11 @@
 //! Replies to the agent's actions wait while an app that got their input has more than [`LIMIT`] input events it has
 //! not confirmed, so the agent never runs ahead of the app by more than that. What is typed waits the same way.
 //!
-//! An app that ends (crashes, loses its connection) before it confirmed what it got, or within [`RECENT`] of the
-//! agent's input without closing a window of its own since, leaves a note, `window_gone`: the agent hears that instead
-//! of success, at the latest with its next input. GTK can answer before it handles the key it crashes on. An app that
-//! quits because of a key closes its windows first.
+//! An app that ends (crashes, loses its connection) before it confirmed what it got leaves a note, `window_gone`: the
+//! agent hears that instead of success, at the latest with its next input. One that ends within [`RECENT`] of the
+//! agent's input without closing a window of its own since (GTK can answer before it handles the key it crashes on)
+//! fails only what waits at the end of the batch: it may as well have been ended from outside. An app that quits
+//! because of a key closes its windows first.
 //!
 //! X11: Xwayland reads ri3's Wayland events and the window manager's requests on two connections, so a `_NET_WM_PING`
 //! may overtake the keys before it. An answer only confirms what came before the question before it, so X11 windows
@@ -134,6 +135,9 @@ pub struct Acks {
     recipients: Vec<Recipient>,
     /// The note of a window that went away with input it never confirmed.
     gone: Option<String>,
+    /// The note of one that went away right after it confirmed input: for what waits at the end of a batch only, as
+    /// the app may have been ended from outside.
+    crash: Option<String>,
     /// Timestamps of X11 pings: unique, never 0.
     stamp: u32,
     /// When all input was confirmed last.
@@ -164,6 +168,7 @@ impl Acks {
 
     /// An input action begins: its recipients are those whose pace it goes at.
     pub fn begin_action(&mut self) -> u64 {
+        self.crash = None;
         self.action += 1;
         self.action
     }
@@ -192,6 +197,11 @@ impl Acks {
     /// The note of a window that went away with unconfirmed input, once.
     pub fn take_gone(&mut self) -> Option<String> {
         self.gone.take()
+    }
+
+    /// The same at the end of a batch, also of one that went away right after it took its input.
+    pub fn take_gone_or_crash(&mut self) -> Option<String> {
+        self.gone.take().or_else(|| self.crash.take())
     }
 
     /// Whether every app that got input lately was asked `rounds` times in a row without new input in between.
@@ -402,12 +412,17 @@ impl Ri3 {
         // key it crashes on), or quit without closing its windows.
         let crashed = recipient.recent() && recipient.closed_at.is_none_or(|closed| closed < recipient.touched_at);
         // X11 windows close without their app ending; only a Wayland app that ends is a loss.
-        if (recipient.unconfirmed() > 0 || crashed) && matches!(peer, Peer::Wayland(_)) {
-            acks.gone = Some(format!(
+        let note = || {
+            format!(
                 "the window {} went away with its app, before or right after it took your input: the app crashed or \
                  lost its connection (or quit without closing its windows). Take a screenshot to see what is there now",
                 recipient.name
-            ));
+            )
+        };
+        if matches!(peer, Peer::Wayland(_)) && recipient.unconfirmed() > 0 {
+            acks.gone = Some(note());
+        } else if matches!(peer, Peer::Wayland(_)) && crashed {
+            acks.crash = Some(note());
         }
         self.note_confirmed();
     }
