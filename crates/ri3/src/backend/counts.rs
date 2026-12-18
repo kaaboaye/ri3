@@ -1,8 +1,9 @@
 //! What each monitor was sent since ri3 started, for `ri3-msg -t frames`: how many frames, and how many of them made ri3
 //! draw the picture (the primary plane) again rather than only move the pointer on its own plane or show a window's own
 //! buffer. `tests/perf/suite.py` compares them between workloads and runs (a pointer that moves over a window should
-//! not redraw anything), and `./health` tells by `pointer_motions` whether the mouse moved while it looked. Counting
-//! costs next to nothing, so it is always on.
+//! not redraw anything), and `./health` tells by `pointer_motions` whether the mouse moved while it looked. `turns`
+//! counts the turns of the event loop, with every backend: ri3 that waits for something should not keep turning.
+//! Counting costs next to nothing, so it is always on.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -64,9 +65,15 @@ impl Planes {
 impl crate::state::Ri3 {
     /// Answers `ri3-msg -t frames`. Only monitors driven by ri3 itself (the `udev` backend) are counted.
     pub fn frames_reply(&self) -> Vec<u8> {
+        #[derive(Serialize)]
+        struct Reply<'a> {
+            #[serde(flatten)]
+            counts: &'a Counts,
+            turns: u64,
+        }
         let empty = Counts::default();
         let counts = match &self.backend { super::Backend::Udev(udev) => &udev.counts, _ => &empty };
-        serde_json::to_vec(counts).expect("frame counts serialize")
+        serde_json::to_vec(&Reply { counts, turns: self.loop_turns }).expect("frame counts serialize")
     }
 }
 

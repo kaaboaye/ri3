@@ -98,6 +98,8 @@ pub struct Ri3 {
     /// Rectangles drawn above everything (drop target and resize indicators while dragging), absolute logical.
     pub overlays: Vec<(Rect, [f32; 4])>,
     pub frame_clock: FrameClock,
+    /// Turns of the event loop since ri3 started, for `ri3-msg -t frames`: what waits on time alone should cost few.
+    pub loop_turns: u64,
 
     pub config: LoadedConfig,
     /// The `-c` path, kept for `reload`.
@@ -345,6 +347,7 @@ impl Ri3 {
             layout_changed: false,
             overlays: Vec::new(),
             frame_clock,
+            loop_turns: 0,
             config,
             config_path_override: options.config.clone(),
             binding_mode: "default".into(),
@@ -434,6 +437,7 @@ impl Ri3 {
 
     /// Runs after every event loop iteration.
     pub fn after_dispatch(&mut self) {
+        self.loop_turns += 1;
         self.next_ipc_turn();
         if self.watchdog.as_ref().is_some_and(|w| w.take_ended()) {
             self.show_message("Xwayland stopped answering, so ri3 ended it to go on. X11 apps lost their windows.");
