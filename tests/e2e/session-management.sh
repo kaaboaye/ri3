@@ -34,6 +34,10 @@ if not walk(json.load(sys.stdin)): print('none')
 "
 }
 
+win_open() {
+    [ "$(win_state "$1")" != none ] && echo yes || echo no
+}
+
 # 1. Protocol error enforcement.
 check "in_use error" "error in_use ok" sh -c "$C error in_use 2>/dev/null | tail -1"
 check "already_mapped error" "error already_mapped ok" sh -c "$C error already_mapped 2>/dev/null | tail -1"
@@ -46,7 +50,7 @@ $C open launch new add main sess-win <"$work/in1" >"$work/out1" &
 exec 3>"$work/in1"
 check "session created" "yes" sh -c "grep -q '^created ' '$work/out1' && echo yes || echo no"
 sid=$(awk '/^created /{print $2; exit}' "$work/out1")
-check "window opens" "yes" sh -c "[ \"\$(win_state sess-win)\" != none ] && echo yes || echo no"
+check "window opens" "yes" win_open sess-win
 $M '[title="^sess-win$"] move container to workspace 3; workspace 3; [title="^sess-win$"] floating enable, resize set 500 350, move position 200 120' >/dev/null
 sleep 0.3
 saved_state=$(win_state sess-win)
@@ -67,6 +71,14 @@ exec 4>"$work/in2"
 check "session restored event" "restored" sh -c "grep -m1 '^restored$' '$work/out2'"
 check "toplevel restored before configure" "toplevel_restored before_configure" sh -c "grep -m1 '^toplevel_restored ' '$work/out2'"
 check "restored workspace and geometry" "$saved_state" win_state sess-win2
+
+# Hide via null buffer commit, re-map, and verify session tracking + rename still work.
+echo "hide" >&4
+check "window 2 hidden" "none" win_state sess-win2
+echo "show" >&4
+check "window 2 shown again" "yes" win_open sess-win2
+$M '[title="^sess-win2$"] move container to workspace 3; workspace 3; [title="^sess-win2$"] floating enable, resize set 500 350, move position 200 120' >/dev/null
+sleep 0.2
 
 # Rename toplevel while active and verify the new name persists.
 echo "rename renamed-main" >&4

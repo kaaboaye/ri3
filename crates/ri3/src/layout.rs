@@ -198,6 +198,7 @@ impl Ri3 {
             self.timings.queued();
             self.layouts.transactions.queue(Rc::new(layout));
             self.start_layouts();
+            self.sync_xdg_sessions();
         } else if !self.layouts.transactions.is_in_flight() {
             // Nothing moved, but an X11 client may have changed its own geometry: put it back.
             self.configure_windows(&layout, &layout, Instant::now());
@@ -205,7 +206,6 @@ impl Ri3 {
         self.update_foreign_toplevels();
         self.update_ewmh();
         self.update_ext_workspaces();
-        self.sync_xdg_sessions();
     }
 
     /// Starts the queued layout, unless another one is still waiting for its windows.

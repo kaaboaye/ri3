@@ -205,14 +205,19 @@ impl Ri3 {
         crate::ext_workspace::create_global(&dh);
         crate::tearing_control::create_global(&dh);
         crate::toplevel_drag::create_global(&dh);
-        crate::session_management::create_global(&dh);
-        let session_management = crate::session_management::SessionManagement::load();
+        let session_store_path = if options.agent.is_some() || matches!(options.backend, BackendKind::Nested | BackendKind::Winit) {
+            None
+        } else {
+            Some(crate::session_management::SessionStore::path())
+        };
+        let session_management = crate::session_management::SessionManagement::load(session_store_path);
         let foreign_toplevels = crate::foreign_toplevel::ForeignToplevels::new(&dh);
         let screencopy = crate::screencopy::Screencopy::new(&dh);
         let output_power = crate::output_power::OutputPower::new(&dh);
         let shortcuts = crate::shortcuts::Shortcuts::new(&dh);
         // In an agent session the agent types, and writes into text fields.
         if options.agent.is_none() {
+            crate::session_management::create_global(&dh);
             crate::virtual_keyboard::create_global(&dh);
             crate::virtual_pointer::create_global(&dh);
             crate::gamma::create_global(&dh);

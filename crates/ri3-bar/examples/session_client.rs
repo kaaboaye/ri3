@@ -72,6 +72,7 @@ struct App {
     session: Option<XdgSessionV1>,
     toplevel_session: Option<XdgToplevelSessionV1>,
     session_id: Option<String>,
+    title: String,
     configured: bool,
     exit: bool,
 }
@@ -97,6 +98,7 @@ fn main() {
         session: None,
         toplevel_session: None,
         session_id: None,
+        title: String::new(),
         configured: false,
         exit: false,
     };
@@ -117,6 +119,7 @@ fn main() {
             let action = args.get(3).map(String::as_str).expect("action");
             let name = args.get(4).cloned().expect("name");
             let title = args.get(5).cloned().expect("title");
+            app.title = title.clone();
 
             let session = manager.get_session(reason, sid, &qh, SessionEvents);
             let window = app.xdg.create_window(app.compositor.create_surface(&qh), WindowDecorations::RequestServer, &qh);
@@ -142,13 +145,29 @@ fn main() {
             });
 
             let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("event loop");
+            let flush_conn = conn.clone();
             WaylandSource::new(conn, queue).insert(event_loop.handle()).expect("wayland source");
             event_loop
                 .handle()
-                .insert_source(rx, |event, _, app| {
+                .insert_source(rx, move |event, _, app| {
                     let channel::Event::Msg(line) = event else { return };
                     let mut parts = line.split_whitespace();
                     match parts.next() {
+                        Some("hide") => {
+                            if let Some(w) = &app.window {
+                                w.wl_surface().attach(None, 0, 0);
+                                w.wl_surface().commit();
+                                say("hidden");
+                            }
+                        }
+                        Some("show") => {
+                            if let Some(w) = &app.window {
+                                w.set_title(&app.title);
+                                w.set_app_id("session_client");
+                                w.commit();
+                                say("shown");
+                            }
+                        }
                         Some("rename") => {
                             if let (Some(ts), Some(new_name)) = (&app.toplevel_session, parts.next()) {
                                 ts.rename(new_name.into());
@@ -170,6 +189,7 @@ fn main() {
                         Some("quit") => app.exit = true,
                         _ => {}
                     }
+                    let _ = flush_conn.flush();
                 })
                 .expect("stdin channel");
 

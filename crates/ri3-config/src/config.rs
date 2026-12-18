@@ -40,7 +40,16 @@ use crate::parser::ConfigError;
 /// What `sandbox_allow` can allow: layer-shell surfaces (panels, launchers), screen capture without the portal, the
 /// clipboard without a focused window (data control), the list of windows and workspaces, the monitors (layout, power,
 /// gamma), making input (virtual keyboard and pointer, input methods), locking the screen.
-pub const SANDBOX_CAPABILITIES: [&str; 7] = ["layer_shell", "screen_capture", "clipboard", "windows", "outputs", "input", "lock"];
+pub const SANDBOX_CAPABILITIES: [&str; 8] = [
+    "layer_shell",
+    "screen_capture",
+    "clipboard",
+    "windows",
+    "outputs",
+    "input",
+    "lock",
+    "session_management",
+];
 
 /// Everything an i3 config can set. [`Config::default`] holds i3's defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]

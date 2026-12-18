@@ -176,7 +176,7 @@ Other bars, docks and pagers see the workspaces through `ext-workspace` (waybar'
 Flatpak gives its apps a Wayland socket of their own (`security-context`). They get what they need for their windows, also all keys while they have the focus (`Super+Escape` takes them back), but nothing that would let them watch or act as you behind the desktop portal's back: no screen capture, no clipboard without a focused window, no list of windows or workspaces, no changes to the monitors (layout, power, gamma), no virtual keyboard, pointer or input method, no lock screen, no panels or other surfaces above windows. Screenshots, screen sharing and global shortcuts go through the portal, which asks. An app that needs one of these groups gets it by its app id:
 
 ```
-# layer_shell, screen_capture, clipboard, windows, outputs, input or lock; one per line
+# layer_shell, screen_capture, clipboard, windows, outputs, input, lock or session_management; one per line
 sandbox_allow org.example.Panel layer_shell
 ```
 

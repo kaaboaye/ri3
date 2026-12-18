@@ -417,3 +417,26 @@ fn restore_session_placement_restores_workspace_and_floating_rect() {
     let fc = tree.floating_con_of(con).unwrap();
     assert_eq!(tree.get(fc).rect, Rect::new(100, 80, 420, 310));
 }
+
+#[test]
+fn restore_session_placement_does_not_move_existing_workspace_between_outputs() {
+    let (mut tree, out1) = tree_with_output();
+    let out2 = tree.add_output("OUT-2", Rect::new(1000, 0, 1000, 800), Owner::User);
+    // Workspace "2" already lives on OUT-2.
+    let ws2 = tree.workspace_named(&Owner::User, "2").expect("OUT-2 creates workspace 2");
+    assert_eq!(tree.output_of(ws2), Some(out2));
+
+    let con = tree.manage(window(1));
+    // Saved session claims workspace "2" was on OUT-1: window goes to "2", but "2" stays on OUT-2.
+    tree.restore_session_placement(con, Some("2"), Some("OUT-1"), false, None, false, false, &Owner::User);
+    assert_eq!(tree.workspace_of(con), Some(ws2));
+    assert_eq!(tree.output_of(ws2), Some(out2));
+
+    // A brand-new workspace "9" is created on the saved output OUT-2.
+    let con2 = tree.manage(window(2));
+    tree.restore_session_placement(con2, Some("9"), Some("OUT-2"), false, None, false, false, &Owner::User);
+    let ws9 = tree.workspace_of(con2).unwrap();
+    assert_eq!(tree.get(ws9).name(), "9");
+    assert_eq!(tree.output_of(ws9), Some(out2));
+    assert_eq!(tree.output_of(tree.workspace_named(&Owner::User, "1").unwrap()), Some(out1));
+}

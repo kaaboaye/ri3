@@ -788,3 +788,23 @@ fn a_sandbox_socket_stays_with_the_keeper() {
     let asked = w.restart();
     assert!(!asked.iter().any(|m| m.contains("security_context_v1")), "{asked:?}");
 }
+
+#[test]
+fn replaced_session_does_not_get_a_second_replaced_on_restart() {
+    let mut w = World::new();
+    w.bind(9, "xdg_session_manager_v1");
+    w.request(9, "get_session", &[new(10), n(1), Arg::Str(None)]);
+    w.server();
+    let server_session = w.on_server(10);
+    w.event(server_session, "created", &[s("sess-1")]);
+    w.event(server_session, "replaced", &[]);
+    assert_eq!(w.client(), [r#"xdg_session_v1@10.created("sess-1")"#, "xdg_session_v1@10.replaced()"]);
+
+    // After a restart the keeper must not emit a second `replaced` on the already-replaced session.
+    w.restart();
+    let events = w.client();
+    assert!(
+        !events.iter().any(|e| e.contains("replaced")),
+        "duplicate replaced emitted on restart: {events:?}"
+    );
+}

@@ -80,6 +80,7 @@ pub enum Capability {
     Outputs,
     Input,
     Lock,
+    SessionManagement,
 }
 
 impl Capability {
@@ -93,6 +94,7 @@ impl Capability {
             "outputs" => Capability::Outputs,
             "input" => Capability::Input,
             "lock" => Capability::Lock,
+            "session_management" => Capability::SessionManagement,
             _ => return None,
         })
     }

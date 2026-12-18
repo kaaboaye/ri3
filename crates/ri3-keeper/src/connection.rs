@@ -509,6 +509,7 @@ impl Connection {
                 }
             }
             ("zwp_keyboard_shortcuts_inhibitor_v1", event) => *target.detail.borrow_mut() = Detail::HasShortcuts(event == "active"),
+            ("xdg_session_v1", "replaced") => target.lost.set(true),
             (_, "cancelled") => self.forget_source(&target),
             ("wl_data_source", "dnd_finished") => self.drag = None,
             ("ext_idle_notification_v1", event) => *target.detail.borrow_mut() = Detail::Idle(event == "idled"),
@@ -692,6 +693,9 @@ impl Connection {
     fn part(&mut self, object: &Rc<Object>) {
         if object.ended.get() {
             return self.confirm_end(object);
+        }
+        if object.lost.get() {
+            return;
         }
         if let Some(event) = farewell(object.interface.name) {
             object.lost.set(true);

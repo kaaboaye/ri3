@@ -193,13 +193,17 @@ impl Tree {
             return;
         }
         if let Some(ws_name) = workspace {
-            let target_ws = self.get_or_create_workspace(ws_name, owner);
-            if let Some(out_name) = output
+            // Only honor the saved output when creating the workspace anew; never relocate an existing
+            // workspace (which may already hold other user windows on another output).
+            let target_ws = if let Some(existing) = self.workspace_named(owner, ws_name) {
+                existing
+            } else if let Some(out_name) = output
                 && let Some(out_con) = self.output_named(out_name, owner)
-                && self.output_of(target_ws) != Some(out_con)
             {
-                self.move_workspace_to_output(target_ws, out_con);
-            }
+                self.create_workspace(ws_name, out_con)
+            } else {
+                self.get_or_create_workspace(ws_name, owner)
+            };
             if self.workspace_of(con) != Some(target_ws) {
                 self.move_con_to_workspace(con, target_ws, false, false, owner);
             }

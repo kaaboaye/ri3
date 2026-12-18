@@ -304,6 +304,8 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.start_handover();
 
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;
+    state.sync_xdg_sessions();
+    state.session_management.save_if_dirty();
     state.end_portals();
     state.stop_nagbars();
     if state.restarting {
