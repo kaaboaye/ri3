@@ -122,12 +122,15 @@ Run them like every benchmark here while the machine is quiet, and where other a
 - `--profile OPERATION,...` (`all`) runs `perf record` on the window manager and display server of each side during
   those operations only, into `target/perf/DESKTOP-CLIENTS.data`; `--profile-event cache-misses` samples cache misses
   instead of cycles. Programs the window manager starts meanwhile are recorded too: `perf report --comm ri3`. Rust
-  frames need the DWARF call graphs it records by default; pixman and the kernel show their symbols.
+  frames need the DWARF call graphs it records by default (`--profile-call-graph none` for symbols alone); unwinding
+  stops in pixman's assembly. Two perf records side by side (i3 and ri3) have to share what a user may lock for their
+  buffers: `--profile-mmap-pages 32` by default, more with `--only ri3` and DWARF (512), or samples get lost.
 - `--json` has all of it. Each operation: `work: {wm: {...}, clients: {...}}`, `span` (ms from the command to the
   finished picture), `pixels` (how many changed, estimated from every eighth row) and `events` (the set counted).
   The names, the same in tests/vm: `cpu_ms`, `instructions`, `cycles`, `cache_misses`, `l1_misses`, `llc_misses`,
   `tlb_misses`, `wakeups`, `faults`, `anon_mb`, `allocs`, `alloc_bytes`; also `cache_references`, `l1_loads`,
-  `llc_loads`, `l1i_misses`, `branch_misses`, `migrations`, `major_faults`, `rss_mb`, `frees`.
+  `llc_loads`, `l1i_misses`, `branch_misses`, `migrations`, `major_faults`, `rss_mb`, `frees`, and `waited_ms`, how
+  long the threads could have run but waited for a processor: other work on the machine.
 
 Permissions. Docker lets `perf_event_open` through only with `CAP_PERFMON`. `RI3_PERF=1 ./dev …` adds it for that one
 command, and `CAP_SYSLOG` so that perf can read the kernel's symbols; `capsh` hands both on to the image's user as
@@ -154,7 +157,8 @@ exits with 1 if ri3 regressed (`baseline.py`). For each operation it compares th
 finished picture, ri3's CPU time, instructions and wakeups, the clients' instructions (what they do because of ri3)
 and, doing nothing, ri3's CPU time, instructions and wakeups. Something regressed if it is over the baseline by more
 than its limit (`LIMITS`), and also over the baseline scaled by how i3 did in the same run, so that a busy machine,
-which slows both, does not count. Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from
+which slows both, does not count. Times count only from rounds in which nobody waited for a processor (`waited_ms`
+under 0.5 ms); an operation with fewer than four such rounds has its times left out, and the check says so. Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from
 what it needs: a budget the baseline kept has to be kept; `baseline.py budgets RUN.json` lists the rest.
 
 The budgets go by what pixman needs on this machine's performance cores for a 1920x1080 picture: 1.6 M instructions

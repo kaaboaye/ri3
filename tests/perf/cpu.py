@@ -50,6 +50,7 @@ GROUPS = ("wm", "clients")
 #   tlb_misses                  data loads that missed the TLB
 #   allocs, alloc_bytes, frees  calls of malloc and its relatives, the bytes asked for, calls of free (--allocations)
 #   rss_mb, anon_mb             memory: resident, and what the program allocated itself (Anonymous, as ./health)
+#   waited_ms                   time its threads could have run but waited for a processor (others were busy on it)
 SOFTWARE = {"cpu_ms": 1, "wakeups": 3, "migrations": 4, "faults": 2, "major_faults": 6}
 HARDWARE = {
     "instructions": (0, 1), "cycles": (0, 0), "branch_misses": (0, 5), "cache_references": (0, 2),
@@ -284,12 +285,28 @@ class Counting:
             self.last[index] = {name: value / (1e6 if name == "cpu_ms" else 1) for name, value in zip(names, values)}
             for name, value in self.last[index].items():
                 counted[(group, name)] = counted.get((group, name), 0) + value
-        return {"time": time.monotonic(), "perf": counted, "proc": self.proc_snapshot() if self.proc else None}
+        return {"time": time.monotonic(), "perf": counted, "proc": self.proc_snapshot() if self.proc else None,
+                "waited": self.waited()}
+
+    def waited(self):
+        """{(group, tid): ns its threads waited for a processor}, from /proc: whether the machine was busy."""
+        found = {}
+        for pid, name in self.find().items():
+            for tid in threads(pid):
+                try:
+                    with open(f"/proc/{pid}/task/{tid}/schedstat") as file:
+                        found[(self.group_of(name), tid)] = int(file.read().split()[1])
+                except (OSError, ValueError, IndexError):
+                    continue
+        return found
 
     def difference(self, before, after):
         work = {}
         for (group, name), value in after["perf"].items():
             work.setdefault(group, {})[name] = max(0, value - before["perf"].get((group, name), 0))
+        for key, value in after.get("waited", {}).items():
+            group = work.setdefault(key[0], {})
+            group["waited_ms"] = group.get("waited_ms", 0) + max(0, value - before["waited"].get(key, 0)) / 1e6
         if after["proc"] is not None:
             for key, values in after["proc"].items():
                 old = before["proc"].get(key, {})
@@ -381,7 +398,7 @@ def raise_capabilities():
 class Profile:
     """perf record of some processes, enabled only while something interesting happens."""
 
-    def __init__(self, pids, path, event, call_graph, frequency):
+    def __init__(self, pids, path, event, call_graph, frequency, pages):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self.directory = tempfile.mkdtemp(prefix="ri3-profile-")
         control, ack = f"{self.directory}/control", f"{self.directory}/ack"
@@ -390,7 +407,7 @@ class Profile:
         self.control, self.ack = os.open(control, os.O_RDWR), os.open(ack, os.O_RDWR)
         self.path, self.error = path, None
         self.process = subprocess.Popen(
-            ["perf", "record", "-D", "-1", "--control", f"fifo:{control},{ack}", "-e", event, "-F", str(frequency),
+            ["perf", "record", "-D", "-1", "--control", f"fifo:{control},{ack}", "-e", event, "-F", str(frequency), "-m", str(pages),
              *(["--call-graph", call_graph] if call_graph != "none" else []), "-o", path, "-p", ",".join(map(str, pids))],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(f"{self.directory}/log", "w"),
             preexec_fn=raise_capabilities)
@@ -412,7 +429,7 @@ class Profile:
         except subprocess.TimeoutExpired:
             self.process.kill()
         error = self.error or "\n".join(line for line in open(f"{self.directory}/log").read().splitlines()
-                                        if not line.startswith("[ perf record:") and "Events disabled" not in line)
+                                        if not line.startswith("[ perf record:") and not line.startswith("Events "))
         for fd in (self.control, self.ack):
             os.close(fd)
         shutil.rmtree(self.directory, ignore_errors=True)
@@ -436,6 +453,9 @@ def add_arguments(parser):
     group.add_argument("--profile-event", default="cycles", help="what perf record samples, e.g. cache-misses")
     group.add_argument("--profile-call-graph", default="dwarf,16384", help="perf record --call-graph (none: without)")
     group.add_argument("--profile-frequency", type=int, default=20000)
+    # Each perf record locks its buffers in memory, one per processor; all of a user's together may take 516 kB a
+    # processor (perf_event_mlock_kb), so that i3's and ri3's fit side by side.
+    group.add_argument("--profile-mmap-pages", type=int, default=32, help="perf record -m: buffer pages per processor")
     group.add_argument("--profile-dir", default=f"{ROOT}/target/perf", help="perf record writes DESKTOP-CLIENTS.data here")
 
 
@@ -492,7 +512,8 @@ class Work:
             time.sleep(0.2)
             servers = [pid for pid, name in self.find().items() if name in SERVERS and os.path.exists(f"/proc/{pid}")]
             path = f"{options.profile_dir}/{desktop.which}-{clients}.data"
-            self.profile = Profile(servers, path, options.profile_event, options.profile_call_graph, options.profile_frequency)
+            self.profile = Profile(servers, path, options.profile_event, options.profile_call_graph, options.profile_frequency,
+                                   options.profile_mmap_pages)
             self.exclude.add(self.profile.process.pid)
 
     def find(self):

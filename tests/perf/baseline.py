@@ -67,17 +67,33 @@ def round4(value):
     return None if value is None else float(f"{value:.4g}")
 
 
+# Times only count from rounds in which ri3 and its clients (or i3, Xvfb and theirs) did not wait for a processor for
+# longer than this (ms): on a machine busy with other work they say nothing about ri3. Without enough such rounds the
+# times of an operation are not compared.
+WAITED = 0.5
+QUIET_ROUNDS = 4
+
+
+def waited(r):
+    return sum(values.get("waited_ms", 0) for values in (r.get("work") or {}).values())
+
+
 def summarize(results):
     """{"clients/operation": {desktop: {metric: typical value}}}, and {"clients/idle": ...} per second."""
-    found = {}
+    found, quiet = {}, {}
+    for r in results:
+        if r.get("operation") not in (None, "memory", "idle") and waited(r) <= WAITED:
+            key = (r["clients"], r["operation"], r["desktop"])
+            quiet[key] = quiet.get(key, 0) + 1
     for r in results:
         if r.get("operation") in (None, "memory"):
             continue
         key = f"{r['clients']}/{r['operation']}"
         metrics = found.setdefault(key, {}).setdefault(r["desktop"], {})
         if r.get("times"):
-            metrics.setdefault("first", []).append(r["times"][0])
-            metrics.setdefault("final", []).append(r["times"][1])
+            if waited(r) <= WAITED and quiet.get((r["clients"], r["operation"], r["desktop"]), 0) >= QUIET_ROUNDS:
+                metrics.setdefault("first", []).append(r["times"][0])
+                metrics.setdefault("final", []).append(r["times"][1])
         elif "times" in r:
             metrics.setdefault("nothing", []).append(1)
         for group, values in (r.get("work") or {}).items():
@@ -145,7 +161,11 @@ def check(results, path, who=WHO):
         if desktop == who and (key, metric) not in kept:
             problems.append(f"{key}: {metric} {show(metric, value)}, budget {show(metric, limit)}")
     compared = sum(1 for key in baseline["values"] if now.get(key, {}).get(who))
+    busy = sum(1 for key, desktops in baseline["values"].items()
+               if "final" in desktops.get(who, {}) and now.get(key, {}).get(who) and "final" not in now[key][who])
     print(f"\n{who} against {path} ({baseline.get('made', '')}): {compared} operations compared")
+    if busy:
+        print(f"the times of {busy} not: in too many rounds ri3 or its clients waited for a processor (a busy machine)")
     for problem in problems:
         print(f"! {problem}")
     if not compared:
