@@ -8,22 +8,19 @@ use std::rc::Rc;
 use ri3_config::config::{Config, TitleAlign};
 use ri3_tree::snapshot::{Item, Role, Side, Snapshot, Title};
 use ri3_tree::{ConId, Rect};
-use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
 use smithay::backend::renderer::element::surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree};
 use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::element::utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement};
 use smithay::backend::renderer::element::{Element, Kind};
-use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData, with_renderer_surface_state};
-use smithay::backend::renderer::{ExportMem, ImportAll, ImportMem, Renderer, Texture};
+use smithay::backend::renderer::utils::{RendererSurfaceStateUserData, with_renderer_surface_state};
+use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
 use smithay::desktop::{PopupManager, Window};
 use smithay::output::Output;
-use smithay::reexports::wayland_server::Resource;
-use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Buffer as BufferCoord, Logical, Physical, Point, Rectangle, Scale, Size};
+use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
 use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::wlr_layer::Layer;
@@ -277,7 +274,7 @@ impl Scene<'_> {
     /// The elements of `output`, front to back.
     pub fn output_elements<R>(&mut self, renderer: &mut R, output: &Output) -> Vec<OutputElements<R>>
     where
-        R: Renderer + ImportAll + ImportMem + ExportMem,
+        R: Renderer + ImportAll + ImportMem,
         R::TextureId: Send + Clone + Texture + 'static,
     {
         if self.lock.locked {
@@ -390,7 +387,7 @@ pub fn push_window<R>(
     release: bool,
     elements: &mut Vec<OutputElements<R>>,
 ) where
-    R: Renderer + ImportAll + ImportMem + ExportMem,
+    R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + Texture + 'static,
 {
     let Some(surface) = window.wl_surface() else { return };
@@ -429,17 +426,17 @@ pub fn push_window<R>(
     }
 }
 
-/// Cached background color and reusable solid-color buffers for filling uncovered space while a window has not drawn a
-/// larger size yet.
+/// Reusable solid-color buffers for filling uncovered space of a `wl_shm` window while it has not drawn a larger size
+/// yet.
 #[derive(Default)]
 struct WindowFill {
-    color: Option<(ObjectId, CommitCounter, [f32; 4])>,
     right: SolidColorBuffer,
     bottom: SolidColorBuffer,
 }
 
-/// Fills what `contents` (the part of a window that is drawn) leaves free on the right and at the bottom of `place`,
-/// using the window's dominant interior color.
+/// Fills what `contents` (the part of a window that is drawn) leaves free on the right and at the bottom of `place`.
+/// For `wl_shm` buffers this samples a 9×9 interior grid in CPU memory; for GPU/dmabuf textures it stretches a single
+/// interior pixel on the GPU without any CPU↔GPU readback.
 #[allow(clippy::too_many_arguments)]
 fn push_background_fill<R>(
     renderer: &mut R,
@@ -452,7 +449,7 @@ fn push_background_fill<R>(
     place: Rectangle<i32, Physical>,
     elements: &mut Vec<OutputElements<R>>,
 ) where
-    R: Renderer + ImportAll + ImportMem + ExportMem,
+    R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + Texture + 'static,
 {
     let free = place.size - contents.size;
@@ -460,26 +457,9 @@ fn push_background_fill<R>(
         return;
     }
     let content = content_surface(surface, window.geometry().loc, drawn);
-    let commit = with_renderer_surface_state(&content, |state| state.current_commit()).unwrap_or_default();
-    let content_id = content.id();
-
-    window.user_data().insert_if_missing(|| RefCell::new(WindowFill::default()));
-    let mut fill = window.user_data().get::<RefCell<WindowFill>>().expect("just inserted").borrow_mut();
-
-    let color = match &fill.color {
-        Some((id, c, color)) if *id == content_id && *c == commit => Some(*color),
-        _ => {
-            let sampled = sample_shm_background(&content).or_else(|| sample_texture_background(renderer, &content));
-            if let Some(color) = sampled {
-                fill.color = Some((content_id, commit, color));
-                Some(color)
-            } else {
-                fill.color.as_ref().map(|(_, _, color)| *color)
-            }
-        }
-    };
-
-    if let Some(color) = color {
+    if let Some(color) = sample_shm_background(&content) {
+        window.user_data().insert_if_missing(|| RefCell::new(WindowFill::default()));
+        let mut fill = window.user_data().get::<RefCell<WindowFill>>().expect("just inserted").borrow_mut();
         if free.w > 0 {
             let loc = Point::from((contents.loc.x + contents.size.w, place.loc.y));
             fill.right.update((free.w, place.size.h), color);
@@ -505,7 +485,8 @@ fn push_background_fill<R>(
         return;
     }
 
-    // Unreadable external GPU texture with no cached color yet: enlarge a single interior pixel so it stays flat.
+    // Non-SHM (GPU/dmabuf) texture: enlarge a single interior pixel on the GPU without any readback stall. Pick inside
+    // the body (75%, 75%) to skip top toolbars/menubars and right-edge scrollbars, matching the SHM grid's interior.
     let sample_at = contents.loc + Point::from((contents.size.w * 3 / 4, contents.size.h * 3 / 4));
     let pixel = Rectangle::new(sample_at, (1, 1).into());
     let strips = [
@@ -578,43 +559,6 @@ fn sample_shm_background(surface: &WlSurface) -> Option<[f32; 4]> {
     })
     .ok()
     .flatten()
-}
-
-/// Samples a small interior patch from a GPU texture when the buffer is not SHM (cached per commit).
-fn sample_texture_background<R>(renderer: &mut R, surface: &WlSurface) -> Option<[f32; 4]>
-where
-    R: Renderer + ExportMem,
-    R::TextureId: Clone + Texture + 'static,
-{
-    let texture = with_renderer_surface_state(surface, |state| {
-        state.texture::<R::TextureId>(renderer.context_id()).cloned()
-    })
-    .flatten()?;
-    if !renderer.can_read_texture(&texture).unwrap_or(false) {
-        return None;
-    }
-    let has_alpha = !matches!(
-        texture.format(),
-        Some(Fourcc::Xrgb8888 | Fourcc::Xbgr8888 | Fourcc::Rgbx8888 | Fourcc::Bgrx8888 | Fourcc::Xrgb2101010 | Fourcc::Xbgr2101010)
-    );
-    let size = texture.size();
-    if size.w <= 0 || size.h <= 0 {
-        return None;
-    }
-    let (pw, ph) = (size.w.min(32), size.h.min(32));
-    let px = ((size.w - pw) * 55 / 100).max(0);
-    let py = ((size.h - ph) * 55 / 100).max(0);
-    let region: Rectangle<i32, BufferCoord> = Rectangle::new((px, py).into(), (pw, ph).into());
-    let mapping = renderer.copy_texture(&texture, region, Fourcc::Abgr8888).ok()?;
-    let map_size = mapping.size();
-    let bytes = renderer.map_texture(&mapping).ok()?;
-    let (w, h) = (map_size.w as usize, map_size.h as usize);
-    if w == 0 || h == 0 || bytes.len() < w * h * 4 {
-        return None;
-    }
-    let stride = bytes.len() / h;
-    let order = if has_alpha { PixelOrder::Rgba } else { PixelOrder::Rgbx };
-    sample_grid(bytes, w, h, stride, order)
 }
 
 #[derive(Clone, Copy)]

@@ -82,8 +82,8 @@ impl WinitBackend {
         let size = self.backend.window_size();
         let age = self.backend.buffer_age().unwrap_or(0);
         {
-            let elements = scene.output_elements(self.backend.renderer(), &self.output);
             let Ok((renderer, mut framebuffer)) = self.backend.bind() else { return };
+            let elements = scene.output_elements(renderer, &self.output);
             if let Err(err) = self.damage_tracker.render_output(renderer, &mut framebuffer, age, &elements, CLEAR_COLOR) {
                 tracing::warn!(?err, "render failed");
             }
