@@ -362,19 +362,24 @@ i3 with Xorg breaks some of these too: see "Where i3 does more than it needs".
 
 ### Noise
 
-The guest's CPU times depend on how busy the host is: its processors' clocks, threads that share a core with the
-guest's, caches. In the first full runs the same 4 s of the same workload took 42 to 156 ms a second of ri3's CPU time
-(`pointer-terminal-1000`, six windows), 1.5 to 1.9 times the median at worst for both desktops; windows in which the host
-took the guest's processors away (`system.steal_ms`) were the slow ones. What is counted barely moves: frames, redraws
-and redrawn pixels within 5 %, wakeups within 10 % (not while idle: a handful a second). Hence:
+The guest's CPU times depend on how busy the host is: its processors' clocks, other threads on the same cores (this
+machine runs several agents' builds and benchmarks at once), caches. The same 4 s of `pointer-terminal-1000` took 42 to
+156 ms a second of ri3's CPU time within one full run, the medians of two full runs were 90 and 128, those of quick runs
+on the same code 41 to 66; i3's numbers move as much. Windows in which the host took the guest's processors away
+(`system.steal_ms`) are among the slow ones, but not all slow ones have steal. What is counted barely moves: frames,
+redraws and redrawn pixels within 5 %, wakeups within 10 % (not while idle: a handful a second). Hence:
 
 - A window in which the host took more than 40 ms a second from the guest (`STEAL`) is measured again, up to as many
   more times as were asked for; the medians are of the quiet ones (`noisy` in the JSON counts the others).
-- CPU times have wide limits against the baseline (1.6 times), what is counted tight ones. A regression in CPU time alone
-  of less than about half is not seen; one that draws more, wakes up more or sends more frames is.
-- The processor's counters (`wm.instructions`) would barely depend on the host: with `kvm.enable_pmu=1` on the host, the
-  suite counts them and checks them within 15 %.
-- Ten `--quick --check` runs on an unchanged `main` passed: see "Where ri3 stands".
+- CPU times have wide limits against the baseline (twice), what is counted tight ones. Two deliberate regressions on
+  2026-12-18: the pointer drawn into the picture instead of on its plane failed `--quick --check` in three workloads
+  (`primary_redraws` 0.5 → 60 a second); 400 µs of extra work per pointer event failed it in four (ri3's own CPU time
+  four to five times the baseline); 100 µs per event (1.2 to 1.6 times the baseline here) passed. A regression in CPU
+  time alone must about double it to be seen, one that draws more, wakes up more or sends more frames is seen at once.
+- The processor's counters would barely depend on the host: with `kvm.enable_pmu=1` on the host (`perf` is in the
+  guest), the suite counts `wm.instructions` and checks them within 15 %, which would catch 100 µs per event.
+- Ten `--quick --check` runs of an unchanged ri3 (`main` at 6811481) against this baseline passed, with other agents'
+  builds and benchmarks running meanwhile.
 
 ### Where ri3 stands
 
