@@ -303,7 +303,11 @@ class Xvfb:
 
     def stop(self):
         self.process.terminate()
-        self.process.wait()
+        try:
+            self.process.wait(5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
         os.unlink(self.claim)
 
 
@@ -323,8 +327,15 @@ class I3(Session):
         env = {**os.environ, "DISPLAY": self.display, "XDG_RUNTIME_DIR": directory}
         env.pop("I3SOCK", None)
         with open(f"{directory}/log", "w") as log:
-            self.process = subprocess.Popen(["i3", "-c", self.config, "-V"], env=env, stdout=log, stderr=log)
+            # RI3_FUZZ_I3_DEBUG=1 (with RI3_FUZZ_KEEP=1): i3's debug log too, to see why it did something.
+            debug = ["-d", "all"] if os.environ.get("RI3_FUZZ_I3_DEBUG") else []
+            self.process = subprocess.Popen(["i3", "-c", self.config, "-V", *debug], env=env, stdout=log, stderr=log)
         self.connect()
+        # i3 warps the pointer at its start to an output a workspace was moved to while the outputs came up
+        # (workspace_show, i3/src/workspace.c:557-560), after it chose the focused output by where the pointer was
+        # (main.c:990-1008): the pointer is then on another output than the focus. Both start with it in the corner.
+        self.sync_client.pointer(*POINTER)
+        self.sync_client.sync()
         self.settle()
 
     def output_names(self):

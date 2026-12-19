@@ -2,7 +2,8 @@
 """Runs random sequences of commands and windows in the real i3 and in ri3, and shows the shortest one that ends differently.
 
     i3diff.py --seconds 60 [--seed 1] [--jobs 4] [--steps 40] [--x11 0.3] [--restarts 0.2]    look for differences
-    i3diff.py --replay case.json [--keep]                                                 one case, step by step
+    i3diff.py --replay case.json                                                          one case, step by step
+    i3diff.py --show 133 [--x11 …]                                                       the case of one seed, step by step
 """
 import argparse
 import collections
@@ -56,9 +57,14 @@ def look(wm, x11):
 def differences(i3, ri3):
     found = compare.trees(i3["tree"], ri3["tree"])
     if not found:
-        stale_fs = compare.stale_fs_rect_workspaces(i3["tree"])
-        i3_ws = compare.workspaces(*i3["raw_workspaces"], compare.mismatched_urgent_workspaces(i3["tree"]), stale_fs)
-        ri3_ws = compare.workspaces(*ri3["raw_workspaces"], None, stale_fs)
+        fixed = compare.mismatched_urgent_workspaces(i3["tree"])
+        not_laid_out = compare.workspaces_not_laid_out(i3["tree"])
+        i3_ws = compare.workspaces(*i3["raw_workspaces"], fixed, not_laid_out)
+        ri3_ws = compare.workspaces(*ri3["raw_workspaces"], None, not_laid_out)
+        if i3_ws == ri3_ws and compare.workspaces(*i3["raw_workspaces"], fixed) != compare.workspaces(*ri3["raw_workspaces"]):
+            compare.USED["workspaces: the rectangle of one with a fullscreen window is not compared"] += 1
+        if i3_ws == ri3_ws and compare.workspaces(*i3["raw_workspaces"], None, not_laid_out) != ri3_ws:
+            compare.USED["i3's urgent flag of a workspace disagrees with its windows (i3/src/con.c:1348, 1483)"] += 1
         if i3_ws != ri3_ws:
             found.append(compare.Difference("workspaces", "workspaces", i3_ws, ri3_ws))
     for key in ("outputs", "marks", "mode"):
@@ -67,11 +73,32 @@ def differences(i3, ri3):
     return found + (compare.events(i3["events"], ri3["events"], compare.focus_is_covered(i3["tree"]), compare.any_window_focused(i3["tree"])) if not found else [])
 
 
+# A command that lays out the tree in i3 and changes nothing: criteria that match no window (cmd_border sets
+# needs_tree_render all the same, i3/src/commands.c:696-724).
+LAY_OUT = '[con_mark="^i3diff layout$"] border none'
+
+
+def laid_out_again(wms, states, x11):
+    """Some commands of i3 forget to lay out the tree: `workspace` and `workspace number` for the one it is on end global
+    fullscreen and return (i3/src/commands.c:863, 879-881, 916-921), `resize` returns when a later window cannot be
+    resized after it resized the ones before (commands.c:552-580). What i3 shows changes only with the next command that
+    lays out. When i3 and ri3 differ only in where things are, both lay
+    out once more. Returns the new states if they agree then, else None."""
+    again = []
+    for wm, state in zip(wms, states):
+        wm.command(LAY_OUT)
+        wm.settle()
+        new = look(wm, x11)
+        new["events"] = state["events"] + new["events"]
+        again.append(new)
+    return None if differences(*again) else again
+
 class Result:
     """Where a case went apart: after which step, and how."""
 
     def __init__(self, step=None, found=(), signature=None, log="", excuse=None):
         self.step, self.found, self.signature, self.log, self.excuse = step, found, signature, log, excuse
+        self.used = dict(compare.USED)
 
 
 def signature(found):
@@ -84,6 +111,7 @@ def signature(found):
 def run(case, verbose=False, steps_done=None):
     """Runs a case in both. Returns a Result whose signature is None if they agreed to the end."""
     directory = new_directory()
+    compare.USED.clear()
     i3 = ri3 = None
     try:
         # i3 leaves nothing behind: one that fails here is a bug of the test.
@@ -105,6 +133,11 @@ def run(case, verbose=False, steps_done=None):
                 found = compare.replies(*replies) if replies[0] is not None or replies[1] is not None else []
                 states = [look(wm, case.get("x11", False)) for wm in (i3, ri3)]
                 found += differences(*states)
+                if found and {d.field for d in found} <= {"rect", "deco_rect", "window_rect", "workspaces", "events"}:
+                    again = laid_out_again((i3, ri3), states, case.get("x11", False))
+                    if again:
+                        compare.USED["i3 had not laid out the tree after the step yet (i3/src/commands.c:879-881, 916-921, 571, 578)"] += 1
+                        found, states = [], again
                 if verbose:
                     print(f"{step:3} {json.dumps(what, ensure_ascii=False)}\n      i3  {compare.picture(states[0]['tree'])}")
                     if compare.picture(states[0]["tree"]) != compare.picture(states[1]["tree"]):
@@ -112,7 +145,7 @@ def run(case, verbose=False, steps_done=None):
                 if steps_done is not None:
                     steps_done.value += 1
                 if found:
-                    excuse = compare.excuse(what, case, found, states[0]["tree"], states[1]["tree"])
+                    excuse = compare.excuse(what, case, found, states[0]["tree"], states[1]["tree"], at=step)
                     return Result(step, found, None, excuse=excuse) if excuse else Result(step, found, signature(found))
                 if "panicked at" in ri3.log():
                     raise Died("panic")
@@ -235,12 +268,19 @@ def main():
     parser.add_argument("--kinds", type=int, default=12, help="how many kinds of differences to show")
     parser.add_argument("--out", default="/src/target/fuzz")
     parser.add_argument("--replay")
+    parser.add_argument("--show", type=int, help="run the case of this seed step by step")
     options = parser.parse_args()
-    if options.replay:
-        case = json.load(open(options.replay))
+    if options.replay or options.show is not None:
+        case = json.load(open(options.replay)) if options.replay else case_for(options.show, options)
+        if options.show is not None:
+            os.makedirs(options.out, exist_ok=True)
+            json.dump(case, open(f"{options.out}/seed-{options.show}.json", "w"), indent=1, ensure_ascii=False)
+            describe(case, None)
         result = run(case, verbose=True)
         for difference in result.found:
             print(f"  ! {difference}")
+        if result.excuse:
+            print(f"excused: {result.excuse}")
         print(result.log or ("they agree" if result.signature is None else ""))
         return 0 if result.signature is None else 1
 
@@ -252,6 +292,7 @@ def main():
     for w in workers:
         w.start()
     kinds, excused, good, broken = collections.defaultdict(list), collections.Counter(), 0, []
+    used, used_seeds = collections.Counter(), collections.defaultdict(list)
     while any(w.is_alive() for w in workers) or not results.empty():
         try:
             seed, case, result = results.get(timeout=0.2)
@@ -259,8 +300,13 @@ def main():
             continue
         if case is None:
             broken.append((seed, result))
-        elif result.excuse:
+            continue
+        for reason in result.used:
+            used[reason] += 1
+            used_seeds[reason].append(seed)
+        if result.excuse:
             excused[result.excuse] += 1
+            used_seeds[result.excuse].append(seed)
         elif result.signature is None:
             good += 1
         else:
@@ -269,7 +315,11 @@ def main():
     print(f"{good + different + excused.total()} cases, {steps_done.value} steps, seeds from {options.seed}: {good} the same to the end, "
           f"{excused.total()} until an intended difference, {different} not")
     for reason, count in excused.most_common():
-        print(f"  {count} times: {reason}")
+        print(f"  {count} times (seeds {sorted(used_seeds[reason])[:8]}): {reason}")
+    if used:
+        print("allowed differences within a tree, by cases that needed them:")
+        for reason, count in used.most_common():
+            print(f"  {count} cases (seeds {sorted(used_seeds[reason])[:8]}): {reason}")
     for seed, text in broken:
         print(f"the test itself failed with seed {seed}: {text}")
     found = sorted(kinds.items(), key=lambda k: -len(k[1]))[: options.kinds]

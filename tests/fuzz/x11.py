@@ -187,8 +187,9 @@ class X11:
     def withdraw(self, window):
         """Unmaps a window the way toolkits do: the message is for a window manager that has it unmapped already."""
         self.unmap(window)
-        event = struct.pack("<BxHIIB11x", UNMAP_NOTIFY, 0, self.root, window, 0) + bytes(4)
-        self.request(25, 0, struct.pack("<II", self.root, 1 << 19 | 1 << 20) + event[:32])
+        # An event is 32 bytes: a shorter one makes the request too short, and the server drops it (BadLength).
+        event = struct.pack("<BxHIIB19x", UNMAP_NOTIFY, 0, self.root, window, 0)
+        self.request(25, 0, struct.pack("<II", self.root, 1 << 19 | 1 << 20) + event)
 
     def destroy(self, window):
         self.request(4, 0, struct.pack("<I", window))
