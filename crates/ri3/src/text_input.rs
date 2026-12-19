@@ -168,6 +168,7 @@ impl Ri3 {
                 _ => {}
             }
         }
+        let had_text_activity = self.agent_name.is_some() && (change.surrounding.is_some() || change.cursor.is_some());
         match change.enable {
             // One at a time: the app has to switch the other one off first.
             Some(true) if is_active || fields.active.is_none() => {
@@ -180,6 +181,9 @@ impl Ri3 {
             }
             None if is_active => self.input_method.tell(change),
             _ => {}
+        }
+        if had_text_activity {
+            self.agent_text_activity();
         }
     }
 }

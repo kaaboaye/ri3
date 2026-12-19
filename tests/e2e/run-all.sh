@@ -98,6 +98,9 @@ run browser 1280x720 test.config $(agent browser)
 run agent-typing 1280x720 test.config $(agent agent-typing)
 run agent-input 1280x800 test.config $(agent agent-input)
 run agent-timers 1280x800 test.config $(agent agent-timers)
+wrapper="dbus-run-session --"
+run agent-mcp 1280x720 test.config
+wrapper=""
 # Services a session must not start, on a bus like the user's.
 wrapper="env XDG_DATA_HOME=/tmp/ri3-e2e/session-data dbus-run-session --"
 run session 1280x720 test.config

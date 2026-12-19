@@ -36,8 +36,54 @@ pub const QUIET_AFTER_INPUT: Duration = Duration::from_millis(40);
 /// typed in the background, and only take a submit once they are done: GTK's file chooser ignores Return and its Save
 /// button for ~0.2 s after a name was typed, and shows nothing of that.
 const IDLE_QUIET: Duration = Duration::from_millis(250);
-/// Maximum time settling waits (e.g. during continuous animations or an unresponsive client).
+/// Maximum time settling waits for small actions (e.g. during continuous animations or an unresponsive client).
 pub const STILL_AT_MOST: Duration = Duration::from_secs(2);
+/// Input event threshold below which settling uses the fast baseline timings without burst adaptation.
+const SMALL_BURST: u32 = 64;
+/// Multi-process browsers (Chromium, Firefox, Electron) confirm Wayland pings in their browser process while their
+/// renderer process is still draining queued input.
+fn is_multiprocess_browser(app_id: Option<&str>) -> bool {
+    let Some(id) = app_id else { return false };
+    let lower = id.to_ascii_lowercase();
+    [
+        "chromium", "chrome", "brave", "vivaldi", "opera", "edge", "firefox", "librewolf", "waterfox", "zen",
+        "electron", "epiphany",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Cap adaptive quiet below typical 500 ms text-caret blink periods so focused editors can settle cleanly.
+const ADAPTIVE_QUIET_CAP: Duration = Duration::from_millis(420);
+
+/// Adaptive `(window, quiet, deadline_extra, require_update)` for settling given the current burst state.
+fn adaptive_settle_params(
+    mode: SettleMode,
+    burst_events: u32,
+    max_gap: Duration,
+    browser: bool,
+) -> (Duration, Duration, Duration, bool) {
+    let base_window = mode.window();
+    let base_quiet = mode.quiet();
+    if burst_events <= SMALL_BURST {
+        return (base_window, base_quiet, Duration::ZERO, false);
+    }
+    let excess = u64::from(burst_events - SMALL_BURST);
+    // Allow enough time after the browser process acked for a multi-process renderer to drain queued events and paint.
+    let burst_window = Duration::from_millis((180 + excess / 2).min(1500));
+    let cadence_quiet = max_gap.saturating_mul(2).min(ADAPTIVE_QUIET_CAP);
+    let burst_quiet = Duration::from_millis((80 + excess / 10).min(ADAPTIVE_QUIET_CAP.as_millis() as u64));
+    let deadline_extra = Duration::from_millis((excess / 2).min(6000));
+    // For heavy bursts in multi-process browsers, do not claim `settled: true` before at least one frame or text-input
+    // update arrives after the burst (otherwise a stalled renderer that has not painted yet would look "quiet").
+    let require_update = browser && burst_events >= 200;
+    (
+        base_window.max(burst_window),
+        base_quiet.max(cadence_quiet).max(burst_quiet),
+        deadline_extra,
+        require_update,
+    )
+}
 /// Default timeout for `wait_for_window` and `wait_for_change`.
 const DEFAULT_WAIT_TIMEOUT: f64 = 5.0;
 
@@ -143,6 +189,8 @@ struct IdleWait {
     timeout_s: f64,
     /// How long nothing may be drawn.
     quiet: Duration,
+    /// Whether the caller explicitly specified `quiet` (otherwise adapts to heavy input bursts).
+    custom_quiet: bool,
     /// Before Return after typing (`ri3-agent` does that on its own): only dialogs wait for quiet, and not getting it
     /// is no failure.
     submit: bool,
@@ -468,6 +516,24 @@ impl Ri3 {
         None
     }
 
+    /// Resets `quiet_since` on active `wait_for_idle` waiters when renderer text-input activity arrives.
+    pub(super) fn mark_idle_waits_active(&mut self, now: Instant) {
+        for wait in &mut self.agent.waits.pending {
+            if let WaitKind::Idle(idle) = &mut wait.kind {
+                idle.quiet_since = now;
+            }
+        }
+    }
+
+    fn focused_is_browser(&self) -> bool {
+        let app_id = self
+            .tree
+            .focused(&Owner::User)
+            .and_then(|con| self.tree.get(con).window.as_ref())
+            .and_then(|w| w.class.as_deref());
+        is_multiprocess_browser(app_id)
+    }
+
     /// Starts a settled `screenshot` or `zoom` request. Returns `Some(reply)` immediately if already settled,
     /// or `None` once queued for an asynchronous reply.
     pub(super) fn start_settled_shot(
@@ -479,7 +545,13 @@ impl Ri3 {
         release: Value,
     ) -> Option<Value> {
         let now = Instant::now();
-        let wait = SettleWait { started: now, deadline: now + STILL_AT_MOST, mode, shot, release };
+        let (_, _, deadline_extra, _) = adaptive_settle_params(
+            mode,
+            self.agent.burst.events,
+            self.agent.burst.max_gap,
+            self.focused_is_browser(),
+        );
+        let wait = SettleWait { started: now, deadline: now + STILL_AT_MOST + deadline_extra, mode, shot, release };
         if let Decision::Done(outcome) = self.evaluate_settle(&wait, now) {
             return Some(self.finish_settled_shot(&wait, outcome, 0));
         }
@@ -505,16 +577,36 @@ impl Ri3 {
             (Some(action), Some(taken)) => Some(action.max(taken)),
             (action, _) => action,
         };
-        let (window, quiet) = (wait.mode.window(), wait.mode.quiet());
+        let (window, quiet, _, require_update) = adaptive_settle_params(
+            wait.mode,
+            self.agent.burst.events,
+            self.agent.burst.max_gap,
+            self.focused_is_browser(),
+        );
         let input_acked = !self.agent.acks.pending() && !self.agent.acks.outstanding();
+        let waiting_for_renderer = require_update && self.agent.burst.updates_after_input == 0;
         let drawing = self.needs_redraw
             || !self.damaged_outputs.is_empty()
             || self.frame_clock.is_scheduled()
             || now < self.agent.changed + quiet;
-        settle_decision(now, wait.deadline, self.busy(), self.agent.changed, reaction_from, window, quiet, input_acked, drawing)
+        settle_decision(
+            now,
+            wait.deadline,
+            self.busy(),
+            self.agent.changed,
+            reaction_from,
+            window,
+            quiet,
+            input_acked,
+            drawing,
+            waiting_for_renderer,
+        )
     }
 
     fn finish_settled_shot(&mut self, wait: &SettleWait, outcome: SettleOutcome, settle_us: u64) -> Value {
+        if outcome.settled {
+            self.agent.burst.reset();
+        }
         let mut reply = match wait.shot {
             ShotKind::Screenshot { scale } => self.agent_screenshot(scale, &wait.release),
             ShotKind::Zoom(region) => self.agent_zoom(region, &wait.release),
@@ -645,6 +737,7 @@ impl Ri3 {
             Ok(t) => t,
             Err(f) => return Some(f.reply()),
         };
+        let custom_quiet = !r["quiet"].is_null();
         let quiet = match &r["quiet"] {
             Value::Null => IDLE_QUIET,
             v => match v.as_f64() {
@@ -660,6 +753,7 @@ impl Ri3 {
             deadline: now + Duration::from_secs_f64(timeout_s),
             timeout_s,
             quiet: if submit && !dialog { Duration::ZERO } else { quiet },
+            custom_quiet,
             submit,
             focus: None,
             rect: None,
@@ -702,8 +796,12 @@ impl Ri3 {
         }
         // Asked twice since its last input: it also went through what it queued for itself.
         let answered = !busy && self.agent_probe(2);
+        let effective_quiet = self.idle_effective_quiet(wait);
         let waited_ms = now.saturating_duration_since(wait.started).as_millis() as u64;
-        if answered && now >= wait.quiet_since + wait.quiet {
+        if answered && now >= wait.quiet_since + effective_quiet {
+            if !wait.submit {
+                self.agent.burst.reset();
+            }
             return Some(json!({ "success": true, "waited_ms": waited_ms }));
         }
         if now >= wait.deadline && wait.submit {
@@ -831,7 +929,7 @@ impl Ri3 {
                 }
                 // Once the window was still for long enough, what is left are the apps' answers (events).
                 WaitKind::Idle(idle) => {
-                    let quiet = idle.quiet_since + idle.quiet;
+                    let quiet = idle.quiet_since + self.idle_effective_quiet(idle);
                     or_ages(if quiet > now { idle.deadline.min(quiet) } else { idle.deadline })
                 }
             })
@@ -849,6 +947,15 @@ impl Ri3 {
             timer.set_earlier(&self.loop_handle, due);
         }
     }
+    fn idle_effective_quiet(&self, wait: &IdleWait) -> Duration {
+        if wait.submit || wait.custom_quiet || self.agent.burst.events <= SMALL_BURST {
+            return wait.quiet;
+        }
+        let excess = u64::from(self.agent.burst.events - SMALL_BURST);
+        let cadence = self.agent.burst.max_gap.saturating_mul(2).min(ADAPTIVE_QUIET_CAP);
+        let burst = Duration::from_millis((250 + excess / 20).min(ADAPTIVE_QUIET_CAP.as_millis() as u64));
+        wait.quiet.max(cadence).max(burst)
+    }
 }
 
 /// Whether a picture is settled: nothing busy, the reaction window after the input was taken over, and the picture
@@ -864,10 +971,13 @@ fn settle_decision(
     quiet: Duration,
     input_acked: bool,
     drawing: bool,
+    waiting_for_renderer: bool,
 ) -> Decision {
     if now >= deadline {
         let reason = if !input_acked {
             "input_unacked"
+        } else if waiting_for_renderer {
+            "renderer_busy"
         } else if drawing {
             "still_drawing"
         } else {
@@ -875,7 +985,7 @@ fn settle_decision(
         };
         return Decision::Done(SettleOutcome { settled: false, reason: Some(reason), input_acked });
     }
-    if busy {
+    if busy || waiting_for_renderer {
         return Decision::Until(deadline);
     }
     let mut until = changed + quiet;
@@ -939,7 +1049,18 @@ mod tests {
         let deadline = t0 + STILL_AT_MOST;
         let ms = |n| t0 + Duration::from_millis(n);
         let reaction = |now, changed, from| {
-            settle_decision(now, deadline, false, changed, from, ACTION_WINDOW, QUIET_AFTER_FRAME, true, now < changed + QUIET_AFTER_FRAME)
+            settle_decision(
+                now,
+                deadline,
+                false,
+                changed,
+                from,
+                ACTION_WINDOW,
+                QUIET_AFTER_FRAME,
+                true,
+                now < changed + QUIET_AFTER_FRAME,
+                false,
+            )
         };
 
         // Idle screen: already past QUIET_AFTER_FRAME and no recent action -> immediate Done(settled: true).
@@ -966,7 +1087,18 @@ mod tests {
 
         // "input": only what is drawn at once.
         let input = |now, changed, from| {
-            settle_decision(now, deadline, false, changed, from, INPUT_WINDOW, QUIET_AFTER_INPUT, true, now < changed + QUIET_AFTER_INPUT)
+            settle_decision(
+                now,
+                deadline,
+                false,
+                changed,
+                from,
+                INPUT_WINDOW,
+                QUIET_AFTER_INPUT,
+                true,
+                now < changed + QUIET_AFTER_INPUT,
+                false,
+            )
         };
         assert!(matches!(input(ms(10), t0, Some(t0)), Decision::Until(at) if at == t0 + INPUT_WINDOW));
         assert!(matches!(input(ms(55), ms(20), Some(t0)), Decision::Until(at) if at == ms(20) + QUIET_AFTER_INPUT));
@@ -974,13 +1106,35 @@ mod tests {
 
         // Timeout returns Done(settled: false) with reason.
         assert!(matches!(
-            settle_decision(deadline, deadline, true, deadline, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, true, true),
+            settle_decision(deadline, deadline, true, deadline, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, true, true, false),
             Decision::Done(o) if !o.settled && o.reason == Some("still_drawing")
         ));
         assert!(matches!(
-            settle_decision(deadline, deadline, true, deadline, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, false, false),
+            settle_decision(deadline, deadline, true, deadline, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, false, false, false),
             Decision::Done(o) if !o.settled && o.reason == Some("input_unacked") && !o.input_acked
         ));
+        // Heavy burst in a browser waiting for its renderer never lies `settled: true`.
+        assert!(matches!(
+            settle_decision(ms(500), deadline, false, t0, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, true, false, true),
+            Decision::Until(at) if at == deadline
+        ));
+        assert!(matches!(
+            settle_decision(deadline, deadline, false, t0, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, true, false, true),
+            Decision::Done(o) if !o.settled && o.reason == Some("renderer_busy")
+        ));
+    }
+
+    #[test]
+    fn adaptive_settle_keeps_small_actions_fast_and_extends_for_bursts() {
+        assert_eq!(
+            adaptive_settle_params(SettleMode::Input, 36, Duration::from_millis(10), true),
+            (INPUT_WINDOW, QUIET_AFTER_INPUT, Duration::ZERO, false)
+        );
+        let (win, quiet, extra, req) = adaptive_settle_params(SettleMode::Reaction, 4000, Duration::from_millis(350), true);
+        assert!(win > ACTION_WINDOW);
+        assert_eq!(quiet, ADAPTIVE_QUIET_CAP);
+        assert!(extra > Duration::ZERO);
+        assert!(req);
     }
 
     #[test]

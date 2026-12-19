@@ -20,7 +20,7 @@ pub use typing::KeyTable;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde_json::{Value, json};
@@ -103,6 +103,68 @@ fn start_time(stat: &str) -> Option<u64> {
     after_name.split_whitespace().nth(22 - 3)?.parse().ok()
 }
 
+/// Tracks input burst volume and observed frame/text-input cadence so settling and `wait_for_idle`
+/// adapt to heavy input queues (such as Chromium's multi-process renderer) without slowing small actions.
+#[derive(Default)]
+pub(super) struct BurstTracker {
+    /// Total input events sent in the current burst.
+    pub events: u32,
+    /// Number of frame or text-input updates observed after the last input event.
+    pub updates_after_input: u32,
+    /// Timestamp of the last input event in this burst.
+    last_input: Option<Instant>,
+    /// Timestamp of the previous frame or text-input update in this burst.
+    last_update: Option<Instant>,
+    /// Longest gap observed between consecutive updates (or from input to first update) in this burst.
+    pub max_gap: Duration,
+}
+
+impl BurstTracker {
+    /// Quiet period after which a new input starts a fresh burst.
+    const RESET_IDLE: Duration = Duration::from_millis(1500);
+    /// Cap on a single observed gap so an old idle gap never inflates `max_gap`.
+    const MAX_GAP_CAP: Duration = Duration::from_millis(1200);
+
+    pub fn record_input(&mut self, events: u32, now: Instant) {
+        let stale_input = self.last_input.is_some_and(|t| now.saturating_duration_since(t) >= Self::RESET_IDLE);
+        let stale_update = self.last_update.is_none_or(|t| now.saturating_duration_since(t) >= Self::RESET_IDLE);
+        if stale_input && stale_update {
+            self.reset();
+        }
+        self.events = self.events.saturating_add(events);
+        self.last_input = Some(now);
+        self.updates_after_input = 0;
+    }
+
+    pub fn record_update(&mut self, now: Instant) {
+        if self.events == 0 {
+            self.last_update = Some(now);
+            return;
+        }
+        let reference = if self.updates_after_input == 0 {
+            self.last_input.or(self.last_update)
+        } else {
+            self.last_update.or(self.last_input)
+        };
+        if let Some(prev) = reference {
+            let gap = now.saturating_duration_since(prev);
+            if gap <= Duration::from_secs(5) {
+                self.max_gap = self.max_gap.max(gap.min(Self::MAX_GAP_CAP));
+            }
+        }
+        self.last_update = Some(now);
+        self.updates_after_input = self.updates_after_input.saturating_add(1);
+    }
+
+    pub fn reset(&mut self) {
+        self.events = 0;
+        self.updates_after_input = 0;
+        self.last_input = None;
+        self.last_update = None;
+        self.max_gap = Duration::ZERO;
+    }
+}
+
 /// What a ri3 that is an agent session knows about that.
 pub struct AgentState {
     /// The session's first process, which ends it (see [`supervisor`]).
@@ -116,6 +178,8 @@ pub struct AgentState {
     frame_seq: u64,
     /// When the last mutating agent action ran.
     last_action: Option<Instant>,
+    /// Input burst volume and update cadence for adaptive settling.
+    burst: BurstTracker,
     /// Asynchronous agent waits (settle, window/change conditions).
     waits: wait::Waits,
     /// Cached keymap lookup table, invalidated whenever the seat's keymap changes.
@@ -154,6 +218,7 @@ impl Default for AgentState {
             changed: Instant::now(),
             frame_seq: 0,
             last_action: None,
+            burst: Default::default(),
             waits: Default::default(),
             key_table: None,
             acks: Default::default(),
@@ -608,12 +673,29 @@ impl Ri3 {
     /// Called right after `render()` finishes on a session output.
     pub fn agent_frame_rendered(&mut self, changed: bool, damage: &[Rectangle<i32, Physical>]) {
         if changed {
+            let now = Instant::now();
             self.agent.frame_seq += 1;
-            self.agent.changed = Instant::now();
+            self.agent.changed = now;
+            self.agent.burst.record_update(now);
             if !self.agent.waits.is_empty() {
                 self.mark_change_waits_for_damage(damage);
             }
         }
+        if !self.agent.waits.is_empty() {
+            self.poll_agent_waits();
+        }
+    }
+
+    /// Called when the focused app commits a `zwp_text_input_v3` update (e.g. Chromium's renderer reporting
+    /// surrounding text or cursor movement while draining a queued input burst).
+    pub fn agent_text_activity(&mut self) {
+        if self.agent_name.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        self.agent.changed = now;
+        self.agent.burst.record_update(now);
+        self.mark_idle_waits_active(now);
         if !self.agent.waits.is_empty() {
             self.poll_agent_waits();
         }
