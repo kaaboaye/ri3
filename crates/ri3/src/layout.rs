@@ -256,10 +256,20 @@ impl Answers {
         })
     }
 
-    /// The layout just told `window`, on the monitor named `output`, something.
-    fn tell(&mut self, window: WindowId, output: Option<String>, now: Instant) {
-        self.told.retain(|_, told| now.saturating_duration_since(told.since) <= RESPONSE);
-        self.told.insert(window, Told { since: now, output, drew: false, pictures: 0, held: 0 });
+    /// The layout just told `window`, on the monitor named `output`, something. A window keeps its entry until it is
+    /// gone, so that telling it again allocates nothing.
+    fn tell(&mut self, window: WindowId, output: Option<&str>, now: Instant) {
+        let told = self.told.entry(window).or_insert_with(|| Told {
+            since: now,
+            output: None,
+            drew: false,
+            pictures: 0,
+            held: 0,
+        });
+        if told.output.as_deref() != output {
+            told.output = output.map(str::to_owned);
+        }
+        (told.since, told.drew, told.pictures, told.held) = (now, false, 0, 0);
     }
 
     /// A commit of `window` waits for the layout.
@@ -272,7 +282,7 @@ impl Answers {
 
     /// A commit of `window` was applied. Returns the monitor whose next frame shows a part of its answer to what it was
     /// told, if it is that (see [`Told::pictures`]). One that waited for the layout is in the layout's own frame.
-    fn drew(&mut self, window: WindowId, now: Instant) -> Option<String> {
+    fn drew(&mut self, window: WindowId, now: Instant) -> Option<&str> {
         let told = self.told.get_mut(&window)?;
         told.drew = true;
         told.pictures = told.pictures.saturating_add(1);
@@ -283,7 +293,7 @@ impl Answers {
         if told.pictures > ANSWER_PICTURES || now.saturating_duration_since(told.since) > RESPONSE {
             return None;
         }
-        told.output.clone()
+        told.output.as_deref()
     }
 
     fn forget(&mut self, window: WindowId) {
@@ -350,7 +360,7 @@ impl Ri3 {
             // What these draw in answer is shown at once (see `backend::tearing`).
             for &id in configured.iter().map(|c| &c.0).chain(&woken) {
                 if layout.placement(id).is_some_and(|p| layout.is_seen(p)) {
-                    self.layouts.answers.tell(id, output_of(&layout, id).map(str::to_owned), now);
+                    self.layouts.answers.tell(id, output_of(&layout, id), now);
                 }
             }
             self.let_draw(woken.into_iter());
@@ -877,9 +887,10 @@ impl Ri3 {
     /// show it at once (see `backend::tearing`).
     pub fn answer_drawn(&mut self, window: &Window) {
         let Some(id) = Windows::id_of(window) else { return };
-        let Some(output) = self.layouts.answers.drew(id, Instant::now()) else { return };
-        if !self.layouts.answer_outputs.contains(&output) {
-            self.layouts.answer_outputs.push(output);
+        let layouts = &mut self.layouts;
+        let Some(output) = layouts.answers.drew(id, Instant::now()) else { return };
+        if !layouts.answer_outputs.iter().any(|o| o == output) {
+            layouts.answer_outputs.push(output.to_owned());
         }
     }
 
@@ -1013,25 +1024,28 @@ mod tests {
         let mut answers = Answers::default();
         let now = Instant::now();
         assert!(!answers.owed(None, now), "nobody was told anything");
-        answers.tell(A, Some("DP-1".into()), now);
-        answers.tell(B, Some("DP-2".into()), now);
+        answers.tell(A, Some("DP-1"), now);
+        answers.tell(B, Some("DP-2"), now);
         assert!(answers.owed(Some("DP-1"), now) && answers.owed(None, now));
         assert!(!answers.owed(Some("HDMI-1"), now), "a frame waits only for windows on its own monitor");
         assert!(!answers.owed(Some("DP-1"), now + RESPONSE + Duration::from_millis(1)), "not after the answer");
 
-        assert_eq!(answers.drew(A, now).as_deref(), Some("DP-1"), "its answer");
+        assert_eq!(answers.drew(A, now), Some("DP-1"), "its answer");
         assert!(!answers.owed(Some("DP-1"), now));
-        assert_eq!(answers.drew(A, now).as_deref(), Some("DP-1"), "and the picture after it");
+        assert_eq!(answers.drew(A, now), Some("DP-1"), "and the picture after it");
         assert_eq!(answers.drew(A, now), None, "what it draws after that is its own pace");
 
         answers.held(B);
         assert!(!answers.owed(Some("DP-2"), now), "a commit held for the layout is an answer");
         assert_eq!(answers.drew(B, now), None, "which is in the layout's own frame");
-        assert_eq!(answers.drew(B, now).as_deref(), Some("DP-2"), "the picture after it may follow at once");
+        assert_eq!(answers.drew(B, now), Some("DP-2"), "the picture after it may follow at once");
         assert_eq!(answers.drew(B, now), None);
         assert_eq!(answers.drew(WindowId(3), now), None, "nobody told it anything");
 
-        answers.tell(A, Some("DP-1".into()), now);
+        answers.tell(A, Some("DP-2"), now);
+        assert!(answers.owed(Some("DP-2"), now), "told again, it owes a new answer");
+        assert_eq!(answers.drew(A, now), Some("DP-2"), "on the monitor that shows it now");
+        answers.tell(A, Some("DP-1"), now);
         assert_eq!(answers.drew(A, now + RESPONSE + Duration::from_millis(1)), None, "too late to be an answer");
     }
 }

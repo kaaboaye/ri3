@@ -1715,23 +1715,27 @@ impl Ri3 {
             return; // Resuming redraws everything.
         }
         let any_held = self.layouts.holds_frames();
-        let answers = std::mem::take(&mut self.layouts.answer_outputs);
-        let layouts = std::mem::take(&mut self.layouts.layout_outputs);
+        let (answers, layouts) = (&self.layouts.answer_outputs, &self.layouts.layout_outputs);
         let mut ready = Vec::new();
         for (&node, device) in &mut udev.devices {
             for (&crtc, conn) in &mut device.connectors {
-                let name = conn.output.name();
                 conn.redraw |= mark_all || (!self.damaged_outputs.is_empty() && self.damaged_outputs.contains(&conn.output));
                 conn.cursor_redraw |=
                     !self.cursor_damaged_outputs.is_empty() && self.cursor_damaged_outputs.contains(&conn.output);
                 conn.cursor_image_dirty |= cursor_image;
-                conn.layout |= layouts.contains(&name);
-                conn.answer |= answers.contains(&name);
                 // A new layout does not wait for a retry, nor for answers, and once they are all there neither does the
-                // frame that waited for them.
-                let answered = || !self.layouts.answers_owed(Some(&name), Instant::now());
+                // frame that waited for them. The monitor's name only where that may be so, not at every event.
                 let waiting = conn.frame.waiting();
-                if (at_once && waiting == Some(Wait::Retry)) || (waiting == Some(Wait::Answers) && (conn.layout || answered())) {
+                if !answers.is_empty() || !layouts.is_empty() || waiting == Some(Wait::Answers) {
+                    let name = conn.output.name();
+                    conn.layout |= layouts.contains(&name);
+                    conn.answer |= answers.contains(&name);
+                    let answered = || !self.layouts.answers_owed(Some(&name), Instant::now());
+                    if waiting == Some(Wait::Answers) && (conn.layout || answered()) {
+                        conn.frame.set_idle(&self.loop_handle);
+                    }
+                }
+                if at_once && waiting == Some(Wait::Retry) {
                     conn.frame.set_idle(&self.loop_handle);
                 }
                 // A monitor whose frame waits for the layout is drawn when the layout is shown.
@@ -1743,6 +1747,8 @@ impl Ri3 {
         }
         self.damaged_outputs.clear();
         self.cursor_damaged_outputs.clear();
+        self.layouts.answer_outputs.clear();
+        self.layouts.layout_outputs.clear();
         for id in ready {
             self.render_when_due(id, None);
         }

@@ -142,6 +142,7 @@ impl Ri3 {
         }
         let answer = std::mem::take(&mut self.frame_clock.layout_pending) | !self.layouts.answer_outputs.is_empty();
         self.layouts.answer_outputs.clear();
+        self.layouts.layout_outputs.clear();
         let answers = self.answers_action(answer);
         let (mut scene, backend) = self.scene();
         let (changed, damage) = backend.render(&mut scene);
