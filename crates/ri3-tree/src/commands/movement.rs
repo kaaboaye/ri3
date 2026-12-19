@@ -319,6 +319,11 @@ impl Tree {
             self.show_workspace(ws, owner);
             self.focus(con, owner);
         }
+        if let Some(old) = old_ws.filter(|&w| self.exists(w)) {
+            self.update_workspace_urgency(old);
+        }
+        self.update_parents_urgency(con);
+        self.update_workspace_urgency(ws);
         self.finish_move(con, owner);
     }
 

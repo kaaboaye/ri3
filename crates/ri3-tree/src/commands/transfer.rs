@@ -150,12 +150,12 @@ impl Tree {
         fix_coordinates: bool,
         ignore_focus: bool,
         owner: &Owner,
-    ) {
+    ) -> bool {
         if self.workspace_of(con) == Some(ws) {
-            return;
+            return false;
         }
         let target = self.descend_focused_for(ws, owner);
-        self.move_con_to_con(con, target, true, fix_coordinates, ignore_focus, owner);
+        self.move_con_to_con(con, target, true, fix_coordinates, ignore_focus, owner)
     }
 
     /// Moves `con` to the focused container of the visible workspace on `output` (i3's
@@ -221,8 +221,17 @@ impl Tree {
         let Some(source_ws) = self.workspace_of(con) else { return false };
 
         if self.get(con).kind == ConKind::Workspace {
-            for fc in self.get(source_ws).floating_nodes.clone() {
-                self.move_con_to_workspace(fc, target_ws, true, false, owner);
+            if source_ws != target_ws {
+                // Loop like i3's `while (!TAILQ_EMPTY(&source_ws->floating_head))`: moving a focused sticky
+                // window triggers `show_workspace(source_ws)` which pulls it back once, and the second pass
+                // (with the workspace itself focused) moves it cleanly without re-triggering sticky push.
+                let mut limit = self.get(source_ws).floating_nodes.len() * 2 + 1;
+                while let Some(&fc) = self.get(source_ws).floating_nodes.first() {
+                    if limit == 0 || !self.move_con_to_workspace(fc, target_ws, true, false, owner) {
+                        break;
+                    }
+                    limit -= 1;
+                }
             }
             match self.workspace_encapsulate(con) {
                 Some(wrapped) => con = wrapped,

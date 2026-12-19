@@ -1125,3 +1125,60 @@ fn for_window_move_into_fullscreen_workspace_does_not_steal_focus() {
     assert_eq!(tree.workspace_of(w3), Some(mail));
     assert_eq!(tree.focused(&Owner::User), Some(w1));
 }
+
+#[test]
+fn move_workspace_with_sticky_floating_window_moves_all_floating_windows() {
+    let (mut tree, _) = tree_with_output();
+    let w1 = tree.manage(window(1));
+    tree.run_command_str("floating enable", &Owner::User);
+    let w2 = tree.manage(window(2));
+    tree.run_command_str("floating enable, sticky enable", &Owner::User);
+    tree.run_command_str("focus parent", &Owner::User);
+    let ws1 = tree.workspace_named(&Owner::User, "1").unwrap();
+    assert_eq!(tree.focused(&Owner::User), Some(ws1));
+
+    tree.run_command_str("move container to workspace 2", &Owner::User);
+    let ws2 = tree.workspace_named(&Owner::User, "2").unwrap();
+    assert!(tree.get(ws1).floating_nodes.is_empty());
+    assert_eq!(tree.workspace_of(w1), Some(ws2));
+    assert_eq!(tree.workspace_of(w2), Some(ws2));
+    assert_eq!(tree.focused(&Owner::User), Some(ws1));
+}
+
+#[test]
+fn move_urgent_tiling_window_to_adjacent_output_updates_workspace_urgency() {
+    let mut tree = Tree::new(Settings::default());
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    tree.add_output("OUT-2", Rect::new(1280, 0, 1920, 1080), Owner::User);
+    tree.run_command_str("move workspace to output OUT-2", &Owner::User);
+    let ws1 = tree.workspace_named(&Owner::User, "1").unwrap();
+    let ws3 = tree.workspace_named(&Owner::User, "3").unwrap();
+    let w1 = tree.manage(window(1));
+    let w2 = tree.manage(window(2));
+    tree.focus(w1, &Owner::User);
+    tree.set_urgent(w2, true);
+    assert!(tree.get(ws1).urgent);
+    assert!(!tree.get(ws3).urgent);
+
+    tree.run_command_str("floating enable", &Owner::User);
+    tree.run_command_str(&format!("[con_id={}] move left", w2.0), &Owner::User);
+    assert_eq!(tree.workspace_of(w2), Some(ws3));
+    assert!(!tree.get(ws1).urgent);
+    assert!(tree.get(ws3).urgent);
+}
+
+#[test]
+fn smart_borders_counts_visible_children_inside_stacked_split() {
+    let cfg = ri3_config::Config::from_str("smart_borders on\n", "<test>").config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    let w1 = tree.manage(window(1));
+    tree.run_command_str("layout stacking, split h", &Owner::User);
+    let w2 = tree.manage(window(2));
+    let ws1 = tree.workspace_of(w1).unwrap();
+    assert_eq!(tree.num_visible_children(ws1), 2);
+    tree.render(&[]);
+    // With two visible windows side by side inside the stacked container, borders are NOT hidden.
+    assert_eq!(tree.get(w1).window_rect.x, 2);
+    assert_eq!(tree.get(w2).window_rect.x, 2);
+}

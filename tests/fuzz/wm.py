@@ -468,6 +468,8 @@ class Ri3(Session):
 
     def restart(self):
         old = self.ipc.sock
+        log_pos = len(self.log())
+        expected_x11 = sum(1 for w in self.windows.values() if not w.gone) if self.x11 else 0
         self.command("restart")
         # Wait for the old ri3 to close its IPC connection before connecting to the successor.
         try:
@@ -478,6 +480,8 @@ class Ri3(Session):
         old.close()
         self.events.sock.close()
         self.connect()
+        if expected_x11:
+            self.wait(lambda: self.log()[log_pos:].count("a window is back") >= expected_x11, timeout=5.0)
         self.settle()
 
     def stop(self):

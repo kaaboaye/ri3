@@ -234,19 +234,26 @@ impl Tree {
     }
 
     /// Number of visible tiling children of a workspace, counting through tabbed/stacked like i3's
-    /// `con_num_visible_children`.
+    /// Number of visible tiling leaves under `id` (i3's `con_num_visible_children`).
     pub fn num_visible_children(&self, id: ConId) -> usize {
         let con = self.get(id);
-        if matches!(con.layout, Layout::Tabbed | Layout::Stacked) && con.kind != ConKind::Workspace {
-            return 1;
+        let visible_child = if matches!(con.layout, Layout::Tabbed | Layout::Stacked) {
+            con.focus.first().copied()
+        } else {
+            None
+        };
+        let mut count = 0;
+        for &c in &con.nodes {
+            if visible_child.is_some_and(|first| first != c) {
+                continue;
+            }
+            if self.get(c).is_leaf() {
+                count += 1;
+            } else {
+                count += self.num_visible_children(c);
+            }
         }
-        con.nodes
-            .iter()
-            .map(|&c| {
-                let child = self.get(c);
-                if child.is_leaf() { 1 } else { self.num_visible_children(c).max(1) }
-            })
-            .sum()
+        count
     }
 
     // ----- attaching -----
@@ -449,7 +456,7 @@ impl Tree {
     }
 
     /// i3's `con_update_parents_urgency`: split containers up to the workspace are urgent while any child is.
-    fn update_parents_urgency(&mut self, con: ConId) {
+    pub(crate) fn update_parents_urgency(&mut self, con: ConId) {
         if self.get(con).kind == ConKind::Workspace {
             return;
         }

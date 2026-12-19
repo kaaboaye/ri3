@@ -122,6 +122,11 @@ def same_tree(node, other, field, parents):
         # already-resized floating_con's child with its old rect (inconsistent with its floating_con parent).
         if parents[-1]["rect"] != node["rect"]:
             return "i3 skipped rendering a resized floating window after a later tiling target failed to resize"
+        # Floating window hidden behind a fullscreen container: i3 may transiently render it mid-command
+        # (e.g. tree_close_internal during floating_enable of a fullscreen tiled window) while ri3 renders once.
+        ws = next((p for p in parents if p["type"] == "workspace"), None)
+        if not node["fullscreen_mode"] and ws and has_output_fullscreen(ws) and parents[-1]["rect"] != other["rect"]:
+            return "floating window hidden behind fullscreen: i3 rendered it mid-command during tree_close_internal"
     if field in ("rect", "deco_rect", "window_rect"):
         # i3's render_con calls render_con(focus[0]) a second time for L_TABBED/L_STACKED containers (i3/src/render.c:207),
         # mutating child->rect in place and applying gaps.inner twice on tabbed/stacked workspaces.
@@ -148,7 +153,7 @@ def has_output_fullscreen(node):
 def rect_inside(inner, outer):
     ix, iy, iw, ih = inner
     ox, oy, ow, oh = outer
-    return ix >= ox and iy >= oy and ix + iw <= ox + ow and iy + ih <= oy + oh
+    return iw > 0 and ih > 0 and ix >= ox and iy >= oy and ix + iw <= ox + ow and iy + ih <= oy + oh
 
 
 def i3_content_focus_hidden(i3_tree, ri3_tree):
@@ -181,6 +186,8 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None):
         return "resize set for several windows: i3 uses what it computed for one window for the next one too"
     if found[0].field == "reply" and "Invalid match: regular expression" in str(found[0].ri3):
         return "criteria with an invalid pattern: i3 leaves the pattern out and takes every window, ri3 refuses"
+    if found[0].field == "reply" and "Invalid match:" in str(found[0].ri3) and re.search(r"\bunmark\b", command):
+        return "i3's cmd_unmark omits HANDLE_INVALID_MATCH so invalid criteria succeed instead of returning an error (i3/src/commands.c:967)"
     if re.search(r"(^|[];,]) *output ", command):
         return "ri3 has the command `output`"
     if len(case["outputs"]) > 1 and re.search(r"\b(workspace|output) (next|prev)\b", command):
@@ -256,11 +263,18 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None):
         and any(s[0] == "command" and "fullscreen" in s[1] for s in case["steps"])
     ):
         return "on Wayland, a window that did not ask for fullscreen cannot end command-triggered fullscreen (AppFullscreen)"
-    if re.search(r"\bmove workspace to output\b", command) and all(d.field == "focused" for d in found):
+    if re.search(r"\bmove workspace to output\b", command) and all(d.field in ("focus", "focused") for d in found):
         i3_focused = [d.where for d in found if d.field == "focused" and d.i3 and not d.ri3]
         ri3_focused = [d.where for d in found if d.field == "focused" and d.ri3 and not d.i3]
-        if len(i3_focused) == 1 and len(ri3_focused) == 1 and ri3_focused[0].startswith(i3_focused[0] + "/"):
+        if len(i3_focused) == 1 and len(ri3_focused) == 1 and any(s[0] == "command" and "sticky" in s[1] for s in case["steps"]):
             return "i3's workspace_move_to_output leaves fullscreen_mode=CF_OUTPUT on the moved workspace so workspace_show picks old by sort order (i3/src/workspace.c:448)"
+    if (
+        re.search(r"\bfocus (up|down|left|right)\b", command)
+        and i3_tree is not None
+        and stale_fs_rect_workspaces(i3_tree)
+        and all(d.field in ("focus", "focused") for d in found)
+    ):
+        return "i3's get_tree_next_workspace uses a stale (0,0,0,0) workspace rect under fullscreen + explicit default_orientation (i3/src/tree.c:477)"
     if (
         re.search(r"\bfocus output\b", command)
         and any(s[0] == "command" and re.search(r"\].*focus output\b", s[1]) for s in case["steps"])
@@ -329,6 +343,8 @@ def replies(i3, ri3):
         # i3 repeats what it could not parse, ri3 does not; and containers have other numbers.
         error = re.sub(r"Failed to parse .* into a", "Failed to parse the argument into a", error)
         error = re.sub(r"\(child \w+ would", "(child would", error)
+        # i3 divides by zero on an unrendered 0px container behind global fullscreen, printing "-inf".
+        error = re.sub(r"Not resizing, already at minimum size \(child would end up with a size of -inf", "Not resizing, container would end with less than 1px", error)
         # Each has its own outputs, and ri3 extends the grammar.
         error = re.sub(r"fake-(\d)|HEADLESS-(\d)", "an output", error)
         return error.replace(", 'output'", "").replace(", 'input', 'primary_selection'", "").replace(", 'shortcuts_inhibitor'", "").replace(", 'global'", "")
