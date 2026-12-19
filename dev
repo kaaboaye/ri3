@@ -20,6 +20,9 @@ args=(
     -v ri3-cargo-git:/home/dev/.cargo/git
     # A crash in here must not go to the host's systemd-coredump (the kernel skips dumps at exactly this limit).
     --ulimit core=1
+    # The e2e scenarios run side by side and keep their work, Chromium's profiles and i3's log in /dev/shm, where grim
+    # and others share memory with ri3: Docker's 64 MB run out, and a client's buffer then fails (SIGBUS in ri3).
+    --shm-size 512m
     -e CARGO_TERM_COLOR=always
     -e RUST_LOG
     -e RUST_BACKTRACE
