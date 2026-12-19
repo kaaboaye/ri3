@@ -58,9 +58,18 @@ const BACKLOG_BROWSER_WINDOW: Duration = Duration::from_millis(250);
 const BACKLOG_BROWSER_QUIET: Duration = Duration::from_millis(220);
 const BACKLOG_BROWSER_DEADLINE_EXTRA: Duration = Duration::from_secs(4);
 const BACKLOG_IDLE_QUIET: Duration = Duration::from_millis(350);
+/// A multi-process browser's renderer can take a long burst of keys long after its browser process confirmed them, and
+/// while it works through them it may draw nothing at all (2000 arrow keys to a page that takes 1.5 ms for each: one
+/// frame, then none for 2.6 s), so nothing ri3 sees tells when it is done. After more key presses than this a picture
+/// is settled only once `ri3-agent` confirmed through AT-SPI that the renderer took them (typed text), or once
+/// [`RENDERER_PER_KEY`] for each has passed since the last with the picture still. Fewer go through a renderer within
+/// the usual window.
+pub const RENDERER_KEYS: u32 = 16;
+pub const RENDERER_PER_KEY: Duration = Duration::from_millis(5);
 
 /// Adaptive `(window, quiet, deadline_extra, require_update)` driven by observed renderer drawing cadence
 /// and real input backpressure (`had_backlog`) in multi-process browsers, never by raw event count alone.
+/// `had_backlog`: also when many keys went to a browser (see [`RENDERER_KEYS`]), which its renderer may take long after.
 fn adaptive_settle_params(
     mode: SettleMode,
     had_backlog: bool,
@@ -538,7 +547,7 @@ impl Ri3 {
         }
     }
 
-    fn focused_is_browser(&self) -> bool {
+    pub(super) fn focused_is_browser(&self) -> bool {
         let app_id = self
             .tree
             .focused(&Owner::User)
@@ -563,7 +572,7 @@ impl Ri3 {
         let now = Instant::now();
         let (_, _, deadline_extra, _) = adaptive_settle_params(
             mode,
-            self.agent.burst.had_backlog,
+            self.agent.burst.had_backlog || self.agent.burst.browser_keys > RENDERER_KEYS,
             self.agent.burst.updates_in_burst,
             self.agent.burst.updates_after_input,
             self.agent.burst.inter_update_gap,
@@ -612,7 +621,7 @@ impl Ri3 {
         };
         let (window, quiet, _, require_update) = adaptive_settle_params(
             wait.mode,
-            self.agent.burst.had_backlog,
+            self.agent.burst.had_backlog || self.agent.burst.browser_keys > RENDERER_KEYS,
             self.agent.burst.updates_in_burst,
             self.agent.burst.updates_after_input,
             self.agent.burst.inter_update_gap,
@@ -625,6 +634,10 @@ impl Ri3 {
             || !self.damaged_outputs.is_empty()
             || self.frame_clock.is_scheduled()
             || now < self.agent.changed + quiet;
+        // Many keys into a browser: not settled before the renderer surely took them (see [`RENDERER_KEYS`]); waited
+        // for if that is near.
+        let unconfirmed = self.renderer_unconfirmed_until(wait.renderer_caught_up);
+        let confirmed_by = unconfirmed.map(|until| (until, until <= wait.started + STILL_AT_MOST));
         settle_decision(
             now,
             wait.deadline,
@@ -636,7 +649,17 @@ impl Ri3 {
             input_acked,
             drawing,
             waiting_for_renderer,
+            confirmed_by,
         )
+    }
+
+    /// Until when a picture cannot be sure a browser's renderer took the keys of this burst (see [`RENDERER_KEYS`]).
+    fn renderer_unconfirmed_until(&self, renderer_caught_up: bool) -> Option<Instant> {
+        let burst = &self.agent.burst;
+        if renderer_caught_up || burst.browser_keys <= RENDERER_KEYS || !self.focused_is_browser() {
+            return None;
+        }
+        Some(burst.last_input()? + RENDERER_PER_KEY.saturating_mul(burst.browser_keys))
     }
 
     fn finish_settled_shot(&mut self, wait: &SettleWait, outcome: SettleOutcome, settle_us: u64) -> Value {
@@ -1006,7 +1029,8 @@ impl Ri3 {
 }
 
 /// Whether a picture is settled: nothing busy, the reaction window after the input was taken over, and the picture
-/// still for `quiet` after the last frame.
+/// still for `quiet` after the last frame. `unconfirmed`: until when it cannot be sure that a browser's renderer took
+/// the input, and whether to wait for that; a picture before is not settled (`renderer_unconfirmed`).
 #[allow(clippy::too_many_arguments)]
 fn settle_decision(
     now: Instant,
@@ -1019,12 +1043,16 @@ fn settle_decision(
     input_acked: bool,
     drawing: bool,
     waiting_for_renderer: bool,
+    unconfirmed: Option<(Instant, bool)>,
 ) -> Decision {
+    let unconfirmed_now = unconfirmed.filter(|(until, _)| now < *until);
     if now >= deadline {
         let reason = if !input_acked {
             "input_unacked"
         } else if waiting_for_renderer {
             "renderer_busy"
+        } else if unconfirmed_now.is_some() {
+            "renderer_unconfirmed"
         } else if drawing {
             "still_drawing"
         } else {
@@ -1039,9 +1067,14 @@ fn settle_decision(
     if let Some(at) = reaction_from {
         until = until.max(at + window);
     }
+    if let Some((confirmed, true)) = unconfirmed_now {
+        until = until.max(confirmed);
+    }
     let until = until.min(deadline);
     if now < until {
         Decision::Until(until)
+    } else if unconfirmed_now.is_some() {
+        Decision::Done(SettleOutcome { settled: false, reason: Some("renderer_unconfirmed"), input_acked })
     } else {
         Decision::Done(SettleOutcome { settled: true, reason: None, input_acked })
     }
@@ -1107,6 +1140,7 @@ mod tests {
                 true,
                 now < changed + QUIET_AFTER_FRAME,
                 false,
+                None,
             )
         };
 
@@ -1145,6 +1179,7 @@ mod tests {
                 true,
                 now < changed + QUIET_AFTER_INPUT,
                 false,
+                None,
             )
         };
         assert!(matches!(input(ms(10), t0, Some(t0)), Decision::Until(at) if at == t0 + INPUT_WINDOW));
@@ -1153,22 +1188,48 @@ mod tests {
 
         // Timeout returns Done(settled: false) with reason.
         assert!(matches!(
-            settle_decision(deadline, deadline, true, deadline, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, true, true, false),
+            settle_decision(deadline, deadline, true, deadline, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, true, true, false, None),
             Decision::Done(o) if !o.settled && o.reason == Some("still_drawing")
         ));
         assert!(matches!(
-            settle_decision(deadline, deadline, true, deadline, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, false, false, false),
+            settle_decision(deadline, deadline, true, deadline, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, false, false, false, None),
             Decision::Done(o) if !o.settled && o.reason == Some("input_unacked") && !o.input_acked
         ));
         // Heavy burst in a browser waiting for its renderer never lies `settled: true`.
         assert!(matches!(
-            settle_decision(ms(500), deadline, false, t0, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, true, false, true),
+            settle_decision(ms(500), deadline, false, t0, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, true, false, true, None),
             Decision::Until(at) if at == deadline
         ));
         assert!(matches!(
-            settle_decision(deadline, deadline, false, t0, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, true, false, true),
+            settle_decision(deadline, deadline, false, t0, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, true, false, true, None),
             Decision::Done(o) if !o.settled && o.reason == Some("renderer_busy")
         ));
+    }
+
+    #[test]
+    fn many_keys_into_a_browser_settle_only_once_the_renderer_surely_took_them() {
+        let t0 = Instant::now();
+        let deadline = t0 + STILL_AT_MOST;
+        let ms = |n| t0 + Duration::from_millis(n);
+        let decide = |now, unconfirmed| {
+            settle_decision(now, deadline, false, t0, Some(t0), INPUT_WINDOW, QUIET_AFTER_INPUT, true, false, false, unconfirmed)
+        };
+        // Near: waited for, then settled.
+        assert!(matches!(decide(ms(100), Some((ms(300), true))), Decision::Until(at) if at == ms(300)));
+        assert!(matches!(decide(ms(300), Some((ms(300), true))), Decision::Done(o) if o.settled));
+        // Far (2000 keys, 20 s): not waited for, and not settled.
+        assert!(matches!(
+            decide(ms(100), Some((ms(20_000), false))),
+            Decision::Done(o) if !o.settled && o.reason == Some("renderer_unconfirmed")
+        ));
+        // At the deadline the reason says so as well.
+        assert!(matches!(
+            settle_decision(deadline, deadline, true, t0, Some(t0), INPUT_WINDOW, QUIET_AFTER_INPUT, true, true, false, Some((ms(20_000), false))),
+            Decision::Done(o) if !o.settled && o.reason == Some("renderer_unconfirmed")
+        ));
+        // Many keys into a browser take the backlog path even without frames or a backlog of answers.
+        let (win, _, extra, req) = adaptive_settle_params(SettleMode::Input, true, 0, 0, Duration::ZERO, true, false);
+        assert!(win >= BACKLOG_BROWSER_WINDOW && extra == BACKLOG_BROWSER_DEADLINE_EXTRA && req);
     }
 
     #[test]

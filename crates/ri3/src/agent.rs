@@ -119,6 +119,8 @@ pub(super) struct BurstTracker {
     last_update: Option<Instant>,
     /// Longest gap observed between consecutive updates in this burst (`updates_in_burst >= 2`).
     pub inter_update_gap: Duration,
+    /// Keys pressed in this burst while a multi-process browser had the keyboard (see `wait::RENDERER_KEYS`).
+    pub browser_keys: u32,
 }
 
 impl BurstTracker {
@@ -159,7 +161,13 @@ impl BurstTracker {
         self.updates_after_input = self.updates_after_input.saturating_add(1);
     }
 
+    /// When the last input of this burst went out.
+    pub fn last_input(&self) -> Option<Instant> {
+        self.last_input
+    }
+
     pub fn reset(&mut self) {
+        self.browser_keys = 0;
         self.had_backlog = false;
         self.updates_in_burst = 0;
         self.updates_after_input = 0;
@@ -1300,6 +1308,9 @@ impl Ri3 {
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
         self.handle_key(keycode.into(), state, InputTime::now());
         self.agent_input(ack::Device::Keyboard, 1);
+        if pressed && self.focused_is_browser() {
+            self.agent.burst.browser_keys = self.agent.burst.browser_keys.saturating_add(1);
+        }
     }
 
     /// Holds `mods` down around `f`.
