@@ -165,7 +165,7 @@ impl Tree {
             let mut rect = self.get(fc).rect;
             rect.x = position(x, x_unit, output.width);
             rect.y = position(y, y_unit, output.height);
-            if !self.floating_reposition(fc, rect, ctx.owner) {
+            if !self.floating_reposition_now(fc, rect, ctx.owner) {
                 out.error("Cannot move window/container out of bounds.");
                 has_error = true;
             }
@@ -222,7 +222,7 @@ impl Tree {
             if y + r.height > o.y + o.height {
                 y = o.y + o.height - r.height;
             }
-            self.floating_reposition(fc, Rect::new(x, y, r.width, r.height), ctx.owner);
+            self.floating_reposition_now(fc, Rect::new(x, y, r.width, r.height), ctx.owner);
         }
         out.ok();
     }

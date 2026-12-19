@@ -36,6 +36,8 @@ pub struct Tree {
     /// Sequence number handed out when a window becomes urgent.
     pub(crate) urgency_clock: u64,
     pub scratch_workspace: ConId,
+    /// The usable areas of the outputs the last [`Tree::render`] had, to lay out again in the middle of a command.
+    pub(crate) last_usable: Vec<(ConId, Rect)>,
 }
 
 impl Tree {
@@ -55,6 +57,7 @@ impl Tree {
             pointers: HashMap::new(),
             urgency_clock: 0,
             scratch_workspace: ConId(0),
+            last_usable: Vec::new(),
         };
         let root = tree.new_con(ConKind::Root);
         tree.get_mut(root).name = Some("root".into());
@@ -768,8 +771,12 @@ impl Tree {
             w.num = workspace_number(name);
             w.layout = orientation_layout;
             w.last_split_layout = orientation_layout;
-            w.rect = output_rect;
             w.owner = owner;
+        }
+        // What i3's `_workspace_apply_default_orientation` does: only an automatic orientation looks at the output, and
+        // sets the rectangle to it on the way. It shows while a fullscreen window keeps the workspace from being laid out.
+        if self.settings.default_orientation == Orientation::None {
+            self.get_mut(ws).rect = output_rect;
         }
         let workspace_layout = self.settings.workspace_layout;
         self.get_mut(ws).workspace_layout = workspace_layout;
@@ -984,6 +991,9 @@ impl Tree {
         if let Some(p) = parent.filter(|_| !floating && !in_dock) {
             self.fix_percent(p);
         }
+        // i3's tree_close_internal lays out the tree here (i3/src/tree.c:286-296), so that what a later command of the
+        // same line computes from rectangles (`resize set` in pixels after `move`) starts from the new layout.
+        self.relayout();
 
         for owner in owners {
             let target = next_focus

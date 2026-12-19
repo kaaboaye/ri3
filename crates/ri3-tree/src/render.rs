@@ -388,6 +388,9 @@ impl Tree {
     /// Workspaces that are not visible are laid out as if they were shown on their output, but stay unmapped:
     /// their windows get their real sizes, and a hidden container can be screen cast as it would look.
     pub fn render(&mut self, usable: &[(ConId, Rect)]) {
+        if self.last_usable != usable {
+            self.last_usable = usable.to_vec();
+        }
         for con in self.cons.values_mut() {
             con.mapped = false;
         }
@@ -545,10 +548,8 @@ impl Tree {
             let content = self.output_content(output);
             self.get_mut(content).rect = content_area;
             self.get_mut(content).mapped = true;
-            // Like i3's `render_output`, leave `ws.rect` alone while fullscreen (only initialize if unset).
-            if self.get(ws).rect == Rect::default() {
-                self.get_mut(ws).rect = content_area;
-            }
+            // Like i3's `render_output`, leave `ws.rect` alone while fullscreen: it is what it was when the workspace was
+            // last laid out (or created, see `create_workspace`).
             self.get_mut(ws).mapped = true;
             self.get_mut(fs).rect = output_rect;
             self.render_con(fs);
@@ -585,13 +586,17 @@ impl Tree {
         }
     }
 
+    /// Lays out the tree again with the usable areas of the last [`Tree::render`], in the middle of a change where i3
+    /// does (`tree_render` in `tree_close_internal`).
+    pub(crate) fn relayout(&mut self) {
+        let usable = std::mem::take(&mut self.last_usable);
+        self.render(&usable);
+    }
+
     /// Lays out a workspace in `area` (its output's usable area); a fullscreen container in it covers the whole
     /// `output_rect`.
     fn render_workspace(&mut self, ws: ConId, area: Rect, output_rect: Rect) {
         if let Some(fs) = self.fullscreen_con(ws, FullscreenMode::Output) {
-            if self.get(ws).rect == Rect::default() {
-                self.get_mut(ws).rect = area;
-            }
             self.get_mut(ws).mapped = true;
             self.get_mut(fs).rect = output_rect;
             self.render_con(fs);

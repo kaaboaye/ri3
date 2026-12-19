@@ -1210,3 +1210,99 @@ fn window_drew_centers_floating_window_on_moved_fullscreen_workspace_output() {
     // Must be centered on OUT-2 (y >= 720), not teleported back to OUT-1 (y < 720).
     assert!(r.y >= 720, "floating window should stay on OUT-2, got rect {r:?}");
 }
+
+
+#[test]
+fn dialog_of_a_scratchpad_window_opens_where_the_user_is() {
+    // i3 opens every window where the user is (no assignment); ri3 opens a dialog on its window's workspace, but not in
+    // the scratchpad, where nobody would see it.
+    let (mut tree, out) = tree_with_output();
+    tree.manage(window(1));
+    tree.run_command_str("move scratchpad", &Owner::User);
+    let mut info = window(2);
+    info.transient_for = Some(WindowId(1));
+    let d = tree.manage(info);
+    let ws = tree.visible_workspace(out).unwrap();
+    assert_eq!(tree.workspace_of(d), Some(ws));
+    assert!(tree.is_floating(d));
+    assert_eq!(tree.focused(&Owner::User), Some(d));
+}
+
+#[test]
+fn only_an_automatic_orientation_gives_a_new_workspace_a_rect() {
+    // i3's `_workspace_apply_default_orientation` (i3/src/workspace.c:59-70) sets the rectangle to the output's only
+    // when it looks at the output for the orientation. It shows while a fullscreen window keeps the workspace from
+    // being laid out (render.c:347-353), which leaves it as it is.
+    for (config, expected) in [("", Rect::new(0, 0, 1000, 600)), ("default_orientation vertical\n", Rect::default())] {
+        let cfg = ri3_config::Config::from_str(config, "<test>").config;
+        let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+        let out = tree.add_output("OUT-1", Rect::new(0, 0, 1000, 600), Owner::User);
+        let ws = tree.create_workspace("5", out);
+        assert_eq!(tree.get(ws).rect, expected, "{config:?}");
+        tree.run_command_str("workspace 5", &Owner::User);
+        tree.manage(WindowInfo { fullscreen: true, ..window(1) });
+        tree.render(&[]);
+        assert_eq!(tree.get(ws).rect, expected, "{config:?}");
+    }
+}
+
+#[test]
+fn closing_a_window_lays_out_the_tree_at_once() {
+    // i3's tree_close_internal renders before it goes on (i3/src/tree.c:286-296): what a later command of the same
+    // line computes from rectangles starts from the new layout.
+    let (mut tree, _) = tree_with_output();
+    let a = tree.manage(window(1));
+    let b = tree.manage(window(2));
+    tree.render(&[]);
+    assert_eq!(tree.get(a).rect.width, 500);
+    tree.close(b);
+    assert_eq!(tree.get(a).rect, Rect::new(0, 0, 1000, 600));
+}
+
+#[test]
+fn resize_set_after_a_floating_move_in_the_same_command_uses_the_new_layout() {
+    // Fuzzing seed 807: `move up` moves the tiling w2 above w5 and the floating w4 by 10 px; i3 lays out the tree when
+    // a floating window moves (floating_reposition, i3/src/floating.c:771), so `resize set` starts from w2's new
+    // height, not from the one before the move.
+    let (mut tree, _) = tree_with_output();
+    let w2 = tree.manage(window(2));
+    let mut dialog = window(4);
+    dialog.window_type = Some("dialog".into());
+    dialog.requested_size = Some((300, 200));
+    tree.manage(dialog);
+    tree.manage(window(5));
+    tree.render(&[]);
+    let outcome = tree.run_command_str(r#"[title="[0-4]$"] move up, resize set 300 200"#, &Owner::User);
+    tree.render(&[]);
+    assert_eq!(tree.get(w2).rect.height, 200, "{outcome:?}");
+    assert!((tree.get(w2).percent - 200.0 / 600.0).abs() < 1e-6);
+}
+
+#[test]
+fn floating_window_on_a_workspace_moved_under_fullscreen_is_centered_like_i3() {
+    // Fuzzing seed 184: a workspace that moved to another output while a fullscreen window kept it from being laid out
+    // still has its old output's rectangle. i3 centers a new floating window there and then moves it to the right
+    // output at the same relative place (floating_enable, i3/src/floating.c:372-402).
+    let cfg = ri3_config::Config::from_str("gaps top 5\n", "<test>").config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    let o2 = tree.add_output("OUT-2", Rect::new(1280, 0, 1920, 1080), Owner::User);
+    tree.render(&[]);
+    tree.manage(window(1));
+    tree.run_command_str("fullscreen enable", &Owner::User);
+    tree.run_command_str("move workspace to output OUT-2", &Owner::User);
+    tree.render(&[]);
+    let ws = tree.visible_workspace(o2).unwrap();
+    assert_eq!(tree.get(ws).rect, Rect::new(0, 5, 1280, 715));
+    let mut dialog = window(2);
+    dialog.window_type = Some("dialog".into());
+    dialog.requested_size = Some((90, 60));
+    let d = tree.manage(dialog);
+    let fc = tree.floating_con_of(d).unwrap();
+    let r = tree.get(fc).rect;
+    // Centered over the old rectangle, then from OUT-1 to OUT-2 like i3's floating_fix_coordinates.
+    let (x, y) = (640 - r.width / 2, 5 + 715 / 2 - r.height / 2);
+    let fixed_x = 1280 + (x + r.width / 2) * 1920 / 1280 - r.width / 2;
+    let fixed_y = (((y + r.height / 2) * 1080) as f64 / 720.0 - (r.height / 2) as f64) as i32;
+    assert_eq!((r.x, r.y), (fixed_x, fixed_y));
+}

@@ -42,7 +42,7 @@ impl Tree {
                     Direction::Up => rect.y = moved(rect.y, -delta(output.height)),
                     Direction::Down => rect.y = moved(rect.y, delta(output.height)),
                 }
-                self.floating_reposition(fc, rect, ctx.owner);
+                self.floating_reposition_now(fc, rect, ctx.owner);
             } else {
                 self.tree_move(con, direction, ctx.owner);
             }

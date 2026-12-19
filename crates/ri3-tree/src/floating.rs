@@ -80,7 +80,7 @@ impl Tree {
         if (rect.width == 0 || rect.height == 0) && self.is_window(con) {
             // Wayland windows do not say how large they want to be. New ones choose by drawing (see
             // `window_drew`); until then, and for windows that were tiled so far, use a part of the workspace.
-            let area = self.workspace_area(ws);
+            let area = self.workspace_area_on_output(ws);
             (rect.width, rect.height) = (area.width / 2, area.height * 3 / 4);
             let drawn = self.get(con).drawn;
             self.get_mut(con).natural_size = !drawn;
@@ -110,7 +110,7 @@ impl Tree {
         let ws_rect = self.workspace_area(ws);
         let r = self.get(nc).rect;
         if r.x == 0 && r.y == 0 {
-            self.floating_center(nc, self.floating_home(con, ws));
+            self.floating_center(nc, self.floating_home(con, ws, ws_rect));
         }
         // Keep it on its workspace's output, at the same relative position if it was on another one.
         let correct_output = self.output_of(ws);
@@ -154,10 +154,10 @@ impl Tree {
 
     /// What a floating window without a position is centered over: the window it belongs to (a dialog's parent),
     /// or its workspace.
-    fn floating_home(&self, con: ConId, ws: ConId) -> Rect {
+    fn floating_home(&self, con: ConId, ws: ConId, area: Rect) -> Rect {
         let parent = self.get(con).window.as_ref().and_then(|w| w.transient_for).and_then(|w| self.find_window(w));
         let parent = parent.filter(|&p| self.workspace_of(p) == Some(ws) && self.is_window_visible(p));
-        parent.map_or_else(|| self.workspace_area(ws), |p| self.get(p).rect)
+        parent.map_or(area, |p| self.get(p).rect)
     }
 
     /// A window drew itself `width`×`height` large (without its border). A floating container follows its
@@ -176,15 +176,16 @@ impl Tree {
         let border = self.border_rect(con);
         let mut size = (width - border.width, height - border.height);
         if natural {
-            let area = self.workspace_area(ws);
+            let area = self.workspace_area_on_output(ws);
             size = (size.0.min(area.width), size.1.min(area.height));
         }
         let r = &mut self.get_mut(fc).rect;
         (r.width, r.height) = size;
         self.floating_check_size(fc);
         if natural {
-            self.floating_center(fc, self.floating_home(con, ws));
-            self.floating_keep_inside(fc, self.workspace_area(ws));
+            let area = self.workspace_area_on_output(ws);
+            self.floating_center(fc, self.floating_home(con, ws, area));
+            self.floating_keep_inside(fc, area);
         }
         natural || self.get(fc).rect != before
     }
@@ -426,12 +427,23 @@ impl Tree {
         }
     }
 
-    /// The workspace's rectangle, or its output's before the first layout pass (or while a fullscreen
-    /// window kept a stale `ws.rect` from a previous output).
+    /// The workspace's rectangle, or its output's before the first layout pass. Like i3's `ws->rect`, it is what the
+    /// workspace had when it was last laid out: on another output if it moved there while a fullscreen window kept it
+    /// from being laid out (i3 centers there and moves the window over, see `floating_enable`).
     pub fn workspace_area(&self, ws: ConId) -> Rect {
         let r = self.get(ws).rect;
+        if r.width > 0 && r.height > 0 {
+            return r;
+        }
+        self.output_of(ws).map(|o| self.output_rect(o)).unwrap_or_default()
+    }
+
+    /// [`Tree::workspace_area`], but on the workspace's output: where a Wayland window that chose its size goes, which
+    /// is not moved over from another output afterwards.
+    fn workspace_area_on_output(&self, ws: ConId) -> Rect {
+        let r = self.workspace_area(ws);
         let out = self.output_of(ws);
-        if r.width > 0 && r.height > 0 && (out.is_none() || self.output_from_rect(r, &self.get(ws).owner) == out) {
+        if out.is_none() || self.output_from_rect(r, &self.get(ws).owner) == out {
             return r;
         }
         out.map(|o| self.output_rect(o)).unwrap_or_default()
@@ -454,6 +466,16 @@ impl Tree {
         self.floating_maybe_reassign_ws(fc, owner);
         self.mark_scratchpad_changed(fc);
         true
+    }
+
+    /// [`Tree::floating_reposition`] for a command: i3's lays out the whole tree when the move worked
+    /// (i3/src/floating.c:771), which later commands of the same line see in the rectangles they start from.
+    pub(crate) fn floating_reposition_now(&mut self, fc: ConId, rect: Rect, owner: &Owner) -> bool {
+        let moved = self.floating_reposition(fc, rect, owner);
+        if moved {
+            self.relayout();
+        }
+        moved
     }
 
     /// Resizes a floating container within the size limits (i3's `floating_resize`).

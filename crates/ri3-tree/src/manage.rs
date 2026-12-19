@@ -256,7 +256,8 @@ impl Tree {
             .and_then(|t| self.find_window(t))
             .and_then(|c| self.workspace_of(c))
             .filter(|&ws| self.get(ws).owner == info.owner)?;
-        (Some(ws) != self.workspace_of(focused)).then_some(ws)
+        // A dialog of a window in the scratchpad opens where the user is, as in i3: there nobody would see it.
+        (Some(ws) != self.workspace_of(focused) && !self.get(ws).is_internal()).then_some(ws)
     }
 
     /// The workspace of the first matching `assign` rule that names a workspace (i3 checks name assignments
