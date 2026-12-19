@@ -23,6 +23,14 @@ LIMITS = {
     "clients.instructions": (0.3, 5e6),   # what the programs do because of ri3 (configures, frame callbacks, buffers)
     "wm.allocs": (0.2, 100),
 }
+# Operations whose windows draw their new state just about within the focus wait (`RI3_FOCUS_WAIT_MS`), so that ri3
+# shows it in one frame or, where they miss the wait, in two: xfce4-terminal with a change of tab or workspace (14 or
+# 24 M; on a busy machine mostly the second). On top of the limits above, what the second frame may take: the whole
+# screen composited anew (OVER, 8.9 M) with its titlebars, its CPU time, and the finished picture a refresh later.
+TWO_FRAMES = {
+    "xfce4/switch tab": {"wm.instructions": 10e6, "wm.cpu_ms": 2.0, "final": 17.0},
+    "xfce4/switch workspace": {"wm.instructions": 10e6, "wm.cpu_ms": 2.0, "final": 17.0},
+}
 # Doing nothing, per second. Now and then ri3 unmaps a client's memory pool while it counts (1 ms).
 IDLE_LIMITS = {"wm.cpu_ms": (0.5, 1.0), "wm.instructions": (0.5, 10e6), "wm.wakeups": (0.5, 3)}
 WHO = "ri3"
@@ -119,6 +127,7 @@ def compare(now, baseline, who=WHO):
         for metric, (share, amount) in limits.items():
             if base.get(metric) is None or current.get(metric) is None:
                 continue
+            amount += TWO_FRAMES.get(key, {}).get(metric, 0)
             limit = base[metric] * (1 + share) + amount
             if current[metric] <= limit:
                 continue

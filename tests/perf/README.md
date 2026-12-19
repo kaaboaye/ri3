@@ -154,29 +154,42 @@ with the GPU on a monitor, so there its drawing costs the processor less than he
 or the processor (glamor or not). `--backend headless-gpu` counts ri3 drawing through the render node; its times are by
 ri3's own account.
 
-Where ri3 stands (2026-12-18, ten runs of `--rounds 10`, medians; millions of instructions, user and kernel mode):
+Where ri3 stands (2026-12-19, three runs of `--rounds 10` since ri3 gives clients their buffers back at once, medians;
+millions of instructions, user and kernel mode; in brackets `main` before that, in the same runs):
 
 | operation | `fast` i3 + Xvfb | ri3 + ri3-session | `xfce4` i3 + Xvfb | ri3 + ri3-session | `xfce4`, whole desktop: i3 | ri3 |
 | --- | --- | --- | --- | --- | --- | --- |
-| open | 49.5 | 28.8 | 70.8 | 36.2 | 377 | 591 |
-| close | 35.7 | 20.5 | 53.0 | 24.2 | 106 | 117 |
-| resize | 30.3 | 15.7 | 49.3 | 22.5 | 99 | 107 |
-| swap | 12.8 | 9.9 | 6.6 | 10.8 | 7 | 11 |
-| focus | 2.7 | 1.7 | 29.1 | 16.9 | 50 | 66 |
-| to tabs | 35.4 | 16.7 | 77.7 | 25.0 | 150 | 134 |
-| switch tab | 18.7 | 11.0 | 54.7 | 31.7 | 95 | 119 |
-| switch workspace | 18.9 | 11.6 | 68.9 | 25.1 | 104 | 92 |
-| send away | 21.1 | 15.7 | 71.2 | 23.2 | 147 | 109 |
+| open | 49.9 | 32.8 (28.7) | 70.8 | 31.7 (35.6) | 376 | 537 (592) |
+| close | 35.7 | 22.0 (19.0) | 52.9 | 20.8 (23.7) | 106 | 102 (117) |
+| resize | 30.3 | 17.6 (15.8) | 49.8 | 19.2 (23.1) | 99 | 91 (107) |
+| swap | 13.3 | 9.8 (9.8) | 6.6 | 10.7 (10.7) | 7 | 11 (11) |
+| focus | 2.7 | 1.6 (1.6) | 29.1 | 12.7 (16.5) | 50 | 50 (65) |
+| to tabs | 37.4 | 24.3 (21.5) | 82.8 | 24.8 (25.8) | 159 | 128 (140) |
+| switch tab | 18.7 | 10.0 (10.4) | 54.7 | 13.9 (31.6) | 95 | 79 (119) |
+| switch workspace | 20.1 | 10.2 (10.2) | 68.8 | 13.5 (23.7) | 104 | 64 (91) |
+| send away | 21.4 | 16.2 (15.4) | 67.9 | 18.3 (22.3) | 130 | 90 (109) |
 
 - ri3 with ri3-session does about half the work of i3 with Xvfb for the same operation and takes 0.1 to 0.3 cores
   (i3 and Xvfb 0.4 to 0.9): it is not quicker by using more cores. Only swapping two xfce4-terminals costs it more.
-- The whole desktop with the same program (`xfce4`) does 10 to 30 % more under ri3: GTK draws on X11 through the
-  X server (XRender in Xvfb counts as i3's), and on Wayland it takes a new shared memory buffer for nearly every frame,
-  because ri3 holds the last one until the next commit: 2000 to 4000 page faults an operation (on i3 under 100), the
-  same with the GPU. foot does the same (990 a focus change).
+- The whole desktop with the same program (`xfce4`) does as much as under i3 or less, but for opening a window. Until
+  2026-12-19 it did 10 to 30 % more: ri3 held a client's shared memory buffer until the next one came, and GTK 3, which
+  draws a frame only into a buffer it got back, took a new buffer with a pool of its own for nearly every frame (2000
+  to 4000 page faults an operation, on i3 under 100; a quarter of xfce4-terminal's instructions in the kernel; the
+  same with the GPU); foot took a second buffer now and then (990 page faults). ri3 now copies what a client changed
+  at its commit and gives the buffer back (`backend::release_shm`, as weston, wlroots and mutter do), also for windows
+  nobody sees: held, a window that draws while hidden takes new memory for each picture. What is left is where the
+  drawing is done: on X11 in the X server (XRender in Xvfb counts as i3's), on Wayland in the client, and a window of a
+  new size needs a new buffer (GTK 3 takes a pool for each, 2000 page faults for two windows).
+- Opening a window costs the whole desktop half again as much as on i3. The `xfce4-terminal -x` that hands the new
+  window to the running one runs `gtk_init`, which on Wayland loads the whole cursor theme (`wl_cursor_theme_load`),
+  GTK's CSS theme and an XKB keymap of its own: 210 M cycles against 100 M on X11, where GTK does that later or not at
+  all. None of it depends on what ri3 sends: one configure for each window, the new one with its tile size at once.
 - Where ri3's work goes (`--profile`): a quarter in pixman compositing with OVER (opaque windows could be copied, 5
-  times fewer instructions), a fifth in the kernel mapping clients' new buffers and, in smithay's "Shm dropping"
-  thread, unmapping and freeing them; ri3-session passes everything on (7 %). Where i3 and Xvfb's goes: the X server
+  times fewer instructions); ri3-session passes everything on (7 %). Drawing with the processor, ri3 copies what a
+  client changed into an image of its own before it gives the buffer back (pixman's SRC, 0.8 instructions a pixel):
+  a window of a new size costs a copy of all of it, which is why ri3 does 2 to 4 M more to open, close and resize foot
+  (and 1 to 2 ms more CPU time); it holds one image per window (about 26 MB more for the three windows here). With
+  the GPU that copy is the upload into a texture, which ri3 did before as well. Where i3 and Xvfb's goes: the X server
   paints window backgrounds the clients paint over, clears new pixmaps (i3's frames, 8.5 MB a resize) and copies.
 - Drawing with the GPU (`--backend headless-gpu`) ri3 executes 30 to 85 % fewer instructions but needs about as much
   CPU time or more (the GL driver).
@@ -209,6 +222,12 @@ which slows both, does not count. Times count only from rounds in which other pr
 processors (`foreign`); an operation with fewer than four such rounds has its times left out, and the check says so.
 The limits were set so that ten runs of `main` next to other agents' work all passed, each against a baseline of the
 other nine; they notice ri3 doing a fifth more work for an operation or taking a third longer plus 2 ms (2026-12-18).
+The baseline now comes from three runs since ri3 gives buffers back at once (2026-12-19; the allocations from the one
+before): that is meant to cost differently. The clients do less, ri3 drawing with the processor more to open, close and
+resize, and with xfce4-terminal the first change of a tab or workspace comes later (8 ms) and the finished picture
+sooner (9 instead of 19 ms): it now draws within the focus wait. Just within: ri3 shows that change in one frame or, when
+xfce4-terminal misses the wait (mostly on a busy machine), in two (14 or 24 M); `TWO_FRAMES` in `baseline.py` allows
+those operations the second frame, no others.
 For `fast` and `xfce4`, the idle wakeup budget applies even to older baselines that exceeded it. The default ten
 seconds allow three switches for late client activity. Even the old watchdog alone (six switches in ten
 seconds) would exceed the 0.3 switches/s limit.
