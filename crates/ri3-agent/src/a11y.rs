@@ -2028,59 +2028,199 @@ fn find_first_matching<'a>(
     })
 }
 
-/// For a heavy plain-text `type` burst into a multi-process browser (e.g. Chromium), checks via AT-SPI whether the
-/// focused editable non-password field has received at least `min_chars` characters, waiting up to `budget` while the
-/// renderer drains its queue. Never inspects secret-protected windows or password fields and never reads text content.
+/// Result of checking a multi-process browser's focused editable field via AT-SPI after a `type` burst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserTypedStatus {
+    /// Whether `CharacterCount` reached at least the expected count within budget.
+    pub caught_up: bool,
+    /// Whether we had to wait (poll) because the immediate check was still behind.
+    pub waited: bool,
+}
+
+const CONFIRM_POLL: Duration = Duration::from_millis(15);
+
+struct BrowserConfirmCache {
+    dbus_address: String,
+    atspi: zbus::Connection,
+    focus_key: Option<(u64, u64)>,
+    elem: Option<(String, String)>,
+}
+
+static BROWSER_CONFIRM_CACHE: std::sync::Mutex<Option<BrowserConfirmCache>> = std::sync::Mutex::new(None);
+
+/// Checks via AT-SPI whether the focused editable non-password field in a multi-process browser (e.g. Chromium) has
+/// received at least `min_chars` characters.
 ///
-/// Returns `Some(true)` once `CharacterCount >= min_chars`, `Some(false)` if still behind when `budget` expires, or
-/// `None` when not applicable (non-browser, protected window, password field, non-editable focus, or no AT-SPI).
-pub fn confirm_browser_typed(session: &str, min_chars: usize, budget: Duration) -> Option<bool> {
+/// Checks `CharacterCount` immediately first: if it already matches, returns `waited: false` with zero sleep.
+/// Only polls (up to `budget`) when the renderer is actually behind. Never inspects secret-protected windows or
+/// password fields, and never reads text content.
+pub fn confirm_browser_typed(session: &str, min_chars: usize, budget: Duration) -> Option<BrowserTypedStatus> {
+    let status = to_session(session, json!({ "action": "status", "own_titles": true })).ok()?;
+    if status["success"] != true || status["user_in_control"] == true {
+        return None;
+    }
+    let focused = status.get("focused")?;
+    let window_id = focused["id"].as_u64()?;
+    let app_id = focused["app_id"].as_str();
+    if !crate::domain::is_browser_app_id(app_id) {
+        return None;
+    }
+    let dbus_address = status["dbus_address"].as_str().filter(|s| !s.is_empty())?.to_string();
+    let window_pid = focused["pid"].as_u64().map(|p| p as u32);
+    let focus_serial = status["focus_serial"].as_u64();
+    let active_guards = guards(&status);
+    let retired = retired_guards(&status);
+    // Never touch secret-protected windows or processes with active/retired guards.
+    let guarded = active_guards
+        .iter()
+        .chain(retired.iter())
+        .any(|g| g.window == window_id || (window_pid.is_some() && g.pid == window_pid));
+    if guarded {
+        return None;
+    }
+
     zbus::block_on(async {
         let started = Instant::now();
         let overall_deadline = started + budget;
-        let mut a11y = SessionA11y::connect_to(
-            session,
-            false,
-            budget.clamp(Duration::from_millis(500), Duration::from_secs(8)),
-            Duration::from_millis(500),
-            false,
-        )
-        .await
-        .ok()?;
-        let window = a11y.target_window(None).ok()?;
-        if !crate::domain::is_browser_app_id(window.app_id.as_deref()) {
-            return None;
+        let call_timeout = Duration::from_millis(500);
+
+        let (cached_atspi, cached_elem) = {
+            let guard = BROWSER_CONFIRM_CACHE.lock().ok()?;
+            match guard.as_ref() {
+                Some(c) if c.dbus_address == dbus_address => {
+                    let elem = focus_serial
+                        .filter(|&fs| c.focus_key == Some((window_id, fs)))
+                        .and_then(|_| c.elem.clone());
+                    (Some(c.atspi.clone()), elem)
+                }
+                _ => (None, None),
+            }
+        };
+
+        let atspi = match cached_atspi {
+            Some(conn) => conn,
+            None => {
+                let session_bus = crate::bus::connect(&dbus_address, call_timeout).await.ok()?;
+                let bus_proxy = Proxy::new(&session_bus, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus").await.ok()?;
+                let atspi_address: String = bus_proxy.call("GetAddress", &()).await.ok()?;
+                if atspi_address.is_empty() {
+                    return None;
+                }
+                let conn = crate::bus::connect(&atspi_address, call_timeout).await.ok()?;
+                if let Ok(mut guard) = BROWSER_CONFIRM_CACHE.lock() {
+                    *guard = Some(BrowserConfirmCache {
+                        dbus_address: dbus_address.clone(),
+                        atspi: conn.clone(),
+                        focus_key: None,
+                        elem: None,
+                    });
+                }
+                conn
+            }
+        };
+
+        let supervisor_pid = status["supervisor_pid"].as_i64().map(|p| p as i32);
+        let screen = status["screen"]
+            .as_array()
+            .and_then(|a| Some((a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32)))
+            .unwrap_or((1280, 800));
+        let scale = status["scale"].as_f64().unwrap_or(1.0);
+        let mut a11y = SessionA11y {
+            screen,
+            scale,
+            supervisor_pid,
+            focus_serial,
+            guards: active_guards,
+            retired,
+            windows: Vec::new(),
+            atspi,
+            verified_buses: HashMap::new(),
+            deadline: overall_deadline,
+        };
+
+        // Try cached focused node first if focus_serial matches; fall back to full lookup if stale.
+        let mut target: Option<(String, String)> = None;
+        if let Some((ebus, epath)) = cached_elem {
+            let states = a11y.get_states(&ebus, &epath).await;
+            if !states.is_defunct()
+                && states.is_focused()
+                && let Some(role) = a11y.get_role_name(&ebus, &epath).await
+            {
+                if role == "password text" {
+                    return None;
+                }
+                if states.is_editable() || is_editable_role(&role) {
+                    target = Some((ebus, epath));
+                }
+            }
         }
-        // Never touch secret-protected windows.
-        if !a11y.guards_of(&window).is_empty() || !guards_of(&a11y.retired, &a11y.windows, window.id).is_empty() {
-            return None;
+
+        if target.is_none() {
+            let win_reply = to_session(session, json!({ "action": "windows", "own_titles": true })).ok()?;
+            if win_reply["success"] != true {
+                return None;
+            }
+            a11y.windows = win_reply["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(WindowInfo::from_value)
+                .collect();
+            let window = a11y.target_window(Some(window_id)).ok()?;
+            if !a11y.guards_of(&window).is_empty() || !guards_of(&a11y.retired, &a11y.windows, window.id).is_empty() {
+                return None;
+            }
+            let (fbus, fpath, _) = match a11y.frame_for_window(&window).await {
+                Ok(Some(f)) => f,
+                _ => {
+                    if let Ok(mut guard) = BROWSER_CONFIRM_CACHE.lock() {
+                        *guard = None;
+                    }
+                    return None;
+                }
+            };
+            let mut visited = 0usize;
+            let mut seen = HashSet::new();
+            let (ebus, epath) = find_focused_node(&a11y, &fbus, &fpath, 0, &mut visited, &mut seen).await?;
+            let role = a11y.get_role_name(&ebus, &epath).await?;
+            if role == "password text" {
+                return None;
+            }
+            let states = a11y.get_states(&ebus, &epath).await;
+            if states.is_defunct() || (!states.is_editable() && !is_editable_role(&role)) {
+                return None;
+            }
+            let ifaces = a11y.get_interfaces(&ebus, &epath).await;
+            if !ifaces.iter().any(|i| i == IFACE_TEXT) {
+                return None;
+            }
+            if let Some(fs) = focus_serial
+                && let Ok(mut guard) = BROWSER_CONFIRM_CACHE.lock()
+                && let Some(c) = guard.as_mut()
+                && c.dbus_address == dbus_address
+            {
+                c.focus_key = Some((window_id, fs));
+                c.elem = Some((ebus.clone(), epath.clone()));
+            }
+            target = Some((ebus, epath));
         }
-        let (fbus, fpath, _) = a11y.frame_for_window(&window).await.ok()??;
-        let mut visited = 0usize;
-        let mut seen = HashSet::new();
-        let (ebus, epath) = find_focused_node(&a11y, &fbus, &fpath, 0, &mut visited, &mut seen).await?;
-        let role = a11y.get_role_name(&ebus, &epath).await?;
-        if role == "password text" {
-            return None;
-        }
-        let states = a11y.get_states(&ebus, &epath).await;
-        if states.is_defunct() || (!states.is_editable() && !is_editable_role(&role)) {
-            return None;
-        }
-        let ifaces = a11y.get_interfaces(&ebus, &epath).await;
-        if !ifaces.iter().any(|i| i == IFACE_TEXT) {
-            return None;
+
+        let (ebus, epath) = target?;
+        // Immediate check first: if Chromium already processed everything, do not sleep at all.
+        let count = a11y.get_character_count(&ebus, &epath).await?;
+        if count >= 0 && count as usize >= min_chars {
+            return Some(BrowserTypedStatus { caught_up: true, waited: false });
         }
         loop {
-            let count = a11y.get_character_count(&ebus, &epath).await?;
-            if count >= 0 && count as usize >= min_chars {
-                return Some(true);
-            }
             let now = Instant::now();
             if now >= overall_deadline {
-                return Some(false);
+                return Some(BrowserTypedStatus { caught_up: false, waited: true });
             }
-            std::thread::sleep(WAIT_POLL.min(overall_deadline.saturating_duration_since(now)));
+            std::thread::sleep(CONFIRM_POLL.min(overall_deadline.saturating_duration_since(now)));
+            let count = a11y.get_character_count(&ebus, &epath).await?;
+            if count >= 0 && count as usize >= min_chars {
+                return Some(BrowserTypedStatus { caught_up: true, waited: true });
+            }
         }
     })
 }

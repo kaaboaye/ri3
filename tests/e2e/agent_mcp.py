@@ -609,8 +609,9 @@ area.addEventListener('keydown', (e) => {
                   (r_pw.get("success"), r_pw.get("code") in ("secret_protected", "invalid_params")),
                   (False, True))
 
-            # Test 50 chars in settle="input", 250 chars in settle="input", 2000 chars in settle="reaction", 4000 chars in settle="reaction"
+            # Test 10/50/250 chars in settle="input", 2000/4000 chars in settle="reaction"
             for label, n_chars, settle_mode in [
+                ("10 chars input", 10, "input"),
                 ("50 chars input", 50, "input"),
                 ("250 chars input", 250, "input"),
                 ("2000 chars reaction", 2000, "reaction"),

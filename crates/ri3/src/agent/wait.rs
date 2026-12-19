@@ -38,8 +38,6 @@ pub const QUIET_AFTER_INPUT: Duration = Duration::from_millis(40);
 const IDLE_QUIET: Duration = Duration::from_millis(250);
 /// Maximum time settling waits for small actions (e.g. during continuous animations or an unresponsive client).
 pub const STILL_AT_MOST: Duration = Duration::from_secs(2);
-/// Input event threshold below which settling uses the fast baseline timings without burst adaptation.
-const SMALL_BURST: u32 = 64;
 /// Multi-process browsers (Chromium, Firefox, Electron) confirm Wayland pings in their browser process while their
 /// renderer process is still draining queued input.
 pub(super) fn is_multiprocess_browser(app_id: Option<&str>) -> bool {
@@ -55,34 +53,45 @@ pub(super) fn is_multiprocess_browser(app_id: Option<&str>) -> bool {
 
 /// Cap adaptive quiet below typical 500 ms text-caret blink periods so focused editors can settle cleanly.
 const ADAPTIVE_QUIET_CAP: Duration = Duration::from_millis(420);
+/// Settle floor when a multi-process browser hit input backpressure and no AT-SPI confirmation is available.
+const BACKLOG_BROWSER_WINDOW: Duration = Duration::from_millis(250);
+const BACKLOG_BROWSER_QUIET: Duration = Duration::from_millis(220);
+const BACKLOG_BROWSER_DEADLINE_EXTRA: Duration = Duration::from_secs(4);
+const BACKLOG_IDLE_QUIET: Duration = Duration::from_millis(350);
 
-/// Adaptive `(window, quiet, deadline_extra, require_update)` for settling given the current burst state.
+/// Adaptive `(window, quiet, deadline_extra, require_update)` driven by observed renderer drawing cadence
+/// and real input backpressure (`had_backlog`) in multi-process browsers, never by raw event count alone.
 fn adaptive_settle_params(
     mode: SettleMode,
-    burst_events: u32,
-    max_gap: Duration,
+    had_backlog: bool,
+    updates_in_burst: u32,
+    updates_after_input: u32,
+    inter_update_gap: Duration,
     browser: bool,
+    renderer_caught_up: bool,
 ) -> (Duration, Duration, Duration, bool) {
     let base_window = mode.window();
     let base_quiet = mode.quiet();
-    if burst_events <= SMALL_BURST {
+    if !browser || renderer_caught_up {
         return (base_window, base_quiet, Duration::ZERO, false);
     }
-    let excess = u64::from(burst_events - SMALL_BURST);
-    // Allow enough time after the browser process acked for a multi-process renderer to drain queued events and paint.
-    let burst_window = Duration::from_millis((180 + excess / 2).min(1500));
-    let cadence_quiet = max_gap.saturating_mul(2).min(ADAPTIVE_QUIET_CAP);
-    let burst_quiet = Duration::from_millis((80 + excess / 10).min(ADAPTIVE_QUIET_CAP.as_millis() as u64));
-    let deadline_extra = Duration::from_millis((excess / 2).min(6000));
-    // For heavy bursts in multi-process browsers, do not claim `settled: true` before at least one frame or text-input
-    // update arrives after the burst (otherwise a stalled renderer that has not painted yet would look "quiet").
-    let require_update = browser && burst_events >= 200;
-    (
-        base_window.max(burst_window),
-        base_quiet.max(cadence_quiet).max(burst_quiet),
-        deadline_extra,
-        require_update,
-    )
+    let cadence_quiet = if updates_in_burst >= 2 {
+        inter_update_gap.saturating_mul(2).min(ADAPTIVE_QUIET_CAP)
+    } else {
+        Duration::ZERO
+    };
+    if had_backlog || updates_in_burst >= 3 {
+        return (
+            base_window.max(BACKLOG_BROWSER_WINDOW),
+            base_quiet.max(cadence_quiet).max(BACKLOG_BROWSER_QUIET),
+            BACKLOG_BROWSER_DEADLINE_EXTRA,
+            true,
+        );
+    }
+    if updates_after_input >= 2 {
+        return (base_window, base_quiet.max(cadence_quiet), Duration::ZERO, false);
+    }
+    (base_window, base_quiet, Duration::ZERO, false)
 }
 /// Default timeout for `wait_for_window` and `wait_for_change`.
 const DEFAULT_WAIT_TIMEOUT: f64 = 5.0;
@@ -168,6 +177,10 @@ struct SettleWait {
     shot: ShotKind,
     /// The picture's `release` (see [`Ri3::covered_windows`]), which counts when it is taken.
     release: Value,
+    /// AT-SPI confirmed the browser renderer already processed the typed text.
+    renderer_caught_up: bool,
+    /// Count the reaction window from `started` (after an AT-SPI renderer wait) instead of `last_action`.
+    settle_from_now: bool,
 }
 
 /// The reply to an input action, held back until the apps took enough of the input (see [`super::ack`]).
@@ -536,6 +549,7 @@ impl Ri3 {
 
     /// Starts a settled `screenshot` or `zoom` request. Returns `Some(reply)` immediately if already settled,
     /// or `None` once queued for an asynchronous reply.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_settled_shot(
         &mut self,
         client_id: u64,
@@ -543,15 +557,28 @@ impl Ri3 {
         shot: ShotKind,
         mode: SettleMode,
         release: Value,
+        renderer_caught_up: bool,
+        settle_from_now: bool,
     ) -> Option<Value> {
         let now = Instant::now();
         let (_, _, deadline_extra, _) = adaptive_settle_params(
             mode,
-            self.agent.burst.events,
-            self.agent.burst.max_gap,
+            self.agent.burst.had_backlog,
+            self.agent.burst.updates_in_burst,
+            self.agent.burst.updates_after_input,
+            self.agent.burst.inter_update_gap,
             self.focused_is_browser(),
+            renderer_caught_up,
         );
-        let wait = SettleWait { started: now, deadline: now + STILL_AT_MOST + deadline_extra, mode, shot, release };
+        let wait = SettleWait {
+            started: now,
+            deadline: now + STILL_AT_MOST + deadline_extra,
+            mode,
+            shot,
+            release,
+            renderer_caught_up,
+            settle_from_now,
+        };
         if let Decision::Done(outcome) = self.evaluate_settle(&wait, now) {
             return Some(self.finish_settled_shot(&wait, outcome, 0));
         }
@@ -572,16 +599,25 @@ impl Ri3 {
 
     fn evaluate_settle(&self, wait: &SettleWait, now: Instant) -> Decision {
         // Reactions count from when the app took the input, if it said so after the action.
-        let action = self.agent.last_action;
-        let reaction_from = match (action, self.agent.acks.confirmed_at()) {
-            (Some(action), Some(taken)) => Some(action.max(taken)),
-            (action, _) => action,
+        // If `ri3-agent` just waited on AT-SPI for a browser renderer to finish draining, count from `wait.started`
+        // so the compositor still waits for the final painted frame.
+        let reaction_from = if wait.settle_from_now {
+            Some(wait.started)
+        } else {
+            let action = self.agent.last_action;
+            match (action, self.agent.acks.confirmed_at()) {
+                (Some(action), Some(taken)) => Some(action.max(taken)),
+                (action, _) => action,
+            }
         };
         let (window, quiet, _, require_update) = adaptive_settle_params(
             wait.mode,
-            self.agent.burst.events,
-            self.agent.burst.max_gap,
+            self.agent.burst.had_backlog,
+            self.agent.burst.updates_in_burst,
+            self.agent.burst.updates_after_input,
+            self.agent.burst.inter_update_gap,
             self.focused_is_browser(),
+            wait.renderer_caught_up,
         );
         let input_acked = !self.agent.acks.pending() && !self.agent.acks.outstanding();
         let waiting_for_renderer = require_update && self.agent.burst.updates_after_input == 0;
@@ -795,7 +831,11 @@ impl Ri3 {
             wait.quiet_since = now;
         }
         // Asked twice since its last input: it also went through what it queued for itself.
-        let answered = !busy && self.agent_probe(2);
+        let waiting_for_renderer = !wait.submit
+            && self.focused_is_browser()
+            && (self.agent.burst.had_backlog || self.agent.burst.updates_in_burst >= 3)
+            && self.agent.burst.updates_after_input == 0;
+        let answered = !busy && !waiting_for_renderer && self.agent_probe(2);
         let effective_quiet = self.idle_effective_quiet(wait);
         let waited_ms = now.saturating_duration_since(wait.started).as_millis() as u64;
         if answered && now >= wait.quiet_since + effective_quiet {
@@ -948,13 +988,20 @@ impl Ri3 {
         }
     }
     fn idle_effective_quiet(&self, wait: &IdleWait) -> Duration {
-        if wait.submit || wait.custom_quiet || self.agent.burst.events <= SMALL_BURST {
+        if wait.submit || wait.custom_quiet || !self.focused_is_browser() {
             return wait.quiet;
         }
-        let excess = u64::from(self.agent.burst.events - SMALL_BURST);
-        let cadence = self.agent.burst.max_gap.saturating_mul(2).min(ADAPTIVE_QUIET_CAP);
-        let burst = Duration::from_millis((250 + excess / 20).min(ADAPTIVE_QUIET_CAP.as_millis() as u64));
-        wait.quiet.max(cadence).max(burst)
+        let cadence = if self.agent.burst.updates_in_burst >= 2 {
+            self.agent.burst.inter_update_gap.saturating_mul(2).min(ADAPTIVE_QUIET_CAP)
+        } else {
+            Duration::ZERO
+        };
+        let backlog = if self.agent.burst.had_backlog || self.agent.burst.updates_in_burst >= 3 {
+            BACKLOG_IDLE_QUIET
+        } else {
+            Duration::ZERO
+        };
+        wait.quiet.max(cadence).max(backlog)
     }
 }
 
@@ -1125,16 +1172,41 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_settle_keeps_small_actions_fast_and_extends_for_bursts() {
+    fn adaptive_settle_depends_on_backlog_and_cadence_not_raw_count() {
+        // Immediate single-frame action: exact baseline timings, no extra wait.
         assert_eq!(
-            adaptive_settle_params(SettleMode::Input, 36, Duration::from_millis(10), true),
+            adaptive_settle_params(SettleMode::Input, false, 1, 1, Duration::from_millis(120), true, false),
             (INPUT_WINDOW, QUIET_AFTER_INPUT, Duration::ZERO, false)
         );
-        let (win, quiet, extra, req) = adaptive_settle_params(SettleMode::Reaction, 4000, Duration::from_millis(350), true);
-        assert!(win > ACTION_WINDOW);
+        // Non-browser (GTK/terminal): exact baseline timings even across multi-frame bursts.
+        assert_eq!(
+            adaptive_settle_params(SettleMode::Input, true, 5, 2, Duration::from_millis(150), false, false),
+            (INPUT_WINDOW, QUIET_AFTER_INPUT, Duration::ZERO, false)
+        );
+        // Two post-input frames in a browser extend quiet based on observed inter-frame cadence.
+        assert_eq!(
+            adaptive_settle_params(SettleMode::Input, false, 2, 2, Duration::from_millis(150), true, false),
+            (INPUT_WINDOW, Duration::from_millis(300), Duration::ZERO, false)
+        );
+        // Backlogged or multi-frame draining browser without AT-SPI confirmation requires an update and extends quiet/deadline.
+        let (win, quiet, extra, req) =
+            adaptive_settle_params(SettleMode::Input, true, 3, 0, Duration::from_millis(350), true, false);
+        assert!(win >= BACKLOG_BROWSER_WINDOW);
         assert_eq!(quiet, ADAPTIVE_QUIET_CAP);
-        assert!(extra > Duration::ZERO);
+        assert_eq!(extra, BACKLOG_BROWSER_DEADLINE_EXTRA);
         assert!(req);
+        // Multi-frame draining browser even without ack backlog (e.g. 2000 arrows) also guards against premature settle.
+        let (win2, quiet2, extra2, req2) =
+            adaptive_settle_params(SettleMode::Input, false, 4, 1, Duration::from_millis(80), true, false);
+        assert!(win2 >= BACKLOG_BROWSER_WINDOW);
+        assert!(quiet2 >= BACKLOG_BROWSER_QUIET);
+        assert_eq!(extra2, BACKLOG_BROWSER_DEADLINE_EXTRA);
+        assert!(req2);
+        // Once AT-SPI confirmed the browser renderer caught up, no artificial backlog floor or require_update.
+        assert_eq!(
+            adaptive_settle_params(SettleMode::Input, true, 5, 1, Duration::from_millis(200), true, true),
+            (INPUT_WINDOW, QUIET_AFTER_INPUT, Duration::ZERO, false)
+        );
     }
 
     #[test]

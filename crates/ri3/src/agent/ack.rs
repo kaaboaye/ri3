@@ -238,7 +238,7 @@ impl Ri3 {
     /// Notes `events` of agent input that went to whoever has the keyboard or the pointer now.
     pub(super) fn agent_input(&mut self, device: Device, events: u32) {
         let now = Instant::now();
-        self.agent.burst.record_input(events, now);
+        self.agent.burst.record_input(now);
         let Some((peer, name)) = self.input_peer(device) else { return };
         let acks = &mut self.agent.acks;
         let recipient = match acks.recipients.iter_mut().position(|r| r.peer == peer) {
@@ -252,10 +252,14 @@ impl Ri3 {
             recipient.owing_since = Some(now);
         }
         recipient.fresh += events;
+        let backlogged = recipient.unconfirmed() > LIMIT;
         recipient.quiet_rounds = 0;
         recipient.touched = acks.action;
         recipient.touched_at = now;
         acks.was_outstanding = true;
+        if backlogged {
+            self.agent.burst.record_backlog();
+        }
     }
 
     /// The app with the keyboard or the pointer, if it can be asked, and its window's name.

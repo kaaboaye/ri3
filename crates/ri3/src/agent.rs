@@ -103,65 +103,69 @@ fn start_time(stat: &str) -> Option<u64> {
     after_name.split_whitespace().nth(22 - 3)?.parse().ok()
 }
 
-/// Tracks input burst volume and observed frame/text-input cadence so settling and `wait_for_idle`
-/// adapt to heavy input queues (such as Chromium's multi-process renderer) without slowing small actions.
+/// Tracks input backlog and observed frame/text-input cadence so settling and `wait_for_idle`
+/// adapt when a renderer is still drawing or had a backlog, without slowing down immediate actions.
 #[derive(Default)]
 pub(super) struct BurstTracker {
-    /// Total input events sent in the current burst.
-    pub events: u32,
+    /// Whether any recipient exceeded the ack backlog limit (`ack::LIMIT`) during this burst.
+    pub had_backlog: bool,
+    /// Total frame or text-input updates observed during this burst.
+    pub updates_in_burst: u32,
     /// Number of frame or text-input updates observed after the last input event.
     pub updates_after_input: u32,
     /// Timestamp of the last input event in this burst.
     last_input: Option<Instant>,
     /// Timestamp of the previous frame or text-input update in this burst.
     last_update: Option<Instant>,
-    /// Longest gap observed between consecutive updates (or from input to first update) in this burst.
-    pub max_gap: Duration,
+    /// Longest gap observed between consecutive updates in this burst (`updates_in_burst >= 2`).
+    pub inter_update_gap: Duration,
 }
 
 impl BurstTracker {
-    /// Quiet period after which a new input starts a fresh burst.
-    const RESET_IDLE: Duration = Duration::from_millis(1500);
-    /// Cap on a single observed gap so an old idle gap never inflates `max_gap`.
-    const MAX_GAP_CAP: Duration = Duration::from_millis(1200);
+    /// Quiet period without input after which a new input starts a fresh burst (so separate user actions never
+    /// inherit each other's inter-action gap or update count).
+    const RESET_IDLE: Duration = Duration::from_millis(200);
+    /// Upper bound on an inter-update gap counted as active multi-frame draining (below typical 500 ms caret blink).
+    const MAX_DRAIN_GAP: Duration = Duration::from_millis(450);
 
-    pub fn record_input(&mut self, events: u32, now: Instant) {
+    pub fn record_input(&mut self, now: Instant) {
         let stale_input = self.last_input.is_some_and(|t| now.saturating_duration_since(t) >= Self::RESET_IDLE);
-        let stale_update = self.last_update.is_none_or(|t| now.saturating_duration_since(t) >= Self::RESET_IDLE);
-        if stale_input && stale_update {
+        if stale_input {
             self.reset();
         }
-        self.events = self.events.saturating_add(events);
         self.last_input = Some(now);
         self.updates_after_input = 0;
     }
 
+    pub fn record_backlog(&mut self) {
+        self.had_backlog = true;
+    }
+
     pub fn record_update(&mut self, now: Instant) {
-        if self.events == 0 {
+        if self.last_input.is_none() {
             self.last_update = Some(now);
             return;
         }
-        let reference = if self.updates_after_input == 0 {
-            self.last_input.or(self.last_update)
-        } else {
-            self.last_update.or(self.last_input)
-        };
-        if let Some(prev) = reference {
+        if self.updates_in_burst > 0
+            && let Some(prev) = self.last_update
+        {
             let gap = now.saturating_duration_since(prev);
-            if gap <= Duration::from_secs(5) {
-                self.max_gap = self.max_gap.max(gap.min(Self::MAX_GAP_CAP));
+            if gap < Self::MAX_DRAIN_GAP {
+                self.inter_update_gap = self.inter_update_gap.max(gap);
             }
         }
         self.last_update = Some(now);
+        self.updates_in_burst = self.updates_in_burst.saturating_add(1);
         self.updates_after_input = self.updates_after_input.saturating_add(1);
     }
 
     pub fn reset(&mut self) {
-        self.events = 0;
+        self.had_backlog = false;
+        self.updates_in_burst = 0;
         self.updates_after_input = 0;
         self.last_input = None;
         self.last_update = None;
-        self.max_gap = Duration::ZERO;
+        self.inter_update_gap = Duration::ZERO;
     }
 }
 
@@ -952,11 +956,19 @@ impl Ri3 {
         };
         // A picture's `release` counts when it is taken (see [`Ri3::covered_windows`]).
         let release = r["release"].clone();
+        let renderer_caught_up = r["renderer_caught_up"] == true;
+        let settle_from_now = r["settle_from_now"] == true;
         if let (Some(mode), "screenshot") = (settle, action) {
             return match Self::parse_scale(&r["scale"]) {
-                Ok(scale) => {
-                    self.start_settled_shot(client_id, message_type, wait::ShotKind::Screenshot { scale }, mode, release)
-                }
+                Ok(scale) => self.start_settled_shot(
+                    client_id,
+                    message_type,
+                    wait::ShotKind::Screenshot { scale },
+                    mode,
+                    release,
+                    renderer_caught_up,
+                    settle_from_now,
+                ),
                 Err(failure) => Some(failure.reply()),
             };
         }
@@ -964,11 +976,27 @@ impl Ri3 {
         // the picture.
         if action == "settle" {
             let mode = settle.unwrap_or(wait::SettleMode::Reaction);
-            return self.start_settled_shot(client_id, message_type, wait::ShotKind::Nothing, mode, Value::Null);
+            return self.start_settled_shot(
+                client_id,
+                message_type,
+                wait::ShotKind::Nothing,
+                mode,
+                Value::Null,
+                renderer_caught_up,
+                settle_from_now,
+            );
         }
         if let (Some(mode), "zoom") = (settle, action) {
             return match self.parse_region(&r["region"], "zoom") {
-                Ok(region) => self.start_settled_shot(client_id, message_type, wait::ShotKind::Zoom(region), mode, release),
+                Ok(region) => self.start_settled_shot(
+                    client_id,
+                    message_type,
+                    wait::ShotKind::Zoom(region),
+                    mode,
+                    release,
+                    renderer_caught_up,
+                    settle_from_now,
+                ),
                 Err(failure) => Some(failure.reply()),
             };
         }

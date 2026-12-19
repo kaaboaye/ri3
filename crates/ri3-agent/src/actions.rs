@@ -730,7 +730,13 @@ fn picture(session: &str, mut request: Value) -> Reply {
         mode if mode == "none" => None,
         mode => {
             let _guard = crate::timings::enter_settle();
-            let reply = to_session(session, json!({ "action": "settle", "settle": mode }))?;
+            let mut settle_req = json!({ "action": "settle", "settle": mode });
+            for key in ["renderer_caught_up", "settle_from_now"] {
+                if let Some(v) = request.as_object_mut().and_then(|o| o.remove(key)) {
+                    settle_req[key] = v;
+                }
+            }
+            let reply = to_session(session, settle_req)?;
             if reply["success"] != true {
                 return Ok(reply);
             }
@@ -1442,22 +1448,78 @@ fn batch(session: &str, params: &Value) -> Reply {
     if let Some(mut request) = picture_request.filter(|_| reply["code"] != "no_session") {
         let mut browser_renderer_behind = false;
         let mut extra_wait_ms = 0u64;
-        if reply["success"] == true && mode != "none" && focused_is_browser && plain_typed_chars >= 50 {
-            let started = Instant::now();
-            if let Some(caught_up) = crate::a11y::confirm_browser_typed(session, plain_typed_chars, Duration::from_secs(6)) {
-                extra_wait_ms = started.elapsed().as_millis() as u64;
-                if !caught_up {
-                    browser_renderer_behind = true;
+        let mut pre_settled: Option<Value> = None;
+        if reply["success"] == true && mode != "none" && focused_is_browser && plain_typed_chars >= 10 {
+            if plain_typed_chars < 100 {
+                // Non-backlogged browser typing (e.g. 10-50 chars): settle normally first (~50 ms for `input`),
+                // then immediately check AT-SPI CharacterCount (~1 ms cached). If already caught up, capture at once
+                // with zero extra wait; only if Chromium is still behind do we poll and re-settle for the final paint.
+                let s = to_session(session, json!({ "action": "settle", "settle": mode }))?;
+                if s["success"] == true {
+                    let started = Instant::now();
+                    match crate::a11y::confirm_browser_typed(session, plain_typed_chars, Duration::from_secs(6)) {
+                        Some(status) if status.caught_up && !status.waited => {
+                            pre_settled = Some(s);
+                        }
+                        Some(status) if status.caught_up => {
+                            extra_wait_ms = s["waited_ms"]
+                                .as_u64()
+                                .unwrap_or(0)
+                                .saturating_add(started.elapsed().as_millis() as u64);
+                            request["renderer_caught_up"] = json!(true);
+                            request["settle_from_now"] = json!(true);
+                        }
+                        Some(_) => {
+                            extra_wait_ms = s["waited_ms"]
+                                .as_u64()
+                                .unwrap_or(0)
+                                .saturating_add(started.elapsed().as_millis() as u64);
+                            browser_renderer_behind = true;
+                        }
+                        None => {
+                            pre_settled = Some(s);
+                        }
+                    }
+                }
+            } else {
+                let started = Instant::now();
+                if let Some(status) = crate::a11y::confirm_browser_typed(session, plain_typed_chars, Duration::from_secs(6)) {
+                    extra_wait_ms = started.elapsed().as_millis() as u64;
+                    if status.caught_up {
+                        request["renderer_caught_up"] = json!(true);
+                        if status.waited {
+                            request["settle_from_now"] = json!(true);
+                        }
+                    } else {
+                        browser_renderer_behind = true;
+                    }
                 }
             }
         }
-        request["settle"] = mode.clone();
+        request["settle"] = if pre_settled.is_some() { json!("none") } else { mode.clone() };
         let shot = picture(session, request.clone())?;
         // The app went away with input it never took: the batch did not do what it was for.
-        if let Some(note) = shot.get("window_gone").filter(|note| note.is_string()) {
+        if let Some(note) = pre_settled
+            .as_ref()
+            .and_then(|s| s.get("window_gone"))
+            .or_else(|| shot.get("window_gone"))
+            .filter(|note| note.is_string())
+        {
             gone_at_the_end(&mut reply, actions.len(), note);
         }
-        if shot["success"] == true && (shot.get("settled").is_some() || mode == "none") {
+        if let Some(settled_reply) = pre_settled.filter(|_| shot["success"] == true) {
+            reply["settled"] = settled_reply.get("settled").cloned().unwrap_or(json!(false));
+            for key in ["input_acked", "settle_reason", "waited_ms"] {
+                if let Some(value) = settled_reply.get(key) {
+                    reply[key] = value.clone();
+                }
+            }
+            for key in ["width", "height", "png", "redacted"] {
+                if let Some(value) = shot.get(key) {
+                    reply[key] = value.clone();
+                }
+            }
+        } else if shot["success"] == true && (shot.get("settled").is_some() || mode == "none") {
             reply["settled"] = shot.get("settled").cloned().unwrap_or(json!(false));
             for key in ["input_acked", "settle_reason", "waited_ms", "width", "height", "png", "redacted"] {
                 if let Some(value) = shot.get(key) {
