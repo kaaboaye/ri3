@@ -48,6 +48,7 @@ const IFACE_TEXT: &str = "org.a11y.atspi.Text";
 const IFACE_EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 const IFACE_VALUE: &str = "org.a11y.atspi.Value";
 const IFACE_DOCUMENT: &str = "org.a11y.atspi.Document";
+const IFACE_SELECTION: &str = "org.a11y.atspi.Selection";
 const IFACE_PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 // AtspiStateType bit positions (from <at-spi-2.0/atspi/atspi-constants.h>).
@@ -197,6 +198,8 @@ pub struct WindowInfo {
     pub title: Option<String>,
     pub pid: Option<u32>,
     pub focused: bool,
+    /// A dialog or another floating window (ri3's `dialog`).
+    pub dialog: bool,
     pub surface_origin: (f64, f64),
 }
 
@@ -214,12 +217,48 @@ impl WindowInfo {
             title: v["title"].as_str().map(String::from),
             pid: v["pid"].as_u64().map(|p| p as u32),
             focused: v["focused"] == true,
+            dialog: v["dialog"] == true,
             surface_origin,
         })
     }
 
     fn summary(&self) -> Value {
         json!({ "id": self.id, "app_id": self.app_id, "title": self.title })
+    }
+}
+
+/// What an AT-SPI action does with what it finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// Looks (`wait_for_*`).
+    Read,
+    /// Acts on it (click, focus, text, selection, scrolling).
+    Write,
+}
+
+/// A batch pinned to a window (`target_window_id`, passed on as `pinned_window`): its AT-SPI actions go to the window
+/// with the keyboard focus, which has to be that window, or with `allow_dialogs` a dialog of its process. What names
+/// another window, or acts on one without the focus, fails, so that nothing happens in a window the batch is not for.
+#[derive(Debug, Clone, Copy)]
+struct Pinned {
+    window: u64,
+    allow_dialogs: bool,
+}
+
+impl Pinned {
+    fn from_params(params: &Value) -> Option<Pinned> {
+        Some(Pinned { window: params["pinned_window"].as_u64()?, allow_dialogs: params["allow_dialogs"] == true })
+    }
+
+    fn refused(self) -> Failure {
+        let dialogs = if self.allow_dialogs { ", or a dialog of its app," } else { "" };
+        Failure::new(
+            "focus_changed",
+            format!(
+                "the batch is pinned to window {}: its accessibility actions go only to that window{dialogs} while it                  has the keyboard focus, and the element or the focus is elsewhere; nothing was done",
+                self.window
+            ),
+        )
     }
 }
 
@@ -474,6 +513,41 @@ impl SessionA11y {
         }
     }
 
+    /// Whether a pinned batch may touch `window` (see [`Pinned`]).
+    fn pin_allows(&self, pin: Pinned, window: &WindowInfo) -> bool {
+        if window.id == pin.window {
+            return true;
+        }
+        let pinned_pid = self.windows.iter().find(|w| w.id == pin.window).and_then(|w| w.pid);
+        pin.allow_dialogs && window.dialog && pinned_pid.is_some() && window.pid == pinned_pid
+    }
+
+    /// Refuses an element's `window` that a pinned batch may not touch; one it acts on has to have the focus.
+    fn check_pin(&self, params: &Value, window: &WindowInfo, access: Access) -> Result<(), Failure> {
+        let Some(pin) = Pinned::from_params(params) else { return Ok(()) };
+        if !self.windows.iter().any(|w| w.id == pin.window) {
+            return Err(Failure::new("window_gone", "the batch's window went away; nothing was done"));
+        }
+        if !self.pin_allows(pin, window) || (access == Access::Write && !window.focused) {
+            return Err(pin.refused());
+        }
+        Ok(())
+    }
+
+    /// The window an AT-SPI action looks for elements in: `window` if given, else the one with the focus; in a pinned
+    /// batch only one it may touch (see [`Pinned`]).
+    fn action_window(&self, params: &Value, access: Access) -> Result<WindowInfo, Failure> {
+        let explicit = params["window"].as_u64();
+        let window = match (Pinned::from_params(params), explicit) {
+            (Some(pin), None) => {
+                self.windows.iter().find(|w| w.focused).cloned().ok_or_else(|| pin.refused())?
+            }
+            _ => self.target_window(explicit)?,
+        };
+        self.check_pin(params, &window, access)?;
+        Ok(window)
+    }
+
     /// Lists all AT-SPI applications that belong to this session, with `(bus_name, root_path, pid)`.
     async fn session_apps(&mut self) -> Result<Vec<(String, String, u32)>, Failure> {
         let children: Vec<(String, OwnedObjectPath)> = self
@@ -599,7 +673,11 @@ impl SessionA11y {
         let mut cur_bus = bus.to_string();
         let mut cur_path = path.to_string();
         let mut seen = HashSet::new();
-        let mut frame: Option<(String, String, String)> = None;
+        // The window is the application's child the element is in, whatever its role (GTK's file chooser has `file
+        // chooser`); without an application above, the outermost one with a window's role.
+        let mut top: Option<(String, String)> = None;
+        let mut outermost_window: Option<(String, String)> = None;
+        let mut reached_app = false;
         for _ in 0..MAX_DEPTH_LIMIT {
             if self.is_expired() {
                 return Err(Failure::new("timeout", "timed out resolving element window"));
@@ -610,12 +688,13 @@ impl SessionA11y {
             let Some(role) = self.get_role_name(&cur_bus, &cur_path).await else {
                 return Err(Failure::new("not_found", "element or ancestor no longer exists"));
             };
-            if matches!(role.as_str(), "frame" | "dialog" | "window" | "alert") {
-                let name = self.get_name(&cur_bus, &cur_path).await.unwrap_or_default();
-                frame = Some((cur_bus.clone(), cur_path.clone(), name));
-            }
             if role == "application" {
+                reached_app = true;
                 break;
+            }
+            top = Some((cur_bus.clone(), cur_path.clone()));
+            if is_window_role(&role) {
+                outermost_window = top.clone();
             }
             let Some((pbus, ppath)) = self.get_parent(&cur_bus, &cur_path).await else {
                 break;
@@ -626,9 +705,11 @@ impl SessionA11y {
             cur_bus = pbus;
             cur_path = ppath;
         }
-        let Some((fb, fp, frame_title)) = frame else {
+        let frame = if reached_app { top } else { outermost_window };
+        let Some((fb, fp)) = frame else {
             return Err(Failure::new("not_found", "element is not anchored to a confirmed window frame"));
         };
+        let frame_title = self.get_name(&fb, &fp).await.unwrap_or_default();
         let Some(win) = match_window_for_frame(&self.windows, pid, &frame_title, false)? else {
             return Err(Failure::new("not_found", "no matching window in this session owns this element"));
         };
@@ -880,6 +961,15 @@ impl SessionA11y {
         self.call(bus, path, IFACE_ACTION, "DoAction", &(index,)).await.ok_or_else(|| "DoAction failed".to_string())
     }
 
+    /// The `index`th selected child of a `Selection`.
+    async fn selected_child(&self, bus: &str, path: &str, index: i32) -> Option<(String, String)> {
+        let (cbus, cpath): (String, OwnedObjectPath) = self.call(bus, path, IFACE_SELECTION, "GetSelectedChild", &(index,)).await?;
+        if cpath.as_str() == ATSPI_NULL_PATH {
+            return None;
+        }
+        Some((if cbus.is_empty() { bus.to_string() } else { cbus }, cpath.to_string()))
+    }
+
     async fn grab_focus(&self, bus: &str, path: &str) -> Result<bool, String> {
         self.call(bus, path, IFACE_COMPONENT, "GrabFocus", &()).await.ok_or_else(|| "GrabFocus failed".to_string())
     }
@@ -1099,6 +1189,15 @@ impl NodeData {
         !interactive_only || self.is_interactive()
     }
 
+    /// Whether it has a value of its own (see [`Prefer::Value`]).
+    fn has_value(&self) -> bool {
+        self.states.is_editable()
+            || self.interfaces.iter().any(|i| i == IFACE_EDITABLE_TEXT || i == IFACE_VALUE)
+            || is_editable_role(&self.role)
+            || is_choice_role(&self.role)
+            || matches!(self.role.as_str(), "slider" | "scroll bar" | "progress bar" | "status" | "level bar")
+    }
+
     fn is_empty_structural(&self) -> bool {
         is_structural_role(&self.role)
             && self.name.is_empty()
@@ -1141,6 +1240,11 @@ impl NodeData {
         }
         obj
     }
+}
+
+/// Roles of the windows of an app, its children in the tree.
+fn is_window_role(role: &str) -> bool {
+    matches!(role, "frame" | "dialog" | "window" | "alert" | "file chooser" | "color chooser" | "font chooser")
 }
 
 fn is_document_role(role: &str) -> bool {
@@ -1192,6 +1296,11 @@ fn is_interactive_role(role: &str) -> bool {
             | "tree item"
             | "table cell"
     )
+}
+
+/// Controls whose value is the option chosen in them.
+fn is_choice_role(role: &str) -> bool {
+    matches!(role, "combo box" | "list box" | "list" | "menu button" | "tree" | "tree table" | "page tab list")
 }
 
 fn is_editable_role(role: &str) -> bool {
@@ -1507,15 +1616,23 @@ fn walk_tree<'a>(
 enum Prefer {
     Interactive,
     Editable,
+    /// What has a value of its own: a field, a list to choose from, a slider; not the label next to it.
+    Value,
 }
 
 /// Resolves a target element by `id` OR by `role`/`name` (with optional `index` and `window`).
-async fn resolve_element(a11y: &mut SessionA11y, params: &Value, prefer: Prefer) -> Result<(WindowInfo, NodeData), Failure> {
+async fn resolve_element(
+    a11y: &mut SessionA11y,
+    params: &Value,
+    prefer: Prefer,
+    access: Access,
+) -> Result<(WindowInfo, NodeData), Failure> {
     if let Some(id) = params["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         let Some((bus, path)) = decode_id(id) else {
             return Err(Failure::new("invalid_params", format!("invalid element id {id:?}")));
         };
         let (window, frame_origin) = a11y.window_for_node(&bus, &path, params["window"].as_u64()).await?;
+        a11y.check_pin(params, &window, access)?;
         let Some(node) = read_node(a11y, &window, frame_origin, &bus, &path, DEFAULT_MAX_TEXT).await else {
             return Err(Failure::new("not_found", format!("element {id:?} no longer exists")));
         };
@@ -1528,7 +1645,7 @@ async fn resolve_element(a11y: &mut SessionA11y, params: &Value, prefer: Prefer)
         return Err(Failure::from("give id, or role and/or name to identify an element"));
     }
     let index = params["index"].as_u64().unwrap_or(0) as usize;
-    let window = a11y.target_window(params["window"].as_u64())?;
+    let window = a11y.action_window(params, access)?;
     let Some((fbus, fpath, frame_origin)) = a11y.frame_for_window(&window).await? else {
         return Err(Failure::new("not_found", "target window exposes no accessibility tree"));
     };
@@ -1602,6 +1719,7 @@ fn find_matching<'a>(
             let kind_rank = match prefer {
                 Prefer::Editable => u8::from(!(node.states.is_editable() || node.interfaces.iter().any(|i| i == IFACE_EDITABLE_TEXT))),
                 Prefer::Interactive => u8::from(!node.is_interactive()),
+                Prefer::Value => u8::from(!node.has_value()),
             };
             let name_rank = match name {
                 Some(nf) if node.name.to_ascii_lowercase() == nf => 0,
@@ -1617,6 +1735,15 @@ fn find_matching<'a>(
             find_matching(a11y, window, frame_origin, &cbus, &cpath, depth + 1, role, name, prefer, visited, seen, matches).await;
         }
     })
+}
+
+/// Input an AT-SPI action falls back to (a click at the element): in a pinned batch only into the element's window,
+/// which has the focus (see [`Pinned`]).
+fn pinned_input(params: &Value, window: &WindowInfo, mut request: Value) -> Value {
+    if Pinned::from_params(params).is_some() {
+        request["target_window"] = json!(window.id);
+    }
+    request
 }
 
 fn pick_click_action(role: &str, actions: &[String]) -> Option<i32> {
@@ -1647,7 +1774,7 @@ fn center_on_screen(rect: Option<[i32; 4]>, screen: (i32, i32)) -> Option<[i32; 
 pub fn click_element(session: &str, params: &Value) -> Reply {
     zbus::block_on(async {
         let mut a11y = SessionA11y::connect(session, true).await?;
-        let (window, node) = resolve_element(&mut a11y, params, Prefer::Interactive).await?;
+        let (window, node) = resolve_element(&mut a11y, params, Prefer::Interactive, Access::Write).await?;
         let tainted = !a11y.guards_of(&window).is_empty();
         let summary = if tainted {
             json!({ "id": node.id, "role": node.role, "rect": node.rect })
@@ -1668,7 +1795,7 @@ pub fn click_element(session: &str, params: &Value) -> Reply {
                 "element has no AT-SPI click action and no on-screen bounding box to click",
             ));
         };
-        let click = to_session(session, json!({ "action": "left_click", "coordinate": coord }))?;
+        let click = to_session(session, pinned_input(params, &window, json!({ "action": "left_click", "coordinate": coord })))?;
         if click["success"] != true {
             return Ok(click);
         }
@@ -1680,7 +1807,7 @@ pub fn click_element(session: &str, params: &Value) -> Reply {
 pub fn focus_element(session: &str, params: &Value) -> Reply {
     zbus::block_on(async {
         let mut a11y = SessionA11y::connect(session, true).await?;
-        let (window, node) = resolve_element(&mut a11y, params, Prefer::Interactive).await?;
+        let (window, node) = resolve_element(&mut a11y, params, Prefer::Interactive, Access::Write).await?;
         let tainted = !a11y.guards_of(&window).is_empty();
         let summary = if tainted {
             json!({ "id": node.id, "role": node.role, "rect": node.rect })
@@ -1706,7 +1833,7 @@ pub fn focus_element(session: &str, params: &Value) -> Reply {
                 "element cannot grab focus and has no on-screen bounding box to click",
             ));
         };
-        let click = to_session(session, json!({ "action": "left_click", "coordinate": coord }))?;
+        let click = to_session(session, pinned_input(params, &window, json!({ "action": "left_click", "coordinate": coord })))?;
         if click["success"] != true {
             return Ok(click);
         }
@@ -1726,7 +1853,7 @@ pub fn set_text(session: &str, params: &Value) -> Reply {
     }
     zbus::block_on(async {
         let mut a11y = SessionA11y::connect(session, true).await?;
-        let (window, node) = resolve_element(&mut a11y, params, Prefer::Editable).await?;
+        let (window, node) = resolve_element(&mut a11y, params, Prefer::Editable, Access::Write).await?;
         if node.role == "password text" {
             return Err(Failure::new(
                 "invalid_params",
@@ -1760,7 +1887,7 @@ pub fn set_text(session: &str, params: &Value) -> Reply {
             let Some(coord) = center_on_screen(node.rect, a11y.screen) else {
                 return Err(Failure::new("failed", "cannot focus editable element"));
             };
-            let click = to_session(session, json!({ "action": "left_click", "coordinate": coord }))?;
+            let click = to_session(session, pinned_input(params, &window, json!({ "action": "left_click", "coordinate": coord })))?;
             if click["success"] != true {
                 return Ok(click);
             }
@@ -1771,11 +1898,12 @@ pub fn set_text(session: &str, params: &Value) -> Reply {
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        let select_all = to_session(session, json!({ "action": "key", "text": "ctrl+a" }))?;
+        // Only into the element's window: ctrl+a and BackSpace in another one would clear what that shows.
+        let select_all = to_session(session, json!({ "action": "key", "text": "ctrl+a", "target_window": window.id }))?;
         if select_all["success"] != true {
             return Ok(select_all);
         }
-        let clear = to_session(session, json!({ "action": "key", "text": "BackSpace" }))?;
+        let clear = to_session(session, json!({ "action": "key", "text": "BackSpace", "target_window": window.id }))?;
         if clear["success"] != true {
             return Ok(clear);
         }
@@ -1915,6 +2043,13 @@ fn format_numeric_value(v: f64) -> String {
 
 /// Reads the full text/value and exact character length of a non-password element for `wait_for_value`.
 async fn read_element_value(a11y: &SessionA11y, node: &NodeData, need_full: bool) -> (String, usize) {
+    // A list to choose from: the option chosen (a `<select>` has the label as its name, and no text of its own), unless
+    // it is a field one can also type into.
+    if is_choice_role(&node.role) && !node.states.is_editable() {
+        let chosen = chosen_option(a11y, &node.bus, &node.path).await.unwrap_or_default();
+        let len = chosen.chars().count();
+        return (chosen, len);
+    }
     let editable = node.states.is_editable()
         || node.interfaces.iter().any(|i| i == IFACE_EDITABLE_TEXT)
         || is_editable_role(&node.role);
@@ -1975,6 +2110,30 @@ async fn read_element_value(a11y: &SessionA11y, node: &NodeData, need_full: bool
         return (name, len);
     }
     (String::new(), 0)
+}
+
+/// The name of the option chosen in a list or a combo box: what its `Selection` (or that of the list it has, as a
+/// `<select>` has a hidden menu) says is selected, else the first option with the state `selected`.
+async fn chosen_option(a11y: &SessionA11y, bus: &str, path: &str) -> Option<String> {
+    let mut holders = vec![(bus.to_string(), path.to_string())];
+    holders.extend(a11y.get_children_capped(bus, path, 8).await.list);
+    for (hbus, hpath) in &holders {
+        let count: Option<i32> = a11y.property(hbus, hpath, IFACE_SELECTION, "NSelectedChildren").await;
+        if count.is_some_and(|n| n > 0)
+            && let Some((cbus, cpath)) = a11y.selected_child(hbus, hpath, 0).await
+        {
+            return Some(a11y.get_name(&cbus, &cpath).await.unwrap_or_default().trim().to_string());
+        }
+    }
+    // Without `Selection`: the option with the state, among the children and theirs.
+    for (hbus, hpath) in holders.iter().skip(1).chain(std::iter::once(&holders[0])) {
+        for (cbus, cpath) in a11y.get_children_capped(hbus, hpath, 64).await.list {
+            if a11y.get_states(&cbus, &cpath).await.has(STATE_SELECTED) {
+                return Some(a11y.get_name(&cbus, &cpath).await.unwrap_or_default().trim().to_string());
+            }
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2372,7 +2531,7 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
             let remaining = overall_deadline.saturating_duration_since(now);
             a11y.deadline = now + remaining.clamp(Duration::from_millis(500), ACTION_DEADLINE);
 
-            let window = match a11y.target_window(window_id) {
+            let window = match a11y.action_window(params, Access::Read) {
                 Ok(w) => w,
                 Err(_) if now < overall_deadline => {
                     std::thread::sleep(WAIT_POLL.min(remaining));
@@ -2390,6 +2549,7 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
                 };
                 match a11y.window_for_node(&bus, &path, window_id).await {
                     Ok((w, frame_origin)) => {
+                        a11y.check_pin(params, &w, Access::Read)?;
                         check_pages_gone(&mut a11y, session, &w).await?;
                         read_node(&a11y, &w, frame_origin, &bus, &path, DEFAULT_MAX_TEXT)
                             .await
@@ -2479,7 +2639,6 @@ pub fn wait_for_value(session: &str, params: &Value) -> Reply {
         return Err(Failure::new("secret_protected", "cannot inspect the value or text of a password field"));
     }
     let cond = ValueCondition::from_params(params)?;
-    let window_id = params["window"].as_u64();
     let timeout_s = parse_wait_timeout(&params["timeout"])?;
 
     zbus::block_on(async {
@@ -2493,7 +2652,7 @@ pub fn wait_for_value(session: &str, params: &Value) -> Reply {
             let remaining = overall_deadline.saturating_duration_since(now);
             a11y.deadline = now + remaining.clamp(Duration::from_millis(500), ACTION_DEADLINE);
 
-            let window = match a11y.target_window(window_id) {
+            let window = match a11y.action_window(params, Access::Read) {
                 Ok(w) => w,
                 Err(_) if now < overall_deadline => {
                     std::thread::sleep(WAIT_POLL.min(remaining));
@@ -2504,9 +2663,9 @@ pub fn wait_for_value(session: &str, params: &Value) -> Reply {
             };
             check_pages_gone(&mut a11y, session, &window).await?;
 
-            let resolved = match resolve_element(&mut a11y, params, Prefer::Editable).await {
+            let resolved = match resolve_element(&mut a11y, params, Prefer::Value, Access::Read).await {
                 Ok(pair) => Some(pair),
-                Err(err) if matches!(err.code, "invalid_params" | "ambiguous_window" | "secret_protected") => {
+                Err(err) if matches!(err.code, "invalid_params" | "ambiguous_window" | "secret_protected" | "focus_changed" | "window_gone") => {
                     return Err(err);
                 }
                 Err(_) => None,
@@ -3433,6 +3592,7 @@ mod tests {
                 title: Some("Login - Chromium".into()),
                 pid: Some(100),
                 focused: true,
+                dialog: false,
                 surface_origin: (0.0, 0.0),
             },
             WindowInfo {
@@ -3441,6 +3601,7 @@ mod tests {
                 title: Some("Notes".into()),
                 pid: Some(200),
                 focused: false,
+                dialog: false,
                 surface_origin: (0.0, 0.0),
             },
         ];
@@ -3457,6 +3618,7 @@ mod tests {
                 title: Some("Sign in - Chromium".into()),
                 pid: Some(300),
                 focused: true,
+                dialog: false,
                 surface_origin: (0.0, 0.0),
             },
             WindowInfo {
@@ -3465,6 +3627,7 @@ mod tests {
                 title: Some("Sign in - Chromium".into()),
                 pid: Some(300),
                 focused: false,
+                dialog: false,
                 surface_origin: (0.0, 0.0),
             },
         ];
@@ -3485,6 +3648,7 @@ mod tests {
                 title: Some("Bank - Chromium".into()),
                 pid: Some(400),
                 focused: true,
+                dialog: false,
                 surface_origin: (0.0, 0.0),
             },
             WindowInfo {
@@ -3493,6 +3657,7 @@ mod tests {
                 title: Some("Docs - Chromium".into()),
                 pid: Some(400),
                 focused: false,
+                dialog: false,
                 surface_origin: (0.0, 0.0),
             },
         ];
@@ -3526,6 +3691,7 @@ mod tests {
             title: Some(title.into()),
             pid: Some(pid),
             focused: id == 1,
+            dialog: false,
             surface_origin: (0.0, 0.0),
         };
         let frame = |path: &str, name: Option<&str>| (":1.5".to_string(), path.to_string(), name.map(String::from));
@@ -3562,6 +3728,7 @@ mod tests {
             title: None,
             pid,
             focused: false,
+            dialog: false,
             surface_origin: (0.0, 0.0),
         };
         let windows = [window(1, Some(100)), window(2, Some(100)), window(3, Some(200)), window(4, None)];

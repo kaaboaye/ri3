@@ -73,7 +73,10 @@ step in. It looks the same to you whatever they do with that window, also while 
   focused window and tracks its liveness. Pass `"target_window_id": ID` to strictly pin the whole batch (both keyboard
   focus and pointer coordinates) to one window (any focus or pointer target outside it stops with `focus_changed`, plus
   a screenshot), and `"allow_dialogs": true` alongside `target_window_id` to permit focus and pointer actions on a
-  dialog of the same process.
+  dialog of the same process. Accessibility actions in such a batch (`click_element`, `set_text`, `wait_for_value` …)
+  go to the window with the focus, the pinned one or its dialog: `set_text` by role in a Save As dialog fills the
+  dialog's field, never the document behind it. An element (by id or `window`) in another window, or one they would
+  act on while another window has the focus, fails with `focus_changed` and nothing is done.
 - **Give `wait_for_change` the region where the result will appear** (`"region": [x0, y0, x1, y1]`: the search
   results, the status line, the list that fills). Without one any change on the screen counts, also a blinking text
   cursor or a hover effect, so it returns after a few milliseconds and tells you nothing.

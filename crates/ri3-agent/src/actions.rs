@@ -405,11 +405,14 @@ pub const ACTIONS: &[Action] = &[
             "settle": settle_param(),
             "compact": { "type": "boolean", "description": "omit plain successful input entries from results; return counts, inspection/wait results, and errors (default false)" },
             "target_window_id": { "type": "integer", "description": "strictly pin the whole batch (keyboard focus and pointer coordinates) to this window id; fails with focus_changed or window_gone if focus or pointer targets move elsewhere" },
-            "allow_dialogs": { "type": "boolean", "description": "with target_window_id: allow focus and pointer actions on a dialog of the same process without failing with focus_changed (default false)" },
+            "allow_dialogs": { "type": "boolean", "description": "with target_window_id: allow focus and pointer actions on a dialog of the same process without failing with focus_changed (default false); accessibility actions then go to whichever of the two has the focus, never the window behind the dialog" },
         }),
         required: &["actions"],
     },
 ];
+
+/// AT-SPI actions a batch pinned to a window (`target_window_id`) keeps to it and, with `allow_dialogs`, its dialogs.
+const A11Y_PINNED: [&str; 5] = ["click_element", "focus_element", "set_text", "wait_for_element", "wait_for_value"];
 
 /// Actions a batch may not contain: what manages sessions, and pictures, which come at its end.
 const NOT_IN_BATCH: [&str; 4] = ["batch", "screenshot", "zoom", "session_status"];
@@ -1406,12 +1409,10 @@ fn batch(session: &str, params: &Value) -> Reply {
                     action_params["prev_dialog"] = json!(true);
                 }
             }
-        } else if pinned
-            && matches!(name, "click_element" | "focus_element" | "set_text" | "wait_for_element" | "wait_for_value")
-            && action_params.get("window").is_none_or(Value::is_null)
-            && let Some(a) = anchor
-        {
-            action_params["window"] = json!(a.id);
+        } else if let Some(id) = config.pinned_id.filter(|_| A11Y_PINNED.contains(&name)) {
+            // Where the focus is, among the window and (allow_dialogs) its dialogs: never the window behind a dialog.
+            action_params["pinned_window"] = json!(id);
+            action_params["allow_dialogs"] = json!(allow_dialogs);
         }
 
         let mut result = run(session, name, &action_params).unwrap_or_else(|failure| failure.reply());
