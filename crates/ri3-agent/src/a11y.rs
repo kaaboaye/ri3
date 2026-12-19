@@ -2249,6 +2249,7 @@ pub fn confirm_browser_typed(
     typed_chars: usize,
     budget: Duration,
     had_backlog_hint: bool,
+    pre_waited_ms: u64,
 ) -> BrowserTypedOutcome {
     let Ok(status) = to_session(session, json!({ "action": "status", "own_titles": true })) else {
         return BrowserTypedOutcome::Unavailable;
@@ -2297,6 +2298,8 @@ pub fn confirm_browser_typed(
         }
         let mut last_count = first_count;
         let mut stagnant: u32 = 1;
+        let mut last_change_at = started;
+        let mut changed_during_poll = false;
 
         loop {
             if stagnant >= STAGNANT_POLLS
@@ -2306,8 +2309,19 @@ pub fn confirm_browser_typed(
                 let input_busy = st["input_busy"] == true;
                 let still_ms = st["still_ms"].as_u64().unwrap_or(0);
                 let burst_backlog = st["burst_had_backlog"] == true;
-                let need_quiet = if had_backlog_hint || burst_backlog { 180 } else { 80 };
-                if !input_busy && still_ms >= need_quiet {
+                // Never treat pre-type quiet time (before our typing finished) as post-type stillness.
+                let since_change_ms = if changed_during_poll {
+                    last_change_at.elapsed().as_millis() as u64
+                } else {
+                    pre_waited_ms.saturating_add(started.elapsed().as_millis() as u64)
+                };
+                let quiet_ms = still_ms.min(since_change_ms);
+                let need_quiet = if had_backlog_hint || burst_backlog {
+                    (300 + (typed_chars as u64) / 3).min(1500)
+                } else {
+                    80
+                };
+                if !input_busy && quiet_ms >= need_quiet {
                     return BrowserTypedOutcome::Stalled;
                 }
             }
@@ -2325,6 +2339,8 @@ pub fn confirm_browser_typed(
             if count != last_count {
                 last_count = count;
                 stagnant = 1;
+                last_change_at = Instant::now();
+                changed_during_poll = true;
             } else {
                 stagnant = stagnant.saturating_add(1);
             }

@@ -1570,7 +1570,7 @@ fn batch(session: &str, params: &Value) -> Reply {
             let budget = if plain_typed_chars < 100 {
                 Duration::from_millis(800)
             } else {
-                Duration::from_millis((800 + (plain_typed_chars as u64) / 2).min(3000))
+                Duration::from_millis((1000 + (plain_typed_chars as u64) / 2).min(4000))
             };
             if plain_typed_chars < 100 {
                 // Non-backlogged browser typing (e.g. 10-50 chars): settle normally first (~50 ms for `input`),
@@ -1578,8 +1578,10 @@ fn batch(session: &str, params: &Value) -> Reply {
                 // caught up, capture at once with zero extra wait; if behind, poll (breaking quickly on stall).
                 let s = to_session(session, json!({ "action": "settle", "settle": mode }))?;
                 if s["success"] == true {
+                    let pre_waited = s["waited_ms"].as_u64().unwrap_or(0);
                     let started = Instant::now();
-                    let outcome = crate::a11y::confirm_browser_typed(session, baseline, plain_typed_chars, budget, false);
+                    let outcome =
+                        crate::a11y::confirm_browser_typed(session, baseline, plain_typed_chars, budget, false, pre_waited);
                     let confirm_ms = started.elapsed().as_millis() as u64;
                     match outcome {
                         BrowserTypedOutcome::CaughtUp { waited: false } => {
@@ -1605,7 +1607,7 @@ fn batch(session: &str, params: &Value) -> Reply {
                 }
             } else {
                 let started = Instant::now();
-                let outcome = crate::a11y::confirm_browser_typed(session, baseline, plain_typed_chars, budget, true);
+                let outcome = crate::a11y::confirm_browser_typed(session, baseline, plain_typed_chars, budget, true, 0);
                 extra_wait_ms = started.elapsed().as_millis() as u64;
                 match outcome {
                     BrowserTypedOutcome::CaughtUp { waited } => {

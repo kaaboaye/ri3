@@ -253,6 +253,26 @@ Gtk.main()
         check("unpinned batch: click other window + i3_command focus left + type succeeds",
               (r_click_switch.get("success"), t1_switch, t3_switch),
               (True, "L\n2\n", "R\n"))
+
+        # target_window_id pins pointer actions (left_click, scroll, mouse_move) to that window too
+        mcp.call("i3_command", command=f'[con_id={w1_id}] focus')
+        w3_center = [int(w3_rect[0] + w3_rect[2] / 2), int(w3_rect[1] + w3_rect[3] / 2)]
+        r_pin_click = mcp.call("batch", target_window_id=w1_id, actions=[{"action": "left_click", "coordinate": w3_center}])
+        r_pin_scroll = mcp.call("batch", target_window_id=w1_id, actions=[{"action": "scroll", "coordinate": w3_center, "scroll_direction": "down", "scroll_amount": 1}])
+        r_pin_move = mcp.call("batch", target_window_id=w1_id, actions=[{"action": "mouse_move", "coordinate": w3_center}])
+        check("target_window_id rejects left_click on another window",
+              (r_pin_click.get("success"), r_pin_click.get("code")), (False, "focus_changed"))
+        check("target_window_id rejects scroll on another window",
+              (r_pin_scroll.get("success"), r_pin_scroll.get("code")), (False, "focus_changed"))
+        check("target_window_id rejects mouse_move onto another window",
+              (r_pin_move.get("success"), r_pin_move.get("code")), (False, "focus_changed"))
+
+        # left_mouse_up is exempted from focus guards so buttons never get stuck pressed
+        mcp.call("i3_command", command=f'[con_id={w3_id}] focus')
+        r_mouse_up = mcp.call("batch", target_window_id=w1_id, actions=[{"action": "left_mouse_up"}])
+        check("left_mouse_up succeeds even when target_window_id lacks focus",
+              r_mouse_up.get("success"), True)
+
         mcp.call("i3_command", command="layout tabbed")
 
         # key super+Return (ri3 shortcut opening a terminal) + type "ls" in one unpinned batch
@@ -332,9 +352,10 @@ Gtk.main()
               (False, "focus_changed"))
 
         # allow_dialogs allows same-process floating dialog, rejects different-process window;
-        # unpinned batch allows ctrl+n opening a new normal window
+        # unpinned batch allows ctrl+n opening a new normal window AND cleanly closing a dialog/child back to main
         dialog_out = os.path.join(WORK, "dialog.txt")
         newwin_out = os.path.join(WORK, "newwin.txt")
+        main_out = os.path.join(WORK, "main.txt")
         dlg_app = write_script("dlg.py", f"""
 import gi
 gi.require_version("Gdk", "3.0")
@@ -343,7 +364,12 @@ from gi.repository import Gdk, Gtk
 
 win = Gtk.Window(title="dlg-main")
 win.set_default_size(600, 400)
-win.add(Gtk.Label(label="main"))
+main_entry = Gtk.Entry()
+win.add(main_entry)
+def on_main_activate(_):
+    open({main_out!r}, "w").write(main_entry.get_text())
+    main_entry.set_text("")
+main_entry.connect("activate", on_main_activate)
 def open_dlg():
     d = Gtk.Dialog(title="dlg-child", transient_for=win, flags=0)
     entry = Gtk.Entry()
@@ -376,6 +402,7 @@ def on_key(_, ev):
 win.connect("key-press-event", on_key)
 win.connect("destroy", Gtk.main_quit)
 win.show_all()
+main_entry.grab_focus()
 Gtk.main()
 """)
         mcp.call("launch", command=f"python3 {dlg_app}")
@@ -383,18 +410,64 @@ Gtk.main()
         dlg_main_id = find_win(mcp, title="dlg-main")["id"]
         mcp.call("i3_command", command=f'[con_id={dlg_main_id}] focus')
 
-        # Unpinned batch: ctrl+n opens a new non-dialog window, wait, type succeeds without wait_for_window
+        # Unpinned batch: open dialog, submit (closing dialog), wait, continue typing into main window
+        r_dlg_close = mcp.call(
+            "batch",
+            actions=[
+                {"action": "key", "text": "ctrl+d"},
+                {"action": "wait_for_window", "title": "dlg-child", "focused": True, "timeout": 3},
+                {"action": "type", "text": "abc\n"},
+                {"action": "wait", "duration": 0.5},
+                {"action": "type", "text": "into-main\n"},
+            ],
+        )
+        check("unpinned batch: dialog close returns cleanly to main without window_gone",
+              (
+                  r_dlg_close.get("success"),
+                  wait_for(lambda: os.path.exists(dialog_out) and open(dialog_out).read() == "abc", 3.0),
+                  wait_for(lambda: os.path.exists(main_out) and open(main_out).read() == "into-main", 3.0),
+              ),
+              (True, True, True))
+        wait_for(lambda: find_win(mcp, title="dlg-child") is None, 3.0)
+
+        # Unpinned batch: dialog close + wait_for_idle + continue typing into main
+        r_dlg_idle = mcp.call(
+            "batch",
+            actions=[
+                {"action": "key", "text": "ctrl+d"},
+                {"action": "wait_for_window", "title": "dlg-child", "focused": True, "timeout": 3},
+                {"action": "type", "text": "via-idle\n"},
+                {"action": "wait_for_idle", "timeout": 3},
+                {"action": "type", "text": "after-idle\n"},
+            ],
+        )
+        check("unpinned batch: dialog close + wait_for_idle continues into main",
+              (
+                  r_dlg_idle.get("success"),
+                  wait_for(lambda: os.path.exists(dialog_out) and open(dialog_out).read() == "via-idle", 3.0),
+                  wait_for(lambda: os.path.exists(main_out) and open(main_out).read() == "after-idle", 3.0),
+              ),
+              (True, True, True))
+        wait_for(lambda: find_win(mcp, title="dlg-child") is None, 3.0)
+
+        # Unpinned batch: ctrl+n opens a new non-dialog window, submits (closes), and continues typing into main
         r_ctrl_n = mcp.call(
             "batch",
             actions=[
                 {"action": "key", "text": "ctrl+n"},
                 {"action": "wait", "duration": 0.4},
                 {"action": "type", "text": "new-window-ok\n"},
+                {"action": "wait", "duration": 0.4},
+                {"action": "type", "text": "after-newwin\n"},
             ],
         )
-        check("unpinned batch: ctrl+n new window + type succeeds",
-              (r_ctrl_n.get("success"), wait_for(lambda: os.path.exists(newwin_out) and open(newwin_out).read() == "new-window-ok", 3.0)),
-              (True, True))
+        check("unpinned batch: ctrl+n new window + close + type into main succeeds",
+              (
+                  r_ctrl_n.get("success"),
+                  wait_for(lambda: os.path.exists(newwin_out) and open(newwin_out).read() == "new-window-ok", 3.0),
+                  wait_for(lambda: os.path.exists(main_out) and open(main_out).read() == "after-newwin", 3.0),
+              ),
+              (True, True, True))
         wait_for(lambda: find_win(mcp, title="dlg-new-win") is None, 3.0)
         mcp.call("i3_command", command=f'[con_id={dlg_main_id}] focus')
 
@@ -471,6 +544,10 @@ Gtk.main()
               (r_bad_action.get("success"), r_bad_action.get("code"), r_bad_action.get("done"), r_bad_action.get("failed_at"), val_got2),
               (False, "invalid_params", 0, 1, ""))
 
+        # repeat > 100 is clamped on execution rather than rejected with invalid_params
+        r_repeat_clamp = mcp.call("batch", actions=[{"action": "key", "text": "Right", "repeat": 105}])
+        check("batch clamps repeat > 100 without invalid_params", r_repeat_clamp.get("success"), True)
+
         # Compact mode + split status fields
         r_compact = mcp.call(
             "batch",
@@ -503,13 +580,20 @@ Gtk.main()
 <body style="margin:0;font:24px monospace;background:#fff;color:#000">
 <canvas id="bits" width="320" height="20" style="display:block"></canvas>
 <div id="count" role="status" aria-label="counter">0</div>
-<textarea id="area" aria-label="editor" spellcheck="false" style="width:1200px;height:550px;font:16px monospace"></textarea>
+<textarea id="area" aria-label="editor" spellcheck="false" style="width:1200px;height:400px;font:16px monospace"></textarea>
+<div>
+<input id="max5" maxlength="5" aria-label="max5" />
+<input id="prevent" aria-label="prevent" />
+<input id="steal" aria-label="steal-field" />
 <input id="pw" type="password" aria-label="secret-pw" value="supersecret" />
+</div>
 <div id="delayed"></div>
 <script>
 const area = document.getElementById('area');
 const count = document.getElementById('count');
 const ctx = document.getElementById('bits').getContext('2d');
+const prevent = document.getElementById('prevent');
+const steal = document.getElementById('steal');
 function drawBits(n) {
     // 16-bit marker: bit 15..0 in 16 blocks of 20x20 px; cyan=1 (#00ffff), magenta=0 (#ff00ff)
     for (let i = 0; i < 16; i++) {
@@ -524,6 +608,16 @@ area.addEventListener('input', () => {
     count.textContent = String(n);
     drawBits(n);
 });
+prevent.addEventListener('keydown', (e) => {
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+    }
+});
+steal.addEventListener('input', () => {
+    if (steal.value.length >= 1) {
+        document.getElementById('pw').focus();
+    }
+});
 let arrows = 0;
 area.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
@@ -536,6 +630,11 @@ area.addEventListener('keydown', (e) => {
             btn.textContent = 'Appeared Button';
             document.getElementById('delayed').appendChild(btn);
         }, 300);
+    } else if (e.key === 'F9') {
+        area.value = 'x'.repeat(5000);
+        area.setSelectionRange(5000, 5000);
+        count.textContent = '5000';
+        drawBits(5000);
     }
 });
 </script></body>"""
@@ -644,6 +743,91 @@ area.addEventListener('keydown', (e) => {
                 r_wv = mcp.call("wait_for_value", role="entry", name="editor", length=n_chars, timeout=20)
                 check(f"Chromium {label}: wait_for_value reaches {n_chars}", (r_wv.get("success"), r_wv.get("length")), (True, n_chars))
 
+            # Test non-empty textarea: 5000 existing chars + type 3000 chars with settle="input"
+            # Must compare against pre-type baseline (5000 + 3000 = 8000), never claiming settled=true prematurely.
+            mcp.call("batch", actions=[
+                {"action": "focus_element", "role": "entry", "name": "editor"},
+                {"action": "key", "text": "F9"},
+                {"action": "wait_for_value", "role": "entry", "name": "editor", "length": 5000, "timeout": 5},
+            ])
+            t0 = time.monotonic()
+            raw_nonempty = mcp.call_raw(
+                "batch",
+                actions=[{"action": "type", "text": "a" * 3000}],
+                screenshot=True,
+                settle="input",
+                compact=True,
+            )
+            dt_nonempty = (time.monotonic() - t0) * 1000.0
+            r_ne = raw_nonempty["structuredContent"]
+            shown_ne = decode_png_counter(raw_nonempty)
+            print(f"     non-empty 5000+3000 input: wall={dt_nonempty:.0f}ms settled={r_ne.get('settled')} reason={r_ne.get('settle_reason')} waited_ms={r_ne.get('waited_ms')} shown_in_png={shown_ne}/8000", file=sys.stderr)
+            check("Chromium non-empty 5000+3000 input: settled never lies and reaches 8000",
+                  ((not r_ne.get("settled")) or (shown_ne == 8000), shown_ne == 8000 and r_ne.get("settled") is True),
+                  (True, True))
+
+            # Test maxlength=5 with 16 chars: must break early (<1.5 s), report settled=false with reason and real waited_ms
+            mcp.call("focus_element", role="entry", name="max5")
+            time.sleep(0.1)
+            t0 = time.monotonic()
+            r_max5 = mcp.call(
+                "batch",
+                actions=[{"action": "type", "text": "a" * 16}],
+                screenshot=True,
+                settle="input",
+            )
+            dt_max5 = (time.monotonic() - t0) * 1000.0
+            print(f"     maxlength=5 (16 chars) input: wall={dt_max5:.0f}ms settled={r_max5.get('settled')} reason={r_max5.get('settle_reason')} waited_ms={r_max5.get('waited_ms')}", file=sys.stderr)
+            check("Chromium maxlength=5: fast break (<1.5s), settled=false, reason, waited_ms accounted",
+                  (
+                      r_max5.get("success"),
+                      dt_max5 < 1500.0,
+                      r_max5.get("settled"),
+                      r_max5.get("settle_reason"),
+                      (r_max5.get("waited_ms") or 0) >= 50,
+                  ),
+                  (True, True, False, "text_unconfirmed", True))
+
+            # Test preventDefault() with 50 chars: must break early (<1.5 s), report settled=false with reason
+            mcp.call("focus_element", role="entry", name="prevent")
+            time.sleep(0.1)
+            t0 = time.monotonic()
+            r_prev = mcp.call(
+                "batch",
+                actions=[{"action": "type", "text": "b" * 50}],
+                screenshot=True,
+                settle="input",
+            )
+            dt_prev = (time.monotonic() - t0) * 1000.0
+            print(f"     preventDefault (50 chars) input: wall={dt_prev:.0f}ms settled={r_prev.get('settled')} reason={r_prev.get('settle_reason')} waited_ms={r_prev.get('waited_ms')}", file=sys.stderr)
+            check("Chromium preventDefault: fast break (<1.5s), settled=false, reason, waited_ms accounted",
+                  (
+                      r_prev.get("success"),
+                      dt_prev < 1500.0,
+                      r_prev.get("settled"),
+                      r_prev.get("settle_reason"),
+                      (r_prev.get("waited_ms") or 0) >= 50,
+                  ),
+                  (True, True, False, "text_unconfirmed", True))
+
+            # Test wait_for_value timeout does NOT echo raw field text (reports length only)
+            mcp.call("batch", actions=[
+                {"action": "focus_element", "role": "entry", "name": "editor"},
+                {"action": "key", "text": "ctrl+a"},
+                {"action": "key", "text": "BackSpace"},
+                {"action": "type", "text": "SENTINEL_UNLEAKED"},
+                {"action": "wait_for_value", "role": "entry", "name": "editor", "equals": "SENTINEL_UNLEAKED", "timeout": 5},
+            ])
+            r_wv_to = mcp.call("wait_for_value", role="entry", name="editor", equals="NEVER_MATCHES", timeout=0.2)
+            err_to = r_wv_to.get("error") or ""
+            check("wait_for_value timeout reports length without echoing raw text",
+                  (r_wv_to.get("success"), r_wv_to.get("code"), "SENTINEL_UNLEAKED" not in err_to, "length=17" in err_to),
+                  (False, "timeout", True, True))
+
+            # Re-focus textarea for 2000 arrows test
+            mcp.call("focus_element", role="entry", name="editor")
+            time.sleep(0.1)
+
             # Test 2000 arrow keys in settle="input": settled must not lie about premature picture
             arrow_actions = [{"action": "key", "text": "Right" if i % 2 == 0 else "Left"} for i in range(2000)]
             raw_arrows = mcp.call_raw("batch", actions=arrow_actions, screenshot=True, settle="input", compact=True)
@@ -656,6 +840,13 @@ area.addEventListener('keydown', (e) => {
                   True)
             r_wv_arrows = mcp.call("wait_for_value", role="status", equals="A2000", timeout=20)
             check("Chromium 2000 arrows: wait_for_value reaches A2000", r_wv_arrows.get("success"), True)
+
+            # Test set_text keeps TypingGuard::Exact: JS stealing focus to password field mid-typing aborts with focus_changed
+            r_steal = mcp.call("set_text", role="entry", name="steal-field", text="z" * 4000)
+            print(f"     set_text Exact guard on JS focus steal: {r_steal}", file=sys.stderr)
+            check("set_text aborts with focus_changed when JS steals focus to password field",
+                  (r_steal.get("success"), r_steal.get("code"), (r_steal.get("typed") or 0) < 4000),
+                  (False, "focus_changed", True))
 
             # Test secret_protected refusal on wait_for_element and wait_for_value
             mcp.call("focus_element", role="password text")
