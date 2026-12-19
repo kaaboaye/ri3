@@ -361,6 +361,8 @@ class I3(Session):
 
     def restart(self):
         self.command("restart")
+        self.ipc.sock.close()
+        self.events.sock.close()
         self.connect()
         self.settle()
 
@@ -460,7 +462,16 @@ class Ri3(Session):
                 return
 
     def restart(self):
+        old = self.ipc.sock
         self.command("restart")
+        # Wait for the old ri3 to close its IPC connection before connecting to the successor.
+        try:
+            while old.recv(4096):
+                pass
+        except OSError:
+            pass
+        old.close()
+        self.events.sock.close()
         self.connect()
         self.settle()
 

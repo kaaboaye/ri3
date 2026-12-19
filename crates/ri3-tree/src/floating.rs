@@ -541,10 +541,10 @@ impl Tree {
                     self.move_con_to_workspace(child, visible, true, ignore_focus, owner);
                     if !ignore_focus {
                         let current_ws = self.focused(owner).and_then(|f| self.workspace_of(f));
-                        let leaf = self.descend_focused(child);
+                        let leaf = self.descend_focused_for(child, owner);
                         self.activate(leaf, owner);
                         if let Some(cw) = current_ws {
-                            let back = self.descend_focused(cw);
+                            let back = self.descend_focused_for(cw, owner);
                             self.activate(back, owner);
                         }
                     }

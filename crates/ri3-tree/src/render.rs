@@ -499,7 +499,7 @@ impl Tree {
         }
     }
 
-    fn fullscreen_blocks_floating(&self, fullscreen: Option<ConId>, floating: ConId) -> bool {
+    pub(crate) fn fullscreen_blocks_floating(&self, fullscreen: Option<ConId>, floating: ConId) -> bool {
         use crate::settings::PopupDuringFullscreen::*;
         let Some(fs) = fullscreen else { return false };
         match self.settings.popup_during_fullscreen {
@@ -545,8 +545,10 @@ impl Tree {
             let content = self.output_content(output);
             self.get_mut(content).rect = content_area;
             self.get_mut(content).mapped = true;
-            let g = self.effective_gaps(ws);
-            self.get_mut(ws).rect = content_area + Rect::new(g.left, g.top, -(g.left + g.right), -(g.top + g.bottom));
+            // Like i3's `render_output`, leave `ws.rect` alone while fullscreen (only initialize if unset).
+            if self.get(ws).rect == Rect::default() {
+                self.get_mut(ws).rect = content_area;
+            }
             self.get_mut(ws).mapped = true;
             self.get_mut(fs).rect = output_rect;
             self.render_con(fs);
@@ -587,8 +589,9 @@ impl Tree {
     /// `output_rect`.
     fn render_workspace(&mut self, ws: ConId, area: Rect, output_rect: Rect) {
         if let Some(fs) = self.fullscreen_con(ws, FullscreenMode::Output) {
-            let g = self.effective_gaps(ws);
-            self.get_mut(ws).rect = area + Rect::new(g.left, g.top, -(g.left + g.right), -(g.top + g.bottom));
+            if self.get(ws).rect == Rect::default() {
+                self.get_mut(ws).rect = area;
+            }
             self.get_mut(ws).mapped = true;
             self.get_mut(fs).rect = output_rect;
             self.render_con(fs);

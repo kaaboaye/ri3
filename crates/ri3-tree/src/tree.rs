@@ -466,7 +466,7 @@ impl Tree {
     }
 
     /// i3's `con_has_urgent_child` (tiling children only).
-    fn has_urgent_child(&self, con: ConId) -> bool {
+    pub(crate) fn has_urgent_child(&self, con: ConId) -> bool {
         let c = self.get(con);
         if c.is_leaf() { c.urgent } else { c.nodes.iter().any(|&n| self.has_urgent_child(n)) }
     }
@@ -753,6 +753,7 @@ impl Tree {
     pub(crate) fn create_workspace(&mut self, name: &str, output: ConId) -> ConId {
         let ws = self.new_con(ConKind::Workspace);
         let owner = self.get(output).owner.clone();
+        let output_rect = self.get(output).rect;
         let orientation_layout = self.default_layout_for(output);
         {
             let w = self.get_mut(ws);
@@ -760,6 +761,7 @@ impl Tree {
             w.num = workspace_number(name);
             w.layout = orientation_layout;
             w.last_split_layout = orientation_layout;
+            w.rect = output_rect;
             w.owner = owner;
         }
         let workspace_layout = self.settings.workspace_layout;
@@ -860,11 +862,11 @@ impl Tree {
         if current == Some(ws) {
             return;
         }
-        let mut old_focus = old.map(|o| self.descend_focused(o));
+        let mut old_focus = old.map(|o| self.descend_focused_for(o, owner));
         if let Some(cur) = current.filter(|&c| !self.get(c).is_internal()) {
             self.previous_workspace.insert(owner.clone(), self.get(cur).name().to_string());
         }
-        let next = self.descend_focused(ws);
+        let next = self.descend_focused_for(ws, owner);
         self.focus(next, owner);
         if owner == &Owner::User {
             self.push_event(Event::workspace("focus", Some(ws), current));
@@ -891,7 +893,13 @@ impl Tree {
             return;
         };
         let rect = self.get(focused).rect;
-        let rect = if rect.width > 0 && rect.height > 0 { rect } else { self.get(after).rect };
+        // `focused.rect` may still be on the previous output before `render()` runs (e.g. after
+        // `move workspace to output`); only use it when it already lies on `after`.
+        let rect = if rect.width > 0 && rect.height > 0 && self.output_from_rect(rect, &Owner::User) == Some(after) {
+            rect
+        } else {
+            self.get(after).rect
+        };
         if self.pointer_position(&Owner::User).is_some_and(|(x, y)| rect.contains(x, y)) {
             return;
         }
@@ -1053,10 +1061,27 @@ impl Tree {
         self.events.push(event);
     }
 
+    /// Whether `con` is hidden behind a fullscreen container (so i3 does not map or give X11 input focus to it).
+    fn is_covered_by_fullscreen(&self, con: ConId) -> bool {
+        let Some(ws) = self.workspace_of(con) else { return false };
+        let Some(fs) = self.fullscreen_covering(ws) else { return false };
+        if con == fs || self.has_ancestor(con, fs) {
+            return false;
+        }
+        if let Some(fc) = self.floating_con_of(con) {
+            return self.fullscreen_blocks_floating(Some(fs), fc);
+        }
+        true
+    }
+
     /// Sends a `window::focus` event when the user's focused window changed since the last one (i3 does this
-    /// when it pushes focus to X11 after a change).
+    /// when it pushes focus to X11 after a change, skipping unmapped/fullscreen-covered containers).
     pub(crate) fn announce_focus(&mut self) {
         let focused = self.focused(&Owner::User);
+        if focused.is_some_and(|f| self.is_covered_by_fullscreen(f)) {
+            self.announced_focus = None;
+            return;
+        }
         // With its window: one may open in the focused empty container.
         let announced = focused.map(|f| (f, self.get(f).window.as_ref().and_then(|w| w.id)));
         if announced == self.announced_focus {

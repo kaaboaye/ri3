@@ -284,7 +284,7 @@ impl Tree {
         if !ignore_focus && !self.get(target_ws).is_internal() && fullscreen.is_none() {
             let old_focus_ws = dest_output.and_then(|o| self.visible_workspace(o));
             let old_focus = self.focused(owner);
-            let leaf = self.descend_focused(con);
+            let leaf = self.descend_focused_for(con, owner);
             self.activate(leaf, owner);
             self.show_workspace_next(target_ws);
             match old_focus {
@@ -294,7 +294,7 @@ impl Tree {
                 _ => {
                     let focused_ws = self.focused(owner).and_then(|f| self.workspace_of(f));
                     if let Some(ws) = old_focus_ws.filter(|&w| Some(w) != focused_ws) {
-                        let back = self.descend_focused(ws);
+                        let back = self.descend_focused_for(ws, owner);
                         self.focus(back, owner);
                     }
                 }
@@ -304,7 +304,7 @@ impl Tree {
             self.show_workspace(ws, owner);
         }
         if let Some(next) = focus_next.filter(|&n| self.exists(n)) {
-            let leaf = self.descend_focused(next);
+            let leaf = self.descend_focused_for(next, owner);
             self.activate(leaf, owner);
         }
         if urgent {
@@ -312,6 +312,15 @@ impl Tree {
                 self.update_workspace_urgency(source_ws);
             }
             self.set_urgent(con, true);
+        } else if self.has_urgent_child(con) {
+            // A floating container wrapping an urgent window (e.g. `move scratchpad`) is not itself marked urgent;
+            // still refresh workspace urgency so the old workspace does not keep a stale urgent flag.
+            if self.exists(source_ws) {
+                self.update_workspace_urgency(source_ws);
+            }
+            if !self.get(target_ws).is_internal() {
+                self.update_workspace_urgency(target_ws);
+            }
         }
         self.on_remove_child(parent);
         self.push_event(Event::window("move", con));

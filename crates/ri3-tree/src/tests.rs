@@ -830,3 +830,152 @@ fn announce_focus_emits_when_window_fills_empty_container() {
     assert!(has_focus, "opening a window in a focused empty container must emit window::focus");
     assert_eq!(tree.focused(&Owner::User), Some(con));
 }
+
+#[test]
+fn replacement_workspace_under_global_fullscreen_has_output_rect() {
+    let mut tree = Tree::new(Settings::default());
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    let o2 = tree.add_output("OUT-2", Rect::new(1280, 0, 1920, 1080), Owner::User);
+    tree.run_command_str("focus right", &Owner::User);
+    tree.run_command_str("workspace number 4: mail", &Owner::User);
+    tree.manage(window(1));
+    tree.run_command_str("fullscreen toggle global", &Owner::User);
+    tree.run_command_str("move workspace to output primary", &Owner::User);
+    tree.render(&[]);
+    let ws = tree.visible_workspace(o2).unwrap();
+    assert_eq!(tree.get(ws).rect, Rect::new(1280, 0, 1920, 1080));
+}
+
+#[test]
+fn gaps_change_while_fullscreen_does_not_alter_workspace_rect() {
+    let (mut tree, _) = tree_with_output();
+    let a = tree.manage(window(1));
+    let ws1 = tree.workspace_of(a).unwrap();
+    tree.run_command_str("fullscreen enable", &Owner::User);
+    tree.render(&[]);
+    let before = tree.get(ws1).rect;
+    assert_eq!(before, Rect::new(0, 0, 1000, 600));
+
+    tree.run_command_str("gaps vertical current toggle 20", &Owner::User);
+    tree.render(&[]);
+    // Like i3's `render_output`, workspace rect stays untouched while a window on it is fullscreen.
+    assert_eq!(tree.get(ws1).rect, before);
+}
+
+#[test]
+fn announce_focus_skips_fullscreen_covered_window_until_uncovered() {
+    let (mut tree, _) = tree_with_output();
+    let w1 = tree.manage(window(1));
+    tree.run_command_str("mark m1, fullscreen enable", &Owner::User);
+    tree.take_events();
+
+    // Open an empty container and a window behind fullscreen w1: focus moves to w2 in the tree,
+    // but w2 is covered by fullscreen w1 so no window::focus event is emitted yet (like i3's x_push_changes).
+    tree.run_command_str("open", &Owner::User);
+    let w2 = tree.manage(window(2));
+    assert_eq!(tree.focused(&Owner::User), Some(w2));
+    let events = tree.take_events();
+    assert!(!events.iter().any(|e| e.event_type == ri3_ipc::EventType::Window && e.change == "focus"));
+
+    // Swapping w2 with fullscreen w1 makes w2 fullscreen (uncovered): now window::focus fires for w2.
+    tree.run_command_str("swap container with mark m1", &Owner::User);
+    let events = tree.take_events();
+    let focus_events: Vec<_> =
+        events.iter().filter(|e| e.event_type == ri3_ipc::EventType::Window && e.change == "focus").collect();
+    assert_eq!(focus_events.len(), 1);
+    let _ = w1;
+}
+
+#[test]
+fn move_urgent_tiled_window_to_scratchpad_clears_workspace_urgency() {
+    let (mut tree, _) = tree_with_output();
+    let a = tree.manage(window(1));
+    let b = tree.manage(window(2));
+    let ws1 = tree.workspace_of(a).unwrap();
+    tree.focus(a, &Owner::User);
+    tree.set_urgent(b, true);
+    assert!(tree.get(ws1).urgent);
+
+    tree.run_command_str(&format!("[con_id={}] move scratchpad", b.0), &Owner::User);
+    assert!(!tree.get(ws1).urgent);
+}
+
+#[test]
+fn move_workspace_to_output_warps_pointer_to_destination_output() {
+    let mut tree = Tree::new(Settings::default());
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    tree.add_output("OUT-2", Rect::new(1280, 0, 1080, 1920), Owner::User);
+    tree.render(&[]);
+    tree.set_pointer_position(&Owner::User, 0, 0);
+    let outcome = tree.run_command_str("move workspace to output OUT-2", &Owner::User);
+    assert_eq!(outcome.effects, [crate::commands::Effect::WarpPointer { x: 1820, y: 960 }]);
+}
+
+#[test]
+fn unfocused_sticky_window_does_not_steal_focus_and_follows_into_fullscreen_workspace() {
+    let (mut tree, _) = tree_with_output();
+    let w1 = tree.manage(window(1));
+    let w2 = tree.manage(window(2));
+    tree.run_command_str("sticky enable", &Owner::User);
+    tree.run_command_str("[all] floating enable", &Owner::User);
+    let w3 = tree.manage(window(3));
+    assert_eq!(tree.focused(&Owner::User), Some(w3));
+
+    // Switch to empty workspace 3: sticky w2 follows unfocused, workspace 3 itself stays focused.
+    tree.run_command_str("workspace --no-auto-back-and-forth 3", &Owner::User);
+    let ws3 = tree.workspace_named(&Owner::User, "3").unwrap();
+    assert_eq!(tree.focused(&Owner::User), Some(ws3));
+    assert_eq!(tree.workspace_of(w2), Some(ws3));
+
+    // Switch back to workspace 1: unfocused sticky w2 follows back without stealing focus from w3.
+    tree.run_command_str("workspace 1", &Owner::User);
+    let ws1 = tree.workspace_named(&Owner::User, "1").unwrap();
+    assert_eq!(tree.workspace_of(w2), Some(ws1));
+    assert_eq!(tree.focused(&Owner::User), Some(w3));
+
+    // Same when workspace 1 has a fullscreen window: sticky w2 still follows back to workspace 1.
+    tree.run_command_str("workspace --no-auto-back-and-forth 3", &Owner::User);
+    tree.run_command_str(&format!("[con_id={}] fullscreen enable", w1.0), &Owner::User);
+    tree.run_command_str("workspace 1", &Owner::User);
+    assert_eq!(tree.workspace_of(w2), Some(ws1));
+    assert_eq!(tree.focused(&Owner::User), Some(w1));
+}
+
+#[test]
+fn move_scratchpad_on_focused_workspace_does_not_emit_internal_workspace_focus() {
+    let (mut tree, _) = tree_with_output();
+    tree.manage(window(1));
+    tree.run_command_str("open", &Owner::User);
+    tree.run_command_str("focus parent", &Owner::User);
+    tree.take_events();
+
+    tree.run_command_str("move scratchpad", &Owner::User);
+    let events = tree.take_events();
+    let ws_focus = events
+        .iter()
+        .any(|e| e.event_type == ri3_ipc::EventType::Workspace && e.change == "focus");
+    assert!(!ws_focus, "moving a focused workspace's children to scratchpad must not emit workspace::focus");
+}
+
+#[test]
+fn manage_pushes_sticky_windows_to_visible_workspace() {
+    let (mut tree, _) = tree_with_output();
+    let w1 = tree.manage(window(1));
+    let w2 = tree.manage(window(2));
+    tree.run_command_str("sticky enable", &Owner::User);
+    tree.run_command_str("[all] floating enable", &Owner::User);
+    tree.run_command_str("workspace --no-auto-back-and-forth 3", &Owner::User);
+    assert_eq!(tree.focused(&Owner::User), Some(w2));
+    tree.enable_fullscreen(w1, FullscreenMode::Output, &Owner::User);
+
+    // Switching to workspace 1 with focused sticky w2 leaves w2 on workspace 3 because w1 is fullscreen.
+    tree.run_command_str("workspace 1", &Owner::User);
+    let ws1 = tree.workspace_named(&Owner::User, "1").unwrap();
+    let ws3 = tree.workspace_named(&Owner::User, "3").unwrap();
+    assert_eq!(tree.workspace_of(w2), Some(ws3));
+
+    // Managing a new window calls push_sticky_windows(focused), pulling sticky w2 onto visible ws1 and closing empty ws3.
+    tree.manage(window(3));
+    assert_eq!(tree.workspace_of(w2), Some(ws1));
+    assert!(tree.workspace_named(&Owner::User, "3").is_none());
+}

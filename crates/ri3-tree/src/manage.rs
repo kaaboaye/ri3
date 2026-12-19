@@ -171,6 +171,8 @@ impl Tree {
             self.activate(nc, &owner);
         }
         self.set_urgent(nc, urgency_hint);
+        let focused = self.focused(&owner);
+        self.push_sticky_windows(focused, &owner);
         self.announce_focus();
         nc
     }

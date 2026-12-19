@@ -44,8 +44,8 @@ def perform(wm, step):
 
 def look(wm, x11):
     names = wm.output_names()
-    state = {"tree": compare.simplify(wm.ipc.ask(TREE), names, x11)}
-    state["workspaces"] = compare.workspaces(wm.ipc.ask(WORKSPACES), names)
+    tree = compare.simplify(wm.ipc.ask(TREE), names, x11)
+    state = {"tree": tree, "raw_workspaces": (wm.ipc.ask(WORKSPACES), names)}
     state["outputs"] = compare.outputs(wm.ipc.ask(OUTPUTS), names)
     state["marks"] = sorted(wm.ipc.ask(MARKS))
     state["mode"] = wm.ipc.ask(MODE).get("name")
@@ -55,10 +55,16 @@ def look(wm, x11):
 
 def differences(i3, ri3):
     found = compare.trees(i3["tree"], ri3["tree"])
-    for key in ("workspaces", "outputs", "marks", "mode"):
+    if not found:
+        stale_fs = compare.stale_fs_rect_workspaces(i3["tree"])
+        i3_ws = compare.workspaces(*i3["raw_workspaces"], compare.ghost_urgent_workspaces(i3["tree"]), stale_fs)
+        ri3_ws = compare.workspaces(*ri3["raw_workspaces"], (), stale_fs)
+        if i3_ws != ri3_ws:
+            found.append(compare.Difference("workspaces", "workspaces", i3_ws, ri3_ws))
+    for key in ("outputs", "marks", "mode"):
         if i3[key] != ri3[key] and not found:
             found.append(compare.Difference(key, key, i3[key], ri3[key]))
-    return found + (compare.events(i3["events"], ri3["events"], compare.focus_is_covered(i3["tree"])) if not found else [])
+    return found + (compare.events(i3["events"], ri3["events"], compare.focus_is_covered(i3["tree"]), compare.any_window_focused(i3["tree"])) if not found else [])
 
 
 class Result:
@@ -106,7 +112,7 @@ def run(case, verbose=False, steps_done=None):
                 if steps_done is not None:
                     steps_done.value += 1
                 if found:
-                    excuse = compare.excuse(what, case, found)
+                    excuse = compare.excuse(what, case, found, states[0]["tree"], states[1]["tree"])
                     return Result(step, found, None, excuse=excuse) if excuse else Result(step, found, signature(found))
                 if "panicked at" in ri3.log():
                     raise Died("panic")
