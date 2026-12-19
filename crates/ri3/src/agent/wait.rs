@@ -42,7 +42,7 @@ pub const STILL_AT_MOST: Duration = Duration::from_secs(2);
 const SMALL_BURST: u32 = 64;
 /// Multi-process browsers (Chromium, Firefox, Electron) confirm Wayland pings in their browser process while their
 /// renderer process is still draining queued input.
-fn is_multiprocess_browser(app_id: Option<&str>) -> bool {
+pub(super) fn is_multiprocess_browser(app_id: Option<&str>) -> bool {
     let Some(id) = app_id else { return false };
     let lower = id.to_ascii_lowercase();
     [

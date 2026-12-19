@@ -199,9 +199,9 @@ Gtk.main()
         time.sleep(0.3)
         t1_got = open(t1_out).read() if os.path.exists(t1_out) else ""
         t2_got = open(t2_out).read() if os.path.exists(t2_out) else ""
-        check("two terminals (type 500): batch fails with window_gone/focus_changed",
-              (r_two_terms.get("success"), r_two_terms.get("code") in ("window_gone", "focus_changed")),
-              (False, True))
+        check("two terminals (type 500): batch fails with window_gone",
+              (r_two_terms.get("success"), r_two_terms.get("code")),
+              (False, "window_gone"))
         check("two terminals (type 500): failed batch includes screenshot", has_image, True)
         check("two terminals (type 500): term2 got first-line", t2_got, "first-line")
         check("two terminals (type 500): term1 got ZERO leaked chars", len(t1_got), 0)
@@ -222,24 +222,119 @@ Gtk.main()
         time.sleep(0.3)
         t1_got2 = open(t1_out).read() if os.path.exists(t1_out) else ""
         t2b_got = open(t2b_out).read() if os.path.exists(t2b_out) else ""
-        check("two terminals (500 keys): batch fails with window_gone/focus_changed",
-              (r_two_keys.get("success"), r_two_keys.get("code") in ("window_gone", "focus_changed")),
-              (False, True))
+        check("two terminals (500 keys): batch fails with window_gone",
+              (r_two_keys.get("success"), r_two_keys.get("code")),
+              (False, "window_gone"))
         check("two terminals (500 keys): term2b got second-line", t2b_got, "second-line")
         check("two terminals (500 keys): term1 still got ZERO leaked chars", len(t1_got2), 0)
 
-        # target_window_id refuses input when another window is focused
-        mcp.call("launch", command="foot -T term3 sh -c 'exec sleep 60'")
+        # Normal focus switches in an unpinned batch MUST succeed (clicking another window, i3_command focus,
+        # ctrl+n opening a new window, and super+Return opening a terminal).
+        t3_out = os.path.join(WORK, "term3.txt")
+        mcp.call("launch", command=f"foot -T term3 sh -c 'stty -echo; cat >{t3_out}'")
         check("term3 opens", wait_for(lambda: find_win(mcp, title="term3") is not None), True)
         w3_id = find_win(mcp, title="term3")["id"]
+        mcp.call("i3_command", command="layout splith")
+        mcp.call("i3_command", command=f'[con_id={w1_id}] focus')
+        w3_rect = find_win(mcp, title="term3")["rect"]
+        r_click_switch = mcp.call(
+            "batch",
+            actions=[
+                {"action": "type", "text": "L\n"},
+                {"action": "left_click", "coordinate": [int(w3_rect[0] + w3_rect[2] / 2), int(w3_rect[1] + w3_rect[3] / 2)]},
+                {"action": "type", "text": "R\n"},
+                {"action": "i3_command", "command": "focus left"},
+                {"action": "type", "text": "2\n"},
+            ],
+        )
+        time.sleep(0.2)
+        t1_switch = open(t1_out).read() if os.path.exists(t1_out) else ""
+        t3_switch = open(t3_out).read() if os.path.exists(t3_out) else ""
+        check("unpinned batch: click other window + i3_command focus left + type succeeds",
+              (r_click_switch.get("success"), t1_switch, t3_switch),
+              (True, "L\n2\n", "R\n"))
+        mcp.call("i3_command", command="layout tabbed")
+
+        # key super+Return (ri3 shortcut opening a terminal) + type "ls" in one unpinned batch
+        super_dir = os.path.join(WORK, "super-rt")
+        os.makedirs(os.path.join(super_dir, "ri3"), mode=0o700, exist_ok=True)
+        super_out = os.path.join(WORK, "super_term.txt")
+        super_sh = write_script("super_term.sh", f"#!/bin/sh\nexec foot -T super-term sh -c 'stty -echo; cat >{super_out}'\n")
+        super_cfg = write_script(
+            "super.config",
+            f"set $mod Mod4\n"
+            f"font pango:DejaVu Sans Mono 10\n"
+            f"bindsym $mod+Return exec sh {super_sh}\n",
+        )
+        super_sock = os.path.join(super_dir, "ri3", "agent-super-ret.sock")
+        super_env = dict(os.environ, XDG_RUNTIME_DIR=super_dir)
+        super_env.pop("WAYLAND_DISPLAY", None)
+        super_env.pop("I3SOCK", None)
+        super_ri3 = subprocess.Popen(
+            [
+                "/src/target/debug/ri3",
+                "--backend", "headless",
+                "--headless-outputs", "1280x720",
+                "--no-xwayland",
+                "-c", super_cfg,
+                "--agent", "super-ret",
+                "--ipc-socket", super_sock,
+            ],
+            env=super_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            check("super-ret ri3 starts", wait_for(lambda: os.path.exists(super_sock), 5.0), True)
+            # Launch an initial window so the batch starts with an existing focused window before super+Return.
+            subprocess.run(
+                [AGENT_BIN, "--session", "super-ret", "launch", "foot -T base-term sh -c 'exec sleep 30'"],
+                env=super_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            batch_super_in = json.dumps({
+                "actions": [
+                    {"action": "key", "text": "super+Return"},
+                    {"action": "wait", "duration": 0.6},
+                    {"action": "type", "text": "ls\n"},
+                ]
+            })
+            res_super = subprocess.run(
+                [AGENT_BIN, "--session", "super-ret", "batch"],
+                input=batch_super_in,
+                text=True,
+                capture_output=True,
+                env=super_env,
+                check=False,
+            )
+            r_super = json.loads(res_super.stdout) if res_super.stdout.strip() else {}
+            got_ls = wait_for(lambda: os.path.exists(super_out) and "ls" in open(super_out).read(), 3.0)
+            if not got_ls:
+                w_dbg = subprocess.run([AGENT_BIN, "--session", "super-ret", "windows"], capture_output=True, text=True, env=super_env).stdout
+                print(f"DEBUG super-ret: batch={r_super} windows={w_dbg.strip()}", file=sys.stderr)
+            check("unpinned batch: key super+Return + type 'ls' succeeds",
+                  (r_super.get("success"), got_ls),
+                  (True, True))
+        finally:
+            super_ri3.terminate()
+            try:
+                super_ri3.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                super_ri3.kill()
+
+        # target_window_id refuses input when another window is focused
         mcp.call("i3_command", command=f'[con_id={w3_id}] focus')
         r_pinned = mcp.call("batch", target_window_id=w1_id, actions=[{"action": "type", "text": "nope"}])
         check("target_window_id stops when another window has focus",
               (r_pinned.get("success"), r_pinned.get("code")),
               (False, "focus_changed"))
 
-        # allow_dialogs allows same-process floating dialog, rejects different-process window
+        # allow_dialogs allows same-process floating dialog, rejects different-process window;
+        # unpinned batch allows ctrl+n opening a new normal window
         dialog_out = os.path.join(WORK, "dialog.txt")
+        newwin_out = os.path.join(WORK, "newwin.txt")
         dlg_app = write_script("dlg.py", f"""
 import gi
 gi.require_version("Gdk", "3.0")
@@ -259,9 +354,23 @@ def open_dlg():
         open({dialog_out!r}, "w").write(entry.get_text())
         d.destroy()
     entry.connect("activate", on_entry_activate)
+def open_new_win():
+    w2 = Gtk.Window(title="dlg-new-win")
+    w2.set_default_size(500, 300)
+    entry = Gtk.Entry()
+    w2.add(entry)
+    w2.show_all()
+    entry.grab_focus()
+    def on_entry_activate(_):
+        open({newwin_out!r}, "w").write(entry.get_text())
+        w2.destroy()
+    entry.connect("activate", on_entry_activate)
 def on_key(_, ev):
     if ev.keyval == Gdk.KEY_d and (ev.state & Gdk.ModifierType.CONTROL_MASK):
         open_dlg()
+        return True
+    if ev.keyval == Gdk.KEY_n and (ev.state & Gdk.ModifierType.CONTROL_MASK):
+        open_new_win()
         return True
     return False
 win.connect("key-press-event", on_key)
@@ -272,6 +381,21 @@ Gtk.main()
         mcp.call("launch", command=f"python3 {dlg_app}")
         check("dlg-main opens", wait_for(lambda: find_win(mcp, title="dlg-main") is not None), True)
         dlg_main_id = find_win(mcp, title="dlg-main")["id"]
+        mcp.call("i3_command", command=f'[con_id={dlg_main_id}] focus')
+
+        # Unpinned batch: ctrl+n opens a new non-dialog window, wait, type succeeds without wait_for_window
+        r_ctrl_n = mcp.call(
+            "batch",
+            actions=[
+                {"action": "key", "text": "ctrl+n"},
+                {"action": "wait", "duration": 0.4},
+                {"action": "type", "text": "new-window-ok\n"},
+            ],
+        )
+        check("unpinned batch: ctrl+n new window + type succeeds",
+              (r_ctrl_n.get("success"), wait_for(lambda: os.path.exists(newwin_out) and open(newwin_out).read() == "new-window-ok", 3.0)),
+              (True, True))
+        wait_for(lambda: find_win(mcp, title="dlg-new-win") is None, 3.0)
         mcp.call("i3_command", command=f'[con_id={dlg_main_id}] focus')
 
         # Without allow_dialogs, target_window_id stops when dialog takes focus

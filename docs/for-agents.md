@@ -64,13 +64,14 @@ step in. It looks the same to you whatever they do with that window, also while 
   with `"regex": true`, optional `"focused": true` and `"timeout"`), `expect_focus` (accepts `window_id`, `title` and/or
   `app_id`; stops with `focus_changed`), `wait_for_change`, `wait_for_idle`, `wait_for_element` and `wait_for_value`
   inside the batch instead of splitting into extra turns.
-- **Batches stop if focus leaves the target window.** By default, the first input action in a `batch` anchors the batch
-  to the currently focused window; if that window closes or focus moves to another window before a later input action,
-  the batch stops immediately with `window_gone` or `focus_changed` and captures a screenshot (unless `"screenshot":
-  false` was given) so nothing leaks into another window. Explicit window-switching or waiting actions (`i3_command`,
-  `launch`, `wait_for_window`, `expect_focus`) update the anchor unless `"target_window_id": ID` is set to pin the whole
-  batch to one window. Pass `"allow_dialogs": true` to allow focus to move into a dialog of the same process without
-  stopping the batch.
+- **Batches stop if the window receiving input disappears.** By default, if the window that received previous input in
+  a `batch` closes or crashes before a later input action, the batch stops immediately with `window_gone` and captures
+  a screenshot (unless `"screenshot": false` was given) so nothing leaks into another window. Normal focus switches to
+  another existing or newly opened window (e.g. clicking another window, pressing a shortcut that opens a terminal or
+  new window, or `i3_command focus left`) do not stop the batch: subsequent input goes to the newly focused window and
+  tracks its liveness. Pass `"target_window_id": ID` to strictly pin the whole batch to one window (any focus move
+  outside it stops with `focus_changed`, plus a screenshot), and `"allow_dialogs": true` alongside `target_window_id`
+  to permit focus moving to a dialog of the same process.
 - **Give `wait_for_change` the region where the result will appear** (`"region": [x0, y0, x1, y1]`: the search
   results, the status line, the list that fills). Without one any change on the screen counts, also a blinking text
   cursor or a hover effect, so it returns after a few milliseconds and tells you nothing.

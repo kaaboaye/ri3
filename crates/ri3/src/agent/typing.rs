@@ -191,8 +191,11 @@ struct FocusSnapshot {
 enum TypingGuard {
     /// Secret entry or explicit `focus_serial`: must keep exact `(window, surface, text_field)`.
     Exact(FocusSnapshot),
-    /// Window-bound typing (e.g. inside a batch): must keep focus on `window`, or a same-process dialog if allowed.
+    /// Strictly pinned window (`target_window_id` or explicit `window`): must keep focus on `window`, or a same-process
+    /// dialog if allowed.
     Window { window: ConId, allow_dialogs_pid: Option<u32> },
+    /// Default unpinned batch typing: aborts with `WindowGone` only if the window receiving the text disappears.
+    Alive(ConId),
 }
 
 /// Why a guarded typing queue was aborted mid-flight.
@@ -387,6 +390,9 @@ impl Ri3 {
                     Some(AbortReason::WindowGone)
                 }
             }
+            Some(TypingGuard::Alive(window)) if !self.tree.all_windows().contains(window) => {
+                Some(AbortReason::WindowGone)
+            }
             _ => None,
         };
         if let Some(reason) = abort {
@@ -395,15 +401,18 @@ impl Ri3 {
         self.agent.typing.focus_serial
     }
 
-    /// Atomically verifies `expected_window` and `expected_focus_serial` (when provided), binds the typing queue to the
-    /// focus target, and queues `text` to be typed.
+    /// Atomically verifies `expected_window`/`prev_window` and `expected_focus_serial` (when provided), binds the
+    /// typing queue to the focus target, and queues `text` to be typed.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn type_text_guarded(
         &mut self,
         text: &str,
         expected_window: Option<u64>,
+        prev_window: Option<u64>,
         expected_focus_serial: Option<u64>,
         allow_dialogs_pid: Option<u32>,
         is_secret: bool,
+        guard_alive_focused: bool,
     ) -> Result<(), Failure> {
         let live_serial = self.sync_focus_serial();
         let exact = is_secret || expected_focus_serial.is_some();
@@ -415,6 +424,8 @@ impl Ri3 {
             } else {
                 self.check_target_window(window, allow_dialogs_pid)?;
             }
+        } else if let Some(prev) = prev_window {
+            self.check_window_alive(prev)?;
         }
         if let Some(serial) = expected_focus_serial
             && serial != live_serial
@@ -433,8 +444,12 @@ impl Ri3 {
         self.agent.typing.secret = is_secret;
         self.agent.typing.guard = if exact {
             self.agent.typing.last_focus.clone().map(TypingGuard::Exact)
+        } else if let Some(w) = expected_window {
+            Some(TypingGuard::Window { window: ConId(w), allow_dialogs_pid })
+        } else if guard_alive_focused || prev_window.is_some() {
+            self.tree.focused(&Owner::User).map(TypingGuard::Alive)
         } else {
-            expected_window.map(|w| TypingGuard::Window { window: ConId(w), allow_dialogs_pid })
+            None
         };
         self.agent.typing.queue.extend(pieces(text));
         Ok(())
@@ -455,7 +470,7 @@ impl Ri3 {
         if self.tree.all_windows().into_iter().any(|con| con.0 == window && self.tree.get(con).window.as_ref().is_some_and(|w| w.x11_id.is_some())) {
             return Err(Failure::new("x11_unsupported", "no secrets into X11 windows"));
         }
-        self.type_text_guarded(text, Some(window), Some(focus_serial), None, true)?;
+        self.type_text_guarded(text, Some(window), None, Some(focus_serial), None, true, false)?;
         let page = r["page"].clone();
         let known = self.agent.secret_guards.iter().find(|guard| guard.window == window && guard.page == page);
         let serial = match known {
