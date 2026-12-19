@@ -439,6 +439,7 @@ impl Ri3 {
     /// Runs after every event loop iteration.
     pub fn after_dispatch(&mut self) {
         self.loop_turns += 1;
+        self.clear_blockers();
         self.next_ipc_turn();
         if self.watchdog.as_ref().is_some_and(|w| w.take_ended()) {
             self.show_message("Xwayland stopped answering, so ri3 ended it to go on. X11 apps lost their windows.");
@@ -519,6 +520,7 @@ impl Ri3 {
             tracing::warn!(?err, "failed to flush clients");
         }
         self.save_if_needed();
+        self.wake_for_released_barriers();
     }
 
     pub fn scene(&mut self) -> (Scene<'_>, &mut Backend) {

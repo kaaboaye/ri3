@@ -11,6 +11,7 @@
 //!
 //! smithay holds the pictures back; this module only decides when they may come.
 
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use smithay::desktop::layer_map_for_output;
@@ -35,6 +36,8 @@ const DEFAULT_FRAME: Duration = Duration::from_micros(16_667);
 pub struct Pacing {
     _fifo: FifoManagerState,
     _commit_timing: CommitTimingManagerState,
+    /// Clients whose barriers have been signalled since the last dispatch.
+    ready: RefCell<Vec<Client>>,
     /// Surfaces with pictures that wait for their time.
     timed: Vec<Weak<WlSurface>>,
     /// The timer for the earliest of those, and when it fires on the monotonic clock.
@@ -47,6 +50,7 @@ impl Pacing {
         Pacing {
             _fifo: FifoManagerState::new::<Ri3>(dh),
             _commit_timing: CommitTimingManagerState::new::<Ri3>(dh),
+            ready: RefCell::default(),
             timed: Vec::new(),
             wake: Alarm::new(loop_handle, |state| {
                 state.pacing.wake_at = None;
@@ -66,7 +70,7 @@ fn release_fifo(states: &SurfaceData) -> bool {
 impl Ri3 {
     /// The pictures shown on `output` are on the monitor: the next ones of their surfaces may come (fifo).
     pub fn release_fifo_on(&self, output: &Output) {
-        let mut clients = Vec::new();
+        let mut clients = self.pacing.ready.borrow_mut();
         let mut each = |surface: &WlSurface, states: &SurfaceData| {
             if release_fifo(states) {
                 clients.extend(surface.client());
@@ -84,32 +88,37 @@ impl Ri3 {
                 layer.with_surfaces(&mut each);
             }
         }
-        self.clear_blockers(clients);
     }
 
     /// The same for what nobody can see, once in a while (see [`crate::frames`]).
     pub fn release_hidden_fifo(&self) {
-        let mut clients = Vec::new();
+        let mut clients = self.pacing.ready.borrow_mut();
         self.with_hidden_surfaces(|surface, states| {
             if release_fifo(states) {
                 clients.extend(surface.client());
             }
         });
-        self.clear_blockers(clients);
     }
 
-    /// Pictures that waited for a barrier are taken in, right after this round of events.
-    fn clear_blockers(&self, mut clients: Vec<Client>) {
+    /// Apply unblocked commits before processing layout and damage, outside the surface traversal.
+    pub fn clear_blockers(&mut self) {
+        let mut clients = self.pacing.ready.take();
         if clients.is_empty() {
             return;
         }
         clients.dedup_by_key(|c| c.id());
-        self.loop_handle.insert_idle(move |state| {
-            let dh = state.display_handle.clone();
-            for client in clients {
-                state.client_compositor_state(&client).blocker_cleared(state, &dh);
-            }
-        });
+        let dh = self.display_handle.clone();
+        for client in clients {
+            self.client_compositor_state(&client).blocker_cleared(self, &dh);
+        }
+    }
+
+    /// An immediate render in after_dispatch can release more barriers after calloop has
+    /// already run its idle callbacks. The waiting client may never send another event.
+    pub fn wake_for_released_barriers(&self) {
+        if !self.pacing.ready.borrow().is_empty() {
+            self.loop_signal.wakeup();
+        }
     }
 
     /// Runs before every commit, ahead of smithay's own hook that holds a picture with a time back: arms the timer for
@@ -147,7 +156,7 @@ impl Ri3 {
     /// Lets in every picture whose time falls before the end of the next frame, and waits for the next one.
     fn let_timed_pictures_in(&mut self) {
         let deadline = Time::<Monotonic>::from(Duration::from(self.protocols.clock.now()) + self.frame_period());
-        let mut clients = Vec::new();
+        let clients = self.pacing.ready.get_mut();
         let mut next = None::<Duration>;
         self.pacing.timed.retain(|weak| {
             let Ok(surface) = weak.upgrade() else { return false };
@@ -165,7 +174,6 @@ impl Ri3 {
             }
             later.is_some()
         });
-        self.clear_blockers(clients);
         if let Some(next) = next {
             self.wake_for(next);
         }

@@ -15,6 +15,7 @@
 //!                                                  then asks that one for frame callbacks without drawing anything new,
 //!                                                  as an animated cursor that stands still does; prints `cursor frame`
 //!                                                  for each
+//!     protocols_client fifo TITLE                  two commits after a pause, the second waits for the first
 //!     protocols_client timed TITLE MS              a window whose second picture is for MS milliseconds later
 //!                                                  (`commit-timing`); prints `shown after N ms` when it is drawn
 //!     protocols_client gamma OUTPUT warm|linear|bad   takes the gamma control of an output (`wlr-gamma-control`),
@@ -80,6 +81,7 @@ use wayland_protocols::wp::commit_timing::v1::client::{
 use wayland_protocols::wp::content_type::v1::client::{
     wp_content_type_manager_v1::WpContentTypeManagerV1, wp_content_type_v1,
 };
+use wayland_protocols::wp::fifo::v1::client::{wp_fifo_manager_v1::WpFifoManagerV1, wp_fifo_v1::WpFifoV1};
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gesture_hold_v1::{self, ZwpPointerGestureHoldV1},
     zwp_pointer_gesture_pinch_v1::{self, ZwpPointerGesturePinchV1},
@@ -136,6 +138,7 @@ struct App {
     cursor: Option<wl_surface::WlSurface>,
     /// `timed`: the timer, how far ahead, and when the picture was sent.
     timer: Option<(WpCommitTimerV1, Duration)>,
+    fifo: Option<WpFifoV1>,
     sent: Option<std::time::Instant>,
     drawn: bool,
     workspaces: Workspaces,
@@ -189,6 +192,7 @@ fn main() {
         tablet_seat: None,
         own_cursor: false,
         cursor: None,
+        fifo: None,
         timer: None,
         sent: None,
         drawn: false,
@@ -277,6 +281,12 @@ fn main() {
         Some("cursor") => {
             app.own_cursor = true;
             let window = app.new_window(&globals, &qh, &arg(1));
+            app.show(window);
+        }
+        Some("fifo") => {
+            let window = app.new_window(&globals, &qh, &arg(1));
+            let manager: WpFifoManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("wp_fifo_manager_v1");
+            app.fifo = Some(manager.get_fifo(window.wl_surface(), &qh, Noop));
             app.show(window);
         }
         Some("timed") => {
@@ -841,11 +851,21 @@ impl WindowHandler for App {
         let (w, h) = (configure.new_size.0.map_or(300, |w| w.get()), configure.new_size.1.map_or(200, |h| h.get()));
         let surface = window.wl_surface().clone();
         self.fill(&surface, w, h);
-        if self.timer.is_some() && !std::mem::replace(&mut self.drawn, true) {
+        if (self.timer.is_some() || self.fifo.is_some()) && !std::mem::replace(&mut self.drawn, true) {
             let qh = qh.clone();
             let settle = Timer::from_duration(Duration::from_millis(300));
             self.loop_handle.insert_source(settle, move |_, _, app| {
-                app.send_timed(&qh);
+                if let Some(fifo) = &app.fifo {
+                    // One flush, no round trip or other request to wake the compositor after it draws.
+                    fifo.set_barrier();
+                    surface.commit();
+                    fifo.wait_barrier();
+                    surface.frame(&qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
+                    surface.commit();
+                    app.sent = Some(std::time::Instant::now());
+                } else {
+                    app.send_timed(&qh);
+                }
                 TimeoutAction::Drop
             })
             .expect("timer");

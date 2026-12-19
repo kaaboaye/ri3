@@ -16,6 +16,11 @@ within() { # description value low high
 ms() { echo $(($(date +%s%N) / 1000000)); }
 on_screen() { $M -t get_tree | grep -q "\"name\":\"$1\""; }
 
+# After the output goes quiet, the first commit renders immediately in after_dispatch.
+# The queued commit must get its callback without any further input from the client.
+set -- $(timeout 4 "$P" fifo quiet)
+check "a FIFO wait on an idle output finishes without another event" "${1:-timeout}" shown
+
 if command -v vkcube >/dev/null && [ -f "$VK_ICD_FILENAMES" ]; then
     # Opened on a workspace nobody sees (`assign`), while the one on screen stays empty: nothing visible changes, and
     # still its pictures go on slowly, instead of Mesa waiting in present for ever. First, before any other window was
