@@ -112,11 +112,11 @@ def same_tree(node, other, field, parents):
         if mine != any_urgent(node) and theirs == any_urgent(other):
             return "i3's workspace urgent flag disagrees with its children's urgency"
     if kind == "workspace" and field == "rect":
-        # When a workspace has an output-fullscreen window, i3's render_output shortcut skips updating ws->rect;
-        # if the workspace moved outputs while hidden/fullscreen, i3 keeps its old output's rect (unlike ri3).
-        out = next((p for p in parents if p["type"] == "output"), None)
-        if out and has_output_fullscreen(node) and not rect_inside(mine, out["rect"]):
-            return "i3 does not update ws->rect while fullscreen even after moving to another output"
+        # Under output or global fullscreen, i3 skips updating ws->rect (i3/src/render.c:275, 353), so a workspace
+        # that had gaps changed while hidden, was created with explicit default_orientation, or moved outputs keeps
+        # its stale rect in i3.
+        if has_output_fullscreen(node) or (parents and has_global_fullscreen(parents[0])):
+            return "i3 does not update ws->rect while fullscreen"
     if parents and parents[-1]["type"] == "floating_con" and field in ("rect", "deco_rect", "window_rect"):
         # i3's cmd_resize returns early on a failing tiling target without setting needs_tree_render, leaving an
         # already-resized floating_con's child with its old rect (inconsistent with its floating_con parent).
@@ -147,6 +147,12 @@ def floats(node, parents):
 def has_output_fullscreen(node):
     return (node["type"] in ("con", "floating_con") and node["fullscreen_mode"] == 1) or any(
         has_output_fullscreen(c) for c in node["nodes"] + node["floating_nodes"]
+    )
+
+
+def has_global_fullscreen(node):
+    return (node["type"] in ("con", "floating_con") and node["fullscreen_mode"] == 2) or any(
+        has_global_fullscreen(c) for c in node["nodes"] + node["floating_nodes"]
     )
 
 
@@ -186,8 +192,8 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None):
         return "resize set for several windows: i3 uses what it computed for one window for the next one too"
     if found[0].field == "reply" and "Invalid match: regular expression" in str(found[0].ri3):
         return "criteria with an invalid pattern: i3 leaves the pattern out and takes every window, ri3 refuses"
-    if found[0].field == "reply" and "Invalid match:" in str(found[0].ri3) and re.search(r"\bunmark\b", command):
-        return "i3's cmd_unmark omits HANDLE_INVALID_MATCH so invalid criteria succeed instead of returning an error (i3/src/commands.c:967)"
+    if found[0].field == "reply" and "Invalid match:" in str(found[0].ri3) and re.search(r"\b(unmark|layout toggle)\b", command):
+        return "i3's cmd_unmark / cmd_layout_toggle omit HANDLE_INVALID_MATCH so invalid criteria succeed instead of returning an error (i3/src/commands.c:967, 1628)"
     if re.search(r"(^|[];,]) *output ", command):
         return "ri3 has the command `output`"
     if len(case["outputs"]) > 1 and re.search(r"\b(workspace|output) (next|prev)\b", command):
@@ -214,9 +220,12 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None):
         return "i3's tree_restore calls floating_check_size before fake_outputs are added, clamping wide floating windows (i3/src/load_layout.c:164)"
     if (
         step[0] == "restart"
-        and any(s[0] == "reload" and any("for_window" in line for line in s[1]) for s in case["steps"])
+        and (
+            any("for_window" in line for line in case["config"])
+            or any(s[0] == "reload" and any("for_window" in line for line in s[1]) for s in case["steps"])
+        )
     ):
-        return "ri3 preserves already-managed windows across restart instead of re-running newly reloaded for_window rules"
+        return "ri3 preserves already-managed windows across restart instead of re-running for_window rules"
     if (
         step[0] == "restart"
         and all(
@@ -247,13 +256,27 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None):
         and i3_content_focus_hidden(i3_tree, ri3_tree)
     ):
         return "i3 left content.focus[0] on a hidden workspace on an unfocused output (i3/src/con.c:1282, commands.c:2169)"
-    if step[0] == "open" and "pos" in step[1] and len(case["outputs"]) > 1 and all(d.field == "rect" for d in found):
+    if (
+        (step[0] == "open" and "pos" in step[1] and all(d.field == "rect" for d in found))
+        or (re.search(r"\bmove (absolute )?position\b", command) and any(d.field == "floating_nodes" for d in found))
+    ) and len(case["outputs"]) > 1:
         return "i3's output_containing_rect has `const long max_area = 0` inside the loop (i3/src/randr.c:205)"
-    if step[0] == "unmap" and case.get("x11") and any(
-        s[0] == "fullscreen" or (s[0] == "command" and "fullscreen" in s[1]) or (s[0] == "open" and s[1].get("fullscreen"))
-        for s in case["steps"]
+    if re.search(r"\].*resize ", command) and all(d.field in ("rect", "deco_rect", "window_rect") for d in found):
+        return "i3's cmd_resize returns early on a failing later target without setting needs_tree_render (i3/src/commands.c:572)"
+    if (
+        step[0] == "unmap"
+        and i3_tree is not None
+        and ri3_tree is not None
+        and step[1] in picture(i3_tree)
+        and step[1] not in picture(ri3_tree)
     ):
-        return "i3's ignore_unmap counter swallows XWithdrawWindow for a window opened behind fullscreen (i3/src/handlers.c:507)"
+        return "i3's ignore_unmap counter swallows XWithdrawWindow for a hidden/covered window (i3/src/handlers.c:507)"
+    if (
+        re.search(r"\bworkspace\b", command)
+        and all(d.field in ("rect", "deco_rect", "window_rect") for d in found)
+        and any(s[0] == "command" and "global" in s[1] for s in case["steps"])
+    ):
+        return "i3's cmd_workspace_name disables global fullscreen then returns early on maybe_back_and_forth without setting needs_tree_render (i3/src/commands.c:920)"
     if (
         step[0] == "fullscreen"
         and step[2] is False
@@ -413,13 +436,14 @@ def workspaces(reply, names, fixed_urgent=None, stale_fs_rect=()):
 
 
 def stale_fs_rect_workspaces(tree):
-    """Workspaces on i3 with an output-fullscreen window whose rect still belongs to a previous output (i3/src/render.c:353)."""
+    """Workspaces on i3 under fullscreen whose rect is (0,0,0,0) or still belongs to a previous output (i3/src/render.c:275, 353)."""
+    global_fs = has_global_fullscreen(tree)
     found = set()
     def walk(n, output_rect):
         if n["type"] == "output":
             output_rect = n["rect"]
         if n["type"] == "workspace":
-            if has_output_fullscreen(n) and output_rect and not rect_inside(n["rect"], output_rect):
+            if global_fs or has_output_fullscreen(n):
                 found.add(n["name"])
             return
         for c in n["nodes"] + n["floating_nodes"]:

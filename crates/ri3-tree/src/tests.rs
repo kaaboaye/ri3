@@ -1182,3 +1182,31 @@ fn smart_borders_counts_visible_children_inside_stacked_split() {
     assert_eq!(tree.get(w1).window_rect.x, 2);
     assert_eq!(tree.get(w2).window_rect.x, 2);
 }
+
+#[test]
+fn window_drew_centers_floating_window_on_moved_fullscreen_workspace_output() {
+    let cfg = ri3_config::Config::from_str("popup_during_fullscreen all\n", "<test>").config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    tree.add_output("OUT-2", Rect::new(0, 720, 1280, 600), Owner::User);
+    tree.render(&[]);
+
+    // Fullscreen w1 on ws 1, then move ws 1 to OUT-2 (so ws 1 keeps its pre-move rect from OUT-1).
+    let _w1 = tree.manage(WindowInfo { id: Some(WindowId(1)), fullscreen: true, ..Default::default() });
+    tree.render(&[]);
+    tree.run_command_str("move workspace to output OUT-2", &Owner::User);
+    tree.render(&[]);
+
+    // Open a Wayland fixed-size floating window (no requested_size) on ws 1 and commit its first buffer.
+    let w2 = tree.manage(WindowInfo {
+        id: Some(WindowId(2)),
+        min_size: Some((640, 480)),
+        max_size: Some((640, 480)),
+        ..Default::default()
+    });
+    tree.window_drew(w2, 640, 480);
+    let fc = tree.floating_con_of(w2).unwrap();
+    let r = tree.get(fc).rect;
+    // Must be centered on OUT-2 (y >= 720), not teleported back to OUT-1 (y < 720).
+    assert!(r.y >= 720, "floating window should stay on OUT-2, got rect {r:?}");
+}

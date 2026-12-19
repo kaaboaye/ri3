@@ -426,13 +426,15 @@ impl Tree {
         }
     }
 
-    /// The workspace's rectangle, or its output's before the first layout pass.
+    /// The workspace's rectangle, or its output's before the first layout pass (or while a fullscreen
+    /// window kept a stale `ws.rect` from a previous output).
     pub fn workspace_area(&self, ws: ConId) -> Rect {
         let r = self.get(ws).rect;
-        if r.width > 0 && r.height > 0 {
+        let out = self.output_of(ws);
+        if r.width > 0 && r.height > 0 && (out.is_none() || self.output_from_rect(r, &self.get(ws).owner) == out) {
             return r;
         }
-        self.output_of(ws).map(|o| self.output_rect(o)).unwrap_or_default()
+        out.map(|o| self.output_rect(o)).unwrap_or_default()
     }
 
     /// Centers a floating container over `within` (i3's `floating_center`).
