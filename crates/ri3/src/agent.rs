@@ -713,7 +713,10 @@ impl Ri3 {
             return;
         }
         let now = Instant::now();
-        self.agent.changed = now;
+        // A browser's renderer tells so that it took input, and draws after; other apps draw what they took.
+        if self.focused_is_browser() {
+            self.agent.changed = now;
+        }
         self.agent.burst.record_update(now);
         self.mark_idle_waits_active(now);
         if !self.agent.waits.is_empty() {
@@ -975,8 +978,7 @@ impl Ri3 {
         };
         // A picture's `release` counts when it is taken (see [`Ri3::covered_windows`]).
         let release = r["release"].clone();
-        let renderer_caught_up = r["renderer_caught_up"] == true;
-        let settle_from_now = r["settle_from_now"] == true;
+        let settle_options = wait::SettleOptions::from_request(r);
         if let (Some(mode), "screenshot") = (settle, action) {
             return match Self::parse_scale(&r["scale"]) {
                 Ok(scale) => self.start_settled_shot(
@@ -985,8 +987,7 @@ impl Ri3 {
                     wait::ShotKind::Screenshot { scale },
                     mode,
                     release,
-                    renderer_caught_up,
-                    settle_from_now,
+                    settle_options,
                 ),
                 Err(failure) => Some(failure.reply()),
             };
@@ -1001,8 +1002,7 @@ impl Ri3 {
                 wait::ShotKind::Nothing,
                 mode,
                 Value::Null,
-                renderer_caught_up,
-                settle_from_now,
+                settle_options,
             );
         }
         if let (Some(mode), "zoom") = (settle, action) {
@@ -1013,8 +1013,7 @@ impl Ri3 {
                     wait::ShotKind::Zoom(region),
                     mode,
                     release,
-                    renderer_caught_up,
-                    settle_from_now,
+                    settle_options,
                 ),
                 Err(failure) => Some(failure.reply()),
             };

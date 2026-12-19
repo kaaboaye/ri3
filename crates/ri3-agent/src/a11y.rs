@@ -2340,7 +2340,10 @@ const STAGNANT_POLLS: u32 = 3;
 struct BrowserConfirmCache {
     dbus_address: String,
     atspi: zbus::Connection,
-    focus_key: Option<(u64, u64)>,
+    /// The field that had the focus in a window when looked for last: it is taken again while it still has the
+    /// focus, which saves a search of the whole window (about 5 ms in Chromium for each batch that types). Not by
+    /// ri3's focus serial, which a browser changes with every text input update.
+    window: Option<u64>,
     elem: Option<(String, String)>,
 }
 
@@ -2348,17 +2351,14 @@ static BROWSER_CONFIRM_CACHE: std::sync::Mutex<Option<BrowserConfirmCache>> = st
 
 async fn get_or_connect_confirm_atspi(
     dbus_address: &str,
-    window_id: u64,
-    focus_serial: Option<u64>,
+    window_id: Option<u64>,
 ) -> Option<(zbus::Connection, Option<(String, String)>)> {
     let call_timeout = Duration::from_millis(500);
     let (cached_atspi, cached_elem) = {
         let guard = BROWSER_CONFIRM_CACHE.lock().ok()?;
         match guard.as_ref() {
             Some(c) if c.dbus_address == dbus_address => {
-                let elem = focus_serial
-                    .filter(|&fs| c.focus_key == Some((window_id, fs)))
-                    .and_then(|_| c.elem.clone());
+                let elem = window_id.filter(|&w| c.window == Some(w)).and_then(|_| c.elem.clone());
                 (Some(c.atspi.clone()), elem)
             }
             _ => (None, None),
@@ -2378,7 +2378,7 @@ async fn get_or_connect_confirm_atspi(
                 *guard = Some(BrowserConfirmCache {
                     dbus_address: dbus_address.to_string(),
                     atspi: conn.clone(),
-                    focus_key: None,
+                    window: None,
                     elem: None,
                 });
             }
@@ -2414,7 +2414,7 @@ pub fn capture_browser_field_baseline(session: &str) -> Option<BrowserFieldBasel
     }
 
     zbus::block_on(async {
-        let (atspi, cached_elem) = get_or_connect_confirm_atspi(&dbus_address, window_id, focus_serial).await?;
+        let (atspi, cached_elem) = get_or_connect_confirm_atspi(&dbus_address, Some(window_id)).await?;
         let supervisor_pid = status["supervisor_pid"].as_i64().map(|p| p as i32);
         let screen = status["screen"]
             .as_array()
@@ -2489,12 +2489,11 @@ pub fn capture_browser_field_baseline(session: &str) -> Option<BrowserFieldBasel
             if !ifaces.iter().any(|i| i == IFACE_TEXT) {
                 return None;
             }
-            if let Some(fs) = focus_serial
-                && let Ok(mut guard) = BROWSER_CONFIRM_CACHE.lock()
+            if let Ok(mut guard) = BROWSER_CONFIRM_CACHE.lock()
                 && let Some(c) = guard.as_mut()
                 && c.dbus_address == dbus_address
             {
-                c.focus_key = Some((window_id, fs));
+                c.window = Some(window_id);
                 c.elem = Some((ebus.clone(), epath.clone()));
             }
             target = Some((ebus, epath));
@@ -2552,7 +2551,7 @@ pub fn confirm_browser_typed(
     zbus::block_on(async {
         let started = Instant::now();
         let overall_deadline = started + budget;
-        let Some((atspi, _)) = get_or_connect_confirm_atspi(&baseline.dbus_address, baseline.window_id, None).await else {
+        let Some((atspi, _)) = get_or_connect_confirm_atspi(&baseline.dbus_address, None).await else {
             return BrowserTypedOutcome::Unavailable;
         };
         let a11y = SessionA11y {

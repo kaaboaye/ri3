@@ -1482,7 +1482,7 @@ fn batch(session: &str, params: &Value) -> Reply {
             // What the input before did to the field (a selection the text replaces) is in its accessibility tree only
             // once the browser's renderer took it and drew.
             if actions[..index].iter().any(|a| INPUT.contains(&a["action"].as_str().unwrap_or(""))) {
-                let _ = to_session(session, json!({ "action": "settle", "settle": "input" }));
+                let _ = to_session(session, json!({ "action": "settle", "settle": "drawn" }));
             }
             browser_baseline = crate::a11y::capture_browser_field_baseline(session);
         }
@@ -1702,7 +1702,7 @@ fn batch(session: &str, params: &Value) -> Reply {
                 // Non-backlogged browser typing (e.g. 10-50 chars): settle normally first (~50 ms for `input`),
                 // then immediately check AT-SPI CharacterCount against pre-type baseline (~1 ms cached). If already
                 // caught up, capture at once with zero extra wait; if behind, poll (breaking quickly on stall).
-                let s = to_session(session, json!({ "action": "settle", "settle": mode }))?;
+                let s = to_session(session, json!({ "action": "settle", "settle": mode, "text_check": true }))?;
                 if s["success"] == true {
                     let pre_waited = s["waited_ms"].as_u64().unwrap_or(0);
                     let started = Instant::now();

@@ -132,6 +132,31 @@ pub enum SettleMode {
     Reaction,
     /// Until the app took the input and drew what it draws at once.
     Input,
+    /// Until the app took the input and drew once since, at most [`INPUT_WINDOW`]; no quiet after it. `ri3-agent` waits
+    /// so before it reads a browser field that keys just changed (a selection the text then replaces).
+    Drawn,
+}
+
+/// What `ri3-agent` knows about a browser's renderer when it asks for a settled picture.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SettleOptions {
+    /// It confirmed through AT-SPI that the renderer took the typed text.
+    pub renderer_caught_up: bool,
+    /// Count the reaction window from now (after it waited for that) instead of from the last action.
+    pub settle_from_now: bool,
+    /// It checks the typed text through AT-SPI right after this settling: the keys of the text do not count as keys
+    /// the renderer may still be busy with (see [`RENDERER_KEYS`]); if the text is not there, it says so itself.
+    pub text_check: bool,
+}
+
+impl SettleOptions {
+    pub fn from_request(r: &Value) -> SettleOptions {
+        SettleOptions {
+            renderer_caught_up: r["renderer_caught_up"] == true,
+            settle_from_now: r["settle_from_now"] == true,
+            text_check: r["text_check"] == true,
+        }
+    }
 }
 
 impl SettleMode {
@@ -143,6 +168,7 @@ impl SettleMode {
             Value::String(s) => match s.as_str() {
                 "reaction" => Ok(Some(SettleMode::Reaction)),
                 "input" => Ok(Some(SettleMode::Input)),
+                "drawn" => Ok(Some(SettleMode::Drawn)),
                 "none" => Ok(None),
                 _ => Err(Failure::from(format!("settle must be \"reaction\", \"input\" or \"none\", not {s:?}"))),
             },
@@ -154,6 +180,7 @@ impl SettleMode {
         match self {
             SettleMode::Reaction => ACTION_WINDOW,
             SettleMode::Input => INPUT_WINDOW,
+            SettleMode::Drawn => Duration::ZERO,
         }
     }
 
@@ -161,6 +188,7 @@ impl SettleMode {
         match self {
             SettleMode::Reaction => QUIET_AFTER_FRAME,
             SettleMode::Input => QUIET_AFTER_INPUT,
+            SettleMode::Drawn => Duration::ZERO,
         }
     }
 }
@@ -186,10 +214,7 @@ struct SettleWait {
     shot: ShotKind,
     /// The picture's `release` (see [`Ri3::covered_windows`]), which counts when it is taken.
     release: Value,
-    /// AT-SPI confirmed the browser renderer already processed the typed text.
-    renderer_caught_up: bool,
-    /// Count the reaction window from `started` (after an AT-SPI renderer wait) instead of `last_action`.
-    settle_from_now: bool,
+    options: SettleOptions,
 }
 
 /// The reply to an input action, held back until the apps took enough of the input (see [`super::ack`]).
@@ -558,7 +583,6 @@ impl Ri3 {
 
     /// Starts a settled `screenshot` or `zoom` request. Returns `Some(reply)` immediately if already settled,
     /// or `None` once queued for an asynchronous reply.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_settled_shot(
         &mut self,
         client_id: u64,
@@ -566,28 +590,23 @@ impl Ri3 {
         shot: ShotKind,
         mode: SettleMode,
         release: Value,
-        renderer_caught_up: bool,
-        settle_from_now: bool,
+        options: SettleOptions,
     ) -> Option<Value> {
         let now = Instant::now();
         let (_, _, deadline_extra, _) = adaptive_settle_params(
             mode,
-            self.agent.burst.had_backlog || self.agent.burst.browser_keys > RENDERER_KEYS,
+            self.renderer_backlog(options),
             self.agent.burst.updates_in_burst,
             self.agent.burst.updates_after_input,
             self.agent.burst.inter_update_gap,
             self.focused_is_browser(),
-            renderer_caught_up,
+            options.renderer_caught_up,
         );
-        let wait = SettleWait {
-            started: now,
-            deadline: now + STILL_AT_MOST + deadline_extra,
-            mode,
-            shot,
-            release,
-            renderer_caught_up,
-            settle_from_now,
+        let deadline = match mode {
+            SettleMode::Drawn => now + INPUT_WINDOW,
+            _ => now + STILL_AT_MOST + deadline_extra,
         };
+        let wait = SettleWait { started: now, deadline, mode, shot, release, options };
         if let Decision::Done(outcome) = self.evaluate_settle(&wait, now) {
             return Some(self.finish_settled_shot(&wait, outcome, 0));
         }
@@ -610,7 +629,7 @@ impl Ri3 {
         // Reactions count from when the app took the input, if it said so after the action.
         // If `ri3-agent` just waited on AT-SPI for a browser renderer to finish draining, count from `wait.started`
         // so the compositor still waits for the final painted frame.
-        let reaction_from = if wait.settle_from_now {
+        let reaction_from = if wait.options.settle_from_now {
             Some(wait.started)
         } else {
             let action = self.agent.last_action;
@@ -621,13 +640,15 @@ impl Ri3 {
         };
         let (window, quiet, _, require_update) = adaptive_settle_params(
             wait.mode,
-            self.agent.burst.had_backlog || self.agent.burst.browser_keys > RENDERER_KEYS,
+            self.renderer_backlog(wait.options),
             self.agent.burst.updates_in_burst,
             self.agent.burst.updates_after_input,
             self.agent.burst.inter_update_gap,
             self.focused_is_browser(),
-            wait.renderer_caught_up,
+            wait.options.renderer_caught_up,
         );
+        // Drawn once since the input, whoever drew.
+        let require_update = require_update || wait.mode == SettleMode::Drawn;
         let input_acked = !self.agent.acks.pending() && !self.agent.acks.outstanding();
         let waiting_for_renderer = require_update && self.agent.burst.updates_after_input == 0;
         let drawing = self.needs_redraw
@@ -636,7 +657,7 @@ impl Ri3 {
             || now < self.agent.changed + quiet;
         // Many keys into a browser: not settled before the renderer surely took them (see [`RENDERER_KEYS`]); waited
         // for if that is near.
-        let unconfirmed = self.renderer_unconfirmed_until(wait.renderer_caught_up);
+        let unconfirmed = self.renderer_unconfirmed_until(wait.options);
         let confirmed_by = unconfirmed.map(|until| (until, until <= wait.started + STILL_AT_MOST));
         settle_decision(
             now,
@@ -654,16 +675,25 @@ impl Ri3 {
     }
 
     /// Until when a picture cannot be sure a browser's renderer took the keys of this burst (see [`RENDERER_KEYS`]).
-    fn renderer_unconfirmed_until(&self, renderer_caught_up: bool) -> Option<Instant> {
+    fn renderer_unconfirmed_until(&self, options: SettleOptions) -> Option<Instant> {
         let burst = &self.agent.burst;
-        if renderer_caught_up || burst.browser_keys <= RENDERER_KEYS || !self.focused_is_browser() {
+        let checked = options.renderer_caught_up || options.text_check;
+        if checked || burst.browser_keys <= RENDERER_KEYS || !self.focused_is_browser() {
             return None;
         }
         Some(burst.last_input()? + RENDERER_PER_KEY.saturating_mul(burst.browser_keys))
     }
 
+    /// Whether a browser's renderer may be behind with input: answers came late, or many keys went to it (unless the
+    /// typed text is checked through AT-SPI after the settling).
+    fn renderer_backlog(&self, options: SettleOptions) -> bool {
+        let burst = &self.agent.burst;
+        burst.had_backlog || (burst.browser_keys > RENDERER_KEYS && !options.text_check)
+    }
+
     fn finish_settled_shot(&mut self, wait: &SettleWait, outcome: SettleOutcome, settle_us: u64) -> Value {
-        if outcome.settled {
+        // A settling before more input (`drawn`) keeps what the burst was.
+        if outcome.settled && wait.mode != SettleMode::Drawn {
             self.agent.burst.reset();
         }
         let mut reply = match wait.shot {
@@ -1288,6 +1318,8 @@ mod tests {
     fn settle_modes() {
         assert_eq!(SettleMode::parse(&json!(true)).unwrap(), Some(SettleMode::Reaction));
         assert_eq!(SettleMode::parse(&json!("input")).unwrap(), Some(SettleMode::Input));
+        assert_eq!(SettleMode::parse(&json!("drawn")).unwrap(), Some(SettleMode::Drawn));
+        assert_eq!((SettleMode::Drawn.window(), SettleMode::Drawn.quiet()), (Duration::ZERO, Duration::ZERO));
         assert_eq!(SettleMode::parse(&json!("none")).unwrap(), None);
         assert_eq!(SettleMode::parse(&Value::Null).unwrap(), None);
         assert_eq!(SettleMode::parse(&json!("fast")).err().unwrap().code, "invalid_params");
