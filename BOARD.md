@@ -15,7 +15,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | what | where | notes |
 | --- | --- | --- |
 | Doing no more than i3 where the efficiency suite (tests/perf/suite.sh) and the CPU counters found ri3 doing more: a key that switches the workspace or the focus gives 2–3 frames instead of one; a pointer crossing windows redraws about 0.6 Mpx 31 times a second (the focus colours); a playing video costs 2–3 times the CPU of Xorg a frame; perhaps a regression in `pointer-terminal-125` between fabee27 and 6811481 (20–26 against 42 ms/s, not bisected). Then from the counters: keep pool mappings, SRC instead of OVER where windows are opaque (CPU rendering), IPC events built only when somebody listens | subagent "mniej pracy niż i3" (Opus) | each is in `known` of tests/perf/suite-baseline.json; `latency.py --check tests/perf/baseline.json` catches regressions |
-| MCP round 4, after round 3 got 8.8/10 from the agent that tests it (GPT Astra): a batch pinned to a window with `allow_dialogs` typed a dialog's text into the document behind it (AT-SPI actions went to the pinned window, and GTK's `file chooser` role was unknown); `settled: true` too early after thousands of keys in Chromium; AT-SPI places in Chromium off the screen; typing over a selection waited for the wrong length (`renderer_busy`); `wait_for_value` on a `<select>`. Then `wait_for_state`, `wait_for_element` with `absent`, `select_option`, `scroll_into_view`, the elements of only the page, `compact` by default, and the milliseconds a batch lost in round 3 (10 actions with `settle: "input"` 62–69 ms against 60, 500 actions 40 against 35). After it Astra tests again, round after round, until the MCP is the best there is | subagent "MCP runda 4" (Opus) | asked by the developer 2026-12-18 |
+| MCP: the agent that gave the feedback (GPT Astra, 8.8/10 after round 3) tests round 4; what it finds goes here and is fixed, round after round, until the MCP is the best there is. Left from round 4: real conditions in a batch (`"if": {"element": …}`), the rule for long key bursts in `wait_for_idle` too, `document: true` in the selectors of other tools; a burst of more than 16 keys to a browser counts as taken after 5 ms a key, an assumption | Astra's feedback thread | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | proofs in tests/security, to become regression tests |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows (a tool and fixes left unchecked on 2026-12-17, branch `test-agent-differential-i3-fuzzing`), then monitors that come and go, restarts under ri3-session with real GTK and Chromium apps | subagent "łowca błędów 2" (Neon) | next to it the hourly `./health` |
 
@@ -135,6 +135,12 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-19 MCP round 4: a batch pinned to a window with `allow_dialogs` acts where the focus is, in that window or
+  its dialogs, never behind them (it typed a Save As name into the document); `settled: true` after thousands of keys
+  to Chromium only once its renderer surely took them (`renderer_unconfirmed` otherwise); AT-SPI places of pages at the
+  session's scale; typing over a selection is confirmed (was `renderer_busy` after 1.5 s, now 0.2–0.4 s); `<select>`
+  values. New: `wait_for_state`, `wait_for_element` with `absent`, `select_option`, `scroll_into_view`, `elements` of
+  only the page, `optional` steps, `compact` by default. Typing into a browser lost 3–4 ms in round 3: back.
 - 2026-12-19 Layouts, tabs and new windows catch up with i3 (finished picture, ms, i3 | before | now): xfce4-terminal
   resize 31.8 | 25.0 | 9.7, switch tab 10.0 | 8.9 | 5.8, to tabs 28.2 | 28.5 | 13.0, workspace 22.1 | 7.6 | 4.8; foot open
   17.8 | 34.7 | 20.7; gtk3-demo open 21.1 | 37.9 | 22.4. What windows draw in answer to a key or command tears for up to
