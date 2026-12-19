@@ -1238,6 +1238,7 @@ impl Ri3 {
             && r["report_focus"] == true
             && reply["success"] == true
             && let Some(con) = self.tree.focused(&Owner::User)
+            && prev_window != Some(con.0)
         {
             let app_id = self.tree.get(con).window.as_ref().and_then(|w| w.class.as_deref());
             reply["_focused"] = json!({
@@ -1399,11 +1400,17 @@ impl Ri3 {
     }
 
     /// Checks that the window that received the previous input in an unpinned batch still exists.
-    pub(super) fn check_window_alive(&self, window_id: u64) -> Result<(), Failure> {
-        if self.tree.all_windows().contains(&ConId(window_id)) {
+    pub(super) fn check_window_alive(&mut self, window_id: u64) -> Result<(), Failure> {
+        let target = ConId(window_id);
+        if self.tree.focused(&Owner::User) == Some(target) || self.tree.all_windows().contains(&target) {
             Ok(())
         } else {
-            Err(Failure::new("window_gone", "the target window went away; nothing more was sent"))
+            let note = self
+                .agent
+                .acks
+                .take_gone_or_crash()
+                .unwrap_or_else(|| "the target window went away; nothing more was sent".into());
+            Err(Failure::new("window_gone", note))
         }
     }
 
