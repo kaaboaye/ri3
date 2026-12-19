@@ -29,7 +29,7 @@ pub struct Tree {
     /// Effects produced outside of [`Tree::run_commands`] (by `for_window` rules), see [`Tree::take_effects`].
     pub(crate) pending_effects: Vec<Effect>,
     /// The user's focused window as last announced with a `window::focus` event.
-    announced_focus: Option<ConId>,
+    announced_focus: Option<(ConId, Option<WindowId>)>,
     /// Pointer position for the user (fast path without hashing) and per agent owner, for `move position mouse`.
     pub(crate) user_pointer: Option<(i32, i32)>,
     pub(crate) pointers: HashMap<Owner, (i32, i32)>,
@@ -637,6 +637,18 @@ impl Tree {
         output
     }
 
+    /// Where the focus is at the start: on the output with the pointer, else on the first one, like in i3. It need not be
+    /// there by itself: a workspace assigned to a list of outputs moves to the first one of them when that appears.
+    pub fn focus_initial_output(&mut self, owner: &Owner) {
+        let pointer = self.pointer_position(owner).unwrap_or_default();
+        let output =
+            self.output_containing(pointer.0, pointer.1, owner).or_else(|| self.outputs_of(owner).first().copied());
+        if let Some(ws) = output.and_then(|o| self.visible_workspace(o)) {
+            let target = self.descend_focused(ws);
+            self.focus(target, owner);
+        }
+    }
+
     /// Moves or resizes an output; floating windows keep their relative position (i3's `output_change_mode`).
     pub fn set_output_rect(&mut self, output: ConId, rect: Rect) {
         let old = self.get(output).rect;
@@ -752,13 +764,22 @@ impl Tree {
         }
         let workspace_layout = self.settings.workspace_layout;
         self.get_mut(ws).workspace_layout = workspace_layout;
-        if let Some(gaps) = self.settings.workspace_gaps(name) {
-            self.get_mut(ws).gaps = gaps;
-        }
+        self.get_mut(ws).gaps = self.settings.gaps_for_workspace(name, workspace_number(name));
         let content = self.output_content(output);
         self.attach(ws, content, false);
         self.push_event(Event::workspace("init", Some(ws), None));
         ws
+    }
+
+    /// Replaces the settings with those of a reloaded config. Workspaces get the gaps it has for them; gaps changed by
+    /// commands are gone, like in i3.
+    pub fn apply_settings(&mut self, settings: Settings) {
+        self.settings = settings;
+        for ws in self.workspaces().into_iter().chain([self.scratch_workspace]).collect::<Vec<_>>() {
+            let w = self.get(ws);
+            let gaps = self.settings.gaps_for_workspace(w.name(), w.num);
+            self.get_mut(ws).gaps = gaps;
+        }
     }
 
     /// splith or splitv per `default_orientation` (auto: by the output's aspect ratio).
@@ -779,6 +800,17 @@ impl Tree {
         let focus = &mut self.get_mut(content).focus;
         focus.retain(|&c| c != ws);
         focus.insert(0, ws);
+    }
+
+    /// Makes `ws` the one its output shows once the visible one goes elsewhere: something happened there last. (In i3 the
+    /// focus is there for a moment.)
+    pub(crate) fn show_workspace_next(&mut self, ws: ConId) {
+        let content = self.get(ws).parent.unwrap();
+        let shown = &mut self.get_mut(content).focus;
+        if shown.first() != Some(&ws) {
+            shown.retain(|&w| w != ws);
+            shown.insert(1.min(shown.len()), ws);
+        }
     }
 
     /// The workspace called `name` among `owner`'s workspaces (case-insensitively, like i3's
@@ -1025,10 +1057,12 @@ impl Tree {
     /// when it pushes focus to X11 after a change).
     pub(crate) fn announce_focus(&mut self) {
         let focused = self.focused(&Owner::User);
-        if focused == self.announced_focus {
+        // With its window: one may open in the focused empty container.
+        let announced = focused.map(|f| (f, self.get(f).window.as_ref().and_then(|w| w.id)));
+        if announced == self.announced_focus {
             return;
         }
-        self.announced_focus = focused;
+        self.announced_focus = announced;
         if let Some(f) = focused.filter(|&f| self.get(f).window.is_some()) {
             self.push_event(Event::window("focus", f));
         }

@@ -173,7 +173,7 @@ impl Tree {
     /// The border style actually drawn (i3's `con_border_style`).
     pub fn effective_border_style(&self, id: ConId) -> BorderStyle {
         let con = self.get(id);
-        if matches!(con.fullscreen, FullscreenMode::Output | FullscreenMode::Global) {
+        if self.fullscreen_mode(id) != FullscreenMode::None {
             return BorderStyle::None;
         }
         if let Some(p) = con.parent {
@@ -311,7 +311,7 @@ impl Tree {
     fn gaps_should_inset(&self, id: ConId) -> bool {
         let con = self.get(id);
         let Some(p) = con.parent else { return false };
-        if self.is_floating(id) {
+        if con.kind == ConKind::Workspace || self.is_floating(id) {
             return false;
         }
         let parent = self.get(p);
@@ -545,7 +545,8 @@ impl Tree {
             let content = self.output_content(output);
             self.get_mut(content).rect = content_area;
             self.get_mut(content).mapped = true;
-            self.get_mut(ws).rect = content_area;
+            let g = self.effective_gaps(ws);
+            self.get_mut(ws).rect = content_area + Rect::new(g.left, g.top, -(g.left + g.right), -(g.top + g.bottom));
             self.get_mut(ws).mapped = true;
             self.get_mut(fs).rect = output_rect;
             self.render_con(fs);
@@ -586,7 +587,8 @@ impl Tree {
     /// `output_rect`.
     fn render_workspace(&mut self, ws: ConId, area: Rect, output_rect: Rect) {
         if let Some(fs) = self.fullscreen_con(ws, FullscreenMode::Output) {
-            self.get_mut(ws).rect = area;
+            let g = self.effective_gaps(ws);
+            self.get_mut(ws).rect = area + Rect::new(g.left, g.top, -(g.left + g.right), -(g.top + g.bottom));
             self.get_mut(ws).mapped = true;
             self.get_mut(fs).rect = output_rect;
             self.render_con(fs);
@@ -596,7 +598,7 @@ impl Tree {
         self.render_con(ws);
     }
 
-    fn render_con(&mut self, id: ConId) {
+    pub(crate) fn render_con(&mut self, id: ConId) {
         let children = self.get(id).nodes.len();
         let mut p = Params {
             rect: self.get(id).rect,

@@ -93,6 +93,7 @@ impl Tree {
             self.show_workspace(con_ws, owner);
         }
         self.activate(con, owner);
+        self.show_workspace_next(con_ws);
         if let Some(old) = old_focused.filter(|_| mode != FullscreenMode::Global && current_ws != Some(con_ws)) {
             self.activate(old, owner);
         }

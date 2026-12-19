@@ -557,6 +557,18 @@ impl Ri3 {
         outcome.results
     }
 
+    /// Makes a binding mode of the config (or `default`) the active one and says so, for the bar.
+    pub fn switch_mode(&mut self, name: String) {
+        let pango = self.config.config.mode(&name).is_some_and(|m| m.pango_markup);
+        self.binding_mode = name.clone();
+        #[derive(serde::Serialize)]
+        struct ModeEvent<'a> {
+            change: &'a str,
+            pango_markup: bool,
+        }
+        self.broadcast_with(ri3_ipc::EventType::Mode, || ModeEvent { change: &name, pango_markup: pango });
+    }
+
     /// Carries out what commands asked the compositor to do.
     pub fn apply_effects(&mut self, effects: Vec<ri3_tree::Effect>) {
         use ri3_tree::Effect;
@@ -565,18 +577,8 @@ impl Ri3 {
                 Effect::Exec { command, .. } => self.spawn(&command),
                 Effect::Kill { window, mode } => self.kill_window(window, mode),
                 Effect::Mode { name } => {
-                    let pango = self.config.config.mode(&name).is_some_and(|m| m.pango_markup);
                     if name == "default" || self.config.config.mode(&name).is_some() {
-                        self.binding_mode = name.clone();
-                        #[derive(serde::Serialize)]
-                        struct ModeEvent<'a> {
-                            change: &'a str,
-                            pango_markup: bool,
-                        }
-                        self.broadcast_with(ri3_ipc::EventType::Mode, || ModeEvent {
-                            change: &name,
-                            pango_markup: pango,
-                        });
+                        self.switch_mode(name);
                     } else {
                         tracing::warn!(%name, "no such binding mode");
                     }

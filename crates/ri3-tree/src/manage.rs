@@ -82,7 +82,8 @@ impl Tree {
             self.open_con_in(parent, Some(info.clone()))
         };
         if let Some((w, h)) = info.requested_size.filter(|_| self.get(nc).geometry.width == 0) {
-            self.get_mut(nc).geometry = Rect::new(0, 0, w, h);
+            let (x, y) = info.requested_pos.unwrap_or_default();
+            self.get_mut(nc).geometry = Rect::new(x, y, w, h);
         }
         if let Some(output) = self.assigned_output(&info, nc) {
             self.move_con_to_output(nc, output, true, &owner);
@@ -156,9 +157,9 @@ impl Tree {
 
         self.run_for_window(nc);
 
-        // `for_window` may have moved it to a hidden workspace: never focus there.
+        // `for_window` may have moved it to a hidden workspace or the scratchpad: never focus there.
         let ws = self.workspace_of(nc);
-        if ws.is_none_or(|w| !self.is_visible_workspace(w)) {
+        if ws.is_none_or(|w| !self.is_visible_workspace(w) || self.get(w).is_internal()) {
             set_focus = false;
         }
         set_focus &= !opens_unfocused;
@@ -475,21 +476,28 @@ impl Tree {
     }
 
     /// Updates a window's properties. A title change emits a `title` event, an urgency change updates the
-    /// urgency flags, and a class, instance or type change runs `for_window` rules again (like i3's
-    /// re-management on `WM_CLASS` changes).
+    /// urgency flags, and `for_window` rules that did not match before may do so now (i3's `remanage_window`):
+    /// apps often set their title only after the window opened.
     pub fn update_window(&mut self, con: ConId, update: impl FnOnce(&mut WindowInfo)) {
         let Some(window) = self.get_mut(con).window.as_mut() else { return };
         let old = window.clone();
         update(window);
         let new = window.clone();
-        if new.title != old.title {
-            self.push_event(Event::window("title", con));
-        }
         if new.urgent != old.urgent {
             self.set_urgent(con, new.urgent);
         }
-        if (new.class, new.instance, new.window_type) != (old.class, old.instance, old.window_type) {
+        let changed = new.title != old.title
+            || new.class != old.class
+            || new.instance != old.instance
+            || new.window_role != old.window_role
+            || new.window_type != old.window_type
+            || new.machine != old.machine
+            || new.urgent != old.urgent;
+        if changed {
             self.run_for_window(con);
+        }
+        if new.title != old.title && self.exists(con) {
+            self.push_event(Event::window("title", con));
         }
     }
 }

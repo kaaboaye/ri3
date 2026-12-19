@@ -280,6 +280,9 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.wait_for_session(&mut event_loop)?;
     state.start_backend()?;
     state.configure_outputs();
+    if !restored {
+        state.tree.focus_initial_output(&ri3_tree::Owner::User);
+    }
     // After a restart once the programs are back, see `crate::gamma`.
     if state.handover.is_none() {
         state.reset_unclaimed_gamma();

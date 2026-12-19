@@ -527,7 +527,7 @@ fn dump_node_json_matches_golden_i3_key_order() {
     let win_json = String::from_utf8(tree.dump_node_json(con)).unwrap();
     let expected_win = format!(
         concat!(
-            r#"{{"id":{id},"type":"con","orientation":"horizontal","scratchpad_state":"none","#,
+            r#"{{"id":{id},"type":"con","orientation":"none","scratchpad_state":"none","#,
             r#""percent":1.0,"urgent":false,"marks":[],"focused":true,"output":"OUT-1","#,
             r#""layout":"splith","workspace_layout":"default","last_split_layout":"splith","#,
             r#""border":"normal","current_border_width":2,"#,
@@ -554,13 +554,13 @@ fn dump_node_json_matches_golden_i3_key_order() {
             r#"{{"id":{ws_id},"type":"workspace","orientation":"horizontal","scratchpad_state":"none","#,
             r#""percent":null,"urgent":false,"marks":[],"focused":false,"output":"OUT-1","#,
             r#""layout":"splith","workspace_layout":"default","last_split_layout":"splith","#,
-            r#""border":"normal","current_border_width":2,"#,
+            r#""border":"normal","current_border_width":-1,"#,
             r#""rect":{{"x":0,"y":0,"width":1000,"height":600}},"#,
             r#""deco_rect":{{"x":0,"y":0,"width":0,"height":0}},"#,
             r#""window_rect":{{"x":0,"y":0,"width":0,"height":0}},"#,
             r#""geometry":{{"x":0,"y":0,"width":0,"height":0}},"#,
             r#""name":"1","window_icon_padding":-1,"num":1,"#,
-            r#""gaps":{{"inner":0,"top":0,"right":0,"bottom":0,"left":0}},"#,
+            r#""gaps":{{"inner":0,"outer":0,"top":0,"right":0,"bottom":0,"left":0}},"#,
             r#""window":null,"window_type":null,"nodes":[{win}],"floating_nodes":[],"#,
             r#""focus":[{win_id}],"fullscreen_mode":1,"sticky":false,"floating":"auto_off","swallows":[]}}"#,
         ),
@@ -582,4 +582,251 @@ fn fullscreen_con_handles_large_tree_bfs() {
     let ws = tree.workspace_of(last).unwrap();
     assert_eq!(tree.fullscreen_con(ws, FullscreenMode::Output), Some(last));
     assert_eq!(tree.fullscreen_con(last, FullscreenMode::Output), None);
+}
+
+#[test]
+fn dump_node_matches_i3_orientation_last_split_border_and_outer_gap() {
+    let (mut tree, _) = tree_with_output();
+    let a = tree.manage(window(1));
+    tree.manage(window(2));
+    let ws = tree.workspace_of(a).unwrap();
+    // Split vertically, then switch to tabbed: i3 dumps `orientation` from navigation_orientation
+    // ("horizontal" for tabbed, "vertical" for stacked, "none" for leaves) and `last_split_layout`
+    // from current `layout` ("splith" unless currently splitv).
+    tree.run_command_str("layout splitv", &Owner::User);
+    let split = tree.get(a).parent.unwrap();
+    assert_eq!(tree.dump_node(split)["orientation"], "vertical");
+    assert_eq!(tree.dump_node(split)["last_split_layout"], "splitv");
+    tree.run_command_str("layout tabbed", &Owner::User);
+    assert_eq!(tree.dump_node(split)["orientation"], "horizontal");
+    assert_eq!(tree.dump_node(split)["last_split_layout"], "splith");
+    tree.run_command_str("layout stacking", &Owner::User);
+    assert_eq!(tree.dump_node(split)["orientation"], "vertical");
+    assert_eq!(tree.dump_node(split)["last_split_layout"], "splith");
+    assert_eq!(tree.dump_node(a)["orientation"], "none");
+    // Workspace and split have raw border_width -1, window has 2.
+    assert_eq!(tree.dump_node(ws)["current_border_width"], -1);
+    assert_eq!(tree.dump_node(split)["current_border_width"], -1);
+    assert_eq!(tree.dump_node(a)["current_border_width"], 2);
+    // `gaps.outer` mirrors `gaps.top`, like i3's `dump_gaps`.
+    tree.run_command_str("gaps top current set 12", &Owner::User);
+    let gaps = &tree.dump_node(ws)["gaps"];
+    assert_eq!(gaps["top"], 12);
+    assert_eq!(gaps["outer"], 12);
+}
+
+#[test]
+fn manage_stores_requested_pos_in_geometry() {
+    let (mut tree, _) = tree_with_output();
+    let mut info = window(1);
+    info.requested_size = Some((300, 200));
+    info.requested_pos = Some((40, 60));
+    let con = tree.manage(info);
+    assert_eq!(tree.get(con).geometry, Rect::new(40, 60, 300, 200));
+}
+
+#[test]
+fn for_window_moving_to_scratchpad_does_not_focus_scratchpad() {
+    let mut criteria = ri3_config::criteria::Criteria::default();
+    criteria.add("class", Some("^sc$"));
+    let settings = Settings { for_window: vec![(criteria, "move scratchpad".into())], ..Settings::default() };
+    let mut tree = Tree::new(settings);
+    tree.add_output("OUT-1", Rect::new(0, 0, 1000, 600), Owner::User);
+    let a = tree.manage(window(1));
+    let mut sc_info = window(2);
+    sc_info.class = Some("sc".into());
+    let sc = tree.manage(sc_info);
+    assert_eq!(tree.workspace_of(sc), Some(tree.scratch_workspace));
+    assert_eq!(tree.focused(&Owner::User), Some(a));
+}
+
+#[test]
+fn update_window_remanages_on_title_role_machine_urgent() {
+    let mut by_title = ri3_config::criteria::Criteria::default();
+    by_title.add("title", Some("^late$"));
+    let mut by_role = ri3_config::criteria::Criteria::default();
+    by_role.add("window_role", Some("^pop-up$"));
+    let mut by_machine = ri3_config::criteria::Criteria::default();
+    by_machine.add("machine", Some("^box$"));
+    let settings = Settings {
+        for_window: vec![
+            (by_title, "mark t".into()),
+            (by_role, "mark r".into()),
+            (by_machine, "mark m".into()),
+        ],
+        ..Settings::default()
+    };
+    let mut tree = Tree::new(settings);
+    tree.add_output("OUT-1", Rect::new(0, 0, 1000, 600), Owner::User);
+    let con = tree.manage(window(1));
+    tree.take_events();
+
+    tree.update_window(con, |w| w.title = Some("late".into()));
+    assert!(tree.get(con).marks.contains(&"t".to_string()));
+    let events = tree.take_events();
+    let mark_pos = events.iter().position(|e| e.event_type == ri3_ipc::EventType::Window && e.change == "mark");
+    let title_pos = events.iter().position(|e| e.event_type == ri3_ipc::EventType::Window && e.change == "title");
+    assert!(mark_pos.is_some() && title_pos.is_some() && mark_pos < title_pos);
+
+    tree.update_window(con, |w| w.window_role = Some("pop-up".into()));
+    assert!(tree.get(con).marks.contains(&"r".to_string()));
+
+    tree.update_window(con, |w| w.machine = Some("box".into()));
+    assert!(tree.get(con).marks.contains(&"m".to_string()));
+}
+
+#[test]
+fn rect_sanitize_clamps_to_at_least_one() {
+    assert_eq!(Rect::new(5, 6, 0, -10).sanitize(), Rect::new(5, 6, 1, 1));
+    assert_eq!(Rect::new(5, 6, 10, 20).sanitize(), Rect::new(5, 6, 10, 20));
+}
+
+#[test]
+fn empty_workspace_has_no_deco_into_frame_and_skips_inner_gaps() {
+    let settings = Settings {
+        gaps: Gaps { inner: 20, top: 0, right: 0, bottom: 0, left: 0 },
+        ..Settings::default()
+    };
+    let mut tree = Tree::new(settings);
+    let out = tree.add_output("OUT-1", Rect::new(0, 0, 1000, 600), Owner::User);
+    let ws1 = tree.visible_workspace(out).unwrap();
+    tree.render(&[]);
+    assert_eq!(tree.effective_border_style(ws1), BorderStyle::None);
+    assert!(!tree.draws_deco_into_frame(ws1));
+    assert_eq!(tree.get(ws1).rect, Rect::new(0, 0, 1000, 600));
+
+    // Also when hidden (switch to ws2 while ws1 has a tabbed layout): workspace itself is never inset by inner gaps.
+    tree.manage(window(1));
+    tree.run_command_str("layout tabbed", &Owner::User);
+    tree.run_command_str("workspace 2", &Owner::User);
+    tree.render(&[]);
+    assert_eq!(tree.get(ws1).rect, Rect::new(0, 0, 1000, 600));
+}
+
+#[test]
+fn floating_enable_renders_initial_geometry_behind_fullscreen() {
+    let settings = Settings {
+        popup_during_fullscreen: crate::settings::PopupDuringFullscreen::Ignore,
+        ..Settings::default()
+    };
+    let mut tree = Tree::new(settings);
+    tree.add_output("OUT-1", Rect::new(0, 0, 1000, 600), Owner::User);
+    tree.manage(window(1));
+    tree.run_command_str("fullscreen enable", &Owner::User);
+    tree.render(&[]);
+
+    let mut dialog = window(2);
+    dialog.window_type = Some("dialog".into());
+    dialog.requested_size = Some((300, 200));
+    let d = tree.manage(dialog);
+    tree.render(&[]);
+
+    assert!(!tree.get(d).mapped);
+    assert_eq!(tree.get(d).window_rect.width, 300);
+    assert_eq!(tree.get(d).window_rect.height, 200);
+}
+
+#[test]
+fn fullscreen_workspace_keeps_outer_gaps_in_rect() {
+    let settings = Settings {
+        gaps: Gaps { inner: 0, top: 10, right: 10, bottom: 10, left: 10 },
+        ..Settings::default()
+    };
+    let mut tree = Tree::new(settings);
+    tree.add_output("OUT-1", Rect::new(0, 0, 1000, 600), Owner::User);
+    let a = tree.manage(window(1));
+    let ws1 = tree.workspace_of(a).unwrap();
+    tree.render(&[]);
+    let before = tree.get(ws1).rect;
+    assert_eq!(before, Rect::new(10, 10, 980, 580));
+
+    tree.run_command_str("fullscreen enable", &Owner::User);
+    tree.render(&[]);
+    assert_eq!(tree.get(ws1).rect, before);
+    assert_eq!(tree.get(a).rect, Rect::new(0, 0, 1000, 600));
+
+    // Also when ws1 is hidden (rendered via render_hidden_workspaces -> render_workspace).
+    tree.run_command_str("workspace 2", &Owner::User);
+    tree.render(&[]);
+    assert_eq!(tree.get(ws1).rect, before);
+}
+
+#[test]
+fn workspace_gaps_subtract_global_and_reapply_on_reload() {
+    let config = ri3_config::Config::from_str(
+        "gaps inner 10\ngaps outer 20\nworkspace 1 gaps inner 5\nworkspace 2 gaps top 30\n",
+        "<test>",
+    )
+    .config;
+    let settings = Settings::from_config(&config, 18);
+    let mut tree = Tree::new(settings);
+    let out = tree.add_output("OUT-1", Rect::new(0, 0, 1000, 600), Owner::User);
+    let ws1 = tree.visible_workspace(out).unwrap();
+    // Effective inner gap on ws 1 is 5, so stored delta is 5 - 10 = -5; outer stays at global 20 (delta 0).
+    assert_eq!(tree.get(ws1).gaps, Gaps { inner: -5, top: 0, right: 0, bottom: 0, left: 0 });
+    assert_eq!(tree.effective_gaps(ws1), Gaps { inner: 5, top: 20, right: 20, bottom: 20, left: 20 });
+
+    // Workspace matched by number ("2: mail" matches "workspace 2 gaps top 30").
+    tree.run_command_str("workspace \"2: mail\"", &Owner::User);
+    let ws2 = tree.visible_workspace(out).unwrap();
+    assert_eq!(tree.get(ws2).gaps, Gaps { inner: 0, top: 10, right: 0, bottom: 0, left: 0 });
+    assert_eq!(tree.effective_gaps(ws2), Gaps { inner: 10, top: 30, right: 20, bottom: 20, left: 20 });
+
+    // Command changes gaps, then reload (apply_settings) resets them to the new config.
+    tree.run_command_str("gaps inner current set 99", &Owner::User);
+    assert_eq!(tree.effective_gaps(ws2).inner, 99);
+    let reloaded = ri3_config::Config::from_str("gaps inner 4\n", "<test>").config;
+    tree.apply_settings(Settings::from_config(&reloaded, 18));
+    assert_eq!(tree.get(ws2).gaps, Gaps::default());
+    assert_eq!(tree.effective_gaps(ws2).inner, 4);
+}
+
+#[test]
+fn show_workspace_next_on_hidden_move_and_fullscreen() {
+    let (mut tree, out) = tree_with_output();
+    let content = tree.output_content(out);
+    let a = tree.manage(window(1));
+    let ws1 = tree.workspace_of(a).unwrap();
+    tree.run_command_str("workspace 2", &Owner::User);
+    let b = tree.manage(window(2));
+    let ws2 = tree.workspace_of(b).unwrap();
+    tree.run_command_str("workspace 3", &Owner::User);
+    let c = tree.manage(window(3));
+    let ws3 = tree.workspace_of(c).unwrap();
+    // Order in content.focus is [ws3, ws2, ws1].
+    assert_eq!(tree.get(content).focus, vec![ws3, ws2, ws1]);
+
+    // Enabling fullscreen on a window in hidden ws1 puts ws1 second in content.focus.
+    tree.run_command_str(&format!("[con_id={}] fullscreen enable", a.0), &Owner::User);
+    assert_eq!(tree.get(content).focus, vec![ws3, ws1, ws2]);
+
+    // Moving a window to hidden ws2 puts ws2 second in content.focus.
+    tree.run_command_str("move container to workspace 2", &Owner::User);
+    assert_eq!(tree.get(content).focus, vec![ws3, ws2, ws1]);
+}
+
+#[test]
+fn focus_initial_output_uses_pointer_or_first_output() {
+    let mut tree = Tree::new(Settings::default());
+    let o1 = tree.add_output("OUT-1", Rect::new(0, 0, 1000, 600), Owner::User);
+    let o2 = tree.add_output("OUT-2", Rect::new(1000, 0, 1000, 600), Owner::User);
+    tree.set_pointer_position(&Owner::User, 1500, 300);
+    tree.focus_initial_output(&Owner::User);
+    assert_eq!(tree.focused_output(&Owner::User), Some(o2));
+
+    tree.set_pointer_position(&Owner::User, 100, 100);
+    tree.focus_initial_output(&Owner::User);
+    assert_eq!(tree.focused_output(&Owner::User), Some(o1));
+}
+
+#[test]
+fn announce_focus_emits_when_window_fills_empty_container() {
+    let (mut tree, _) = tree_with_output();
+    tree.run_command_str("open", &Owner::User);
+    tree.take_events();
+    let con = tree.manage(window(1));
+    let events = tree.take_events();
+    let has_focus = events.iter().any(|e| e.event_type == ri3_ipc::EventType::Window && e.change == "focus");
+    assert!(has_focus, "opening a window in a focused empty container must emit window::focus");
+    assert_eq!(tree.focused(&Owner::User), Some(con));
 }

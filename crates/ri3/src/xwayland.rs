@@ -766,6 +766,8 @@ impl Ri3 {
             }
             WmWindowProperty::Hints => {
                 let urgent = is_urgent(surface);
+                // It can also be urgent because it opened on a hidden workspace (where `window.urgent` is still false).
+                self.tree.set_urgent(con, urgent);
                 self.tree.update_window(con, |w| w.urgent = urgent);
             }
             WmWindowProperty::NormalHints => {

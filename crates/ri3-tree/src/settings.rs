@@ -66,8 +66,8 @@ pub struct Settings {
     pub hide_edge_borders: HideEdgeBorders,
     pub smart_gaps: SmartGaps,
     pub gaps: Gaps,
-    /// Per-workspace gaps by workspace name.
-    pub workspace_gaps: Vec<(String, Gaps)>,
+    /// `workspace <name> gaps …`, in config order.
+    pub workspace_gaps: Vec<(String, cfg::WorkspaceGaps)>,
     /// `None` means "auto": by output aspect ratio.
     pub default_orientation: Orientation,
     /// `Default`, `Stacked` or `Tabbed`.
@@ -142,17 +142,7 @@ impl Settings {
             .workspaces
             .iter()
             .filter(|w| w.gaps != cfg::WorkspaceGaps::default())
-            .map(|w| {
-                let wg = &w.gaps;
-                let gaps = Gaps {
-                    inner: wg.inner.unwrap_or(0),
-                    top: wg.top.unwrap_or(0),
-                    right: wg.right.unwrap_or(0),
-                    bottom: wg.bottom.unwrap_or(0),
-                    left: wg.left.unwrap_or(0),
-                };
-                (w.name.clone(), gaps)
-            })
+            .map(|w| (w.name.clone(), w.gaps))
             .collect();
         Settings {
             default_border: border_style(config.default_border.style),
@@ -222,8 +212,23 @@ impl Settings {
 }
 
 impl Settings {
-    pub fn workspace_gaps(&self, name: &str) -> Option<Gaps> {
-        self.workspace_gaps.iter().find(|(ws, _)| ws == name).map(|(_, g)| *g)
+    /// The configured gaps of a workspace as the tree keeps them: what they add to the global ones, so that both
+    /// together are what the config says (i3's `gaps_for_workspace`). By its name, else by its number.
+    pub fn gaps_for_workspace(&self, name: &str, num: i32) -> Gaps {
+        let exact = self.workspace_gaps.iter().find(|(ws, _)| ws == name);
+        let same_number = |ws: &str| num >= 0 && ws.bytes().all(|b| b.is_ascii_digit()) && ws.parse() == Ok(num);
+        let Some((_, own)) = exact.or_else(|| self.workspace_gaps.iter().rfind(|(ws, _)| same_number(ws))) else {
+            return Gaps::default();
+        };
+        let global = self.gaps;
+        let added = |own: Option<i32>, global: i32| own.map_or(0, |own| own - global);
+        Gaps {
+            inner: added(own.inner, global.inner),
+            top: added(own.top, global.top),
+            right: added(own.right, global.right),
+            bottom: added(own.bottom, global.bottom),
+            left: added(own.left, global.left),
+        }
     }
 
     /// Titlebar height for a font of the given pixel height, like i3's `render_deco_height`.

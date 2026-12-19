@@ -286,6 +286,7 @@ impl Tree {
             let old_focus = self.focused(owner);
             let leaf = self.descend_focused(con);
             self.activate(leaf, owner);
+            self.show_workspace_next(target_ws);
             match old_focus {
                 Some(old) if old_focus_ws == current_ws && self.get(old).kind != ConKind::Workspace => {
                     self.activate(old, owner);

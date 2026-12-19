@@ -149,7 +149,7 @@ impl Ri3 {
     /// Applies a freshly loaded config to the running compositor.
     pub fn apply_config(&mut self, loaded: LoadedConfig) {
         let deco_height = self.text.deco_height(loaded.config.font.as_deref());
-        self.tree.settings = Settings::from_config(&loaded.config, deco_height);
+        self.tree.apply_settings(Settings::from_config(&loaded.config, deco_height));
         self.colors = colors(&loaded.config);
         self.needs_redraw = true;
         self.binding_mode = "default".into();
@@ -173,6 +173,8 @@ impl Ri3 {
         let explicit = self.config_path_override.clone();
         let loaded = if self.agent_name.is_some() && explicit.is_none() { load_agent() } else { load(explicit.as_deref()) };
         self.apply_config(loaded);
+        // Like i3, also when it was the active one: bars that show the mode start over.
+        self.switch_mode("default".into());
         self.apply_input_config();
         // Like sway, a reload drops output changes made at runtime and applies the config again.
         self.output_management.changes.clear();

@@ -17,9 +17,10 @@ impl Rect {
         Rect { x, y, width, height }
     }
 
-    /// Clamps negative sizes to zero (i3's `rect_sanitize_dimensions`).
+    /// At least one pixel wide and high (i3's `rect_sanitize_dimensions`). A Wayland window asked to be zero wide
+    /// would choose its own width.
     pub fn sanitize(self) -> Rect {
-        Rect::new(self.x, self.y, self.width.max(0), self.height.max(0))
+        Rect::new(self.x, self.y, self.width.max(1), self.height.max(1))
     }
 
     pub fn contains(&self, x: i32, y: i32) -> bool {

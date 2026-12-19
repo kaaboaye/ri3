@@ -7,7 +7,7 @@ use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
-use crate::con::{ConId, ConKind, Gaps, Owner, WindowInfo};
+use crate::con::{ConId, ConKind, Gaps, Orientation, Owner, WindowInfo};
 use crate::rect::Rect;
 use crate::tree::Tree;
 
@@ -28,8 +28,10 @@ struct GapsSer(Gaps);
 
 impl Serialize for GapsSer {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(5))?;
+        let mut map = serializer.serialize_map(Some(6))?;
         map.serialize_entry("inner", &self.0.inner)?;
+        // Like i3's `dump_gaps`: `outer` mirrors `top` for compatibility with older i3ipc clients.
+        map.serialize_entry("outer", &self.0.top)?;
         map.serialize_entry("top", &self.0.top)?;
         map.serialize_entry("right", &self.0.right)?;
         map.serialize_entry("bottom", &self.0.bottom)?;
@@ -118,7 +120,9 @@ impl Serialize for DumpNode<'_> {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("id", &self.id.0)?;
         map.serialize_entry("type", con.kind.ipc_name())?;
-        map.serialize_entry("orientation", con.layout.orientation().ipc_name())?;
+        // Like in i3, only containers that split something have an orientation.
+        let orientation = if con.is_split() { con.layout.navigation_orientation() } else { Orientation::None };
+        map.serialize_entry("orientation", orientation.ipc_name())?;
         map.serialize_entry("scratchpad_state", con.scratchpad.ipc_name())?;
         let percent = if con.percent == 0.0 { None } else { Some(con.percent) };
         map.serialize_entry("percent", &percent)?;
@@ -130,10 +134,11 @@ impl Serialize for DumpNode<'_> {
         }
         map.serialize_entry("layout", con.layout.ipc_name())?;
         map.serialize_entry("workspace_layout", con.workspace_layout.ipc_name())?;
-        let last_split = if con.last_split_layout == crate::con::Layout::SplitV { "splitv" } else { "splith" };
+        // What i3's `dump_node` writes here: it inspects `con->layout`, not `con->last_split_layout`.
+        let last_split = if con.layout == crate::con::Layout::SplitV { "splitv" } else { "splith" };
         map.serialize_entry("last_split_layout", last_split)?;
         map.serialize_entry("border", con.border_style.ipc_name())?;
-        map.serialize_entry("current_border_width", &self.tree.effective_border_width(self.id))?;
+        map.serialize_entry("current_border_width", &con.border_width)?;
         map.serialize_entry("rect", &RectSer(con.rect))?;
         if self.tree.draws_deco_into_frame(self.id) {
             let parent_rect = con.parent.map(|p| self.tree.get(p).rect).unwrap_or_default();

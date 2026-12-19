@@ -126,6 +126,10 @@ impl Tree {
             }
         }
 
+        // Compute initial child rect and window_rect right away (i3's `floating_enable` calls `render_con(nc)`),
+        // even when a fullscreen window blocks rendering this floating container during `render()`.
+        self.render_con(nc);
+
         if set_focus {
             self.activate(con, owner);
         }
