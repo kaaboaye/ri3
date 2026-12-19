@@ -71,6 +71,10 @@ actions (coordinates are pixels of the session's screenshots):
                                        wait until pixels in the region change (without one: anything on the screen,
                                        even a blinking text cursor)
   wait_for_idle [--timeout S]          wait until the focused window took all input and drew nothing for 0.25 s
+  wait_for_element [--id ID] [--role R] [--name N] [--interactive] [--include-hidden] [--window ID] [--timeout S]
+                                       wait until an AT-SPI element appears in the focused (or specified) window
+  wait_for_value [--id ID] [--role R] [--name N] [--index N] [--window ID] [--equals S] [--not-equals S] [--contains S] [--length N] [--min-length N] [--non-empty] [--timeout S]
+                                       wait until an AT-SPI element's text or value matches a condition
   batch [-o FILE]                      run the actions in the JSON on stdin, in one go; stops at the first that fails:
                                        {\"actions\": [{\"action\": \"key\", \"text\": \"ctrl+l\"}, …], \"screenshot\": true}
                                        (\"settle\": \"input\" for a quicker picture after typing or scrolling)
@@ -522,6 +526,118 @@ fn main() -> ExitCode {
             Some(p) => p,
             None => return usage(),
         },
+        "wait_for_element" => {
+            let mut p = json!({});
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--id" => {
+                        let Some(v) = rest.get(i + 1) else { return usage() };
+                        p["id"] = json!(v);
+                        i += 2;
+                    }
+                    "--role" => {
+                        let Some(v) = rest.get(i + 1) else { return usage() };
+                        p["role"] = json!(v);
+                        i += 2;
+                    }
+                    "--name" => {
+                        let Some(v) = rest.get(i + 1) else { return usage() };
+                        p["name"] = json!(v);
+                        i += 2;
+                    }
+                    "--window" => {
+                        let Some(v) = rest.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else { return usage() };
+                        p["window"] = json!(v);
+                        i += 2;
+                    }
+                    "--timeout" => {
+                        let Some(secs) = rest.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else { return usage() };
+                        p["timeout"] = json!(secs);
+                        i += 2;
+                    }
+                    "--interactive" => {
+                        p["interactive"] = json!(true);
+                        i += 1;
+                    }
+                    "--include-hidden" => {
+                        p["include_hidden"] = json!(true);
+                        i += 1;
+                    }
+                    _ => return usage(),
+                }
+            }
+            p
+        }
+        "wait_for_value" => {
+            let mut p = json!({});
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--id" => {
+                        let Some(v) = rest.get(i + 1) else { return usage() };
+                        p["id"] = json!(v);
+                        i += 2;
+                    }
+                    "--role" => {
+                        let Some(v) = rest.get(i + 1) else { return usage() };
+                        p["role"] = json!(v);
+                        i += 2;
+                    }
+                    "--name" => {
+                        let Some(v) = rest.get(i + 1) else { return usage() };
+                        p["name"] = json!(v);
+                        i += 2;
+                    }
+                    "--index" => {
+                        let Some(v) = rest.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else { return usage() };
+                        p["index"] = json!(v);
+                        i += 2;
+                    }
+                    "--window" => {
+                        let Some(v) = rest.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else { return usage() };
+                        p["window"] = json!(v);
+                        i += 2;
+                    }
+                    "--equals" => {
+                        let Some(v) = rest.get(i + 1) else { return usage() };
+                        p["equals"] = json!(v);
+                        i += 2;
+                    }
+                    "--not-equals" => {
+                        let Some(v) = rest.get(i + 1) else { return usage() };
+                        p["not_equals"] = json!(v);
+                        i += 2;
+                    }
+                    "--contains" => {
+                        let Some(v) = rest.get(i + 1) else { return usage() };
+                        p["contains"] = json!(v);
+                        i += 2;
+                    }
+                    "--length" => {
+                        let Some(v) = rest.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else { return usage() };
+                        p["length"] = json!(v);
+                        i += 2;
+                    }
+                    "--min-length" => {
+                        let Some(v) = rest.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else { return usage() };
+                        p["min_length"] = json!(v);
+                        i += 2;
+                    }
+                    "--non-empty" => {
+                        p["non_empty"] = json!(true);
+                        i += 1;
+                    }
+                    "--timeout" => {
+                        let Some(secs) = rest.get(i + 1).and_then(|s| s.parse::<f64>().ok()) else { return usage() };
+                        p["timeout"] = json!(secs);
+                        i += 2;
+                    }
+                    _ => return usage(),
+                }
+            }
+            p
+        }
         _ => return usage(),
     };
     let mut params = params;

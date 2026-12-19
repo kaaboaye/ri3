@@ -403,6 +403,29 @@ impl SessionA11y {
         })
     }
 
+    /// Refreshes window list, focus serial, and secret guards from ri3 without reconnecting to D-Bus.
+    fn refresh(&mut self, session: &str) -> Result<(), Failure> {
+        let status = to_session(session, json!({ "action": "status", "own_titles": true }))?;
+        if status["success"] != true {
+            let code = status["code"].as_str().unwrap_or("failed");
+            let msg = status["error"].as_str().unwrap_or("session status failed");
+            return Err(Failure::new(static_code(code), msg));
+        }
+        self.focus_serial = status["focus_serial"].as_u64();
+        self.guards = guards(&status);
+        self.retired = retired_guards(&status);
+        let win_reply = to_session(session, json!({ "action": "windows", "own_titles": true }))?;
+        if win_reply["success"] == true {
+            self.windows = win_reply["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(WindowInfo::from_value)
+                .collect();
+        }
+        Ok(())
+    }
+
     fn is_expired(&self) -> bool {
         Instant::now() >= self.deadline
     }
@@ -1204,14 +1227,14 @@ async fn read_node(
         None
     };
 
-    // Never read Text.GetText from password fields to avoid leaking password text.
+    // Never read Text.GetText or Value from password fields to avoid leaking password text.
     let text = if role != "password text" && has(IFACE_TEXT) {
         a11y.get_text(bus, path, max_text).await.filter(|t| states.is_editable() || t != &name)
     } else {
         None
     };
 
-    let value = if has(IFACE_VALUE) { a11y.get_value(bus, path).await } else { None };
+    let value = if role != "password text" && has(IFACE_VALUE) { a11y.get_value(bus, path).await } else { None };
     let actions = if has(IFACE_ACTION) { a11y.get_actions(bus, path).await } else { Vec::new() };
     let url = if is_document_role(&role) && has(IFACE_DOCUMENT) {
         a11y.get_document_url(bus, path).await
@@ -1763,6 +1786,471 @@ pub fn set_text(session: &str, params: &Value) -> Reply {
             }
         }
         Ok(json!({ "success": true, "method": "type", "element": summary }))
+    })
+}
+
+const WAIT_POLL: Duration = Duration::from_millis(40);
+const DEFAULT_WAIT_TIMEOUT_S: f64 = 5.0;
+
+fn parse_wait_timeout(v: &Value) -> Result<f64, Failure> {
+    match v {
+        Value::Null => Ok(DEFAULT_WAIT_TIMEOUT_S),
+        _ => match v.as_f64() {
+            Some(s) if s.is_finite() && (0.0..=300.0).contains(&s) => Ok(s),
+            _ => Err(Failure::from("timeout must be a number of seconds between 0 and 300")),
+        },
+    }
+}
+
+/// Condition for `wait_for_value`: at least one constraint must be given.
+#[derive(Debug, Clone)]
+struct ValueCondition {
+    equals: Option<String>,
+    not_equals: Option<String>,
+    contains: Option<String>,
+    length: Option<usize>,
+    min_length: Option<usize>,
+    non_empty: bool,
+}
+
+impl ValueCondition {
+    fn from_params(params: &Value) -> Result<ValueCondition, Failure> {
+        let equals = match &params["equals"] {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            _ => return Err(Failure::from("equals must be a string")),
+        };
+        let not_equals = match &params["not_equals"] {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            _ => return Err(Failure::from("not_equals must be a string")),
+        };
+        let contains = match &params["contains"] {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            _ => return Err(Failure::from("contains must be a string")),
+        };
+        let length = match &params["length"] {
+            Value::Null => None,
+            v => match v.as_u64() {
+                Some(n) => Some(n as usize),
+                None => return Err(Failure::from("length must be a non-negative integer")),
+            },
+        };
+        let min_length = match &params["min_length"] {
+            Value::Null => None,
+            v => match v.as_u64() {
+                Some(n) => Some(n as usize),
+                None => return Err(Failure::from("min_length must be a non-negative integer")),
+            },
+        };
+        let non_empty = match &params["non_empty"] {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            _ => return Err(Failure::from("non_empty must be a boolean")),
+        };
+        if equals.is_none()
+            && not_equals.is_none()
+            && contains.is_none()
+            && length.is_none()
+            && min_length.is_none()
+            && !non_empty
+        {
+            return Err(Failure::from(
+                "wait_for_value needs at least one condition: equals, not_equals, contains, length, min_length or non_empty",
+            ));
+        }
+        Ok(ValueCondition { equals, not_equals, contains, length, min_length, non_empty })
+    }
+
+    fn needs_full_text(&self) -> bool {
+        self.equals.is_some() || self.not_equals.is_some() || self.contains.is_some()
+    }
+
+    fn matches(&self, text: &str, len: usize) -> bool {
+        if let Some(eq) = &self.equals
+            && text != eq
+        {
+            return false;
+        }
+        if let Some(neq) = &self.not_equals
+            && text == neq
+        {
+            return false;
+        }
+        if let Some(sub) = &self.contains
+            && !text.contains(sub.as_str())
+        {
+            return false;
+        }
+        if let Some(exact) = self.length
+            && len != exact
+        {
+            return false;
+        }
+        if let Some(min) = self.min_length
+            && len < min
+        {
+            return false;
+        }
+        if self.non_empty && len == 0 {
+            return false;
+        }
+        true
+    }
+}
+
+fn format_numeric_value(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// Reads the full text/value and exact character length of a non-password element for `wait_for_value`.
+async fn read_element_value(a11y: &SessionA11y, node: &NodeData, need_full: bool) -> (String, usize) {
+    let editable = node.states.is_editable()
+        || node.interfaces.iter().any(|i| i == IFACE_EDITABLE_TEXT)
+        || is_editable_role(&node.role);
+    let has_text = node.interfaces.iter().any(|i| i == IFACE_TEXT);
+    if has_text {
+        if let Some(count) = a11y.get_character_count(&node.bus, &node.path).await {
+            if count <= 0 {
+                if editable {
+                    return (String::new(), 0);
+                }
+            } else {
+                let max_read = if need_full { MAX_REPLY.min(i32::MAX as usize) as i32 } else { DEFAULT_MAX_TEXT as i32 };
+                let end = count.min(max_read);
+                if let Some(raw) = a11y.call::<_, String>(&node.bus, &node.path, IFACE_TEXT, "GetText", &(0i32, end)).await {
+                    let cleaned = raw.replace('\u{fffc}', "");
+                    let text = if editable { cleaned } else { cleaned.trim().to_string() };
+                    if editable || !text.is_empty() {
+                        let len = if editable && end < count {
+                            count as usize
+                        } else if !raw.contains('\u{fffc}') && end < count {
+                            count as usize
+                        } else {
+                            text.chars().count()
+                        };
+                        return (text, len);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(val) = &node.value
+        && let Some(cur) = val["current"].as_f64()
+    {
+        let s = format_numeric_value(cur);
+        let len = s.chars().count();
+        return (s, len);
+    }
+    // Non-editable containers (e.g. Chromium role="status" with static text children): collect static children text.
+    if !editable {
+        let children = a11y.get_children_capped(&node.bus, &node.path, 32).await.list;
+        let mut combined = String::new();
+        for (cbus, cpath) in children {
+            if a11y.is_expired() {
+                break;
+            }
+            if let Some(crole) = a11y.get_role_name(&cbus, &cpath).await
+                && matches!(crole.as_str(), "static" | "label" | "text")
+                && let Some(cname) = a11y.get_name(&cbus, &cpath).await
+            {
+                combined.push_str(&cname);
+            }
+        }
+        let trimmed = combined.trim().to_string();
+        if !trimmed.is_empty() {
+            let len = trimmed.chars().count();
+            return (trimmed, len);
+        }
+        let name = node.name.trim().to_string();
+        let len = name.chars().count();
+        return (name, len);
+    }
+    (String::new(), 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_first_matching<'a>(
+    a11y: &'a SessionA11y,
+    window: &'a WindowInfo,
+    frame_origin: (i32, i32),
+    bus: &'a str,
+    path: &'a str,
+    depth: usize,
+    role: Option<&'a str>,
+    name: Option<&'a str>,
+    interactive: bool,
+    include_hidden: bool,
+    visited: &'a mut usize,
+    seen: &'a mut HashSet<(String, String)>,
+) -> BoxFuture<'a, Option<NodeData>> {
+    Box::pin(async move {
+        if depth > MAX_DEPTH_LIMIT || *visited >= MAX_VISITED || a11y.is_expired() {
+            return None;
+        }
+        if !seen.insert((bus.to_string(), path.to_string())) {
+            return None;
+        }
+        *visited += 1;
+
+        let states = a11y.get_states(bus, path).await;
+        if states.is_defunct() || (!include_hidden && depth > 0 && !states.is_visible()) {
+            return None;
+        }
+        let node = read_node(a11y, window, frame_origin, bus, path, DEFAULT_MAX_TEXT).await?;
+        if node.matches(role, name, interactive) {
+            return Some(node);
+        }
+        for (cbus, cpath) in a11y.get_children(bus, path).await {
+            if *visited >= MAX_VISITED || a11y.is_expired() {
+                break;
+            }
+            if let Some(found) = find_first_matching(
+                a11y,
+                window,
+                frame_origin,
+                &cbus,
+                &cpath,
+                depth + 1,
+                role,
+                name,
+                interactive,
+                include_hidden,
+                visited,
+                seen,
+            )
+            .await
+            {
+                return Some(found);
+            }
+        }
+        None
+    })
+}
+
+/// Waits until an AT-SPI element matching `id` or `role`/`name` exists in the focused (or specified) window.
+/// Refuses immediately with `secret_protected` if the window may still show a secret.
+pub fn wait_for_element(session: &str, params: &Value) -> Reply {
+    let id = params["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let role = params["role"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let name = params["name"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    if id.is_none() && role.is_none() && name.is_none() {
+        return Err(Failure::from("wait_for_element needs id, or role and/or name"));
+    }
+    let interactive = params["interactive"] == true;
+    let include_hidden = params["include_hidden"] == true;
+    let window_id = params["window"].as_u64();
+    let timeout_s = parse_wait_timeout(&params["timeout"])?;
+
+    zbus::block_on(async {
+        let started = Instant::now();
+        let overall_deadline = started + Duration::from_secs_f64(timeout_s);
+        let mut a11y = SessionA11y::connect(session, false).await?;
+
+        loop {
+            let now = Instant::now();
+            let remaining = overall_deadline.saturating_duration_since(now);
+            a11y.deadline = now + remaining.clamp(Duration::from_millis(500), ACTION_DEADLINE);
+
+            let window = match a11y.target_window(window_id) {
+                Ok(w) => w,
+                Err(_) if now < overall_deadline => {
+                    std::thread::sleep(WAIT_POLL.min(remaining));
+                    a11y.refresh(session)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            // Never inspect or leak existence of elements on a secret-protected window.
+            check_pages_gone(&mut a11y, session, &window).await?;
+
+            let found = if let Some(ref id_str) = id {
+                let Some((bus, path)) = decode_id(id_str) else {
+                    return Err(Failure::new("invalid_params", format!("invalid element id {id_str:?}")));
+                };
+                match a11y.window_for_node(&bus, &path, window_id).await {
+                    Ok((w, frame_origin)) => {
+                        check_pages_gone(&mut a11y, session, &w).await?;
+                        read_node(&a11y, &w, frame_origin, &bus, &path, DEFAULT_MAX_TEXT)
+                            .await
+                            .filter(|n| include_hidden || n.states.is_visible())
+                            .map(|n| (w, n))
+                    }
+                    Err(err) if matches!(err.code, "secret_protected" | "ambiguous_window" | "invalid_params") => {
+                        return Err(err);
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                match a11y.frame_for_window(&window).await {
+                    Ok(Some((fbus, fpath, frame_origin))) => {
+                        let mut visited = 0usize;
+                        let mut seen = HashSet::new();
+                        find_first_matching(
+                            &a11y,
+                            &window,
+                            frame_origin,
+                            &fbus,
+                            &fpath,
+                            0,
+                            role.as_deref(),
+                            name.as_deref(),
+                            interactive,
+                            include_hidden,
+                            &mut visited,
+                            &mut seen,
+                        )
+                        .await
+                        .map(|n| (window.clone(), n))
+                    }
+                    Ok(None) => None,
+                    Err(err) if err.code == "ambiguous_window" => return Err(err),
+                    Err(_) => None,
+                }
+            };
+
+            if let Some((win, node)) = found {
+                a11y.refresh(session)?;
+                a11y.deadline = Instant::now() + VERIFY_DEADLINE;
+                check_pages_gone(&mut a11y, session, &win).await?;
+                let serials: Vec<u64> = a11y.guards_of(&win).iter().map(|g| g.serial).collect();
+                if !serials.is_empty() {
+                    to_session(session, json!({ "action": "secret_guard_lift", "serials": serials }))?;
+                }
+                let waited_ms = started.elapsed().as_millis() as u64;
+                return Ok(json!({
+                    "success": true,
+                    "element": node.to_json(None),
+                    "window": win.summary(),
+                    "waited_ms": waited_ms,
+                }));
+            }
+
+            if Instant::now() >= overall_deadline {
+                return Err(Failure::new(
+                    "timeout",
+                    format!(
+                        "no matching element appeared within {timeout_s} s (id={:?}, role={:?}, name={:?})",
+                        id.as_deref().unwrap_or("*"),
+                        role.as_deref().unwrap_or("*"),
+                        name.as_deref().unwrap_or("*"),
+                    ),
+                ));
+            }
+            let sleep_for = WAIT_POLL.min(overall_deadline.saturating_duration_since(Instant::now()));
+            if !sleep_for.is_zero() {
+                std::thread::sleep(sleep_for);
+            }
+            a11y.refresh(session)?;
+        }
+    })
+}
+
+/// Waits until an AT-SPI element's text or value satisfies `equals`, `not_equals`, `contains`, `length`, `min_length`
+/// or `non_empty`. Refuses immediately with `secret_protected` for protected windows and password fields.
+pub fn wait_for_value(session: &str, params: &Value) -> Reply {
+    let id = params["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let role = params["role"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let name = params["name"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    if id.is_none() && role.is_none() && name.is_none() {
+        return Err(Failure::from("wait_for_value needs id, or role and/or name"));
+    }
+    if role.as_deref().is_some_and(|r| r.contains("password")) {
+        return Err(Failure::new("secret_protected", "cannot inspect the value or text of a password field"));
+    }
+    let cond = ValueCondition::from_params(params)?;
+    let window_id = params["window"].as_u64();
+    let timeout_s = parse_wait_timeout(&params["timeout"])?;
+
+    zbus::block_on(async {
+        let started = Instant::now();
+        let overall_deadline = started + Duration::from_secs_f64(timeout_s);
+        let mut a11y = SessionA11y::connect(session, false).await?;
+        let mut last_preview: Option<(String, usize)> = None;
+
+        loop {
+            let now = Instant::now();
+            let remaining = overall_deadline.saturating_duration_since(now);
+            a11y.deadline = now + remaining.clamp(Duration::from_millis(500), ACTION_DEADLINE);
+
+            let window = match a11y.target_window(window_id) {
+                Ok(w) => w,
+                Err(_) if now < overall_deadline => {
+                    std::thread::sleep(WAIT_POLL.min(remaining));
+                    a11y.refresh(session)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            check_pages_gone(&mut a11y, session, &window).await?;
+
+            let resolved = match resolve_element(&mut a11y, params, Prefer::Editable).await {
+                Ok(pair) => Some(pair),
+                Err(err) if matches!(err.code, "invalid_params" | "ambiguous_window" | "secret_protected") => {
+                    return Err(err);
+                }
+                Err(_) => None,
+            };
+
+            if let Some((win, node)) = resolved {
+                check_pages_gone(&mut a11y, session, &win).await?;
+                if node.role == "password text" {
+                    return Err(Failure::new("secret_protected", "cannot inspect the value or text of a password field"));
+                }
+                let (text, len) = read_element_value(&a11y, &node, cond.needs_full_text()).await;
+                if cond.matches(&text, len) {
+                    a11y.refresh(session)?;
+                    a11y.deadline = Instant::now() + VERIFY_DEADLINE;
+                    check_pages_gone(&mut a11y, session, &win).await?;
+                    let serials: Vec<u64> = a11y.guards_of(&win).iter().map(|g| g.serial).collect();
+                    if !serials.is_empty() {
+                        to_session(session, json!({ "action": "secret_guard_lift", "serials": serials }))?;
+                    }
+                    let preview = truncate_text(&text, DEFAULT_MAX_TEXT);
+                    let truncated = len > preview.chars().count();
+                    let waited_ms = started.elapsed().as_millis() as u64;
+                    let mut reply = json!({
+                        "success": true,
+                        "element": {
+                            "id": node.id,
+                            "role": node.role,
+                            "name": node.name,
+                            "rect": node.rect,
+                        },
+                        "value": preview,
+                        "length": len,
+                        "window": win.summary(),
+                        "waited_ms": waited_ms,
+                    });
+                    if truncated {
+                        reply["truncated"] = json!(true);
+                    }
+                    return Ok(reply);
+                }
+                last_preview = Some((truncate_text(&text, 60), len));
+            }
+
+            if Instant::now() >= overall_deadline {
+                let observed = match last_preview {
+                    Some((val, len)) => format!("; last observed value={val:?} (length={len})"),
+                    None => "; element not found".to_string(),
+                };
+                return Err(Failure::new(
+                    "timeout",
+                    format!("element value did not match within {timeout_s} s{observed}"),
+                ));
+            }
+            let sleep_for = WAIT_POLL.min(overall_deadline.saturating_duration_since(Instant::now()));
+            if !sleep_for.is_zero() {
+                std::thread::sleep(sleep_for);
+            }
+            a11y.refresh(session)?;
+        }
     })
 }
 
@@ -2796,6 +3284,30 @@ mod tests {
                 false => Ok(None),
             }
         }
+    }
+
+    #[test]
+    fn value_condition_matching_and_validation() {
+        assert_eq!(ValueCondition::from_params(&json!({})).unwrap_err().code, "invalid_params");
+        let c = ValueCondition::from_params(&json!({ "equals": "2000", "length": 4 })).unwrap();
+        assert!(c.matches("2000", 4));
+        assert!(!c.matches("200", 3));
+        assert!(!c.matches("2001", 4));
+
+        let c = ValueCondition::from_params(&json!({ "contains": "ready", "min_length": 5, "non_empty": true })).unwrap();
+        assert!(c.matches("status: ready", 13));
+        assert!(!c.matches("wait", 4));
+
+        let c = ValueCondition::from_params(&json!({ "not_equals": "0", "non_empty": true })).unwrap();
+        assert!(!c.matches("0", 1));
+        assert!(!c.matches("", 0));
+        assert!(c.matches("42", 2));
+
+        // Password role selector is refused upfront without touching D-Bus.
+        assert_eq!(
+            wait_for_value("nowhere", &json!({ "role": "password text", "non_empty": true })).unwrap_err().code,
+            "secret_protected"
+        );
     }
 
     #[test]

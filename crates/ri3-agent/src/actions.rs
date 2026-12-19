@@ -332,12 +332,48 @@ pub const ACTIONS: &[Action] = &[
     Action {
         name: "wait_for_idle",
         description: "Wait until the window with the focus has taken all input and stopped changing (nothing drawn for \
-                      0.25 s). Use inside batch before a key that submits what was just typed (Return in a file dialog, \
-                      a form with suggestions), or after opening a dialog, so the app is ready for it.",
+                      0.25 s, or longer adaptively after heavy input). Use inside batch before a key that submits what \
+                      was just typed (Return in a file dialog, a form with suggestions), or after opening a dialog, so \
+                      the app is ready for it.",
         params: || json!({
             "timeout": { "type": "number", "description": "seconds to wait, default 5" },
             "quiet": { "type": "number", "description": "seconds the window has to draw nothing, default 0.25" },
         }),
+        required: &[],
+    },
+    Action {
+        name: "wait_for_element",
+        description: "Wait until an AT-SPI accessibility element matching id or role/name appears in the focused (or \
+                      specified) window. Useful inside batch after clicks or navigation instead of blind sleeps. \
+                      Refuses secret-protected windows with secret_protected.",
+        params: || json!({
+            "id": { "type": "string", "description": "short element id from elements" },
+            "role": { "type": "string", "description": "role filter (case-insensitive substring), e.g. \"button\", \"entry\"" },
+            "name": { "type": "string", "description": "name/label/text filter (case-insensitive substring)" },
+            "interactive": { "type": "boolean", "description": "only match interactive/focusable/editable elements" },
+            "include_hidden": { "type": "boolean", "description": "also match elements that are not currently visible/showing" },
+            "window": { "type": "integer", "description": "window id from windows; defaults to the focused window" },
+            "timeout": { "type": "number", "description": "seconds to wait, default 5" },
+        }),
+        required: &[],
+    },
+    Action {
+        name: "wait_for_value",
+        description: "Wait until an AT-SPI accessibility element's text or value satisfies a condition (equals, \
+                      not_equals, contains, length, min_length, or non_empty). Reliable way to wait for a browser \
+                      renderer (Chromium/Firefox) to finish processing heavy input or DOM updates. Refuses \
+                      secret-protected windows and password fields with secret_protected.",
+        params: || {
+            let mut p = element_selector();
+            p["equals"] = json!({ "type": "string", "description": "element text/value must equal this string" });
+            p["not_equals"] = json!({ "type": "string", "description": "element text/value must differ from this string" });
+            p["contains"] = json!({ "type": "string", "description": "element text/value must contain this substring" });
+            p["length"] = json!({ "type": "integer", "description": "exact character length of the element text" });
+            p["min_length"] = json!({ "type": "integer", "description": "minimum character length of the element text" });
+            p["non_empty"] = json!({ "type": "boolean", "description": "element text/value must be non-empty" });
+            p["timeout"] = json!({ "type": "number", "description": "seconds to wait, default 5" });
+            p
+        },
         required: &[],
     },
     Action {
@@ -491,6 +527,8 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
         "click_element" => crate::a11y::click_element(session, params),
         "focus_element" => crate::a11y::focus_element(session, params),
         "set_text" => crate::a11y::set_text(session, params),
+        "wait_for_element" => crate::a11y::wait_for_element(session, params),
+        "wait_for_value" => crate::a11y::wait_for_value(session, params),
         "batch" => batch(session, params),
         _ => {
             request["action"] = json!(name);
@@ -1086,6 +1124,54 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
                 }
             }
         }
+        "wait_for_element" => {
+            let has_id = action["id"].as_str().is_some_and(|s| !s.trim().is_empty());
+            let has_role = action["role"].as_str().is_some_and(|s| !s.trim().is_empty());
+            let has_name = action["name"].as_str().is_some_and(|s| !s.trim().is_empty());
+            if !has_id && !has_role && !has_name {
+                return Err("wait_for_element needs id, or role and/or name".into());
+            }
+            if !action["window"].is_null() && action["window"].as_u64().is_none() {
+                return Err("window must be a non-negative integer".into());
+            }
+            for key in ["interactive", "include_hidden"] {
+                if !action[key].is_null() && !action[key].is_boolean() {
+                    return Err(format!("{key} must be a boolean"));
+                }
+            }
+            check_timeout(&action["timeout"], 300.0)?;
+        }
+        "wait_for_value" => {
+            let has_id = action["id"].as_str().is_some_and(|s| !s.trim().is_empty());
+            let has_role = action["role"].as_str().is_some_and(|s| !s.trim().is_empty());
+            let has_name = action["name"].as_str().is_some_and(|s| !s.trim().is_empty());
+            if !has_id && !has_role && !has_name {
+                return Err("wait_for_value needs id, or role and/or name".into());
+            }
+            for key in ["index", "window", "length", "min_length"] {
+                if !action[key].is_null() && action[key].as_u64().is_none() {
+                    return Err(format!("{key} must be a non-negative integer"));
+                }
+            }
+            for key in ["equals", "not_equals", "contains"] {
+                if !action[key].is_null() && !action[key].is_string() {
+                    return Err(format!("{key} must be a string"));
+                }
+            }
+            if !action["non_empty"].is_null() && !action["non_empty"].is_boolean() {
+                return Err("non_empty must be a boolean".into());
+            }
+            let has_cond = !action["equals"].is_null()
+                || !action["not_equals"].is_null()
+                || !action["contains"].is_null()
+                || !action["length"].is_null()
+                || !action["min_length"].is_null()
+                || action["non_empty"] == true;
+            if !has_cond {
+                return Err("wait_for_value needs equals, not_equals, contains, length, min_length or non_empty".into());
+            }
+            check_timeout(&action["timeout"], 300.0)?;
+        }
         _ => {}
     }
     Ok(())
@@ -1214,7 +1300,7 @@ fn batch(session: &str, params: &Value) -> Reply {
                 }
             }
         } else if pinned
-            && matches!(name, "click_element" | "focus_element" | "set_text")
+            && matches!(name, "click_element" | "focus_element" | "set_text" | "wait_for_element" | "wait_for_value")
             && action_params.get("window").is_none_or(Value::is_null)
             && let Some(a) = anchor
         {
