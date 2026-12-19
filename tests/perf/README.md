@@ -61,15 +61,16 @@ compositor, in that virtual machine (about 15 minutes with the defaults):
 - vkms and virtio-gpu take no asynchronous page flips (`DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP`), so tearing on purpose cannot
   be tried in this machine.
 
-Where ri3 stands (2026-12-18, `--rounds 10`; ms until the first change | the finished picture, medians):
+Where ri3 stands (`latency.py` 2026-12-19, `monitor.sh` 2026-12-18, `--rounds 10`; ms until the first change | the
+finished picture, medians):
 
 | operation | `latency.py` i3 | `latency.py` ri3 | `monitor.sh` i3 | `monitor.sh` ri3 |
 | --- | --- | --- | --- | --- |
-| focus | 1.0 \| 1.4 | 1.5 \| 1.7 | 7.6 \| 7.6 | 19.5 \| 22.4 |
-| switch tab | 0.4 \| 3.5 | 3.0 \| 3.0 | 9.0 \| 9.4 | 22.4 \| 27.2 |
-| switch workspace | 0.4 \| 2.7 | 1.1 \| 2.1 | 7.1 \| 7.1 | 20.8 \| 23.6 |
-| resize | 1.2 \| 4.3 | 5.6 \| 6.5 | 12.3 \| 13.7 | 24.5 \| 24.5 |
-| open | 13.8 \| 18.2 | 16.6 \| 20.0 | 60.1 \| 64.2 | 55.2 \| 64.5 |
+| focus | 1.1 \| 1.4 | 1.1 \| 1.1 | 7.6 \| 7.6 | 19.5 \| 22.4 |
+| switch tab | 0.4 \| 3.5 | 1.6 \| 1.6 | 9.0 \| 9.4 | 22.4 \| 27.2 |
+| switch workspace | 0.4 \| 2.5 | 1.2 \| 1.5 | 7.1 \| 7.1 | 20.8 \| 23.6 |
+| resize | 1.2 \| 4.2 | 6.2 \| 6.9 | 12.3 \| 13.7 | 24.5 \| 24.5 |
+| open | 13.4 \| 17.8 | 17.5 \| 20.7 | 60.1 \| 64.2 | 55.2 \| 64.5 |
 
 Terminals that draw at once: foot on ri3, xterm on i3; `monitor.sh` until the middle row of the monitor shows it.
 With `immediate_resize enabled` (`--ri3-config`), `latency.py` ri3 shows a layout that resizes windows first in
