@@ -37,6 +37,12 @@ work (subagents leave it to whoever merges their branch).
 - `docs/for-agents.md` is what AI agents on a ri3 desktop read (ri3 carries it along). It has to stand on its own, without
   links into this repository. Keep it true when commands, tools or paths change.
 
+## The developer's machine
+- Never put artificial load on it: no busy loops, `stress`/`stress-ng`, parallel builds or anything else run only to
+  keep cores, memory or disks busy, also not inside a container or the VM (they share the host's cores). A race that
+  shows only under load is reproduced deterministically (a delay in a test client, a forced ordering) or by running
+  the test many times as it is.
+
 ## Disk hygiene (this is the developer's personal machine)
 - Clean up when something actually grows, without micromanaging: `./dev cargo clean` once `target/` passes ~15 GB.
 - After rebuilding the `ri3-dev` image, remove the previous image by its ID (`docker image rm <old id>`).
