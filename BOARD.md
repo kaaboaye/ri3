@@ -14,7 +14,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| Doing no more than i3 where the efficiency suite (tests/perf/suite.sh) and the CPU counters found ri3 doing more: a key that switches the workspace or the focus gives 2–3 frames instead of one; a pointer crossing windows redraws about 0.6 Mpx 31 times a second (the focus colours); a playing video costs 2–3 times the CPU of Xorg a frame; perhaps a regression in `pointer-terminal-125` between fabee27 and 6811481 (20–26 against 42 ms/s, not bisected). Then from the counters: keep pool mappings, SRC instead of OVER where windows are opaque (CPU rendering), IPC events built only when somebody listens | subagent "mniej pracy niż i3" (Opus) | each is in `known` of tests/perf/suite-baseline.json; `latency.py --check tests/perf/baseline.json` catches regressions |
 | MCP: the agent that gave the feedback (GPT Astra, 8.8/10 after round 3) tests round 4; what it finds goes here and is fixed, round after round, until the MCP is the best there is. Left from round 4: real conditions in a batch (`"if": {"element": …}`), the rule for long key bursts in `wait_for_idle` too, `document: true` in the selectors of other tools; a burst of more than 16 keys to a browser counts as taken after 5 ms a key, an assumption | Astra's feedback thread | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | proofs in tests/security, to become regression tests |
 | Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows (a tool and fixes left unchecked on 2026-12-17, branch `test-agent-differential-i3-fuzzing`), then monitors that come and go, restarts under ri3-session with real GTK and Chromium apps | subagent "łowca błędów 3" (Opus, after Neon ran out of quota with 19 fixes from seeds 1–600 on branch `test-agent-differential-i3-fuzzing-2`) | next to it the hourly `./health` |
@@ -54,6 +53,11 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
+- A key that switches the workspace or the focus still gives 2 frames in the VM: ri3's own part at once, the windows'
+  answer 3–11 ms later; waiting for them would cost a refresh there, as llvmpipe takes 2–14 ms a frame. Whether a real GPU
+  makes it one: `ri3-msg -t frames` on the developer's monitor. A playing video costs ri3 3 times Xorg's CPU a frame
+  (64.5 against 18.9 ms/s): one copy into a texture, the rest protocol; shm buffers cannot be scanned out. A pointer
+  crossing windows redraws what the clients redraw on a change of focus (whole windows, as under i3).
 - A new window's tile is black for one frame now and then: when an app takes longer than 30 ms with its first picture,
   the layout is shown without waiting any longer and the empty tile is drawn black (only its title tab); the picture comes
   a frame later. gtk3-demo in 3–4 % of opens (7 of 186 recorded, 6 of 186 before the speed work: not new). Ideas: keep a
@@ -135,6 +139,12 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-19 Less work than before where the efficiency suite found ri3 doing more than i3: no frame for a commit
+  that changes nothing on the screen (Chromium redraws a corner of its shadow after each change of focus: frames a second
+  28.7 → 20.3 switching the focus, pointer over windows 29 → 20 redraws a second), and drawing with the processor copies
+  opaque windows instead of blending them (foot, millions of instructions: tab switch 10.1 → 3.0, workspace 10.3 → 3.3,
+  open 30.8 → 21.3). Both in the smithay fork. `pointer-terminal-125` was no regression (the same wakeups, noisy CPU
+  time); `terminal-flood` and `pointer-desktop-1000` are out of `known` since shm buffers go back at once.
 - 2026-12-19 MCP round 4: a batch pinned to a window with `allow_dialogs` acts where the focus is, in that window or
   its dialogs, never behind them (it typed a Save As name into the document); `settled: true` after thousands of keys
   to Chromium only once its renderer surely took them (`renderer_unconfirmed` otherwise); AT-SPI places of pages at the
