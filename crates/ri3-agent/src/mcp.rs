@@ -132,21 +132,27 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                 "instructions": format!(
                     "Computer use in a ri3 agent session, a desktop of your own (1280x800) that the user sees as a window. \
                      Start with session_start, then take a screenshot, or use elements (AT-SPI accessibility tree); \
-                     click_element, focus_element and set_text act on UI elements by id, role or name. Action coordinates \
-                     are always in full 1280x800 pixels (even if screenshot scale < 1). For speed, group multi-step \
-                     sequences into one batch call with screenshot: true (or zoom) at the end instead of making separate \
-                     calls: use wait_for_window, expect_focus, wait_for_change and wait_for_idle inside the batch to wait \
-                     for dialogs or UI updates and stop safely if focus moves. Always give wait_for_change the region where \
-                     the result will appear: on the whole screen a blinking text cursor ends it at once. Input goes at the \
-                     pace of the app, and Return right after typing waits until a dialog is ready for it. Screenshots settle \
-                     automatically after the last action (~0.3 s, to catch delayed reactions); after only typing or \
-                     scrolling, settle: \"input\" is quicker. Errors have a code in structuredContent: user_in_control \
-                     means the user is working in the session and nothing was done, so call wait_for_control and take a new \
-                     screenshot; window_gone means the window went away (crashed) before it took the input. To type a \
-                     secret, focus the field and give type from_command (e.g. op read) with where it may go: expect_domain \
-                     (and expect_password) for a website, expect_window for another app. You never see it, and it is \
-                     refused if the target does not match. Afterwards screenshots cover (redacted) the window of a page \
-                     that may show it, until the browser shows another page.{}",
+                     click_element, focus_element and set_text act on UI elements by id, role or name, and \
+                     wait_for_element / wait_for_value wait for AT-SPI elements or text/values deterministically. Action \
+                     coordinates are always in full 1280x800 pixels (even if screenshot scale < 1). For speed, group \
+                     multi-step sequences into one batch call with screenshot: true (or zoom) at the end instead of \
+                     making separate calls (each separate MCP call pays a full harness round trip); pass compact: true \
+                     on large batches to omit repetitive success entries. All batch options and actions are validated \
+                     upfront before anything runs. By default a batch anchors input to the focused window and stops with \
+                     window_gone or focus_changed (plus a screenshot) if that window closes or focus moves elsewhere; \
+                     use target_window_id to pin the whole batch to a window ID and allow_dialogs: true to permit \
+                     same-process dialogs. Use wait_for_window, expect_focus (supports window_id, title, app_id), \
+                     wait_for_change (always with a region), wait_for_idle, wait_for_element and wait_for_value inside \
+                     the batch. Input goes at the pace of the app, and Return right after typing waits until a dialog is \
+                     ready for it. Screenshots report input_acked, settled, settle_reason (when unsettled) and waited_ms; \
+                     settling adapts to heavy browser input bursts and never claims settled: true without confidence. \
+                     Errors have a code in structuredContent: user_in_control means the user is working in the session \
+                     and nothing was done, so call wait_for_control and take a new screenshot. To type a secret, focus \
+                     the field and give type from_command (e.g. op read) with where it may go: expect_domain (and \
+                     expect_password) for a website, expect_window for another app. You never see it, and it is refused \
+                     if the target does not match. Afterwards screenshots cover (redacted) the window of a page that may \
+                     show it, and elements/wait_for_element/wait_for_value refuse it with secret_protected until the \
+                     browser shows another page.{}",
                     ri3_ipc::guide_hint()
                 ),
             }))),

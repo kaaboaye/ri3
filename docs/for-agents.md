@@ -40,50 +40,69 @@ step in. It looks the same to you whatever they do with that window, also while 
         op read op://Private/GitHub/password        # a secret, only into a page of that domain (see below)
     ri3-agent key ctrl+l
     ri3-agent windows
-    ri3-agent expect_focus --title 'Editor'         # fail with focus_changed if another window has the focus
+    ri3-agent expect_focus --title 'Editor'         # fail with focus_changed if another window has the focus (--window-id ID too)
     ri3-agent wait_for_window --title 'Save As' --focused --timeout 3
     ri3-agent wait_for_change 400 200 800 600 --timeout 3   # until pixels in this region change: always give one
     ri3-agent wait_for_idle                         # until the focused window took all input and stopped drawing
+    ri3-agent wait_for_element --role button --name 'Submit' --timeout 5  # until an AT-SPI element appears
+    ri3-agent wait_for_value --role entry --name 'editor' --min-length 100 --timeout 5  # until text/value matches
     ri3-agent i3_command '[class="foot"] focus'     # i3 commands for the windows in your session, not for the user's
     echo '{"actions": [{"action": "key", "text": "ctrl+s"},
                        {"action": "wait_for_window", "title": "Save As", "focused": true, "timeout": 3},
                        {"action": "expect_focus", "title": "Save As"},
                        {"action": "type", "text": "out.txt\n"}],
-           "screenshot": true}' | ri3-agent batch  # multi-step flow in one call, ending with a settled screenshot
+           "compact": true, "screenshot": true}' | ri3-agent batch  # multi-step flow in one call, ending with a settled screenshot
     ri3-agent session stop NAME                     # when you are done; closes everything in it
 
-- **Work fastest with large `batch` calls.** Every separate tool call costs a full model round trip, while a `batch` runs
-  dozens of steps in milliseconds on one connection and ends with a single settled `screenshot` or `zoom`. Use
-  `wait_for_window` (`title` and/or `app_id`, exact or with `"regex": true`, optional `"focused": true` and `"timeout"`),
-  `expect_focus` (stops the batch with `focus_changed` if focus is elsewhere), `wait_for_change` and `wait_for_idle`
-  (below) inside the batch instead of splitting into extra turns. A batch stops at the first failure (`failed_at`,
-  `done`, `code`) and still takes the final picture if requested so you see where it stopped.
+- **Work fastest with large `batch` calls.** The server itself answers in milliseconds, while each separate MCP tool
+  call pays a full harness and model round trip (often a few seconds per call). Combine multi-step flows into one
+  `batch` ending with `screenshot: true` or `zoom`: it validates every batch option and action upfront before running
+  anything (bad `screenshot_scale`, unknown actions or invalid parameters fail immediately with `invalid_params` and
+  `done: 0`), runs dozens or thousands of steps on one connection, and takes a single settled picture at the end. Pass
+  `"compact": true` on large batches to omit plain `{"success": true}` input entries and get only counts (`done`,
+  `total`), inspection/wait results and errors. Use `wait_for_window` (`window_id`, `title` and/or `app_id`, exact or
+  with `"regex": true`, optional `"focused": true` and `"timeout"`), `expect_focus` (accepts `window_id`, `title` and/or
+  `app_id`; stops with `focus_changed`), `wait_for_change`, `wait_for_idle`, `wait_for_element` and `wait_for_value`
+  inside the batch instead of splitting into extra turns.
+- **Batches stop if focus leaves the target window.** By default, the first input action in a `batch` anchors the batch
+  to the currently focused window; if that window closes or focus moves to another window before a later input action,
+  the batch stops immediately with `window_gone` or `focus_changed` and captures a screenshot (unless `"screenshot":
+  false` was given) so nothing leaks into another window. Explicit window-switching or waiting actions (`i3_command`,
+  `launch`, `wait_for_window`, `expect_focus`) update the anchor unless `"target_window_id": ID` is set to pin the whole
+  batch to one window. Pass `"allow_dialogs": true` to allow focus to move into a dialog of the same process without
+  stopping the batch.
 - **Give `wait_for_change` the region where the result will appear** (`"region": [x0, y0, x1, y1]`: the search
   results, the status line, the list that fills). Without one any change on the screen counts, also a blinking text
   cursor or a hover effect, so it returns after a few milliseconds and tells you nothing.
 - `wait_for_idle` waits until the window with the focus has taken all your input and drew nothing for 0.25 s (`quiet`
-  in seconds for another time, `timeout` 5 s by default). Put it before a key that submits something an app checks in
-  the background, or after opening a heavy dialog. Return right after `type` (a `key` Return or a line end at the end of
-  the text) does that on its own in dialogs: GTK's file chooser ignores Return for ~0.2 s after a name was typed.
+  in seconds for another time, `timeout` 5 s by default; after a large input burst it adapts its quiet period to the
+  window's frame and text-input cadence). Put it before a key that submits something an app checks in the background, or
+  after opening a heavy dialog. Return right after `type` (a `key` Return or a line end at the end of the text) does
+  that on its own in dialogs: GTK's file chooser ignores Return for ~0.2 s after a name was typed.
 - Input goes at the pace of the app: a batch of a thousand keys takes as long as the app needs for them, and no app
-  loses keys or its connection. If the window goes away before it took your input (its app crashed), the batch stops
-  with `window_gone` and the picture shows what is left.
-- Screenshots wait for the screen to settle after the last action: until the app took the input, then a ~260 ms
-  reaction window (dialogs, page updates, suggestions; also after a brief hover or menu-close frame) and ~80 ms of
-  stillness after the last frame. They return immediately when the screen is already still. `"settle": "input"` (on
-  `batch`, `screenshot`, `zoom`; `--settle input`) waits only until the app took the input and drew it (~0.1 s): for
-  typing, scrolling or moving the text cursor, where nothing comes later. `"none"` takes the picture at once. For
-  slower reactions (page loads, network requests, heavy file dialogs that take more than ~300 ms to appear), put
-  `wait_for_window` or `wait_for_change` in the batch before continuing instead of relying on automatic settling
-  alone. Screenshots default to 1280x800; pass `scale` (`--scale`, 0.25–1.0) for a smaller preview — action
-  coordinates always stay in 1280x800 pixels.
+  loses keys or its connection. If the window goes away before it took your input (its app crashed or exited while more
+  input remained), the batch stops with `window_gone` and the picture shows what is left.
+- Screenshots wait for the screen to settle after the last action and report separate status fields: `input_acked`
+  (whether the app confirmed the input), `settled` (whether the picture stabilized), `settle_reason` (present when
+  `settled` is `false`, e.g. `still_drawing`, `renderer_busy`, `input_unacked`, `settle_none`), and `waited_ms` (how
+  long it waited). For small actions, `"reaction"` (default) waits ~260 ms after the app took the input plus ~80 ms of
+  stillness, while `"input"` waits ~50 ms plus ~40 ms (`"none"` takes the picture at once with `settled: false`). After
+  large input bursts (such as typing hundreds or thousands of characters into a multi-process browser like Chromium,
+  whose browser process acknowledges Wayland pings before its renderer finishes), settling extends its window and
+  stillness adaptively to the observed frame and text-input cadence—and returns `settled: false` with `settle_reason`
+  rather than claiming `settled: true` when stability is uncertain. For deterministic waits on DOM or app state (page
+  loads, counters, heavy browser updates), put `wait_for_element`, `wait_for_value`, `wait_for_window` or
+  `wait_for_change` in the batch. Screenshots default to 1280x800; pass `scale` (`--scale`, 0.25–1.0) for a smaller
+  preview — action coordinates always stay in 1280x800 pixels.
 - `ri3-agent --help` lists all actions, `ri3-agent mcp` is the same as an MCP server.
 - Accessibility tree (AT-SPI): `elements` inspects the focused (or `--window ID`) window in your session—GTK, Chromium,
   Qt, Firefox—and returns short stable IDs, roles, names, descriptions, text/values, states and bounding rects in
   screenshot pixels (filter with `--role`, `--name`, `--interactive`, `--tree`, `--max-elements`, `--max-depth`).
   `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions where available
-  and falling back to coordinate clicks) and also work inside `batch`. Your session has its own private D-Bus and AT-SPI
-  bus, so you only see windows of your own session.
+  and falling back to coordinate clicks) and also work inside `batch`. `wait_for_element` waits until a matching element
+  exists; `wait_for_value` waits until an element's text or value matches `equals`, `not_equals`, `contains`, `length`,
+  `min_length` or `non_empty` (both refuse secret-protected windows and password fields with `secret_protected`). Your
+  session has its own private D-Bus and AT-SPI bus, so you only see windows of your own session.
 - `user_in_control`: the user clicked or typed in your session and is working in it, for example to log in for you.
   Nothing was done. `ri3-agent wait_for_control [SECONDS]` waits until they leave its window, or until two minutes
   without input; take a new screenshot then, as they changed things. Screenshots work meanwhile. `session_status` and
@@ -161,7 +180,7 @@ step in. It looks the same to you whatever they do with that window, also while 
   `a11y_unavailable` (no accessibility tree to look at); `domain_mismatch` (the field is not in a page of the expected
   domain; nothing was typed); `domain_changed` (the page or field changed while typing; the rest of the batch was not
   run); `ambiguous_window`; `x11_unsupported`; `not_editable`; `not_password_field`; `not_focused`; `secret_protected`
-  (`elements` of a window whose page may still show a secret); `timeout`; `session_stopping`; `no_ri3`; `failed` for
+  (`elements`, `wait_for_element`, or `wait_for_value` on a secret-protected window or password field); `timeout`; `session_stopping`; `no_ri3`; `failed` for
   anything else.
 
 ## Which tools work

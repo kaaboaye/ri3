@@ -378,12 +378,14 @@ pub const ACTIONS: &[Action] = &[
     },
     Action {
         name: "batch",
-        description: "Run several actions in a row in one call — the fastest way to drive an app. Combine actions with \
-                      wait_for_window, expect_focus, wait_for_change (with a region) and wait_for_idle to run multi-step \
-                      flows without round trips, and end with screenshot: true or zoom to get the settled picture after \
-                      the last action. Input goes at the pace of the app. Stops at the first failure (reporting \
-                      failed_at, done and code, e.g. window_gone if the window crashed) and still takes the final \
-                      picture if requested.",
+        description: "Run several actions in a row in one call — the fastest way to drive an app. Validates all options \
+                      and actions upfront before running anything. Combine actions with wait_for_window, expect_focus, \
+                      wait_for_change (with a region), wait_for_idle, wait_for_element and wait_for_value, and end with \
+                      screenshot: true or zoom to get the settled picture (with input_acked, settled, settle_reason and \
+                      waited_ms). Input goes at the pace of the app and is anchored to the focused window by default \
+                      (stops with window_gone or focus_changed and a screenshot if focus moves; use target_window_id to \
+                      pin the whole batch and allow_dialogs: true for same-process dialogs). Pass compact: true on large \
+                      batches to return counts, inspection/wait results, and errors instead of every ok entry.",
         params: || json!({
             "actions": {
                 "type": "array",
