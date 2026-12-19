@@ -360,6 +360,7 @@ pub const ACTIONS: &[Action] = &[
             "screenshot_scale": { "type": "number", "description": "optional scale factor 0.25-1.0 for the final screenshot (default 1.0)" },
             "zoom": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "end with this region at full resolution instead" },
             "settle": settle_param(),
+            "compact": { "type": "boolean", "description": "omit plain successful input entries from results; return counts, inspection/wait results, and errors (default false)" },
             "target_window_id": { "type": "integer", "description": "pin the whole batch to this window id; fails with focus_changed or window_gone if focus moves elsewhere" },
             "allow_dialogs": { "type": "boolean", "description": "allow focus to move to a dialog of the same process without stopping the batch (default false)" },
         }),
@@ -697,9 +698,10 @@ fn picture(session: &str, mut request: Value) -> Reply {
     };
     let mut reply = released_picture(session, request)?;
     if let Some(settled) = settled.filter(|_| reply["success"] == true) {
-        reply["settled"] = settled["settled"].clone();
-        if let Some(note) = settled.get("window_gone") {
-            reply["window_gone"] = note.clone();
+        for key in ["input_acked", "settled", "settle_reason", "waited_ms", "window_gone"] {
+            if let Some(val) = settled.get(key) {
+                reply[key] = val.clone();
+            }
         }
     }
     Ok(reply)
@@ -861,52 +863,319 @@ fn check_secret_anchor(session: &str, anchor: AnchorWindow, allow_dialogs: bool)
     }
 }
 
-/// Runs a list of actions, as far as they work, and takes a picture at the end if asked to.
-fn batch(session: &str, params: &Value) -> Reply {
-    let actions = params["actions"].as_array().ok_or("batch needs actions: a list of {\"action\": NAME, …}")?;
-    for (index, action) in actions.iter().enumerate() {
-        let name = action["action"].as_str().unwrap_or("");
-        if find(name).is_none() || NOT_IN_BATCH.contains(&name) {
-            let hint = if matches!(name, "screenshot" | "zoom") { "; end with \"screenshot\": true or \"zoom\" instead" } else { "" };
-            return Ok(json!({
-                "success": false,
-                "code": "invalid_params",
-                "error": format!("action {index} ({name:?}) cannot be in a batch{hint}"),
-                "done": 0,
-                "failed_at": index,
-            }));
+fn batch_invalid(message: impl Into<String>, failed_at: Option<usize>) -> Value {
+    let mut reply = json!({
+        "success": false,
+        "code": "invalid_params",
+        "error": message.into(),
+        "done": 0,
+    });
+    if let Some(index) = failed_at {
+        reply["failed_at"] = json!(index);
+    }
+    reply
+}
+
+fn check_finite_pair(v: &Value, label: &str) -> Result<(), String> {
+    let Some(arr) = v.as_array() else {
+        return Err(format!("{label} must be [x, y]"));
+    };
+    if arr.len() != 2 || !arr.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)) {
+        return Err(format!("{label} must be [x, y] of two numbers"));
+    }
+    Ok(())
+}
+
+fn check_finite_region(v: &Value, label: &str) -> Result<(), String> {
+    let Some(arr) = v.as_array() else {
+        return Err(format!("{label} must be [x0, y0, x1, y1]"));
+    };
+    if arr.len() != 4 || !arr.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)) {
+        return Err(format!("{label} must be [x0, y0, x1, y1] of four numbers"));
+    }
+    Ok(())
+}
+
+fn check_timeout(v: &Value, max_s: f64) -> Result<(), String> {
+    if v.is_null() {
+        return Ok(());
+    }
+    match v.as_f64() {
+        Some(s) if s.is_finite() && (0.0..=max_s).contains(&s) => Ok(()),
+        _ => Err(format!("timeout must be a number of seconds between 0 and {max_s}")),
+    }
+}
+
+fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
+    let Some(def) = find(name) else {
+        return Err(format!("unknown action {name:?}"));
+    };
+    for &req in def.required {
+        if action.get(req).is_none_or(Value::is_null) {
+            return Err(format!("{name} requires {req}"));
         }
     }
+    match name {
+        "mouse_move" => check_finite_pair(&action["coordinate"], "coordinate")?,
+        "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" | "left_mouse_down"
+        | "left_mouse_up" => {
+            if !action["coordinate"].is_null() {
+                check_finite_pair(&action["coordinate"], "coordinate")?;
+            }
+            if !action["text"].is_null() && !action["text"].is_string() {
+                return Err("text (modifiers) must be a string".into());
+            }
+        }
+        "left_click_drag" => {
+            check_finite_pair(&action["start_coordinate"], "start_coordinate")?;
+            check_finite_pair(&action["coordinate"], "coordinate")?;
+        }
+        "scroll" => {
+            if !action["coordinate"].is_null() {
+                check_finite_pair(&action["coordinate"], "coordinate")?;
+            }
+            match action["scroll_direction"].as_str() {
+                Some("up" | "down" | "left" | "right") => {}
+                other => return Err(format!("unknown scroll_direction {other:?}")),
+            }
+            if !action["scroll_amount"].is_null() && !action["scroll_amount"].as_f64().is_some_and(f64::is_finite) {
+                return Err("scroll_amount must be a finite number".into());
+            }
+        }
+        "type" => {
+            if action.get("from_command").is_some() {
+                if action.get("text").is_some() {
+                    return Err("type takes text or from_command, not both".into());
+                }
+                let cmd: Option<Vec<&str>> =
+                    action["from_command"].as_array().and_then(|a| a.iter().map(Value::as_str).collect());
+                if cmd.as_ref().is_none_or(Vec::is_empty) {
+                    return Err("from_command must be a non-empty array of strings".into());
+                }
+                crate::domain::TargetPolicy::from_params_required(action).map_err(|f| f.message)?;
+                check_timeout(&action["timeout"], 3600.0)?;
+            } else {
+                if crate::domain::TargetPolicy::has_policy_params(action) {
+                    return Err("expect_domain, expect_url, expect_window and expect_password go with from_command".into());
+                }
+                let Some(text) = action["text"].as_str() else {
+                    return Err("type needs text or from_command".into());
+                };
+                if let Some(c) = text.chars().find(|&c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+                    return Err(format!("cannot type the control character U+{:04X}; use the key action for keys", c as u32));
+                }
+            }
+        }
+        "key" => {
+            if action["text"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                return Err("key needs non-empty text".into());
+            }
+            if !action["repeat"].is_null() {
+                match action["repeat"].as_u64() {
+                    Some(1..=100) => {}
+                    _ => return Err("repeat must be an integer between 1 and 100".into()),
+                }
+            }
+        }
+        "hold_key" => {
+            if action["text"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                return Err("hold_key needs non-empty text".into());
+            }
+            match action["duration"].as_f64() {
+                Some(s) if s.is_finite() && (0.0..=60.0).contains(&s) => {}
+                _ => return Err("duration must be a number of seconds between 0 and 60".into()),
+            }
+        }
+        "wait" => match action["duration"].as_f64() {
+            Some(s) if s.is_finite() && (0.0..=60.0).contains(&s) => {}
+            _ => return Err("duration must be a number of seconds between 0 and 60".into()),
+        },
+        "launch" | "i3_command" => {
+            if action["command"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                return Err(format!("{name} needs non-empty command"));
+            }
+        }
+        "wait_for_window" | "expect_focus" => {
+            let has_id = match (&action["window_id"], &action["id"]) {
+                (Value::Null, Value::Null) => false,
+                (v, Value::Null) | (Value::Null, v) => {
+                    if v.as_u64().is_none() {
+                        return Err("window_id must be a non-negative integer".into());
+                    }
+                    true
+                }
+                (a, b) => match (a.as_u64(), b.as_u64()) {
+                    (Some(x), Some(y)) if x == y => true,
+                    _ => return Err("window_id and id must match when both are given".into()),
+                },
+            };
+            let has_title = match &action["title"] {
+                Value::Null => false,
+                Value::String(_) => true,
+                _ => return Err("title must be a string".into()),
+            };
+            let has_app = match &action["app_id"] {
+                Value::Null => false,
+                Value::String(_) => true,
+                _ => return Err("app_id must be a string".into()),
+            };
+            if !has_id && !has_title && !has_app {
+                return Err(format!("{name} needs window_id, title or app_id"));
+            }
+            if !action["regex"].is_null() && !action["regex"].is_boolean() {
+                return Err("regex must be a boolean".into());
+            }
+            if name == "wait_for_window" {
+                if !action["focused"].is_null() && !action["focused"].is_boolean() {
+                    return Err("focused must be a boolean".into());
+                }
+                check_timeout(&action["timeout"], 300.0)?;
+            }
+        }
+        "wait_for_change" => {
+            if !action["region"].is_null() {
+                check_finite_region(&action["region"], "region")?;
+            }
+            check_timeout(&action["timeout"], 300.0)?;
+        }
+        "wait_for_idle" => {
+            check_timeout(&action["timeout"], 300.0)?;
+            if !action["quiet"].is_null() {
+                match action["quiet"].as_f64() {
+                    Some(s) if s.is_finite() && (0.0..=5.0).contains(&s) => {}
+                    _ => return Err("quiet must be a number of seconds between 0 and 5".into()),
+                }
+            }
+        }
+        "wait_for_control" => check_timeout(&action["timeout"], 3600.0)?,
+        "elements" => {
+            for key in ["window", "max_elements", "max_depth", "max_text"] {
+                if !action[key].is_null() && action[key].as_u64().is_none() {
+                    return Err(format!("{key} must be a non-negative integer"));
+                }
+            }
+            for key in ["role", "name"] {
+                if !action[key].is_null() && !action[key].is_string() {
+                    return Err(format!("{key} must be a string"));
+                }
+            }
+            for key in ["interactive", "tree", "include_hidden"] {
+                if !action[key].is_null() && !action[key].is_boolean() {
+                    return Err(format!("{key} must be a boolean"));
+                }
+            }
+        }
+        "click_element" | "focus_element" | "set_text" => {
+            if name == "set_text" {
+                if !action["text"].is_string() {
+                    return Err("set_text needs text".into());
+                }
+                if action.get("from_command").is_some() {
+                    return Err("set_text does not accept from_command".into());
+                }
+            }
+            let has_id = action["id"].as_str().is_some_and(|s| !s.trim().is_empty());
+            let has_role = action["role"].as_str().is_some_and(|s| !s.trim().is_empty());
+            let has_name = action["name"].as_str().is_some_and(|s| !s.trim().is_empty());
+            if !has_id && !has_role && !has_name {
+                return Err(format!("{name} needs id, or role and/or name"));
+            }
+            for key in ["index", "window"] {
+                if !action[key].is_null() && action[key].as_u64().is_none() {
+                    return Err(format!("{key} must be a non-negative integer"));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+struct BatchConfig {
+    pinned_id: Option<u64>,
+    allow_dialogs: bool,
+    compact: bool,
+}
+
+/// Validates every batch-level parameter and every action upfront before executing anything.
+fn validate_batch(params: &Value) -> Result<BatchConfig, Value> {
+    let Some(actions) = params["actions"].as_array() else {
+        return Err(batch_invalid("batch needs actions: a list of {\"action\": NAME, …}", None));
+    };
+    if !params["screenshot"].is_null() && !params["screenshot"].is_boolean() {
+        return Err(batch_invalid("screenshot must be a boolean", None));
+    }
+    if let Some(scale) = params.get("screenshot_scale").or_else(|| params.get("scale"))
+        && !scale.is_null()
+    {
+        match scale.as_f64() {
+            Some(s) if s.is_finite() && (0.25..=1.0).contains(&s) => {}
+            _ => return Err(batch_invalid("screenshot_scale must be a number between 0.25 and 1.0", None)),
+        }
+    }
+    if !params["zoom"].is_null() {
+        if let Err(err) = check_finite_region(&params["zoom"], "zoom") {
+            return Err(batch_invalid(err, None));
+        }
+        if let Some(arr) = params["zoom"].as_array()
+            && arr.iter().any(|v| v.as_f64().is_some_and(|n| n < 0.0))
+        {
+            return Err(batch_invalid("zoom coordinates must be non-negative", None));
+        }
+    }
+    match &params["settle"] {
+        Value::Null | Value::Bool(_) => {}
+        Value::String(s) if matches!(s.as_str(), "reaction" | "input" | "none") => {}
+        _ => return Err(batch_invalid("settle must be \"reaction\", \"input\" or \"none\"", None)),
+    }
+    let compact = match &params["compact"] {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => return Err(batch_invalid("compact must be a boolean", None)),
+    };
     let pinned_id = match &params["target_window_id"] {
         Value::Null => None,
         v => match v.as_u64() {
             Some(id) => Some(id),
-            None => {
-                return Ok(json!({
-                    "success": false,
-                    "code": "invalid_params",
-                    "error": "target_window_id must be a non-negative integer",
-                    "done": 0,
-                }));
-            }
+            None => return Err(batch_invalid("target_window_id must be a non-negative integer", None)),
         },
     };
     let allow_dialogs = match &params["allow_dialogs"] {
         Value::Null => false,
         Value::Bool(b) => *b,
-        _ => {
-            return Ok(json!({
-                "success": false,
-                "code": "invalid_params",
-                "error": "allow_dialogs must be a boolean",
-                "done": 0,
-            }));
-        }
+        _ => return Err(batch_invalid("allow_dialogs must be a boolean", None)),
     };
-    let pinned = pinned_id.is_some();
-    let mut anchor: Option<AnchorWindow> = pinned_id.map(|id| AnchorWindow { id, pid: None });
+
+    for (index, action) in actions.iter().enumerate() {
+        if !action.is_object() {
+            return Err(batch_invalid(format!("action {index} must be an object"), Some(index)));
+        }
+        let name = action["action"].as_str().unwrap_or("");
+        if find(name).is_none() || NOT_IN_BATCH.contains(&name) {
+            let hint = if matches!(name, "screenshot" | "zoom") { "; end with \"screenshot\": true or \"zoom\" instead" } else { "" };
+            return Err(batch_invalid(format!("action {index} ({name:?}) cannot be in a batch{hint}"), Some(index)));
+        }
+        if let Err(err) = validate_batch_action(name, action) {
+            return Err(batch_invalid(format!("action {index} ({name}): {err}"), Some(index)));
+        }
+    }
+    Ok(BatchConfig { pinned_id, allow_dialogs, compact })
+}
+
+/// Runs a list of actions, as far as they work, and takes a picture at the end if asked to.
+fn batch(session: &str, params: &Value) -> Reply {
+    let config = match validate_batch(params) {
+        Ok(c) => c,
+        Err(reply) => return Ok(reply),
+    };
+    let actions = params["actions"].as_array().expect("validated above");
+    let pinned = config.pinned_id.is_some();
+    let allow_dialogs = config.allow_dialogs;
+    let compact = config.compact;
+    let mut anchor: Option<AnchorWindow> = config.pinned_id.map(|id| AnchorWindow { id, pid: None });
 
     let mut results = Vec::new();
+    let mut done_count = 0usize;
     let mut reply = json!({ "success": true });
     for (index, action) in actions.iter().enumerate() {
         let mut action_params = action.clone();
@@ -917,11 +1186,14 @@ fn batch(session: &str, params: &Value) -> Reply {
 
         if is_secret
             && let Some(a) = anchor
-            && let Err(err_reply) = check_secret_anchor(session, a, allow_dialogs)
+            && let Err(mut err_reply) = check_secret_anchor(session, a, allow_dialogs)
         {
+            reply = json!({ "success": false, "failed_at": index, "error": err_reply["error"], "code": err_reply["code"] });
+            if compact {
+                err_reply["index"] = json!(index);
+                err_reply["action"] = json!(name);
+            }
             results.push(err_reply);
-            let failed = &results[index];
-            reply = json!({ "success": false, "failed_at": index, "error": failed["error"], "code": failed["code"] });
             break;
         }
         if is_input && !is_secret {
@@ -953,6 +1225,7 @@ fn batch(session: &str, params: &Value) -> Reply {
         let reported_focus = result.as_object_mut().and_then(|o| o.remove("_focused"));
         let ok = result["success"] == true;
         if ok {
+            done_count += 1;
             if let Some(focused) = reported_focus
                 && let Some(id) = focused["id"].as_u64()
             {
@@ -989,14 +1262,27 @@ fn batch(session: &str, params: &Value) -> Reply {
                 }
             }
         }
-        results.push(result);
+        let keep_in_compact = !ok || (!is_input && name != "wait");
+        if !compact {
+            results.push(result);
+        } else if keep_in_compact {
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("index".into(), json!(index));
+                obj.insert("action".into(), json!(name));
+            }
+            results.push(result);
+        }
         if !ok {
-            let failed = &results[index];
+            let failed = results.last().expect("pushed on failure");
             reply = json!({ "success": false, "failed_at": index, "error": failed["error"], "code": failed["code"] });
             break;
         }
     }
-    reply["done"] = json!(results.iter().filter(|r| r["success"] == true).count());
+    reply["done"] = json!(done_count);
+    if compact {
+        reply["compact"] = json!(true);
+        reply["total"] = json!(actions.len());
+    }
     reply["results"] = json!(results);
     let gave_input = actions.iter().any(|a| INPUT.contains(&a["action"].as_str().unwrap_or("")));
     // The picture shows how far it got, also after a failure; not while a page a secret was typed into is shown.
@@ -1035,7 +1321,7 @@ fn batch(session: &str, params: &Value) -> Reply {
         }
         if shot["success"] == true && (shot.get("settled").is_some() || mode == "none") {
             reply["settled"] = shot.get("settled").cloned().unwrap_or(json!(false));
-            for key in ["width", "height", "png", "redacted"] {
+            for key in ["input_acked", "settle_reason", "waited_ms", "width", "height", "png", "redacted"] {
                 if let Some(value) = shot.get(key) {
                     reply[key] = value.clone();
                 }
@@ -1045,7 +1331,7 @@ fn batch(session: &str, params: &Value) -> Reply {
             reply["settled"] = json!(settle(session)?);
             let shot = picture(session, request)?;
             if shot["success"] == true {
-                for key in ["width", "height", "png", "redacted"] {
+                for key in ["input_acked", "settle_reason", "waited_ms", "width", "height", "png", "redacted"] {
                     if let Some(value) = shot.get(key) {
                         reply[key] = value.clone();
                     }
@@ -1065,6 +1351,12 @@ fn batch(session: &str, params: &Value) -> Reply {
             let note = sync["error"].clone();
             gone_at_the_end(&mut reply, actions.len(), &note);
             reply["code"] = sync["code"].clone();
+        } else if sync["success"] == true {
+            for key in ["input_acked", "waited_ms"] {
+                if let Some(value) = sync.get(key) {
+                    reply[key] = value.clone();
+                }
+            }
         }
     }
     Ok(reply)
@@ -1128,6 +1420,21 @@ mod tests {
         // Valid ones are run, which needs a session.
         assert_eq!(batch("nowhere", &json!({ "actions": [{ "action": "wait", "duration": 0 }, { "action": "key", "text": "a" }] }))
             .unwrap()["code"], "no_session");
+    }
+
+    #[test]
+    fn batch_validates_all_params_before_running() {
+        let bad = |p: Value| batch("nowhere", &p).unwrap();
+        let r = bad(json!({ "actions": [{ "action": "key", "text": "a" }], "screenshot": true, "screenshot_scale": 0.2 }));
+        assert_eq!((r["success"].as_bool(), r["code"].as_str(), r["done"].as_u64()), (Some(false), Some("invalid_params"), Some(0)));
+        let r = bad(json!({ "actions": [{ "action": "key", "text": "a" }], "settle": "fast" }));
+        assert_eq!(r["code"], "invalid_params");
+        let r = bad(json!({ "actions": [{ "action": "key", "text": "a" }, { "action": "scroll", "scroll_direction": "diagonal" }] }));
+        assert_eq!((r["code"].as_str(), r["failed_at"].as_u64(), r["done"].as_u64()), (Some("invalid_params"), Some(1), Some(0)));
+        let r = bad(json!({ "actions": [{ "action": "key", "text": "a" }], "compact": "yes" }));
+        assert_eq!(r["code"], "invalid_params");
+        let r = bad(json!({ "actions": [{ "action": "key", "text": "a" }], "zoom": [0, 0, -1, 10] }));
+        assert_eq!(r["code"], "invalid_params");
     }
 
     #[test]

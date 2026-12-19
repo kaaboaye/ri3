@@ -896,8 +896,26 @@ impl Ri3 {
             _ => {}
         }
         let result: Result<Value, Failure> = match action {
-            "screenshot" => Self::parse_scale(&r["scale"]).and_then(|scale| self.agent_screenshot(scale, &release)),
-            "zoom" => self.parse_region(&r["region"], "zoom").and_then(|region| self.agent_zoom(region, &release)),
+            "screenshot" => Self::parse_scale(&r["scale"]).and_then(|scale| {
+                let mut reply = self.agent_screenshot(scale, &release)?;
+                if self.agent_name.is_some() {
+                    reply["input_acked"] = json!(!self.agent.acks.outstanding());
+                    reply["settled"] = json!(false);
+                    reply["settle_reason"] = json!("settle_none");
+                    reply["waited_ms"] = json!(0);
+                }
+                Ok(reply)
+            }),
+            "zoom" => self.parse_region(&r["region"], "zoom").and_then(|region| {
+                let mut reply = self.agent_zoom(region, &release)?;
+                if self.agent_name.is_some() {
+                    reply["input_acked"] = json!(!self.agent.acks.outstanding());
+                    reply["settled"] = json!(false);
+                    reply["settle_reason"] = json!("settle_none");
+                    reply["waited_ms"] = json!(0);
+                }
+                Ok(reply)
+            }),
             "expect_focus" => self.expect_focus(r),
             "mouse_move" => match self.place(r, "coordinate") {
                 Ok(Some(p)) => {

@@ -302,8 +302,15 @@ fn parse_timeout(v: &Value, default_s: f64) -> Result<f64, Failure> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettleOutcome {
+    settled: bool,
+    reason: Option<&'static str>,
+    input_acked: bool,
+}
+
 enum Decision {
-    Done(bool),
+    Done(SettleOutcome),
     Until(Instant),
 }
 
@@ -473,8 +480,8 @@ impl Ri3 {
     ) -> Option<Value> {
         let now = Instant::now();
         let wait = SettleWait { started: now, deadline: now + STILL_AT_MOST, mode, shot, release };
-        if let Decision::Done(settled) = self.evaluate_settle(&wait, now) {
-            return Some(self.finish_settled_shot(&wait, settled, 0));
+        if let Decision::Done(outcome) = self.evaluate_settle(&wait, now) {
+            return Some(self.finish_settled_shot(&wait, outcome, 0));
         }
         self.agent.waits.pending.push(PendingWait { client_id, message_type, kind: WaitKind::Settle(wait) });
         self.arm_agent_wait_timer(now);
@@ -499,10 +506,15 @@ impl Ri3 {
             (action, _) => action,
         };
         let (window, quiet) = (wait.mode.window(), wait.mode.quiet());
-        settle_decision(now, wait.deadline, self.busy(), self.agent.changed, reaction_from, window, quiet)
+        let input_acked = !self.agent.acks.pending() && !self.agent.acks.outstanding();
+        let drawing = self.needs_redraw
+            || !self.damaged_outputs.is_empty()
+            || self.frame_clock.is_scheduled()
+            || now < self.agent.changed + quiet;
+        settle_decision(now, wait.deadline, self.busy(), self.agent.changed, reaction_from, window, quiet, input_acked, drawing)
     }
 
-    fn finish_settled_shot(&mut self, wait: &SettleWait, settled: bool, settle_us: u64) -> Value {
+    fn finish_settled_shot(&mut self, wait: &SettleWait, outcome: SettleOutcome, settle_us: u64) -> Value {
         let mut reply = match wait.shot {
             ShotKind::Screenshot { scale } => self.agent_screenshot(scale, &wait.release),
             ShotKind::Zoom(region) => self.agent_zoom(region, &wait.release),
@@ -510,7 +522,12 @@ impl Ri3 {
         }
         .unwrap_or_else(Failure::reply);
         if reply["success"] == true {
-            reply["settled"] = json!(settled);
+            reply["input_acked"] = json!(outcome.input_acked);
+            reply["settled"] = json!(outcome.settled);
+            if let Some(reason) = outcome.reason {
+                reply["settle_reason"] = json!(reason);
+            }
+            reply["waited_ms"] = json!(settle_us / 1000);
             // The picture shows what is left of a window that went away with input it did not take.
             if let Some(note) = self.agent.acks.take_gone_or_crash() {
                 reply["window_gone"] = json!(note);
@@ -598,7 +615,12 @@ impl Ri3 {
         let owing = if wait.all { acks.owing(wait.since) } else { acks.behind(wait.action) };
         let typing = wait.typed && self.agent.typing.pending() > 0;
         if owing.is_none() && !typing && (!wait.all || self.agent_probe(2)) {
-            return Some(wait.reply.clone());
+            let mut reply = wait.reply.clone();
+            if wait.all && reply["success"] == true {
+                reply["input_acked"] = json!(true);
+                reply["waited_ms"] = json!(now.saturating_duration_since(wait.started).as_millis() as u64);
+            }
+            return Some(reply);
         }
         let owing = owing.or((wait.all && !typing).then_some(wait.started));
         if owing.is_some_and(|since| now >= since + super::ack::PATIENCE) {
@@ -718,9 +740,9 @@ impl Ri3 {
         for mut wait in pending {
             match &mut wait.kind {
                 WaitKind::Settle(settle) => match self.evaluate_settle(settle, now) {
-                    Decision::Done(settled) => {
+                    Decision::Done(outcome) => {
                         let settle_us = now.saturating_duration_since(settle.started).as_micros() as u64;
-                        let reply = self.finish_settled_shot(settle, settled, settle_us);
+                        let reply = self.finish_settled_shot(settle, outcome, settle_us);
                         replies.push((wait.client_id, wait.message_type, reply));
                     }
                     Decision::Until(_) => remaining.push(wait),
@@ -831,6 +853,7 @@ impl Ri3 {
 
 /// Whether a picture is settled: nothing busy, the reaction window after the input was taken over, and the picture
 /// still for `quiet` after the last frame.
+#[allow(clippy::too_many_arguments)]
 fn settle_decision(
     now: Instant,
     deadline: Instant,
@@ -839,9 +862,18 @@ fn settle_decision(
     reaction_from: Option<Instant>,
     window: Duration,
     quiet: Duration,
+    input_acked: bool,
+    drawing: bool,
 ) -> Decision {
     if now >= deadline {
-        return Decision::Done(false);
+        let reason = if !input_acked {
+            "input_unacked"
+        } else if drawing {
+            "still_drawing"
+        } else {
+            "timeout"
+        };
+        return Decision::Done(SettleOutcome { settled: false, reason: Some(reason), input_acked });
     }
     if busy {
         return Decision::Until(deadline);
@@ -851,7 +883,11 @@ fn settle_decision(
         until = until.max(at + window);
     }
     let until = until.min(deadline);
-    if now < until { Decision::Until(until) } else { Decision::Done(true) }
+    if now < until {
+        Decision::Until(until)
+    } else {
+        Decision::Done(SettleOutcome { settled: true, reason: None, input_acked })
+    }
 }
 
 fn window_timeout_reply(matcher: &WindowMatcher, timeout_s: f64) -> Value {
@@ -902,10 +938,12 @@ mod tests {
         let t0 = Instant::now();
         let deadline = t0 + STILL_AT_MOST;
         let ms = |n| t0 + Duration::from_millis(n);
-        let reaction = |now, changed, from| settle_decision(now, deadline, false, changed, from, ACTION_WINDOW, QUIET_AFTER_FRAME);
+        let reaction = |now, changed, from| {
+            settle_decision(now, deadline, false, changed, from, ACTION_WINDOW, QUIET_AFTER_FRAME, true, now < changed + QUIET_AFTER_FRAME)
+        };
 
-        // Idle screen: already past QUIET_AFTER_FRAME and no recent action -> immediate Done(true).
-        assert!(matches!(reaction(ms(500), t0, None), Decision::Done(true)));
+        // Idle screen: already past QUIET_AFTER_FRAME and no recent action -> immediate Done(settled: true).
+        assert!(matches!(reaction(ms(500), t0, None), Decision::Done(o) if o.settled && o.reason.is_none() && o.input_acked));
 
         // Fast minor frame at +15ms after the input was taken at t0 does NOT end ACTION_WINDOW early.
         match reaction(ms(100), ms(15), Some(t0)) {
@@ -918,7 +956,7 @@ mod tests {
             Decision::Until(at) => assert_eq!(at, ms(210) + QUIET_AFTER_FRAME),
             Decision::Done(_) => panic!("did not wait QUIET_AFTER_FRAME after late frame"),
         }
-        assert!(matches!(reaction(ms(210) + QUIET_AFTER_FRAME, ms(210), Some(t0)), Decision::Done(true)));
+        assert!(matches!(reaction(ms(210) + QUIET_AFTER_FRAME, ms(210), Some(t0)), Decision::Done(o) if o.settled));
 
         // A busy app takes the input late, at +300 ms: its reactions count from then.
         match reaction(ms(310), t0, Some(ms(300))) {
@@ -927,15 +965,21 @@ mod tests {
         }
 
         // "input": only what is drawn at once.
-        let input = |now, changed, from| settle_decision(now, deadline, false, changed, from, INPUT_WINDOW, QUIET_AFTER_INPUT);
+        let input = |now, changed, from| {
+            settle_decision(now, deadline, false, changed, from, INPUT_WINDOW, QUIET_AFTER_INPUT, true, now < changed + QUIET_AFTER_INPUT)
+        };
         assert!(matches!(input(ms(10), t0, Some(t0)), Decision::Until(at) if at == t0 + INPUT_WINDOW));
         assert!(matches!(input(ms(55), ms(20), Some(t0)), Decision::Until(at) if at == ms(20) + QUIET_AFTER_INPUT));
-        assert!(matches!(input(ms(60), ms(10), Some(t0)), Decision::Done(true)));
+        assert!(matches!(input(ms(60), ms(10), Some(t0)), Decision::Done(o) if o.settled));
 
-        // Timeout returns Done(false), also while busy.
+        // Timeout returns Done(settled: false) with reason.
         assert!(matches!(
-            settle_decision(deadline, deadline, true, deadline, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME),
-            Decision::Done(false)
+            settle_decision(deadline, deadline, true, deadline, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, true, true),
+            Decision::Done(o) if !o.settled && o.reason == Some("still_drawing")
+        ));
+        assert!(matches!(
+            settle_decision(deadline, deadline, true, deadline, Some(t0), ACTION_WINDOW, QUIET_AFTER_FRAME, false, false),
+            Decision::Done(o) if !o.settled && o.reason == Some("input_unacked") && !o.input_acked
         ));
     }
 
