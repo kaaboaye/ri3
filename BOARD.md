@@ -14,11 +14,10 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| The rest of Next 1, put together from two agents: frames that answer a key tear at once for 100 ms (finished picture xfce4 resize 24 → 11 ms, foot open 33 → 19), hidden windows configured after the layout is shown (xfce4 tabs 18.6 → 9 ms), the window's background color where it has not drawn yet instead of stretched edges, one option to show layouts at once like X | subagent "dogonić i3" (Opus) | Neon's and Opus's branches; recorded before it goes live |
-| Optimising with the CPU counters (tests/perf/README.md: ri3 does about half the instructions of i3 with its X server and uses fewer cores, but the whole desktop does 10–30 % more, 57 % when a window opens: Wayland clients take new shared-memory buffers for nearly every frame, 2000–4000 page faults an operation, under i3 below 100). Next: release SHM buffers as soon as they are copied, keep pool mappings, SRC instead of OVER where windows are opaque (CPU rendering), IPC events built only when somebody listens | subagents (Opus, Astra, Neon) | `latency.py --check tests/perf/baseline.json` catches regressions |
+| Doing no more than i3 where the efficiency suite (tests/perf/suite.sh) and the CPU counters found ri3 doing more: a key that switches the workspace or the focus gives 2–3 frames instead of one; a pointer crossing windows redraws about 0.6 Mpx 31 times a second (the focus colours); a playing video costs 2–3 times the CPU of Xorg a frame; perhaps a regression in `pointer-terminal-125` between fabee27 and 6811481 (20–26 against 42 ms/s, not bisected). Then from the counters: keep pool mappings, SRC instead of OVER where windows are opaque (CPU rendering), IPC events built only when somebody listens | subagent "mniej pracy niż i3" (Opus) | each is in `known` of tests/perf/suite-baseline.json; `latency.py --check tests/perf/baseline.json` catches regressions |
 | MCP round 4, after round 3 got 8.8/10 from the agent that tests it (GPT Astra): a batch pinned to a window with `allow_dialogs` typed a dialog's text into the document behind it (AT-SPI actions went to the pinned window, and GTK's `file chooser` role was unknown); `settled: true` too early after thousands of keys in Chromium; AT-SPI places in Chromium off the screen; typing over a selection waited for the wrong length (`renderer_busy`); `wait_for_value` on a `<select>`. Then `wait_for_state`, `wait_for_element` with `absent`, `select_option`, `scroll_into_view`, the elements of only the page, `compact` by default, and the milliseconds a batch lost in round 3 (10 actions with `settle: "input"` 62–69 ms against 60, 500 actions 40 against 35). After it Astra tests again, round after round, until the MCP is the best there is | subagent "MCP runda 4" (Opus) | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | proofs in tests/security, to become regression tests |
-| Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows, and long stress runs | branch of the subagent "łowca błędów" | next to it the hourly `./health` |
+| Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows (a tool and fixes left unchecked on 2026-12-17, branch `test-agent-differential-i3-fuzzing`), then monitors that come and go, restarts under ri3-session with real GTK and Chromium apps | subagent "łowca błędów 2" (Neon) | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -30,19 +29,15 @@ tell the developer what to try, remove the worktree.
 
 ## Next
 
-1. Still slower than i3 (tests/perf/latency.py headless, first change | finished): a layout that resizes windows
-   5–9 ms | 6–8 ms (i3 1 | 4–5: ri3 shows it once the windows drew their new size); xfce4-terminal finishes a tab switch
-   in 18.5 ms (i3 10); opening a terminal 33 ms (foot; xterm on i3 18), xfce4-terminal 70 (61). On the monitor the first
+1. Still slower than i3 (tests/perf/latency.py headless, first change | finished, medians): a layout that resizes
+   windows 6–8 ms first (i3 1: ri3 shows it once the windows drew their new size, i3 at once); foot finishes close in 8.8
+   ms (i3 5.3), float 7.9 (4.4), open 20.7 (17.8); gtk3-demo float 12.0 (8.4). Quicker than i3 by now: finished picture
+   of tab and workspace switches, resizes and tabs of xfce4-terminal. On the monitor the first
    change waits for the refresh: measured on the real GPU once the developer has tried tearing. X11 apps (xterm through
    Xwayland), finished picture: resize, split, float and tabs 6–10 ms (i3 4–7), the rest is the first change (see
    showing a layout at once). GTK on X11 draws a new focus in 4–15 ms, which is GTK and XRender, not ri3 (measured);
    with tearing it often misses half a refresh. XDamage instead of the fixed hold of at most 5 ms was measured: no gain.
-2. What the efficiency suite (tests/perf/suite.sh) found ri3 doing more than i3 on Xorg, besides what is in Now: a key
-   that switches the workspace or the focus gives 2–3 frames instead of one; a playing video costs 2–3 times the CPU of
-   Xorg a frame; a pointer crossing windows redraws about 0.6 Mpx 31 times a second (the focus colours); perhaps a
-   regression in `pointer-terminal-125` between fabee27 and 6811481 (20–26 against 42 ms/s, not bisected). Each is in
-   `known` of tests/perf/suite-baseline.json.
-3. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
+2. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
 
 ## Waiting for the developer
 
@@ -59,8 +54,11 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
-- `restart_apps` in the VM loses the foot tab now and then (2026-12-18/19, on several branches, passes alone): being
-  compared with `main` under the same conditions.
+- A new window's tile is black for one frame now and then: when an app takes longer than 30 ms with its first picture,
+  the layout is shown without waiting any longer and the empty tile is drawn black (only its title tab); the picture comes
+  a frame later. gtk3-demo in 3–4 % of opens (7 of 186 recorded, 6 of 186 before the speed work: not new). Ideas: keep a
+  new window out of the layout until its first picture, wait longer for one without a picture, or fill its tile with
+  `client.background`.
 - e2e `restart` ("the same tree after a crash") fails about once in five, also alone: a crash right after `mark` loses
   the mark when the layout was saved less than 100 ms before (saves are rate-limited, `SAVE_INTERVAL`), so the saved
   layout is that much older. Seen 2026-12-18.
@@ -71,8 +69,6 @@ tell the developer what to try, remove the worktree.
 - `vt_switch` failed once at its first step (Mod+Return opened no terminal), not seen again in 40 runs.
 - The udev backend waits for the GPU itself where the kernel cannot (`element.sync.wait()` in `backend/udev.rs`); seat
   access through libseat is synchronous, in ri3-session and in the udev backend.
-- Slower than i3 still: the first reaction (5 to 10 ms, i3 1 ms), opening a GTK terminal (54 ms, i3 22 ms), the finished
-  picture after a change of focus, tab or workspace (17 ms, i3 2 to 5 ms).
 - After a restart three windows (Chromium, Thunderbird, xfce4-terminal) were taken for new ones and lost their places,
   once, on the real desktop, under the ri3-session from before the login fixes; not seen in the VM with the same programs.
   Places now wait 5 s for late windows, and the log says which window came back, which is late and which was not recognized.
@@ -93,9 +89,6 @@ tell the developer what to try, remove the worktree.
   `RUST_LOG=ri3::frames=debug` on the real monitor.
 - e2e `session` ("the process that looks after it: starts again") failed 6 times in 14 full runs on the branch of the
   speed work, 0 in 3 on `main` before it: a new agent session ended 80 ms after it started. No link found.
-- After each resize foot sets up a new 512 MB SHM pool and draws its window from scratch (1.7 ms instead of 0.15): ri3
-  still holds the only buffer of the new size. With the GLES renderer ri3 could release SHM buffers once uploaded
-  (smithay fork).
 - Chromium puts its "press Esc" hint off center when a window in tabs goes fullscreen.
 - Programs started after the first login complain that they cannot reach the accessibility bus: it still belongs to the X
   session before.
@@ -103,9 +96,6 @@ tell the developer what to try, remove the worktree.
 - Nothing is sent to smithay (no issue, PR or comment) until the developer says so, and only after the README and docs
   were cleaned up. Then: the fixes of the fork (docs/smithay.md), and asking for ri3 in smithay's list of
   compositors as "i3-compatible tiling Wayland compositor with built-in computer use for AI agents".
-- Windows that have not redrawn at their new size yet are drawn with their last column and row of pixels stretched: in
-  foot that is streaks of digits, in xfce4-terminal its scroll bar over half the monitor. Seen after the 30 ms of a
-  transaction (Chromium) and in the i3-like layout. Fill with the window's background color instead.
 - `a second screen locker was refused: the session is already locked` in the log: swayidle starts swaylock again while
   the screen is locked (its timeout or before-sleep); ri3 refuses the second one and the first stays. Harmless.
 - A window an app hides by attaching an empty buffer comes back after a restart as an empty managed window
@@ -145,6 +135,14 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-19 Layouts, tabs and new windows catch up with i3 (finished picture, ms, i3 | before | now): xfce4-terminal
+  resize 31.8 | 25.0 | 9.7, switch tab 10.0 | 8.9 | 5.8, to tabs 28.2 | 28.5 | 13.0, workspace 22.1 | 7.6 | 4.8; foot open
+  17.8 | 34.7 | 20.7; gtk3-demo open 21.1 | 37.9 | 22.4. What windows draw in answer to a key or command tears for up to
+  eight frames and comes in one frame for all of them; hidden windows learn they lost the focus after the layout is shown
+  (X11 ones before, or GTK showed its unfocused look when its tab came back); where a window has not drawn its new size
+  yet, its background color fills the rest instead of stretched edges; `immediate_resize enabled` shows layouts at once
+  like X11. Also: the VM's `restart_apps` and `crash` read the last ri3's log and went on before the new one ran (fixed
+  in the test); `./dev` has a 512 MB /dev/shm (screenshot, rofi and move ran out of Docker's 64 with grim's buffers).
 - 2026-12-19 Apps do as little under ri3 as under i3: ri3 copies what changed of an app's shared-memory buffer when it
   is committed and gives the buffer back at once (like weston, wlroots and mutter); before, the buffer came back only
   with the next one, so GTK 3 and foot took a new buffer, mapped and cleared, for nearly every frame (2000 page faults
