@@ -189,8 +189,10 @@ millions of instructions, user and kernel mode; in brackets `main` before that, 
   window to the running one runs `gtk_init`, which on Wayland loads the whole cursor theme (`wl_cursor_theme_load`),
   GTK's CSS theme and an XKB keymap of its own: 210 M cycles against 100 M on X11, where GTK does that later or not at
   all. None of it depends on what ri3 sends: one configure for each window, the new one with its tile size at once.
-- Where ri3's work goes (`--profile`): a quarter in pixman compositing with OVER (opaque windows could be copied, 5
-  times fewer instructions); ri3-session passes everything on (7 %). Drawing with the processor, ri3 copies what a
+- Where ri3's work goes (`--profile`): a quarter was pixman compositing with OVER until 2026-12-19, when ri3's smithay
+  started to copy (SRC) what a window says is opaque instead of blending it: in the same run with the counters, foot's
+  switch tab 10.1 → 3.0 M instructions, switch workspace 10.3 → 3.3, swap 9.8 → 2.8, resize 17.4 → 10.6, open 30.8 →
+  21.3; xfce4-terminal, which does not say its window is opaque, unchanged. ri3-session passes everything on (7 %). Drawing with the processor, ri3 copies what a
   client changed into an image of its own before it gives the buffer back (pixman's SRC, 0.8 instructions a pixel):
   a window of a new size costs a copy of all of it, which is why ri3 does 2 to 4 M more to open, close and resize foot
   (and 1 to 2 ms more CPU time); it holds one image per window (about 26 MB more for the three windows here). With
@@ -210,8 +212,9 @@ millions of instructions, user and kernel mode; in brackets `main` before that, 
   (`tests/e2e/bar.config`), ri3-bar took 0.31 ms CPU/s and switched 3 times/s.
 - Allocations: ri3 allocates as often as i3 and Xvfb together but far fewer bytes (100 to 300 kB an operation against
   8 to 57 MB of pixmaps); more often for switching workspaces (2300 against 640), sending a window away (2400 against
-  840) and switching tabs (1400 against 710). A third of them build the JSON of IPC events (`Tree::dump_node` into
-  `serde_json::Value`), also when no client subscribed; `Tree::fullscreen_con` allocates on each call. heaptrack
+  840) and switching tabs (1400 against 710). That was measured before IPC events were built only for the types somebody
+  subscribed to (`Tree::set_event_mask`, b143b52): a third of the allocations built the JSON of IPC events then, also
+  when no client subscribed, and `Tree::fullscreen_con` allocated on each call. heaptrack
   (in the image) shows where: run ri3 under `heaptrack -o FILE` and end it with `ri3-msg exit`, then
   `heaptrack_print -f FILE.zst | c++filt`.
 
@@ -240,7 +243,8 @@ Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, 
 
 The budgets go by what pixman needs on this machine's performance cores for a 1920x1080 picture: 1.6 M instructions
 to copy it (SRC, 0.8 a pixel), 8.9 M to put it over another one when it is opaque (OVER, 4.3 a pixel), 22.8 M when it
-is translucent (11 a pixel). smithay's pixman renderer uses OVER for every buffer with an alpha channel, opaque or not.
+is translucent (11 a pixel). ri3's smithay copies with SRC what a window says is opaque (its opaque region, or a buffer
+without alpha) and drawn pixel for pixel, and blends the rest with OVER.
 
 Run it before merging anything that changes rendering, layouts, how ri3 answers clients, ri3-session or smithay, and
 after `./update` when in doubt. One run takes about five minutes. A new baseline after a change that is meant to cost
@@ -422,51 +426,68 @@ redraws and redrawn pixels within 5 %, wakeups within 10 % (not while idle: a ha
   time alone must about double it to be seen, one that draws more, wakes up more or sends more frames is seen at once.
 - The processor's counters would barely depend on the host: with `kvm.enable_pmu=1` on the host (`perf` is in the
   guest), the suite counts `wm.instructions` and checks them within 15 %, which would catch 100 µs per event.
-- Ten `--quick --check` runs of an unchanged ri3 (`main` at 6811481) against this baseline passed, with other agents'
+- Ten `--quick --check` runs of an unchanged ri3 (`main` at 6811481) against its baseline passed, with other agents'
   builds and benchmarks running meanwhile.
 
 ### Where ri3 stands
 
-The baseline (2026-12-18, `main` at 6811481, three rounds of two 4 s windows; ms of CPU time and wakeups a second; what
-ri3 sent the monitors; the clients' CPU time on both sides):
+The baseline (2026-12-19, `main` at db7eb25 with the branch less-work-than-i3, three rounds of two 4 s windows; ms of
+CPU time and wakeups a second; what ri3 sent the monitors; the clients' CPU time on both sides). Against the one before
+(2026-12-18, 6811481): ri3 gives clients their shared memory buffers back at once (page faults from up to 7000 a second
+to 0 to 11, terminal-flood half the CPU time), and a commit that changes nothing on the screen makes no frame (switch-focus
+29 → 20 frames a second, pointer-across 31 → 20 redraws):
 
 | workload | ri3 own CPU | ri3 render | ri3 wakeups | i3+Xorg CPU | i3+Xorg wakeups | frames | redraws | Mpx | clients ri3 \| i3 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| idle | 0.3 | 0.1 | 3.6 | 0.0 | 0.4 | 0.1 | 0.1 | 0.0 | 1.5 \| 1.4 |
-| pointer-terminal-1000 | 128 | 1.0 | 2097 | 70 | 3004 | 60 | 0.5 | 0.0 | 89 \| 107 |
-| pointer-terminal-125 | 36 | 1.0 | 373 | 14 | 376 | 60 | 0.5 | 0.0 | 34 \| 18 |
-| pointer-chromium-1000 | 155 | 66 | 2125 | 81 | 2024 | 60 | 3.6 | 6.4 | 268 \| 259 |
-| pointer-desktop-1000 | 82 | 1.1 | 1102 | 76 | 3004 | 60 | 0.5 | 0.0 | 1.5 \| 1.3 |
-| pointer-across-1000 | 178 | 299 | 2268 | 172 | 2550 | 60 | 31 | 19 | 322 \| 354 |
-| pointer-across-125 | 101 | 325 | 733 | 104 | 488 | 60 | 28 | 19 | 228 \| 214 |
-| typing | 40 | 334 | 142 | 74 | 71 | 10 | 10 | 20 | 98 \| 14 |
-| cast-typing | 59 | 467 | 166 | 125 | 161 | 10 | 10 | 20 | 105 \| 23 |
-| terminal-flood | 99 | 721 | 1228 | 152 | 598 | 59 | 59 | 113 | 1094 \| 1441 |
-| scroll-chromium | 24 | 169 | 348 | 56 | 232 | 20 | 20 | 37 | 1045 \| 994 |
-| drag-floating | 248 | 317 | 3888 | 291 | 7008 | 60 | 60 | 26 | 72 \| 15 |
-| resize-floating | 300 | 155 | 7546 | 295 | 7425 | 60 | 60 | 22 | 181 \| 122 |
-| switch-workspaces | 97 | 656 | 439 | 129 | 336 | 30 | 30 | 46 | 192 \| 153 |
-| switch-focus | 68 | 326 | 369 | 61 | 232 | 29 | 29 | 16 | 159 \| 107 |
-| video-window | 65 | 492 | 315 | 18 | 60 | 30 | 30 | 30 | 219 \| 128 |
-| video-fullscreen | 81 | 892 | 321 | 46 | 64 | 30 | 30 | 63 | 319 \| 490 |
-| many-idle | 0.9 | 0.7 | 7.9 | 0.1 | 0.2 | 0.2 | 0.2 | 0.0 | 0.3 \| 0.4 |
-| many-switch | 139 | 633 | 1422 | 194 | 992 | 21 | 21 | 42 | 78 \| 101 |
-| dual-idle | 0.6 | 1.0 | 4.0 | 0.0 | 0.2 | 0.5 | 0.5 | 0.1 | 1.7 \| 1.4 |
-| dual-pointer | 107 | 116 | 1798 | 56 | 2572 | 64 | 22 | 11 | 113 \| 108 |
+| idle | 0.4 | 0.5 | 2.2 | 0.0 | 0.2 | 0.2 | 0.2 | 0.0 | 1.9 \| 1.1 |
+| pointer-terminal-1000 | 87 | 0.6 | 2073 | 55 | 3006 | 60 | 0.2 | 0.0 | 84 \| 83 |
+| pointer-terminal-125 | 22 | 0.6 | 315 | 15 | 375 | 60 | 0.2 | 0.0 | 34 \| 18 |
+| pointer-chromium-1000 | 97 | 83 | 2142 | 42 | 2031 | 60 | 3.6 | 7.4 | 251 \| 154 |
+| pointer-desktop-1000 | 53 | 0.6 | 1099 | 70 | 3001 | 60 | 0.2 | 0.0 | 1.6 \| 1.4 |
+| pointer-across-1000 | 115 | 266 | 2160 | 157 | 2565 | 60 | 20 | 17 | 296 \| 317 |
+| pointer-across-125 | 74 | 351 | 595 | 112 | 485 | 60 | 18 | 16 | 262 \| 235 |
+| typing | 29 | 377 | 106 | 76 | 71 | 11 | 11 | 20 | 39 \| 15 |
+| cast-typing | 49 | 579 | 123 | 131 | 161 | 10 | 10 | 20 | 46 \| 25 |
+| terminal-flood | 50 | 680 | 845 | 147 | 527 | 59 | 59 | 113 | 1182 \| 1443 |
+| scroll-chromium | 28 | 199 | 356 | 57 | 196 | 20 | 20 | 37 | 1062 \| 1006 |
+| drag-floating | 171 | 212 | 4112 | 293 | 7010 | 60 | 60 | 26 | 59 \| 20 |
+| resize-floating | 324 | 159 | 8190 | 416 | 7081 | 60 | 60 | 22 | 179 \| 156 |
+| switch-workspaces | 52 | 730 | 202 | 177 | 327 | 20 | 20 | 42 | 90 \| 198 |
+| switch-focus | 51 | 335 | 249 | 74 | 223 | 20 | 20 | 16 | 145 \| 136 |
+| video-window | 65 | 523 | 310 | 19 | 60 | 30 | 30 | 30 | 240 \| 125 |
+| video-fullscreen | 84 | 952 | 316 | 30 | 65 | 30 | 30 | 63 | 322 \| 245 |
+| many-idle | 0.6 | 1.5 | 2.4 | 0.0 | 0.4 | 0.2 | 0.2 | 0.0 | 0.4 \| 0.4 |
+| many-switch | 104 | 636 | 205 | 198 | 1029 | 21 | 21 | 42 | 65 \| 108 |
+| dual-idle | 0.4 | 0.9 | 3.0 | 0.1 | 0.2 | 0.5 | 0.5 | 0.1 | 2.5 \| 2.4 |
+| dual-pointer | 91 | 192 | 2074 | 143 | 2521 | 63 | 16 | 14 | 151 \| 251 |
 
 Where ri3 does more than it should (the baseline's `known`):
 
-- Moving the mouse: over a terminal ri3 and ri3-session need 1.6 to 2.6 times what Xorg does, over Chromium twice,
-  every motion event costs ri3 about a wakeup and ri3-session (forwarding it) another; crossing windows (12 changes of
-  focus a second) 125 to 180 ms a second of ri3's own work, and 31 redraws of about 0.6 megapixels each.
-- A key typed into the terminal redraws its whole window (2 megapixels), and the terminal itself works 7 times as hard
-  as on X, probably because it has to draw everything into a new buffer while ri3 still holds the last one (as foot
-  after a resize, "Later" on the board).
-- Idle: 3 to 8 wakeups a second where i3 and Xorg have 0.2, more with more windows (hidden windows get a frame callback
-  every second, which may be it), and the clock in the bar makes ri3 redraw half a megapixel.
-- Switching workspaces or focus: 2 to 3 frames per key instead of one, two screens of pixels per workspace switch.
-- A video: 1.3 to 2.7 ms of ri3's own work per frame, two to three times Xorg's.
-- Dragging a floating terminal makes it work 5 times as hard as on X.
+- Moving the mouse: over a terminal ri3 and ri3-session need 1.5 to 2 times what Xorg does, over Chromium twice; every
+  motion event costs ri3 about a wakeup and ri3-session (forwarding it) another. The 125 Hz mouse showed no regression
+  between fabee27 and 6811481: the same wakeups, while the CPU time of one build moves from 10 to 40 ms a second
+  between runs.
+- Crossing windows (12 changes of focus a second): 95 to 135 ms a second of ri3's own work, and 20 redraws a second of
+  0.8 megapixels. ri3's own part of a change of focus, the borders and titles, is 30 kilopixels; the rest is
+  xfce4-terminal and Chromium drawing their whole window again for their new focus (GTK 3 and Chromium damage all of
+  it), as they would under i3, and the damage of the frame before, drawn again because the monitor flips between two
+  buffers. Until commits that change nothing on the screen made no frame (smithay fork, see docs/smithay.md) there were
+  31: Chromium redraws a corner of its shadow, which ri3 cuts off, a few ms after each change of focus.
+- A key typed into the terminal redraws its whole window (2 megapixels).
+- Idle: 2 to 8 wakeups a second where i3 and Xorg have 0.2, more with more windows, and the clock in the bar makes ri3
+  redraw half a megapixel.
+- Switching workspaces or focus: 2 frames per key instead of one (3 with Chromium before commits that change nothing
+  made no frame). The first has ri3's part at once (the new workspace, the borders); the second what the windows drew
+  for their new focus and the bar its new button, 3 to 11 ms after the key. ri3 waits for that until the last moment a
+  frame can start for the next vblank, but here that moment (2.5 ms and the slowest of the last eight frames before the
+  vblank; llvmpipe takes 2 to 14 ms a frame, also on a smaller monitor) has mostly passed when the key comes. Drawing the
+  first frame later would show the change a refresh later. And because the monitor flips between two buffers, the
+  second frame draws the first one's damage again: two screens per workspace switch, 1.6 megapixels per change of focus.
+- A video: 1.3 to 2.8 ms of ri3's own work per frame, three times Xorg's. A third of it is the one copy of each frame
+  into a texture, which Xorg does too (into the screen); only the video's area is drawn, once per frame. The rest is the
+  protocol of each frame, spread thin: ri3-session passing it on, frame callbacks and presentation feedback, the atomic
+  commit with its fence. A buffer in shared memory cannot be scanned out.
+- Dragging a floating terminal makes it work 3 times as hard as on X.
 
 ### Where i3 does more than it needs
 
