@@ -80,7 +80,8 @@ class Run:
         """Starts ri3 from the shell on the first console, like a user would."""
         program = program or self.program
         self.write("/tmp/ri3.config", CONFIG + config)
-        self.sh("rm -f /tmp/exit")
+        # The last one's log goes first: until the shell gets to the command, it would say that ri3 started.
+        self.sh("rm -f /tmp/exit /tmp/ri3.log")
         self.vm.type(f"clear; {env} target/debug/{program} -c /tmp/ri3.config 2>/tmp/ri3.log; echo $? >/tmp/exit\n")
         if wait:
             # ri3-session starts Xwayland only for the first X11 app.
