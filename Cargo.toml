@@ -22,8 +22,3 @@ opt-level = 2
 [patch.crates-io]
 reis = { path = "vendor/reis" }
 
-
-# smithay with ri3's fixes that are not on the fork's branch `ri3` yet (docs/smithay.md): refs/smithay, until they are.
-[patch."https://github.com/kaaboaye/smithay"]
-smithay = { path = "refs/smithay" }
-smithay-drm-extras = { path = "refs/smithay/smithay-drm-extras" }
