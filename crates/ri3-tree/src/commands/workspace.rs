@@ -408,6 +408,9 @@ impl Tree {
         }
 
         self.detach(ws);
+        // Clear visibility before re-attaching so `content` never temporarily has two visible workspaces
+        // (otherwise `show_workspace(ws)`'s `visible_workspace` check depends on workspace sort order).
+        self.get_mut(ws).fullscreen = FullscreenMode::None;
         self.get_mut(ws).displaced = None;
         if was_visible && let Some(&next) = self.get(old_content).focus.first() {
             self.show_workspace(next, owner);

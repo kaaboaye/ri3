@@ -198,7 +198,16 @@ impl Tree {
             Command::Layout { layout } => self.cmd_layout(ctx, *layout, out),
             Command::LayoutToggle { toggle } => self.cmd_layout_toggle(ctx, toggle, out),
             Command::Mark { mark, mode, toggle } => self.cmd_mark(ctx, mark, *mode, *toggle, out),
-            Command::Mode { name } => self.effect(Effect::Mode { name: name.clone() }, out),
+            Command::Mode { name } => {
+                if ctx.owner == &Owner::User {
+                    if let Some(&(_, pango)) = self.settings.modes.iter().find(|(n, _)| n == name) {
+                        self.push_event(crate::event::Event::mode(name.clone(), pango));
+                    } else if name == "default" {
+                        self.push_event(crate::event::Event::mode(name.clone(), false));
+                    }
+                }
+                self.effect(Effect::Mode { name: name.clone() }, out);
+            }
             Command::Global { app_id, shortcut } => {
                 self.effect(Effect::AppShortcut { app_id: app_id.clone(), shortcut: shortcut.clone() }, out)
             }

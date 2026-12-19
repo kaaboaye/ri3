@@ -755,20 +755,24 @@ impl Ri3 {
                     title = self.title_for_tree(id, title);
                 }
                 self.tree.update_window(con, |w| w.title = title);
+                self.tree.remanage_window(con);
             }
             WmWindowProperty::Class => {
                 let (class, instance) = (non_empty(surface.class()), non_empty(surface.instance()));
                 self.tree.update_window(con, |w| (w.class, w.instance) = (class, instance));
+                self.tree.remanage_window(con);
             }
             WmWindowProperty::WindowType => {
                 let window_type = Some(window_type_name(surface.window_type()).to_string());
                 self.tree.update_window(con, |w| w.window_type = window_type);
+                self.tree.remanage_window(con);
             }
             WmWindowProperty::Hints => {
                 let urgent = is_urgent(surface);
                 // It can also be urgent because it opened on a hidden workspace (where `window.urgent` is still false).
                 self.tree.set_urgent(con, urgent);
                 self.tree.update_window(con, |w| w.urgent = urgent);
+                self.tree.remanage_window(con);
             }
             WmWindowProperty::NormalHints => {
                 let (min, max) = (size(surface.min_size()), size(surface.max_size()));
@@ -785,10 +789,12 @@ impl Ri3 {
             WmWindowProperty::Other(atom) if Some(atom) == role => {
                 let role = self.x11_text(surface, |c| c.wm_window_role);
                 self.tree.update_window(con, |w| w.window_role = role);
+                self.tree.remanage_window(con);
             }
             WmWindowProperty::Other(atom) if atom == u32::from(AtomEnum::WM_CLIENT_MACHINE) => {
                 let machine = self.x11_text(surface, |_| atom);
                 self.tree.update_window(con, |w| w.machine = machine);
+                self.tree.remanage_window(con);
             }
             WmWindowProperty::Other(atom) if Some(atom) == strut => {
                 if !self.tree.is_dock(con) {

@@ -103,7 +103,10 @@ impl Tree {
         let mut set_focus = false;
         match fullscreen {
             None => {
-                set_focus = self.is_visible_workspace(ws) && self.output_of(focused) == self.output_of(ws);
+                // Re-read the live focused output: if `nc` swallowed `focused` (an empty `open` container) and
+                // `assigned_output` moved it to another output, `self.focused(&owner)` stayed on the old output.
+                let focused_output = self.focused(&owner).and_then(|f| self.output_of(f));
+                set_focus = self.is_visible_workspace(ws) && focused_output == self.output_of(ws);
             }
             Some(_) if opens_unfocused => {}
             Some(_) => {
@@ -157,9 +160,17 @@ impl Tree {
 
         self.run_for_window(nc);
 
-        // `for_window` may have moved it to a hidden workspace or the scratchpad: never focus there.
+        // `for_window` may have moved it to a hidden workspace, the scratchpad, or behind a fullscreen
+        // window (in i3, `render_con` then leaves `nc->mapped = false` so `manage_window` skips `con_activate`).
         let ws = self.workspace_of(nc);
-        if ws.is_none_or(|w| !self.is_visible_workspace(w) || self.get(w).is_internal()) {
+        let covered = |w| {
+            self.fullscreen_covering(w).is_some_and(|fs| {
+                fs != nc
+                    && !self.has_ancestor(nc, fs)
+                    && self.floating_con_of(nc).is_none_or(|fc| self.fullscreen_blocks_floating(Some(fs), fc))
+            })
+        };
+        if ws.is_none_or(|w| !self.is_visible_workspace(w) || self.get(w).is_internal() || covered(w)) {
             set_focus = false;
         }
         set_focus &= !opens_unfocused;
@@ -501,5 +512,11 @@ impl Tree {
         if new.title != old.title && self.exists(con) {
             self.push_event(Event::window("title", con));
         }
+    }
+
+    /// Re-runs any newly matching `for_window` rules for `con` (i3's `remanage_window`), e.g. when an X11
+    /// window updates `WM_HINTS` or another property after a config reload even if the value did not change.
+    pub fn remanage_window(&mut self, con: ConId) {
+        self.run_for_window(con);
     }
 }

@@ -983,11 +983,11 @@ impl Tree {
                 .filter(|&n| self.exists(n))
                 .or_else(|| ws.filter(|&w| self.exists(w)).map(|w| self.descend_focused(w)));
             if let Some(t) = target {
-                self.focus(t, &owner);
+                self.activate(t, &owner);
             } else if let Some(o) = self.focused_output(&owner).or_else(|| self.outputs_of(&owner).first().copied()) {
                 let w = self.visible_workspace(o).unwrap();
                 let t = self.descend_focused(w);
-                self.focus(t, &owner);
+                self.activate(t, &owner);
             }
         }
 

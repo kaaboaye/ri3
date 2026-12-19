@@ -297,6 +297,9 @@ impl Ri3 {
             let Some(geo) = space.output_geometry(&output) else { continue };
             tree.add_output(&output.name(), Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h), Owner::User);
         }
+        if let Some(pos) = seat.get_pointer().map(|p| p.current_location()) {
+            tree.set_pointer_position(&Owner::User, pos.x.round() as i32, pos.y.round() as i32);
+        }
 
         tracing::info!(
             wayland = ?socket_name,
@@ -450,9 +453,7 @@ impl Ri3 {
             self.apply_effects(effects);
             self.apply_layout();
         }
-        for event in self.tree.take_events() {
-            self.broadcast_json(event.event_type, &event.payload);
-        }
+        self.flush_tree_events();
         self.continue_handover();
         self.lock_sync_outputs();
         self.update_idle_inhibit();
@@ -557,6 +558,13 @@ impl Ri3 {
         outcome.results
     }
 
+    /// Delivers queued tree IPC events to subscribers in the order they occurred.
+    pub fn flush_tree_events(&mut self) {
+        for event in self.tree.take_events() {
+            self.broadcast_json(event.event_type, &event.payload);
+        }
+    }
+
     /// Makes a binding mode of the config (or `default`) the active one and says so, for the bar.
     pub fn switch_mode(&mut self, name: String) {
         let pango = self.config.config.mode(&name).is_some_and(|m| m.pango_markup);
@@ -578,21 +586,29 @@ impl Ri3 {
                 Effect::Kill { window, mode } => self.kill_window(window, mode),
                 Effect::Mode { name } => {
                     if name == "default" || self.config.config.mode(&name).is_some() {
-                        self.switch_mode(name);
+                        // The `mode` IPC event was already queued in command order by `ri3-tree`.
+                        self.binding_mode = name;
                     } else {
                         tracing::warn!(%name, "no such binding mode");
                     }
                 }
                 Effect::Exit if self.agent.supervisor.is_some() => self.end_session(),
                 Effect::Exit => {
+                    self.flush_tree_events();
                     self.sync_xdg_sessions();
                     self.session_management.save_if_dirty();
                     self.broadcast_json(ri3_ipc::EventType::Shutdown, br#"{"change":"exit"}"#);
                     self.sessions.stop_all();
                     self.loop_signal.stop();
                 }
-                Effect::Reload => self.reload_config(),
-                Effect::Restart => self.restart(),
+                Effect::Reload => {
+                    self.flush_tree_events();
+                    self.reload_config();
+                }
+                Effect::Restart => {
+                    self.flush_tree_events();
+                    self.restart();
+                }
                 Effect::Bar { command } => self.bar_command(&command),
                 Effect::WarpPointer { x, y } => self.warp_pointer(x, y),
                 Effect::OutputPower { output, power } => self.output_power_command(&output, power),

@@ -57,8 +57,8 @@ def differences(i3, ri3):
     found = compare.trees(i3["tree"], ri3["tree"])
     if not found:
         stale_fs = compare.stale_fs_rect_workspaces(i3["tree"])
-        i3_ws = compare.workspaces(*i3["raw_workspaces"], compare.ghost_urgent_workspaces(i3["tree"]), stale_fs)
-        ri3_ws = compare.workspaces(*ri3["raw_workspaces"], (), stale_fs)
+        i3_ws = compare.workspaces(*i3["raw_workspaces"], compare.mismatched_urgent_workspaces(i3["tree"]), stale_fs)
+        ri3_ws = compare.workspaces(*ri3["raw_workspaces"], None, stale_fs)
         if i3_ws != ri3_ws:
             found.append(compare.Difference("workspaces", "workspaces", i3_ws, ri3_ws))
     for key in ("outputs", "marks", "mode"):
@@ -117,9 +117,12 @@ def run(case, verbose=False, steps_done=None):
                 if "panicked at" in ri3.log():
                     raise Died("panic")
         except Died as err:
-            culprit = "i3" if i3.process.poll() is not None else "ri3"
+            culprit = err.wm or ("i3" if i3.process.poll() is not None else "ri3")
             log = open(f"{directory}/{culprit}/log", errors="replace").read()
             if culprit == "i3":
+                assertion = next((line.strip() for line in log.splitlines() if "Assertion `" in line), None)
+                if assertion:
+                    return Result(step, [compare.Difference("i3", "i3 died", assertion, "")], None, excuse=f"upstream i3 crashed: {assertion}")
                 return Result(step, [compare.Difference("i3", "i3 died", str(err), "")], "i3 died", log[-1500:])
             panic = next((line + " " + next(iter(log.splitlines()[i + 1 :]), "") for i, line in enumerate(log.splitlines()) if "panicked at" in line), str(err))
             return Result(step, [compare.Difference("ri3", "died", "", panic)], "died " + panic[-60:], log[-3000:])
@@ -159,9 +162,14 @@ def shrink(case, wanted, seconds=60):
         return case, None
     case = {**case, "steps": case["steps"][: result.step + 1]}
     case["steps"] = without(case["steps"], lambda steps: {**case, "steps": steps})
-    # The font stays: without one, i3 takes a bitmap font of another height.
-    font, config = case["config"][:1], case["config"][1:]
-    case["config"] = font + without(config, lambda config: {**case, "config": font + config})
+    # The font and fuzzer-invariant settings stay: without them, i3 uses a different font height,
+    # keeps urgency hints for 500ms, or focuses by pointer position.
+    keep = sum(
+        1 for line in case["config"][:3]
+        if line.startswith(("font ", "force_display_urgency_hint ", "focus_follows_mouse "))
+    )
+    header, config = case["config"][:keep], case["config"][keep:]
+    case["config"] = header + without(config, lambda config: {**case, "config": header + config})
     if len(case["outputs"]) > 1 and fails({**case, "outputs": case["outputs"][:1]}):
         case["outputs"] = case["outputs"][:1]
     for i, step in enumerate(case["steps"]):

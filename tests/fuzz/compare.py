@@ -104,24 +104,34 @@ def same_tree(node, other, field, parents):
             return "outputs, their content and dock areas are not laid out by the user"
     if internal and field in ("rect", "deco_rect", "window_rect", "output", "orientation"):
         return "nothing is drawn on the internal output"
-    if kind == "workspace" and field == "urgent" and mine and not theirs:
-        # i3's `move scratchpad` on an urgent tiled window wraps it in a non-urgent floating_con and skips updating
-        # source_ws urgency, leaving a ghost urgent flag on a workspace with zero urgent windows.
+    if kind == "workspace" and field == "urgent":
+        # i3's move-scratchpad leaves a ghost urgent flag on a workspace with no urgent children (i3/src/con.c:1340),
+        # and floating_disable drops ws->urgent while an urgent child is temporarily detached (i3/src/floating.c:436).
         def any_urgent(n):
             return any(c["urgent"] or any_urgent(c) for c in n["nodes"] + n["floating_nodes"])
-        if not any_urgent(node):
-            return "i3 leaves a ghost urgent flag on a workspace after an urgent window moves to scratchpad"
+        if mine != any_urgent(node) and theirs == any_urgent(other):
+            return "i3's workspace urgent flag disagrees with its children's urgency"
     if kind == "workspace" and field == "rect":
         # When a workspace has an output-fullscreen window, i3's render_output shortcut skips updating ws->rect;
         # if the workspace moved outputs while hidden/fullscreen, i3 keeps its old output's rect (unlike ri3).
         out = next((p for p in parents if p["type"] == "output"), None)
         if out and has_output_fullscreen(node) and not rect_inside(mine, out["rect"]):
             return "i3 does not update ws->rect while fullscreen even after moving to another output"
-    if parents and parents[-1]["type"] == "floating_con" and field in ("rect", "window_rect"):
+    if parents and parents[-1]["type"] == "floating_con" and field in ("rect", "deco_rect", "window_rect"):
         # i3's cmd_resize returns early on a failing tiling target without setting needs_tree_render, leaving an
         # already-resized floating_con's child with its old rect (inconsistent with its floating_con parent).
         if parents[-1]["rect"] != node["rect"]:
             return "i3 skipped rendering a resized floating window after a later tiling target failed to resize"
+    if field in ("rect", "deco_rect", "window_rect"):
+        # i3's render_con calls render_con(focus[0]) a second time for L_TABBED/L_STACKED containers (i3/src/render.c:207),
+        # mutating child->rect in place and applying gaps.inner twice on tabbed/stacked workspaces.
+        ws = next((p for p in parents if p["type"] == "workspace"), None)
+        if ws and ws["layout"] in ("tabbed", "stacked") and ws["focus"]:
+            focused_child = ws["nodes"][ws["focus"][0]] if ws["focus"][0] < len(ws["nodes"]) else None
+            if focused_child and (node is focused_child or focused_child in parents):
+                ri3_gap = other["rect"][0] - ws["rect"][0]
+                if ri3_gap != 0 and node["rect"][0] - ws["rect"][0] == 2 * ri3_gap:
+                    return "i3 double-insets inner gaps on the focused child of a tabbed/stacked workspace (i3/src/render.c:207)"
     return None
 
 
@@ -177,6 +187,47 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None):
         return "which output follows which in the tree is up to the hardware"
     if step[0] == "restart" and all(d.field == "focus" and d.i3[:1] == d.ri3[:1] for d in found):
         return "i3's manage_window scrambles focus_head behind a fullscreen window during restart (i3/src/manage.c:452)"
+    if (
+        step[0] == "restart"
+        and case.get("x11")
+        and any(d.field == "urgent" and d.i3 and not d.ri3 for d in found)
+        and all(
+            (d.field == "urgent" and d.i3 and not d.ri3)
+            or (d.field == "focus" and d.i3[:1] == d.ri3[:1])
+            for d in found
+        )
+    ):
+        return "i3 re-reads un-cleared X11 WM_HINTS urgency on restart, resurrecting an already-acknowledged urgent flag"
+    if (
+        len(case["outputs"]) > 1
+        and any(s[0] == "restart" for s in case["steps"])
+        and all(d.field in ("rect", "deco_rect", "window_rect") for d in found)
+        and any(d.field == "rect" and (d.i3[2] < d.ri3[2] or d.i3[3] < d.ri3[3]) for d in found)
+    ):
+        return "i3's tree_restore calls floating_check_size before fake_outputs are added, clamping wide floating windows (i3/src/load_layout.c:164)"
+    if (
+        step[0] == "restart"
+        and any(s[0] == "reload" and any("for_window" in line for line in s[1]) for s in case["steps"])
+    ):
+        return "ri3 preserves already-managed windows across restart instead of re-running newly reloaded for_window rules"
+    if (
+        step[0] == "restart"
+        and all(
+            d.field in ("focus", "focused")
+            or (d.field == "urgent" and not d.i3 and d.ri3)
+            for d in found
+        )
+        and (
+            all(d.field == "urgent" and not d.i3 and d.ri3 for d in found)
+            or (
+                len(case["outputs"]) > 1
+                and i3_tree is not None
+                and (not any_window_focused(i3_tree) or any(line.strip() == "mouse_warping none" for line in case["config"]))
+                and any(d.where == "/root" and d.field == "focus" for d in found)
+            )
+        )
+    ):
+        return "on restart, i3 loses focused output (under mouse_warping none) or non-WM_HINTS urgency whereas ri3 preserves them"
     if step[0] == "restart" and all(d.field in ("focus", "focused") for d in found):
         ri3_focused = [d.where for d in found if d.field == "focused" and d.ri3 and not d.i3]
         i3_focused = [d.where for d in found if d.field == "focused" and d.i3 and not d.ri3]
@@ -196,6 +247,32 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None):
         for s in case["steps"]
     ):
         return "i3's ignore_unmap counter swallows XWithdrawWindow for a window opened behind fullscreen (i3/src/handlers.c:507)"
+    if (
+        step[0] == "fullscreen"
+        and step[2] is False
+        and not case.get("x11")
+        and any(d.field == "fullscreen_mode" and d.i3 == 0 and d.ri3 in (1, 2) for d in found)
+        and all(d.field in ("rect", "deco_rect", "window_rect", "fullscreen_mode") for d in found)
+        and any(s[0] == "command" and "fullscreen" in s[1] for s in case["steps"])
+    ):
+        return "on Wayland, a window that did not ask for fullscreen cannot end command-triggered fullscreen (AppFullscreen)"
+    if re.search(r"\bmove workspace to output\b", command) and all(d.field == "focused" for d in found):
+        i3_focused = [d.where for d in found if d.field == "focused" and d.i3 and not d.ri3]
+        ri3_focused = [d.where for d in found if d.field == "focused" and d.ri3 and not d.i3]
+        if len(i3_focused) == 1 and len(ri3_focused) == 1 and ri3_focused[0].startswith(i3_focused[0] + "/"):
+            return "i3's workspace_move_to_output leaves fullscreen_mode=CF_OUTPUT on the moved workspace so workspace_show picks old by sort order (i3/src/workspace.c:448)"
+    if (
+        re.search(r"\bfocus output\b", command)
+        and any(s[0] == "command" and re.search(r"\].*focus output\b", s[1]) for s in case["steps"])
+    ):
+        return "i3's cmd_focus_output leaks static output names when an earlier criteria matched nothing (i3/src/commands.c:1763)"
+    if (
+        step[0] == "open"
+        and len(found) == 1
+        and found[0].field == "events"
+        and [e.replace("window move container=None", f"window move container={step[1]['name']}") for e in found[0].i3] == found[0].ri3
+    ):
+        return "i3 emits window::move with container=None before setting nc->name during assign-to-output manage"
     return None
 
 
@@ -312,9 +389,10 @@ def events(i3, ri3, covered=False, window_focused=True):
     return [] if same else [Difference("events", "events", i3, ri3)]
 
 
-def workspaces(reply, names, ghost_urgent=(), stale_fs_rect=()):
+def workspaces(reply, names, fixed_urgent=None, stale_fs_rect=()):
     names = {name: f"output{i}" for i, name in enumerate(names)}
-    return [(w["num"], w["name"], w["visible"], w["focused"], False if w["name"] in ghost_urgent else w["urgent"],
+    fixed_urgent = fixed_urgent or {}
+    return [(w["num"], w["name"], w["visible"], w["focused"], fixed_urgent.get(w["name"], w["urgent"]),
              False if w["name"] in stale_fs_rect else (w["visible"] and rect(w["rect"])), names.get(w["output"])) for w in reply]
 
 
@@ -334,16 +412,17 @@ def stale_fs_rect_workspaces(tree):
     return found
 
 
-def ghost_urgent_workspaces(tree):
-    """Workspaces that i3 reports as urgent even though none of their descendants are (i3's move-scratchpad bug)."""
+def mismatched_urgent_workspaces(tree):
+    """Workspaces where i3's urgent flag disagrees with its children's urgency (move-scratchpad / floating_disable bugs)."""
     def any_urgent(n):
         return any(c["urgent"] or any_urgent(c) for c in n["nodes"] + n["floating_nodes"])
 
-    found = set()
+    found = {}
     def walk(n):
         if n["type"] == "workspace":
-            if n["urgent"] and not any_urgent(n):
-                found.add(n["name"])
+            actual = any_urgent(n)
+            if n["urgent"] != actual:
+                found[n["name"]] = actual
             return
         for c in n["nodes"] + n["floating_nodes"]:
             walk(c)

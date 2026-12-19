@@ -27,9 +27,14 @@ TYPES = {"normal": "_NET_WM_WINDOW_TYPE_NORMAL", "dialog": "_NET_WM_WINDOW_TYPE_
 class Died(Exception):
     """The window manager ended or stopped answering."""
 
+    def __init__(self, message, wm=None):
+        super().__init__(message)
+        self.wm = wm
+
 
 class Ipc:
     def __init__(self, path, timeout=15.0):
+        self.wm = "i3" if "/i3/" in path else ("ri3" if "/ri3/" in path else None)
         end = time.monotonic() + timeout
         while True:
             self.sock = socket.socket(socket.AF_UNIX)
@@ -39,7 +44,7 @@ class Ipc:
             except OSError:
                 self.sock.close()
                 if time.monotonic() > end:
-                    raise Died(f"no IPC socket at {path}") from None
+                    raise Died(f"no IPC socket at {path}", wm=self.wm) from None
                 time.sleep(0.01)
         self.sock.settimeout(10)
 
@@ -58,11 +63,11 @@ class Ipc:
             try:
                 part = self.sock.recv(size - len(data))
             except TimeoutError:
-                raise Died("no answer over IPC for 10 seconds") from None
+                raise Died("no answer over IPC for 10 seconds", wm=self.wm) from None
             except OSError as err:
-                raise Died(str(err)) from None
+                raise Died(str(err), wm=self.wm) from None
             if not part:
-                raise Died("the IPC connection was closed")
+                raise Died("the IPC connection was closed", wm=self.wm)
             data += part
         return data
 
@@ -70,7 +75,7 @@ class Ipc:
         try:
             self.send(kind, payload)
         except OSError as err:
-            raise Died(str(err)) from None
+            raise Died(str(err), wm=self.wm) from None
         return self.receive()[1]
 
 

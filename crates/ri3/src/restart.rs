@@ -362,6 +362,7 @@ impl Ri3 {
         }
         if let Some(position) = saved.pointer {
             self.seat.get_pointer().unwrap().set_location(position.into());
+            self.tree.set_pointer_position(&ri3_tree::Owner::User, position.0.round() as i32, position.1.round() as i32);
         }
         if let Backend::Udev(udev) = &mut self.backend {
             udev.keep_pictures = saved.keep_picture;

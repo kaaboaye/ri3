@@ -979,3 +979,149 @@ fn manage_pushes_sticky_windows_to_visible_workspace() {
     assert_eq!(tree.workspace_of(w2), Some(ws1));
     assert!(tree.workspace_named(&Owner::User, "3").is_none());
 }
+
+#[test]
+fn close_raises_next_focused_floating_window() {
+    let (mut tree, _) = tree_with_output();
+    let w1 = tree.manage(WindowInfo {
+        id: Some(WindowId(1)),
+        window_type: Some("dialog".into()),
+        ..Default::default()
+    });
+    let w2 = tree.manage(window(2));
+    tree.run_command_str("fullscreen enable global", &Owner::User);
+    let w3 = tree.manage(WindowInfo {
+        id: Some(WindowId(3)),
+        window_type: Some("dialog".into()),
+        ..Default::default()
+    });
+    let ws = tree.workspace_of(w1).unwrap();
+    let fc1 = tree.floating_con_of(w1).unwrap();
+    let fc3 = tree.floating_con_of(w3).unwrap();
+    // Before closing w2, w3 was auto-floated behind fullscreen without raising, so fc3 is at index 0.
+    assert_eq!(tree.get(ws).floating_nodes, vec![fc3, fc1]);
+
+    // Closing w2 hands focus to w3 and must raise fc3 above fc1 (i3's con_activate in tree_close_internal).
+    tree.close(w2);
+    assert_eq!(tree.focused(&Owner::User), Some(w3));
+    assert_eq!(tree.get(ws).floating_nodes, vec![fc1, fc3]);
+}
+
+#[test]
+fn mode_event_preserves_command_order() {
+    let cfg = ri3_config::Config::from_str("mode \"resize\" {\n    bindsym Escape mode default\n}\n", "<test>").config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    tree.take_events();
+
+    tree.run_command_str("workspace 10; mode default", &Owner::User);
+    let types: Vec<_> = tree.take_events().into_iter().map(|e| e.event_type).collect();
+    assert_eq!(types.last(), Some(&ri3_ipc::EventType::Mode));
+    assert_eq!(types.first(), Some(&ri3_ipc::EventType::Workspace));
+
+    tree.run_command_str("mode resize; workspace 11", &Owner::User);
+    let types: Vec<_> = tree.take_events().into_iter().map(|e| e.event_type).collect();
+    assert_eq!(types.first(), Some(&ri3_ipc::EventType::Mode));
+    assert_eq!(types.last(), Some(&ri3_ipc::EventType::Workspace));
+}
+
+#[test]
+fn float_automatically_respects_user_off() {
+    let cfg = ri3_config::Config::from_str("for_window [all] floating disable\n", "<test>").config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    let w = tree.manage(WindowInfo {
+        id: Some(WindowId(1)),
+        min_size: Some((200, 100)),
+        max_size: Some((200, 100)),
+        ..Default::default()
+    });
+    assert!(!tree.is_floating(w));
+    assert_eq!(tree.get(w).floating, FloatingState::UserOff);
+    // Late Wayland fixed-size commit must not override `for_window [all] floating disable`.
+    assert!(!tree.float_automatically(w, &Owner::User));
+    assert!(!tree.is_floating(w));
+}
+
+#[test]
+fn move_workspace_to_output_clears_visibility_before_reattach() {
+    let mut tree = Tree::new(Settings::default());
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    tree.add_output("OUT-2", Rect::new(1280, 0, 1080, 1920), Owner::User);
+    // ws1 (on OUT-1) sorts before ws2 (on OUT-2). Moving empty ws1 to OUT-2 must recognize ws2 as `old`
+    // and close empty ws2, leaving ws1 as the sole visible workspace on OUT-2.
+    tree.run_command_str("move workspace to output right", &Owner::User);
+    assert!(tree.workspace_named(&Owner::User, "2").is_none());
+    let ws1 = tree.workspace_named(&Owner::User, "1").unwrap();
+    let out2 = tree.output_named("OUT-2", &Owner::User).unwrap();
+    assert_eq!(tree.visible_workspace(out2), Some(ws1));
+}
+
+#[test]
+fn remanage_window_runs_new_for_window_rules_after_reload() {
+    let (mut tree, _) = tree_with_output();
+    let w = tree.manage(window(1));
+    assert!(!tree.is_floating(w));
+
+    let cfg = ri3_config::Config::from_str("for_window [all] floating enable\n", "<test>").config;
+    tree.apply_settings(Settings::from_config(&cfg, 18));
+    // Re-setting WM_HINTS with unchanged urgent=false must still run newly loaded `for_window` rules.
+    tree.update_window(w, |info| info.urgent = false);
+    tree.remanage_window(w);
+    assert!(tree.is_floating(w));
+}
+
+#[test]
+fn move_position_pointer_clamps_oversized_floating_window() {
+    let (mut tree, out) = tree_with_output();
+    let o = tree.get(out).rect;
+    let w = tree.manage(WindowInfo {
+        id: Some(WindowId(1)),
+        window_type: Some("dialog".into()),
+        requested_size: Some((1500, 900)),
+        ..Default::default()
+    });
+    tree.set_pointer_position(&Owner::User, 0, 0);
+    tree.run_command_str("move position pointer", &Owner::User);
+    let fc = tree.floating_con_of(w).unwrap();
+    let r = tree.get(fc).rect;
+    assert_eq!(r.x, o.x + o.width - r.width);
+    assert_eq!(r.y, o.y + o.height - r.height);
+}
+
+#[test]
+fn assign_output_after_open_does_not_steal_focus_to_other_output() {
+    let cfg = ri3_config::Config::from_str("assign [all] output OUT-2\n", "<test>").config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    tree.add_output("OUT-2", Rect::new(0, 720, 1280, 600), Owner::User);
+    let ws1 = tree.workspace_named(&Owner::User, "1").unwrap();
+    let ws2 = tree.workspace_named(&Owner::User, "2").unwrap();
+
+    tree.run_command_str("open", &Owner::User);
+    let w = tree.manage(window(1));
+    assert_eq!(tree.workspace_of(w), Some(ws2));
+    // Focus must remain on OUT-1 (ws1), not jump to OUT-2 with the assigned window.
+    assert_eq!(tree.focused(&Owner::User), Some(ws1));
+}
+
+#[test]
+fn for_window_move_into_fullscreen_workspace_does_not_steal_focus() {
+    let cfg = ri3_config::Config::from_str(
+        "workspace_auto_back_and_forth yes\nfor_window [tiling] move container to workspace mail; workspace mail\n",
+        "<test>",
+    )
+    .config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    let w1 = tree.manage(window(1));
+    let _w2 = tree.manage(window(2));
+    tree.enable_fullscreen(w1, FullscreenMode::Output, &Owner::User);
+
+    // w3 opens on ws 1, `for_window` moves it to `mail` and switches to `mail` where w1 is fullscreen.
+    // w3 must not steal focus from fullscreen w1.
+    let w3 = tree.manage(window(3));
+    let mail = tree.workspace_named(&Owner::User, "mail").unwrap();
+    assert_eq!(tree.workspace_of(w3), Some(mail));
+    assert_eq!(tree.focused(&Owner::User), Some(w1));
+}

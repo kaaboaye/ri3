@@ -137,12 +137,17 @@ impl Tree {
         true
     }
 
-    /// Makes a window float because of what it is (a dialog), like new windows that are known to be one.
+    /// Makes a window float because of what it is (a dialog or fixed size), like new windows that are known to be one.
+    /// Does not override an explicit user choice (`UserOff`, e.g. from `for_window … floating disable`).
     pub fn float_automatically(&mut self, con: ConId, owner: &Owner) -> bool {
+        if self.get(con).floating != FloatingState::AutoOff {
+            return false;
+        }
         let changed = self.floating_enable(con, true, owner);
         if changed {
             self.get_mut(con).floating = FloatingState::AutoOn;
             self.get_mut(con).border_width = self.settings.default_floating_border_width;
+            self.run_for_window(con);
         }
         changed
     }

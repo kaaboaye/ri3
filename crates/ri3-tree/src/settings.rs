@@ -93,6 +93,8 @@ pub struct Settings {
     pub assign: Vec<cfg::Assignment>,
     /// `no_focus <criteria>` rules.
     pub no_focus: Vec<Criteria>,
+    /// Defined binding modes and their `pango_markup` flags (from `mode` blocks in config).
+    pub modes: Vec<(String, bool)>,
 }
 
 impl Default for Settings {
@@ -121,6 +123,7 @@ impl Default for Settings {
             for_window: Vec::new(),
             assign: Vec::new(),
             no_focus: Vec::new(),
+            modes: Vec::new(),
         }
     }
 }
@@ -207,6 +210,7 @@ impl Settings {
             for_window: config.for_window.iter().map(|f| (f.criteria.clone(), f.command.clone())).collect(),
             assign: config.assign.clone(),
             no_focus: config.no_focus.clone(),
+            modes: config.modes.iter().map(|m| (m.name.clone(), m.pango_markup)).collect(),
         }
     }
 }
