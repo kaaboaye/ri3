@@ -726,8 +726,8 @@ impl Ri3 {
         self.layout_changed = true;
     }
 
-    /// Tells windows that nobody sees right now (background tabs, other workspaces) their new size and state once the
-    /// visible layout is shown, so they never compete with visible windows on the same client thread.
+    /// Tells Wayland windows that nobody sees right now (background tabs, other workspaces) their new size and state
+    /// once the visible layout is shown, so they never compete with visible windows on the same client thread.
     fn configure_hidden(&mut self, layout: &Snapshot) {
         let (mut woken, mut background) = (Vec::new(), Vec::new());
         for p in &layout.windows {
@@ -735,15 +735,7 @@ impl Ri3 {
                 continue;
             }
             let Some(window) = self.windows.get(p.window).cloned() else { continue };
-            if let Some(x11) = window.x11_surface().cloned() {
-                let hidden = !p.visible && !p.dock;
-                if let Some(cfg) = crate::xwayland::configure(&x11, p.rect, p.visible, hidden, p.fullscreen, p.focused)
-                    && cfg.resized
-                {
-                    self.layouts.focus_told.remove(&p.window);
-                }
-                continue;
-            }
+            // X11 windows were told in `configure_windows`.
             let Some(toplevel) = window.toplevel() else { continue };
             let needs_resize = self.windows.has_content(p.window) && !has_drawn(&window, toplevel, p);
             // A tab behind a visible one of its workspace, in the same place: it may draw its new size in the background,
@@ -791,10 +783,22 @@ impl Ri3 {
         // A window gains or loses the focus that cannot be waited for (see below).
         let mut unwaited_focus = false;
         for p in &layout.windows {
+            let Some(window) = self.windows.get(p.window).cloned() else { continue };
             if !layout.is_seen(p) {
+                // An X11 window learns at once that it is hidden and lost the focus, unlike a Wayland one (see
+                // `configure_hidden`): GTK reads both from its window's state and draws its unfocused look right away,
+                // which comes in while the window is still on the screen. Told only once it is gone, it would show
+                // that look when it comes back, before its focused one.
+                if let Some(x11) = window.x11_surface() {
+                    let hidden = !p.visible && !p.dock;
+                    if let Some(cfg) = crate::xwayland::configure(x11, p.rect, p.visible, hidden, p.fullscreen, p.focused)
+                        && cfg.resized
+                    {
+                        self.layouts.focus_told.remove(&p.window);
+                    }
+                }
                 continue;
             }
-            let Some(window) = self.windows.get(p.window).cloned() else { continue };
             let revealed = !previous.placement(p.window).is_some_and(|old| previous.is_seen(old));
             let (serial, focus, size_changed) = if let Some(x11) = window.x11_surface().cloned() {
                 if !x11.sync_request_supported()
