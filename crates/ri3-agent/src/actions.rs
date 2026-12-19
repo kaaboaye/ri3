@@ -293,9 +293,10 @@ pub const ACTIONS: &[Action] = &[
     },
     Action {
         name: "wait_for_window",
-        description: "Wait until a window matching title and/or app_id is open and drawn (optionally focused). Useful inside \
+        description: "Wait until a window matching window_id, title and/or app_id is open and drawn (optionally focused). Useful inside \
                       batch to pause for dialogs (e.g. Save As) or newly opened windows before continuing.",
         params: || json!({
+            "window_id": { "type": "integer", "description": "window id from windows" },
             "title": { "type": "string", "description": "window title to match (exact, or regex when regex is true)" },
             "app_id": { "type": "string", "description": "window app_id / X11 class to match (exact, or regex when regex is true)" },
             "regex": { "type": "boolean", "description": "treat title and app_id as regular expressions, default false" },
@@ -306,9 +307,10 @@ pub const ACTIONS: &[Action] = &[
     },
     Action {
         name: "expect_focus",
-        description: "Assert that the currently focused window matches title and/or app_id; fails with code focus_changed \
+        description: "Assert that the currently focused window matches window_id, title and/or app_id; fails with code focus_changed \
                       otherwise. Use inside batch before typing or shortcuts so the batch stops if focus moved.",
         params: || json!({
+            "window_id": { "type": "integer", "description": "expected focused window id from windows" },
             "title": { "type": "string", "description": "expected focused window title (exact, or regex when regex is true)" },
             "app_id": { "type": "string", "description": "expected focused window app_id / X11 class (exact, or regex when regex is true)" },
             "regex": { "type": "boolean", "description": "treat title and app_id as regular expressions, default false" },
@@ -358,6 +360,8 @@ pub const ACTIONS: &[Action] = &[
             "screenshot_scale": { "type": "number", "description": "optional scale factor 0.25-1.0 for the final screenshot (default 1.0)" },
             "zoom": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "end with this region at full resolution instead" },
             "settle": settle_param(),
+            "target_window_id": { "type": "integer", "description": "pin the whole batch to this window id; fails with focus_changed or window_gone if focus moves elsewhere" },
+            "allow_dialogs": { "type": "boolean", "description": "allow focus to move to a dialog of the same process without stopping the batch (default false)" },
         }),
         required: &["actions"],
     },
@@ -395,19 +399,28 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
         "hold_key" => {
             let text = params["text"].as_str().ok_or("hold_key needs text")?;
             let secs = params["duration"].as_f64().unwrap_or(1.0).clamp(0.0, 60.0);
-            let down = to_session(session, json!({ "action": "key_down", "text": text }))?;
+            let mut down_req = json!({ "action": "key_down", "text": text });
+            copy_guard_fields(params, &mut down_req);
+            let down = to_session(session, down_req)?;
             if down["success"] != true {
                 return Ok(down);
             }
             std::thread::sleep(Duration::from_secs_f64(secs));
-            to_session(session, json!({ "action": "key_up", "text": text }))
+            let mut up = to_session(session, json!({ "action": "key_up", "text": text }))?;
+            if let Some(focused) = down.get("_focused")
+                && up["success"] == true
+            {
+                up["_focused"] = focused.clone();
+            }
+            Ok(up)
         }
         "type" if params.get("from_command").is_some() => crate::secret::type_output(session, params),
         "type" => {
             if crate::domain::TargetPolicy::has_policy_params(params) {
                 return Err("expect_domain, expect_url, expect_window and expect_password go with from_command".into());
             }
-            type_submitting(session, params["text"].as_str().ok_or("type needs text or from_command")?)
+            let guard = TypeGuard::from_params(params);
+            type_submitting(session, params["text"].as_str().ok_or("type needs text or from_command")?, guard)
         }
         "key" if is_submit(params["text"].as_str().unwrap_or("")) && TYPED.get() => {
             let guard = submit_guard(session)?;
@@ -501,43 +514,117 @@ fn submit_guard(session: &str) -> Reply {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct TypeGuard {
+    window: Option<u64>,
+    pid: Option<u32>,
+    allow_dialogs: bool,
+    report_focus: bool,
+}
+
+impl TypeGuard {
+    fn from_params(params: &Value) -> TypeGuard {
+        TypeGuard {
+            window: params["target_window"].as_u64().or_else(|| params["window"].as_u64()),
+            pid: params["target_pid"].as_u64().map(|p| p as u32),
+            allow_dialogs: params["allow_dialogs"] == true,
+            report_focus: params["report_focus"] == true,
+        }
+    }
+
+    fn apply(self, request: &mut Value) {
+        if let Some(window) = self.window {
+            request["window"] = json!(window);
+            request["target_window"] = json!(window);
+        }
+        if let Some(pid) = self.pid {
+            request["target_pid"] = json!(pid);
+        }
+        if self.allow_dialogs {
+            request["allow_dialogs"] = json!(true);
+        }
+        if self.report_focus {
+            request["report_focus"] = json!(true);
+        }
+    }
+}
+
+fn copy_guard_fields(from: &Value, to: &mut Value) {
+    for key in ["target_window", "target_pid", "allow_dialogs", "report_focus"] {
+        if let Some(val) = from.get(key) {
+            to[key] = val.clone();
+        }
+    }
+}
+
 /// Types text; a line end at its end submits it, so it waits for the app first (see [`submit_guard`]).
-fn type_submitting(session: &str, text: &str) -> Reply {
+fn type_submitting(session: &str, text: &str, mut guard: TypeGuard) -> Reply {
     let text = text.replace("\r\n", "\n");
     let Some(line) = text.strip_suffix('\n').filter(|line| !line.is_empty() && !line.ends_with('\n')) else {
-        return type_text(session, &text, None);
+        return type_text_with_guard(session, &text, guard);
     };
-    let reply = type_text(session, line, None)?;
+    let mut reply = type_text_with_guard(session, line, guard)?;
     if reply["success"] != true {
         return Ok(reply);
     }
-    let guard = submit_guard(session)?;
-    if guard["success"] != true {
-        return Ok(guard);
+    let reported = reply.as_object_mut().and_then(|o| o.remove("_focused"));
+    if let Some(focused) = &reported
+        && guard.window.is_none()
+        && let Some(id) = focused["id"].as_u64()
+    {
+        guard.window = Some(id);
+        guard.pid = focused["pid"].as_u64().map(|p| p as u32);
+        guard.report_focus = false;
     }
-    type_text(session, "\n", None)
+    let submit = submit_guard(session)?;
+    if submit["success"] != true {
+        return Ok(submit);
+    }
+    let mut ret = type_text_with_guard(session, "\n", guard)?;
+    if let Some(focused) = reported
+        && ret["success"] == true
+        && ret.get("_focused").is_none()
+    {
+        ret["_focused"] = focused;
+    }
+    Ok(ret)
 }
 
 /// Types text in pieces. `window`: only into the window with this id, which has to keep the focus.
 pub fn type_text(session: &str, text: &str, window: Option<u64>) -> Reply {
+    type_text_with_guard(session, text, TypeGuard { window, ..TypeGuard::default() })
+}
+
+fn type_text_with_guard(session: &str, text: &str, mut guard: TypeGuard) -> Reply {
     let text: Vec<char> = text.replace("\r\n", "\n").chars().collect();
     let mut typed = 0;
     let mut paced = false;
+    let mut reported_focus: Option<Value> = None;
     for piece in text.chunks(PIECE) {
         if typed > 0 && !paced {
             std::thread::sleep(PIECE_PAUSE);
         }
         // `wait`: ri3 answers once it is typed.
         let mut request = json!({ "action": "type", "text": piece.iter().collect::<String>(), "wait": true });
-        if let Some(window) = window {
-            request["window"] = json!(window);
-        }
+        guard.apply(&mut request);
         let mut reply = to_session(session, request)?;
         if reply["success"] != true {
             if typed > 0 {
                 reply["typed"] = json!(typed);
             }
             return Ok(reply);
+        }
+        if let Some(focused) = reply.as_object_mut().and_then(|o| o.remove("_focused")) {
+            if guard.window.is_none()
+                && let Some(id) = focused["id"].as_u64()
+            {
+                guard.window = Some(id);
+                guard.pid = focused["pid"].as_u64().map(|p| p as u32);
+                guard.report_focus = false;
+            }
+            if reported_focus.is_none() {
+                reported_focus = Some(focused);
+            }
         }
         typed += piece.len();
         paced = reply["paced"] == true;
@@ -550,7 +637,11 @@ pub fn type_text(session: &str, text: &str, window: Option<u64>) -> Reply {
             return Ok(reply);
         }
     }
-    Ok(json!({ "success": true }))
+    let mut out = json!({ "success": true });
+    if let Some(focused) = reported_focus {
+        out["_focused"] = focused;
+    }
+    Ok(out)
 }
 
 /// Waits until ri3 has typed everything: text for a field waits for the app.
@@ -735,6 +826,41 @@ fn settle(session: &str) -> Result<bool, Failure> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AnchorWindow {
+    id: u64,
+    pid: Option<u32>,
+}
+
+/// Checks that focus is still on `anchor` (or a same-process dialog if `allow_dialogs`) before running a secret command.
+/// Uses fixed messages so nothing from a window leaks.
+fn check_secret_anchor(session: &str, anchor: AnchorWindow, allow_dialogs: bool) -> Result<(), Value> {
+    let Ok(reply) = to_session(session, json!({ "action": "windows" })) else { return Ok(()) };
+    if reply["success"] != true {
+        return Ok(());
+    }
+    let Some(windows) = reply["windows"].as_array() else { return Ok(()) };
+    let target = windows.iter().find(|w| w["id"].as_u64() == Some(anchor.id));
+    let focused = windows.iter().find(|w| w["focused"] == true);
+    if focused.and_then(|w| w["id"].as_u64()) == Some(anchor.id) {
+        return Ok(());
+    }
+    if allow_dialogs
+        && let Some(fw) = focused
+        && fw["floating"] == true
+    {
+        let expected_pid = target.and_then(|w| w["pid"].as_u64()).or(anchor.pid.map(u64::from));
+        if expected_pid.is_some() && fw["pid"].as_u64() == expected_pid {
+            return Ok(());
+        }
+    }
+    if target.is_none() {
+        Err(Failure::new("window_gone", "the target window went away; nothing was typed").reply())
+    } else {
+        Err(Failure::new("focus_changed", "the focused window is not the expected one; nothing was typed").reply())
+    }
+}
+
 /// Runs a list of actions, as far as they work, and takes a picture at the end if asked to.
 fn batch(session: &str, params: &Value) -> Reply {
     let actions = params["actions"].as_array().ok_or("batch needs actions: a list of {\"action\": NAME, …}")?;
@@ -751,13 +877,118 @@ fn batch(session: &str, params: &Value) -> Reply {
             }));
         }
     }
+    let pinned_id = match &params["target_window_id"] {
+        Value::Null => None,
+        v => match v.as_u64() {
+            Some(id) => Some(id),
+            None => {
+                return Ok(json!({
+                    "success": false,
+                    "code": "invalid_params",
+                    "error": "target_window_id must be a non-negative integer",
+                    "done": 0,
+                }));
+            }
+        },
+    };
+    let allow_dialogs = match &params["allow_dialogs"] {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => {
+            return Ok(json!({
+                "success": false,
+                "code": "invalid_params",
+                "error": "allow_dialogs must be a boolean",
+                "done": 0,
+            }));
+        }
+    };
+    let pinned = pinned_id.is_some();
+    let mut anchor: Option<AnchorWindow> = pinned_id.map(|id| AnchorWindow { id, pid: None });
+
     let mut results = Vec::new();
     let mut reply = json!({ "success": true });
     for (index, action) in actions.iter().enumerate() {
-        let mut params = action.clone();
-        let name = params.as_object_mut().and_then(|o| o.remove("action")).unwrap_or_default();
-        let result = run(session, name.as_str().unwrap_or(""), &params).unwrap_or_else(|failure| failure.reply());
+        let mut action_params = action.clone();
+        let name = action_params.as_object_mut().and_then(|o| o.remove("action")).unwrap_or_default();
+        let name = name.as_str().unwrap_or("");
+        let is_secret = name == "type" && action_params.get("from_command").is_some();
+        let is_input = INPUT.contains(&name);
+
+        if is_secret
+            && let Some(a) = anchor
+            && let Err(err_reply) = check_secret_anchor(session, a, allow_dialogs)
+        {
+            results.push(err_reply);
+            let failed = &results[index];
+            reply = json!({ "success": false, "failed_at": index, "error": failed["error"], "code": failed["code"] });
+            break;
+        }
+        if is_input && !is_secret {
+            if let Some(a) = anchor {
+                action_params["target_window"] = json!(a.id);
+                if allow_dialogs {
+                    action_params["allow_dialogs"] = json!(true);
+                    if let Some(pid) = a.pid {
+                        action_params["target_pid"] = json!(pid);
+                    } else {
+                        action_params["report_focus"] = json!(true);
+                    }
+                }
+            } else {
+                action_params["report_focus"] = json!(true);
+                if allow_dialogs {
+                    action_params["allow_dialogs"] = json!(true);
+                }
+            }
+        } else if pinned
+            && matches!(name, "click_element" | "focus_element" | "set_text")
+            && action_params.get("window").is_none_or(Value::is_null)
+            && let Some(a) = anchor
+        {
+            action_params["window"] = json!(a.id);
+        }
+
+        let mut result = run(session, name, &action_params).unwrap_or_else(|failure| failure.reply());
+        let reported_focus = result.as_object_mut().and_then(|o| o.remove("_focused"));
         let ok = result["success"] == true;
+        if ok {
+            if let Some(focused) = reported_focus
+                && let Some(id) = focused["id"].as_u64()
+            {
+                let pid = focused["pid"].as_u64().map(|p| p as u32);
+                match &mut anchor {
+                    None => anchor = Some(AnchorWindow { id, pid }),
+                    Some(a) if a.id == id && a.pid.is_none() => a.pid = pid,
+                    _ => {}
+                }
+            }
+            if !pinned {
+                match name {
+                    "wait_for_window" => {
+                        if result["window"]["focused"] == true
+                            && let Some(id) = result["window"]["id"].as_u64()
+                        {
+                            anchor = Some(AnchorWindow { id, pid: result["window"]["pid"].as_u64().map(|p| p as u32) });
+                        } else {
+                            anchor = None;
+                        }
+                    }
+                    "expect_focus" => {
+                        if let Some(id) = result["focused"]["id"].as_u64() {
+                            anchor = Some(AnchorWindow { id, pid: result["focused"]["pid"].as_u64().map(|p| p as u32) });
+                        }
+                    }
+                    "i3_command" | "launch" => anchor = None,
+                    "click_element" | "focus_element" | "set_text" => {
+                        if action_params.get("window").is_some_and(|w| !w.is_null()) {
+                            anchor = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         results.push(result);
         if !ok {
             let failed = &results[index];
@@ -769,7 +1000,7 @@ fn batch(session: &str, params: &Value) -> Reply {
     reply["results"] = json!(results);
     let gave_input = actions.iter().any(|a| INPUT.contains(&a["action"].as_str().unwrap_or("")));
     // The picture shows how far it got, also after a failure; not while a page a secret was typed into is shown.
-    let picture_request = match (&params["zoom"], params["screenshot"] == true) {
+    let mut picture_request = match (&params["zoom"], params["screenshot"] == true) {
         (region @ Value::Array(_), _) => Some(json!({ "action": "zoom", "region": region })),
         (_, true) => {
             let mut shot = json!({ "action": "screenshot" });
@@ -780,6 +1011,17 @@ fn batch(session: &str, params: &Value) -> Reply {
         }
         _ => None,
     };
+    // When a batch stops because its target window closed or lost focus, capture a screenshot unless explicitly disabled.
+    if picture_request.is_none()
+        && params.get("screenshot") != Some(&Value::Bool(false))
+        && matches!(reply["code"].as_str(), Some("window_gone" | "focus_changed"))
+    {
+        let mut shot = json!({ "action": "screenshot" });
+        if let Some(scale) = params.get("screenshot_scale").or_else(|| params.get("scale")) {
+            shot["scale"] = scale.clone();
+        }
+        picture_request = Some(shot);
+    }
     let mode = match &params["settle"] {
         mode @ Value::String(_) => mode.clone(),
         _ => json!(true),

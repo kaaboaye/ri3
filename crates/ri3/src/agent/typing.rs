@@ -187,6 +187,21 @@ struct FocusSnapshot {
     text_field: TextFieldFocus,
 }
 
+/// What focus invariant a queued typing operation must preserve.
+enum TypingGuard {
+    /// Secret entry or explicit `focus_serial`: must keep exact `(window, surface, text_field)`.
+    Exact(FocusSnapshot),
+    /// Window-bound typing (e.g. inside a batch): must keep focus on `window`, or a same-process dialog if allowed.
+    Window { window: ConId, allow_dialogs_pid: Option<u32> },
+}
+
+/// Why a guarded typing queue was aborted mid-flight.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AbortReason {
+    FocusChanged,
+    WindowGone,
+}
+
 /// Text and keys waiting to be typed.
 #[derive(Default)]
 pub struct Typing {
@@ -204,10 +219,10 @@ pub struct Typing {
     /// Last observed compositor focus tuple and its monotonic serial.
     last_focus: Option<FocusSnapshot>,
     focus_serial: u64,
-    /// When set, queued typing is bound to this exact focus target and aborted immediately if it changes.
-    guard: Option<FocusSnapshot>,
-    /// Set when a guarded typing queue was aborted due to focus change; cleared on the next `type` call.
-    aborted: bool,
+    /// When set, queued typing is bound to this focus invariant and aborted immediately if it breaks.
+    guard: Option<TypingGuard>,
+    /// Set when a guarded typing queue was aborted due to focus/window change; cleared on the next `type` call.
+    aborted: Option<AbortReason>,
     /// The guarded text is a secret: failures do not quote it.
     secret: bool,
 }
@@ -232,13 +247,18 @@ impl Typing {
 
     /// Whether the last guarded typing operation was aborted because focus changed mid-flight.
     pub fn was_aborted(&self) -> bool {
+        self.aborted.is_some()
+    }
+
+    /// Why the last guarded typing operation was aborted, if it was.
+    pub fn abort_reason(&self) -> Option<AbortReason> {
         self.aborted
     }
 
-    fn abort_guarded(&mut self) {
+    fn abort_guarded(&mut self, reason: AbortReason) {
         wipe(&mut self.queue);
         self.guard = None;
-        self.aborted = true;
+        self.aborted = Some(reason);
     }
 }
 
@@ -352,44 +372,70 @@ impl Ri3 {
             self.agent.typing.last_focus = Some(live.clone());
             self.agent.typing.focus_serial = self.agent.typing.focus_serial.wrapping_add(1).max(1);
         }
-        if self.agent.typing.guard.as_ref().is_some_and(|g| g != &live) {
-            self.agent.typing.abort_guarded();
+        let abort = match self.agent.typing.guard.as_ref() {
+            Some(TypingGuard::Exact(snap)) if snap != &live => Some(AbortReason::FocusChanged),
+            Some(TypingGuard::Window { window, allow_dialogs_pid }) => {
+                let ok = live.window == Some(*window)
+                    || live.window.is_some_and(|focused| {
+                        allow_dialogs_pid.is_some() && self.is_dialog_of(focused, *window, *allow_dialogs_pid)
+                    });
+                if ok {
+                    None
+                } else if self.tree.all_windows().contains(window) {
+                    Some(AbortReason::FocusChanged)
+                } else {
+                    Some(AbortReason::WindowGone)
+                }
+            }
+            _ => None,
+        };
+        if let Some(reason) = abort {
+            self.agent.typing.abort_guarded(reason);
         }
         self.agent.typing.focus_serial
     }
 
     /// Atomically verifies `expected_window` and `expected_focus_serial` (when provided), binds the typing queue to the
-    /// current `(window, surface, text_field)` focus snapshot, and queues `text` to be typed.
+    /// focus target, and queues `text` to be typed.
     pub(super) fn type_text_guarded(
         &mut self,
         text: &str,
         expected_window: Option<u64>,
         expected_focus_serial: Option<u64>,
+        allow_dialogs_pid: Option<u32>,
         is_secret: bool,
     ) -> Result<(), Failure> {
         let live_serial = self.sync_focus_serial();
-        if let Some(window) = expected_window
-            && self.tree.focused(&Owner::User).map(|con| con.0) != Some(window)
-        {
-            return Err(Failure::new("focus_changed", "another window has the focus now; nothing was typed"));
+        let exact = is_secret || expected_focus_serial.is_some();
+        if let Some(window) = expected_window {
+            if exact {
+                if self.tree.focused(&Owner::User).map(|con| con.0) != Some(window) {
+                    return Err(Failure::new("focus_changed", "another window has the focus now; nothing was typed"));
+                }
+            } else {
+                self.check_target_window(window, allow_dialogs_pid)?;
+            }
         }
         if let Some(serial) = expected_focus_serial
             && serial != live_serial
         {
             return Err(Failure::new("focus_changed", "keyboard focus or text field changed before typing; nothing was typed"));
         }
-        let guarded = expected_window.is_some() || expected_focus_serial.is_some() || is_secret;
-        if guarded && self.agent.typing.last_focus.as_ref().and_then(|f| f.target.as_ref()).is_none() {
+        if exact && self.agent.typing.last_focus.as_ref().and_then(|f| f.target.as_ref()).is_none() {
             return Err(Failure::new("focus_changed", "no surface has keyboard focus; nothing was typed"));
         }
         if let Err(err) = keysyms(text) {
             // The message quotes the character.
             return Err(if is_secret { Failure::new("invalid_params", "cannot type one of the characters") } else { Failure::from(err) });
         }
-        self.agent.typing.aborted = false;
+        self.agent.typing.aborted = None;
         self.agent.typing.failure = None;
         self.agent.typing.secret = is_secret;
-        self.agent.typing.guard = if guarded { self.agent.typing.last_focus.clone() } else { None };
+        self.agent.typing.guard = if exact {
+            self.agent.typing.last_focus.clone().map(TypingGuard::Exact)
+        } else {
+            expected_window.map(|w| TypingGuard::Window { window: ConId(w), allow_dialogs_pid })
+        };
         self.agent.typing.queue.extend(pieces(text));
         Ok(())
     }
@@ -409,7 +455,7 @@ impl Ri3 {
         if self.tree.all_windows().into_iter().any(|con| con.0 == window && self.tree.get(con).window.as_ref().is_some_and(|w| w.x11_id.is_some())) {
             return Err(Failure::new("x11_unsupported", "no secrets into X11 windows"));
         }
-        self.type_text_guarded(text, Some(window), Some(focus_serial), true)?;
+        self.type_text_guarded(text, Some(window), Some(focus_serial), None, true)?;
         let page = r["page"].clone();
         let known = self.agent.secret_guards.iter().find(|guard| guard.window == window && guard.page == page);
         let serial = match known {

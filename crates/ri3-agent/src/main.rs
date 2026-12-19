@@ -63,9 +63,9 @@ actions (coordinates are pixels of the session's screenshots):
                                        set text in a non-password editable field
   session_status                       who is in control, the screen size, the focused window, how still the picture is
   wait_for_control [SECONDS]           wait until the user is no longer in control (default 60 s)
-  wait_for_window [--title T] [--app-id A] [--regex] [--focused] [--timeout S]
+  wait_for_window [--window-id ID] [--title T] [--app-id A] [--regex] [--focused] [--timeout S]
                                        wait until a matching window is open and drawn
-  expect_focus [--title T] [--app-id A] [--regex]
+  expect_focus [--window-id ID] [--title T] [--app-id A] [--regex]
                                        succeed only if the focused window matches (else code focus_changed)
   wait_for_change X0 Y0 X1 Y1 [--timeout S]
                                        wait until pixels in the region change (without one: anything on the screen,
@@ -328,6 +328,11 @@ fn main() -> ExitCode {
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
+                    "--window-id" | "--id" => {
+                        let Some(id) = rest.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else { return usage() };
+                        p["window_id"] = json!(id);
+                        i += 2;
+                    }
                     "--title" => {
                         let Some(v) = rest.get(i + 1) else { return usage() };
                         p["title"] = json!(v);

@@ -833,6 +833,32 @@ impl Ri3 {
         if input && let Some(note) = self.agent.acks.take_gone() {
             return Some(error("window_gone", note));
         }
+        let target_window = r["target_window"].as_u64();
+        let allow_dialogs_pid = if r["allow_dialogs"] == true {
+            r["target_pid"]
+                .as_u64()
+                .map(|p| p as u32)
+                .or_else(|| target_window.and_then(|id| self.window_pid(ConId(id))))
+        } else {
+            None
+        };
+        // Enforce target window binding before sending any non-secret input action.
+        if input
+            && !(action == "type" && r["secret"] == true)
+            && let Some(tw) = target_window
+            && let Err(failure) = self.check_target_window(tw, allow_dialogs_pid)
+        {
+            let mut reply = failure.reply();
+            if let Some(focused) = self.tree.focused(&Owner::User).and_then(|con| self.window_json(con)) {
+                reply["focused"] = focused;
+            }
+            return Some(reply);
+        }
+        let reported_focus = if input && r["report_focus"] == true {
+            self.tree.focused(&Owner::User).map(|con| (con.0, self.window_pid(con)))
+        } else {
+            None
+        };
         if input {
             self.agent.acks.begin_action();
         }
@@ -956,10 +982,20 @@ impl Ri3 {
             "type" => match r["text"].as_str() {
                 Some(text) => match r["secret"] == true {
                     true => self.type_secret(text, r),
-                    // Text meant for another window, such as a password, is not typed.
-                    false => self
-                        .type_text_guarded(text, r["window"].as_u64(), r["focus_serial"].as_u64(), false)
-                        .map(|()| json!({ "success": true })),
+                    // Text meant for another window, such as a password or a batch target, is not typed elsewhere.
+                    false => {
+                        let expected_window = r["window"]
+                            .as_u64()
+                            .or(target_window)
+                            .or_else(|| reported_focus.map(|(id, _)| id));
+                        let type_allow_pid = if r["allow_dialogs"] == true {
+                            allow_dialogs_pid.or_else(|| expected_window.and_then(|id| self.window_pid(ConId(id))))
+                        } else {
+                            None
+                        };
+                        self.type_text_guarded(text, expected_window, r["focus_serial"].as_u64(), type_allow_pid, false)
+                            .map(|()| json!({ "success": true }))
+                    }
                 }
                 .map(|mut reply| {
                     // Plain keyboard text does not wait on text-input commits and can go out at once; it still goes at
@@ -1057,9 +1093,12 @@ impl Ri3 {
         };
         self.sync_hidden_titles();
         self.apply_layout();
-        let reply = result.unwrap_or_else(Failure::reply);
+        let mut reply = result.unwrap_or_else(Failure::reply);
         if (mutating || action == "key_up") && reply["success"] == true {
             self.agent.record_action();
+        }
+        if let Some((id, pid)) = reported_focus.filter(|_| reply["success"] == true) {
+            reply["_focused"] = json!({ "id": id, "pid": pid });
         }
         // The reply waits while the app is behind: the agent goes at its pace. `wait`: until the text is typed.
         let typed = action == "type" && r["wait"] == true;
@@ -1198,6 +1237,39 @@ impl Ri3 {
     /// A window as the waits tell of it: a hidden title is not given (see [`Ri3::title_for_tree`]).
     pub(super) fn window_json(&self, con: ri3_tree::ConId) -> Option<Value> {
         self.window_entry(con, false)
+    }
+
+    /// Whether `focused` is a dialog belonging to the same process as `target` (or `target_pid`).
+    pub(super) fn is_dialog_of(&self, focused: ConId, target: ConId, target_pid: Option<u32>) -> bool {
+        let Some(win) = self.tree.get(focused).window.as_ref() else { return false };
+        let is_dialog = self.tree.is_floating(focused)
+            || win.window_type.as_deref() == Some("dialog")
+            || win.transient_for.is_some();
+        if !is_dialog {
+            return false;
+        }
+        let expected_pid = self.window_pid(target).or(target_pid);
+        expected_pid.is_some() && self.window_pid(focused) == expected_pid
+    }
+
+    /// Checks that keyboard focus is still on `target_id` (or on a same-process dialog when `allow_dialogs_pid` is set).
+    pub(super) fn check_target_window(&self, target_id: u64, allow_dialogs_pid: Option<u32>) -> Result<(), Failure> {
+        let target = ConId(target_id);
+        let focused = self.tree.focused(&Owner::User);
+        if focused == Some(target) {
+            return Ok(());
+        }
+        if let Some(focused_con) = focused
+            && allow_dialogs_pid.is_some()
+            && self.is_dialog_of(focused_con, target, allow_dialogs_pid)
+        {
+            return Ok(());
+        }
+        if !self.tree.all_windows().contains(&target) {
+            Err(Failure::new("window_gone", "the target window went away; nothing more was sent"))
+        } else {
+            Err(Failure::new("focus_changed", "keyboard focus moved to another window; nothing more was sent"))
+        }
     }
 
     fn window_pid(&self, con: ConId) -> Option<u32> {

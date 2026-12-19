@@ -203,6 +203,7 @@ impl Pattern {
 }
 
 pub(super) struct WindowMatcher {
+    id: Option<u64>,
     title: Option<Pattern>,
     app_id: Option<Pattern>,
     focused: bool,
@@ -224,6 +225,17 @@ impl WindowMatcher {
         } else {
             false
         };
+        let id = match (&r["window_id"], &r["id"]) {
+            (Value::Null, Value::Null) => None,
+            (v, Value::Null) | (Value::Null, v) => match v.as_u64() {
+                Some(n) => Some(n),
+                None => return Err(Failure::from("window_id must be a non-negative integer")),
+            },
+            (a, b) => match (a.as_u64(), b.as_u64()) {
+                (Some(x), Some(y)) if x == y => Some(x),
+                _ => return Err(Failure::from("window_id and id must match when both are given")),
+            },
+        };
         let title = match &r["title"] {
             Value::Null => None,
             Value::String(s) => Some(Pattern::parse(s, is_regex)?),
@@ -234,14 +246,19 @@ impl WindowMatcher {
             Value::String(s) => Some(Pattern::parse(s, is_regex)?),
             _ => return Err(Failure::from("app_id must be a string")),
         };
-        if title.is_none() && app_id.is_none() {
-            return Err(Failure::from(format!("{action} needs title or app_id")));
+        if id.is_none() && title.is_none() && app_id.is_none() {
+            return Err(Failure::from(format!("{action} needs window_id, title or app_id")));
         }
-        Ok(WindowMatcher { title, app_id, focused })
+        Ok(WindowMatcher { id, title, app_id, focused })
     }
 
-    fn matches(&self, title: Option<&str>, app_id: Option<&str>, is_focused: bool) -> bool {
+    fn matches(&self, id: u64, title: Option<&str>, app_id: Option<&str>, is_focused: bool) -> bool {
         if self.focused && !is_focused {
+            return false;
+        }
+        if let Some(expected_id) = self.id
+            && id != expected_id
+        {
             return false;
         }
         if let Some(pat) = &self.title
@@ -259,6 +276,9 @@ impl WindowMatcher {
 
     fn describe(&self) -> String {
         let mut parts = Vec::new();
+        if let Some(id) = self.id {
+            parts.push(format!("window_id {id}"));
+        }
         if let Some(t) = &self.title {
             parts.push(format!("title {}", t.describe()));
         }
@@ -288,20 +308,20 @@ enum Decision {
 }
 
 impl Ri3 {
-    /// Checks whether the currently focused window matches `title` and/or `app_id`.
+    /// Checks whether the currently focused window matches `window_id`, `title`, and/or `app_id`.
     pub(super) fn expect_focus(&self, r: &Value) -> Result<Value, Failure> {
         let matcher = WindowMatcher::parse(r, "expect_focus", false)?;
         let focused_con = self.tree.focused(&Owner::User);
         let focused_window = focused_con.and_then(|con| {
             let win = self.tree.get(con).window.as_ref()?;
-            Some((win.title.as_deref(), win.class.as_deref(), self.window_json(con)))
+            Some((con.0, win.title.as_deref(), win.class.as_deref(), self.window_json(con)))
         });
-        if let Some((title, app_id, info)) = focused_window {
-            if matcher.matches(title, app_id, true) {
+        if let Some((id, title, app_id, info)) = focused_window {
+            if matcher.matches(id, title, app_id, true) {
                 return Ok(json!({ "success": true, "focused": info }));
             }
             let got = format!(
-                "{} (app_id: {})",
+                "id {id} {} (app_id: {})",
                 title.map_or_else(|| "untitled".into(), |t| format!("{t:?}")),
                 app_id.map_or_else(|| "none".into(), |a| format!("{a:?}")),
             );
@@ -434,7 +454,7 @@ impl Ri3 {
                 continue;
             }
             let Some(win) = self.tree.get(con).window.as_ref() else { continue };
-            if matcher.matches(win.title.as_deref(), win.class.as_deref(), focused == Some(con)) {
+            if matcher.matches(con.0, win.title.as_deref(), win.class.as_deref(), focused == Some(con)) {
                 return self.window_json(con);
             }
         }
@@ -552,9 +572,27 @@ impl Ri3 {
             return Some(Failure::new("no_text_field", message).reply());
         }
         // Text bound to a focus (`window`, `focus_serial`) that moved on was let go of.
-        if wait.typed && !wait.all && self.agent.typing.was_aborted() {
-            let message = "the keyboard focus changed while typing; the rest was not typed";
-            return Some(Failure::new("focus_changed", message).reply());
+        if wait.typed
+            && !wait.all
+            && let Some(reason) = self.agent.typing.abort_reason()
+        {
+            return Some(match reason {
+                super::typing::AbortReason::WindowGone => {
+                    let mut reply = Failure::new(
+                        "window_gone",
+                        "the target window went away while typing; the rest was not typed",
+                    )
+                    .reply();
+                    if let Some(focused) = self.tree.focused(&Owner::User).and_then(|con| self.window_json(con)) {
+                        reply["focused"] = focused;
+                    }
+                    reply
+                }
+                super::typing::AbortReason::FocusChanged => {
+                    let message = "the keyboard focus changed while typing; the rest was not typed";
+                    Failure::new("focus_changed", message).reply()
+                }
+            });
         }
         let acks = &self.agent.acks;
         let owing = if wait.all { acks.owing(wait.since) } else { acks.behind(wait.action) };
@@ -835,14 +873,23 @@ mod tests {
     #[test]
     fn window_matcher_exact_and_regex() {
         let m = WindowMatcher::parse(&json!({ "title": "Save As" }), "wait_for_window", true).unwrap();
-        assert!(m.matches(Some("Save As"), Some("gtk"), false));
-        assert!(!m.matches(Some("Save As…"), Some("gtk"), false));
+        assert!(m.matches(1, Some("Save As"), Some("gtk"), false));
+        assert!(!m.matches(1, Some("Save As…"), Some("gtk"), false));
 
         let m = WindowMatcher::parse(&json!({ "title": "^Save", "app_id": "mouse", "regex": true, "focused": true }), "wait_for_window", true).unwrap();
-        assert!(m.matches(Some("Save As"), Some("org.xfce.mousepad"), true));
-        assert!(!m.matches(Some("Save As"), Some("org.xfce.mousepad"), false));
-        assert!(!m.matches(Some("Open"), Some("org.xfce.mousepad"), true));
+        assert!(m.matches(1, Some("Save As"), Some("org.xfce.mousepad"), true));
+        assert!(!m.matches(1, Some("Save As"), Some("org.xfce.mousepad"), false));
+        assert!(!m.matches(1, Some("Open"), Some("org.xfce.mousepad"), true));
 
+        let m = WindowMatcher::parse(&json!({ "window_id": 42 }), "expect_focus", false).unwrap();
+        assert!(m.matches(42, None, None, true));
+        assert!(!m.matches(43, None, None, true));
+
+        let m = WindowMatcher::parse(&json!({ "id": 7 }), "expect_focus", false).unwrap();
+        assert!(m.matches(7, None, None, true));
+        assert!(!m.matches(8, None, None, true));
+
+        assert_eq!(WindowMatcher::parse(&json!({ "window_id": 1, "id": 2 }), "expect_focus", false).err().unwrap().code, "invalid_params");
         assert_eq!(WindowMatcher::parse(&json!({}), "wait_for_window", true).err().unwrap().code, "invalid_params");
         assert_eq!(
             WindowMatcher::parse(&json!({ "title": "[unclosed", "regex": true }), "wait_for_window", true).err().unwrap().code,
