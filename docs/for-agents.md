@@ -45,25 +45,33 @@ step in. It looks the same to you whatever they do with that window, also while 
     ri3-agent wait_for_change 400 200 800 600 --timeout 3   # until pixels in this region change: always give one
     ri3-agent wait_for_idle                         # until the focused window took all input and stopped drawing
     ri3-agent wait_for_element --role button --name 'Submit' --timeout 5  # until an AT-SPI element appears
+    ri3-agent wait_for_element --role dialog --name 'Cookies' --absent    # until none is left
     ri3-agent wait_for_value --role entry --name 'editor' --min-length 100 --timeout 5  # until text/value matches
+    ri3-agent wait_for_state --role button --name 'Next' --state enabled  # checked, selected, expanded, … (--value false)
+    ri3-agent select_option --role 'combo box' --name 'Country' --option Poland   # a dropdown, without opening it
+    ri3-agent scroll_into_view --role button --name 'Accept'                # until it is on the screen; prints its rect
     ri3-agent i3_command '[class="foot"] focus'     # i3 commands for the windows in your session, not for the user's
     echo '{"actions": [{"action": "key", "text": "ctrl+s"},
                        {"action": "wait_for_window", "title": "Save As", "focused": true, "timeout": 3},
                        {"action": "expect_focus", "title": "Save As"},
                        {"action": "type", "text": "out.txt\n"}],
-           "compact": true, "screenshot": true}' | ri3-agent batch  # multi-step flow in one call, ending with a settled screenshot
+           "screenshot": true}' | ri3-agent batch  # multi-step flow in one call, ending with a settled screenshot
     ri3-agent session stop NAME                     # when you are done; closes everything in it
 
 - **Work fastest with large `batch` calls.** The server itself answers in milliseconds, while each separate MCP tool
   call pays a full harness and model round trip (often a few seconds per call). Combine multi-step flows into one
   `batch` ending with `screenshot: true` or `zoom`: it validates every batch option and action upfront before running
   anything (bad `screenshot_scale`, unknown actions or invalid parameters fail immediately with `invalid_params` and
-  `done: 0`), runs dozens or thousands of steps on one connection, and takes a single settled picture at the end. Pass
-  `"compact": true` on large batches to omit plain `{"success": true}` input entries and get only counts (`done`,
-  `total`), inspection/wait results and errors. Use `wait_for_window` (`window_id`, `title` and/or `app_id`, exact or
-  with `"regex": true`, optional `"focused": true` and `"timeout"`), `expect_focus` (accepts `window_id`, `title` and/or
-  `app_id`; stops with `focus_changed`), `wait_for_change`, `wait_for_idle`, `wait_for_element` and `wait_for_value`
-  inside the batch instead of splitting into extra turns.
+  `done: 0`), runs dozens or thousands of steps on one connection, and takes a single settled picture at the end. Its
+  `results` are compact unless you pass `"compact": false`: counts (`done`, `total`), what inspections and waits
+  found, errors and skipped steps, without the plain successes of input actions, `expect_focus`, `wait_for_change`,
+  `wait_for_idle` and `i3_command`. Use `wait_for_window` (`window_id`, `title` and/or `app_id`, exact or with
+  `"regex": true`, optional `"focused": true` and `"timeout"`), `expect_focus` (accepts `window_id`, `title` and/or
+  `app_id`; stops with `focus_changed`), `wait_for_change`, `wait_for_idle`, `wait_for_element`, `wait_for_value` and
+  `wait_for_state` inside the batch instead of splitting into extra turns. A step with `"optional": true` that fails
+  with `not_found` or `timeout` is skipped (`"skipped": true` in its result, `skipped` counts them) and the batch goes
+  on, for what may or may not be there: `[{"action": "click_element", "role": "button", "name": "Accept cookies",
+  "optional": true}, …]`. Any other failure still stops it.
 - **Batches stop if the window receiving input disappears.** By default, if the window that received previous input in
   a `batch` closes or crashes before a later input action, the batch stops immediately with `window_gone` and captures
   a screenshot (unless `"screenshot": false` was given) so nothing leaks into another window. Clean closure of a dialog
@@ -90,25 +98,36 @@ step in. It looks the same to you whatever they do with that window, also while 
   input remained), the batch stops with `window_gone` and the picture shows what is left.
 - Screenshots wait for the screen to settle after the last action and report separate status fields: `input_acked`
   (whether the app confirmed the input), `settled` (whether the picture stabilized), `settle_reason` (present when
-  `settled` is `false`, e.g. `still_drawing`, `renderer_busy`, `text_unconfirmed`, `input_unacked`, `settle_none`), and `waited_ms` (how
-  long it waited). For small actions, `"reaction"` (default) waits ~260 ms after the app took the input plus ~80 ms of
-  stillness, while `"input"` waits ~50 ms plus ~40 ms (`"none"` takes the picture at once with `settled: false`). After
-  large input bursts (such as typing hundreds or thousands of characters into a multi-process browser like Chromium,
-  whose browser process acknowledges Wayland pings before its renderer finishes), settling extends its window and
-  stillness adaptively to the observed frame and text-input cadence—and returns `settled: false` with `settle_reason`
-  rather than claiming `settled: true` when stability is uncertain. For deterministic waits on DOM or app state (page
-  loads, counters, heavy browser updates), put `wait_for_element`, `wait_for_value`, `wait_for_window` or
-  `wait_for_change` in the batch. Screenshots default to 1280x800; pass `scale` (`--scale`, 0.25–1.0) for a smaller
+  `settled` is `false`, e.g. `still_drawing`, `renderer_busy`, `renderer_unconfirmed`, `text_unconfirmed`,
+  `input_unacked`, `settle_none`), and `waited_ms` (how long it waited). For small actions, `"reaction"` (default)
+  waits ~260 ms after the app took the input plus ~80 ms of stillness, while `"input"` waits ~50 ms plus ~40 ms
+  (`"none"` takes the picture at once with `settled: false`). A multi-process browser like Chromium confirms input in
+  its browser process while its renderer may still work through it, and may draw nothing meanwhile (2000 arrow keys to
+  a page that takes 1.5 ms for each: not a frame for 2.6 s). Typed text is checked in the field through the
+  accessibility tree, a selection it replaces included. More than 16 other keys into a browser are taken as done only
+  after 5 ms each since the last one: the picture waits for that if it is less than 2 s away, and otherwise comes when
+  the screen is still with `settled: false` and `settle_reason: "renderer_unconfirmed"` (usually right, but not
+  certain). `settled` is never `true` without that. For deterministic waits on DOM or app state (page loads,
+  counters, heavy browser updates, the result of many keys), put `wait_for_element`, `wait_for_value`,
+  `wait_for_state`, `wait_for_window` or `wait_for_change` in the batch. Screenshots default to 1280x800; pass `scale` (`--scale`, 0.25–1.0) for a smaller
   preview — action coordinates always stay in 1280x800 pixels.
 - `ri3-agent --help` lists all actions, `ri3-agent mcp` is the same as an MCP server.
 - Accessibility tree (AT-SPI): `elements` inspects the focused (or `--window ID`) window in your session—GTK, Chromium,
   Qt, Firefox—and returns short stable IDs, roles, names, descriptions, text/values, states and bounding rects in
-  screenshot pixels (filter with `--role`, `--name`, `--interactive`, `--tree`, `--max-elements`, `--max-depth`).
-  `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions where available
-  and falling back to coordinate clicks) and also work inside `batch`. `wait_for_element` waits until a matching element
-  exists; `wait_for_value` waits until an element's text or value matches `equals`, `not_equals`, `contains`, `length`,
-  `min_length` or `non_empty` (both refuse secret-protected windows and password fields with `secret_protected`). Your
-  session has its own private D-Bus and AT-SPI bus, so you only see windows of your own session.
+  screenshot pixels, also of a web page in a session drawn at a scale (filter with `--role`, `--name`, `--interactive`,
+  `--tree`, `--max-elements`, `--max-depth`; `--document` lists only the web page, without the browser's tabs, toolbar
+  and menus). `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions
+  where available and falling back to coordinate clicks) and also work inside `batch`. `select_option` chooses an
+  option of a dropdown (`<select>`, a GTK combo box) or list by `option` (its name) or `option_index`, without opening
+  it, and checks that the list shows it. `scroll_into_view` scrolls until an element is on the screen and gives its
+  rect. `wait_for_element` waits until a matching element exists, or with `absent` until none is left (the whole tree
+  searched, the element gone, or its window closed); `wait_for_value` waits until an element's text or value matches
+  `equals`, `not_equals`, `contains`, `length`, `min_length` or `non_empty` (the value of a dropdown is the option
+  chosen; a control is preferred to its label); `wait_for_state` waits until an element is `checked`, `selected`,
+  `enabled`, `focused`, `expanded`, `pressed`, `editable`, `busy`, `indeterminate`, `invalid` or `visible`, or with
+  `"value": false` is not (the waits refuse secret-protected windows, and `wait_for_value` password fields, with
+  `secret_protected`). Your session has its own private D-Bus and AT-SPI bus, so you only see windows of your own
+  session.
 - `user_in_control`: the user clicked or typed in your session and is working in it, for example to log in for you.
   Nothing was done. `ri3-agent wait_for_control [SECONDS]` waits until they leave its window, or until two minutes
   without input; take a new screenshot then, as they changed things. Screenshots work meanwhile. `session_status` and

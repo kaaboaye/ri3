@@ -68,7 +68,10 @@ not installed. `nagbar.sh` gets `nagbar-editor.sh` as `$VISUAL` and `$PAGER` and
 `agent.sh` plays the user as well as the agent: the outer ri3 runs as an agent session too, so `ri3-agent` can click and
 type in it. `agent-typing.sh` types into a page in Chromium (`agent_typing.py`). `agent-input.sh` (`agent_input.py`):
 the agent's input at the pace of the apps, big batches to GTK, windows that go away in a batch, Return in GTK's file
-dialog, text beyond U+FFFF right after a click, settling and `wait_for_idle`. `agent-timers.sh` (`agent_timers.py`)
+dialog, text beyond U+FFFF right after a click, settling and `wait_for_idle`. `agent-mcp4.sh` (`agent_mcp4.py`, with `editor_gtk.py` and `form_gtk.py`): the accessibility actions of a batch pinned to a
+window go into its dialog, never behind it (GTK's Save As); dropdowns, states, elements that go away, scrolling into
+view, only the page's elements; typed text that replaces a selection, and keys into a busy page that are never called
+settled too early. `agent-mcp4-scaled` runs its page coordinates in a session drawn at scale 2. `agent-timers.sh` (`agent_timers.py`)
 waits in every way, in its ri3 and in a session started from it, and fails if calloop complains about an event for a
 timer that is gone, or if the event loop keeps turning (`turns` of `ri3-msg -t frames`) while a wait has nothing left
 but an app's late answer. `session.sh` (what an agent session starts,

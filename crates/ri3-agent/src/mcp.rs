@@ -131,24 +131,29 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                 "serverInfo": { "name": "ri3-agent", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": format!(
                     "Computer use in a ri3 agent session, a desktop of your own (1280x800) that the user sees as a window. \
-                     Start with session_start, then take a screenshot, or use elements (AT-SPI accessibility tree); \
-                     click_element, focus_element and set_text act on UI elements by id, role or name, and \
-                     wait_for_element / wait_for_value wait for AT-SPI elements or text/values deterministically. Action \
-                     coordinates are always in full 1280x800 pixels (even if screenshot scale < 1). For speed, group \
-                     multi-step sequences into one batch call with screenshot: true (or zoom) at the end instead of \
-                     making separate calls (each separate MCP call pays a full harness round trip); pass compact: true \
-                     on large batches to omit repetitive success entries. All batch options and actions are validated \
-                     upfront before anything runs. By default, if the window that received previous input in a batch \
+                     Start with session_start, then take a screenshot, or use elements (AT-SPI accessibility tree; \
+                     document: true for only the web page); click_element, focus_element, set_text, select_option \
+                     (dropdowns) and scroll_into_view act on UI elements by id, role or name, and wait_for_element \
+                     (absent: true for gone), wait_for_value and wait_for_state (checked, enabled, expanded …) wait for \
+                     them deterministically. Action coordinates are always in full 1280x800 pixels (even if screenshot \
+                     scale < 1). For speed, group multi-step sequences into one batch call with screenshot: true (or \
+                     zoom) at the end instead of making separate calls (each separate MCP call pays a full harness round \
+                     trip); its results are compact (no plain successes of input actions) unless compact: false, and a \
+                     step with optional: true that fails with not_found or timeout is skipped. All batch options and \
+                     actions are validated upfront before anything runs. By default, if the window that received previous input in a batch \
                      disappears (closes or crashes), the batch stops with window_gone (plus a screenshot) so nothing \
                      leaks into another window, while clean closure of a dialog or same-process child window and normal \
                      focus switches to another existing or newly opened window continue into the new window; pass \
                      target_window_id to strictly pin the whole batch (keyboard focus and pointer coordinates) to one \
                      window (failing with focus_changed if focus or pointer targets move elsewhere; add allow_dialogs: \
-                     true to permit same-process dialogs). Use wait_for_window, expect_focus (supports window_id, title, app_id), \
-                     wait_for_change (always with a region), wait_for_idle, wait_for_element and wait_for_value inside \
+                     true to permit same-process dialogs; accessibility actions then go to whichever has the focus). \
+                     Use wait_for_window, expect_focus (supports window_id, title, app_id), \
+                     wait_for_change (always with a region), wait_for_idle, wait_for_element, wait_for_value and wait_for_state inside \
                      the batch. Input goes at the pace of the app, and Return right after typing waits until a dialog is \
                      ready for it. Screenshots report input_acked, settled, settle_reason (when unsettled) and waited_ms; \
-                     settling adapts to heavy browser input bursts and never claims settled: true without confidence. \
+                     settled: true only with confidence: typed text is checked in the browser field, and after more \
+                     than 16 other keys into a browser, whose renderer may still be busy with them, the picture says \
+                     renderer_unconfirmed unless 5 ms a key have passed; wait for the result with wait_for_value etc. \
                      Errors have a code in structuredContent: user_in_control means the user is working in the session \
                      and nothing was done, so call wait_for_control and take a new screenshot. To type a secret, focus \
                      the field and give type from_command (e.g. op read) with where it may go: expect_domain (and \

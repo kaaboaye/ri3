@@ -53,8 +53,9 @@ actions (coordinates are pixels of the session's screenshots):
   launch COMMAND...                    start a program in the session; prints the windows it opened, or why it failed
   i3_command COMMAND...                run i3 commands in the session (not in the user's ri3)
   windows                              list the session's windows, and whether the user is in control
-  elements [--window ID] [--role R] [--name N] [--interactive] [--tree] [--include-hidden] [--max-elements N] [--max-depth N] [--max-text N]
-                                       list AT-SPI accessibility elements of the focused (or specified) window
+  elements [--window ID] [--role R] [--name N] [--interactive] [--tree] [--document] [--include-hidden] [--max-elements N] [--max-depth N] [--max-text N]
+                                       list AT-SPI accessibility elements of the focused (or specified) window; --document:
+                                       only the web page, without the browser's own controls
   click_element [ID] [--id ID] [--role R] [--name N] [--index N] [--window ID]
                                        activate or click an element from the accessibility tree
   focus_element [ID] [--id ID] [--role R] [--name N] [--index N] [--window ID]
@@ -71,10 +72,17 @@ actions (coordinates are pixels of the session's screenshots):
                                        wait until pixels in the region change (without one: anything on the screen,
                                        even a blinking text cursor)
   wait_for_idle [--timeout S]          wait until the focused window took all input and drew nothing for 0.25 s
-  wait_for_element [--id ID] [--role R] [--name N] [--interactive] [--include-hidden] [--window ID] [--timeout S]
-                                       wait until an AT-SPI element appears in the focused (or specified) window
+  wait_for_element [--id ID] [--role R] [--name N] [--interactive] [--include-hidden] [--absent] [--window ID] [--timeout S]
+                                       wait until an AT-SPI element appears in the focused (or specified) window, or with
+                                       --absent until none is left
   wait_for_value [--id ID] [--role R] [--name N] [--index N] [--window ID] [--equals S] [--not-equals S] [--contains S] [--length N] [--min-length N] [--non-empty] [--timeout S]
                                        wait until an AT-SPI element's text or value matches a condition
+  wait_for_state [--id ID] [--role R] [--name N] [--index N] [--window ID] --state S [--value false] [--timeout S]
+                                       wait until an element is checked, selected, enabled, focused, expanded, … (or not)
+  select_option [--id ID] [--role R] [--name N] [--index N] [--window ID] (--option NAME | --option-index N)
+                                       choose an option of a dropdown or list
+  scroll_into_view [--id ID] [--role R] [--name N] [--index N] [--window ID]
+                                       scroll until an element is on the screen; prints its rect
   batch [-o FILE]                      run the actions in the JSON on stdin, in one go; stops at the first that fails:
                                        {\"actions\": [{\"action\": \"key\", \"text\": \"ctrl+l\"}, …], \"screenshot\": true}
                                        (\"settle\": \"input\" for a quicker picture after typing or scrolling)
@@ -140,8 +148,40 @@ fn parse_elements_args(args: &[String]) -> Option<Value> {
                 p["include_hidden"] = json!(true);
                 i += 1;
             }
+            "--document" => {
+                p["document"] = json!(true);
+                i += 1;
+            }
             _ => return None,
         }
+    }
+    Some(p)
+}
+
+/// `--some-flag VALUE` as `"some_flag": VALUE` (a number where `numbers` has it, true/false for `value`), and the
+/// flags in `switches` alone as `true`.
+fn parse_flags(args: &[String], numbers: &[&str], switches: &[&str]) -> Option<Value> {
+    let mut p = json!({});
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].strip_prefix("--")?.replace('-', "_");
+        if switches.contains(&key.as_str()) {
+            p[key] = json!(true);
+            i += 1;
+            continue;
+        }
+        let value = args.get(i + 1)?;
+        p[&key] = if numbers.contains(&key.as_str()) {
+            match value.parse::<u64>() {
+                Ok(n) => json!(n),
+                Err(_) => json!(value.parse::<f64>().ok()?),
+            }
+        } else if key == "value" {
+            json!(value.parse::<bool>().ok()?)
+        } else {
+            json!(value)
+        };
+        i += 2;
     }
     Some(p)
 }
@@ -564,10 +604,21 @@ fn main() -> ExitCode {
                         p["include_hidden"] = json!(true);
                         i += 1;
                     }
+                    "--absent" => {
+                        p["absent"] = json!(true);
+                        i += 1;
+                    }
                     _ => return usage(),
                 }
             }
             p
+        }
+        "wait_for_state" | "select_option" | "scroll_into_view" => {
+            let numbers = ["index", "window", "timeout", "option_index"];
+            match parse_flags(&rest, &numbers, &["include_hidden"]) {
+                Some(p) => p,
+                None => return usage(),
+            }
         }
         "wait_for_value" => {
             let mut p = json!({});

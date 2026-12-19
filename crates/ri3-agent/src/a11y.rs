@@ -1184,6 +1184,8 @@ struct ElementsOpts {
     interactive: bool,
     include_hidden: bool,
     tree: bool,
+    /// Only the web page's document, without the browser's own controls.
+    document: bool,
     max_elements: usize,
     max_depth: usize,
     max_text: usize,
@@ -1210,6 +1212,7 @@ impl ElementsOpts {
             interactive: params["interactive"] == true,
             include_hidden: params["include_hidden"] == true,
             tree: params["tree"] == true,
+            document: params["document"] == true,
             max_elements,
             max_depth,
             max_text,
@@ -1483,6 +1486,19 @@ pub fn elements(session: &str, params: &Value) -> Reply {
                 "note": "this window exposes no AT-SPI accessibility tree",
             }));
         };
+        let (fbus, fpath) = if opts.document {
+            let mut visited = 0usize;
+            let mut seen = HashSet::new();
+            match find_top_document(&a11y, &fbus, &fpath, 0, &mut visited, &mut seen).await {
+                Scan::Found(document) => document,
+                Scan::Absent => return Err(Failure::new("not_found", "this window shows no web page (document: true)")),
+                Scan::Unknown => {
+                    return Err(Failure::new("a11y_unavailable", "could not find the web page in the accessibility tree in time"));
+                }
+            }
+        } else {
+            (fbus, fpath)
+        };
         let mut walk = WalkState {
             visited: 0,
             emitted: 0,
@@ -1696,6 +1712,8 @@ enum Prefer {
     Editable,
     /// What has a value of its own: a field, a list to choose from, a slider; not the label next to it.
     Value,
+    /// A list to choose an option from.
+    Choice,
 }
 
 /// Resolves a target element by `id` OR by `role`/`name` (with optional `index` and `window`).
@@ -1731,21 +1749,8 @@ async fn resolve_element(
     let mut matches: Vec<((u8, u8), NodeData)> = Vec::new();
     let mut visited = 0usize;
     let mut seen = HashSet::new();
-    find_matching(
-        a11y,
-        &window,
-        frame_origin,
-        &fbus,
-        &fpath,
-        0,
-        role.as_deref(),
-        name.as_deref(),
-        prefer,
-        &mut visited,
-        &mut seen,
-        &mut matches,
-    )
-    .await;
+    let search = Search { role: role.as_deref(), name: name.as_deref(), prefer, include_hidden: params["include_hidden"] == true };
+    find_matching(a11y, &window, frame_origin, &fbus, &fpath, 0, &search, &mut visited, &mut seen, &mut matches).await;
 
     // Prefer elements suited to the action (editable for set_text, interactive for click/focus) and exact name matches,
     // keeping tree order within each tier.
@@ -1764,6 +1769,15 @@ async fn resolve_element(
     }
 }
 
+/// What [`find_matching`] looks for.
+struct Search<'a> {
+    role: Option<&'a str>,
+    name: Option<&'a str>,
+    prefer: Prefer,
+    /// Also elements that are not shown (the options of a closed list).
+    include_hidden: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_matching<'a>(
     a11y: &'a SessionA11y,
@@ -1772,9 +1786,7 @@ fn find_matching<'a>(
     bus: &'a str,
     path: &'a str,
     depth: usize,
-    role: Option<&'a str>,
-    name: Option<&'a str>,
-    prefer: Prefer,
+    search: &'a Search<'a>,
     visited: &'a mut usize,
     seen: &'a mut HashSet<(String, String)>,
     matches: &'a mut Vec<((u8, u8), NodeData)>,
@@ -1789,16 +1801,18 @@ fn find_matching<'a>(
         *visited += 1;
 
         let states = a11y.get_states(bus, path).await;
-        if states.is_defunct() || (depth > 0 && !states.is_visible()) {
+        if states.is_defunct() || (!search.include_hidden && depth > 0 && !states.is_visible()) {
             return;
         }
         let Some(node) = read_node(a11y, window, place, bus, path, DEFAULT_MAX_TEXT).await else { return };
         let below = node.place;
-        if node.matches(role, name, false) {
-            let kind_rank = match prefer {
+        let name = search.name;
+        if node.matches(search.role, name, false) {
+            let kind_rank = match search.prefer {
                 Prefer::Editable => u8::from(!(node.states.is_editable() || node.interfaces.iter().any(|i| i == IFACE_EDITABLE_TEXT))),
                 Prefer::Interactive => u8::from(!node.is_interactive()),
                 Prefer::Value => u8::from(!node.has_value()),
+                Prefer::Choice => u8::from(!is_choice_role(&node.role)),
             };
             let name_rank = match name {
                 Some(nf) if node.name.to_ascii_lowercase() == nf => 0,
@@ -1811,7 +1825,7 @@ fn find_matching<'a>(
             if *visited >= MAX_VISITED || matches.len() >= 100 || a11y.is_expired() {
                 break;
             }
-            find_matching(a11y, window, below, &cbus, &cpath, depth + 1, role, name, prefer, visited, seen, matches).await;
+            find_matching(a11y, window, below, &cbus, &cpath, depth + 1, search, visited, seen, matches).await;
         }
     })
 }
@@ -2229,9 +2243,11 @@ fn find_first_matching<'a>(
     include_hidden: bool,
     visited: &'a mut usize,
     seen: &'a mut HashSet<(String, String)>,
+    cut: &'a mut bool,
 ) -> BoxFuture<'a, Option<NodeData>> {
     Box::pin(async move {
         if depth > MAX_DEPTH_LIMIT || *visited >= MAX_VISITED || a11y.is_expired() {
+            *cut = true;
             return None;
         }
         if !seen.insert((bus.to_string(), path.to_string())) {
@@ -2243,12 +2259,18 @@ fn find_first_matching<'a>(
         if states.is_defunct() || (!include_hidden && depth > 0 && !states.is_visible()) {
             return None;
         }
-        let node = read_node(a11y, window, place, bus, path, DEFAULT_MAX_TEXT).await?;
+        let Some(node) = read_node(a11y, window, place, bus, path, DEFAULT_MAX_TEXT).await else {
+            *cut |= !states.is_defunct();
+            return None;
+        };
         if node.matches(role, name, interactive) {
             return Some(node);
         }
-        for (cbus, cpath) in a11y.get_children(bus, path).await {
+        let children = a11y.get_children_capped(bus, path, MAX_CHILDREN_PER_NODE).await;
+        *cut |= children.more || children.unclear;
+        for (cbus, cpath) in children.list {
             if *visited >= MAX_VISITED || a11y.is_expired() {
+                *cut = true;
                 break;
             }
             if let Some(found) = find_first_matching(
@@ -2264,6 +2286,7 @@ fn find_first_matching<'a>(
                 include_hidden,
                 visited,
                 seen,
+                cut,
             )
             .await
             {
@@ -2624,8 +2647,9 @@ pub fn confirm_browser_typed(
     })
 }
 
-/// Waits until an AT-SPI element matching `id` or `role`/`name` exists in the focused (or specified) window.
-/// Refuses immediately with `secret_protected` if the window may still show a secret.
+/// Waits until an AT-SPI element matching `id` or `role`/`name` exists in the focused (or specified) window, or with
+/// `absent` until there is none: a search of the whole tree found none, the element is gone, or the window it was asked
+/// for closed. Refuses immediately with `secret_protected` if the window may still show a secret.
 pub fn wait_for_element(session: &str, params: &Value) -> Reply {
     let id = params["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let role = params["role"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
@@ -2635,21 +2659,26 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
     }
     let interactive = params["interactive"] == true;
     let include_hidden = params["include_hidden"] == true;
+    let absent = params["absent"] == true;
     let window_id = params["window"].as_u64();
     let timeout_s = parse_wait_timeout(&params["timeout"])?;
+    let gone = |started: Instant| json!({ "success": true, "absent": true, "waited_ms": started.elapsed().as_millis() as u64 });
 
     zbus::block_on(async {
         let started = Instant::now();
         let overall_deadline = started + Duration::from_secs_f64(timeout_s);
         let mut a11y = SessionA11y::connect(session, false).await?;
-
         loop {
+            // Whether the search saw the whole tree: only then does finding nothing mean there is nothing.
+            let complete;
             let now = Instant::now();
             let remaining = overall_deadline.saturating_duration_since(now);
             a11y.deadline = now + remaining.clamp(Duration::from_millis(500), ACTION_DEADLINE);
 
             let window = match a11y.action_window(params, Access::Read) {
                 Ok(w) => w,
+                // The window it was asked for closed, and what was in it with it.
+                Err(err) if absent && window_id.is_some() && err.code == "not_found" => return Ok(gone(started)),
                 Err(_) if now < overall_deadline => {
                     std::thread::sleep(WAIT_POLL.min(remaining));
                     a11y.refresh(session)?;
@@ -2665,28 +2694,32 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
                     return Err(Failure::new("invalid_params", format!("invalid element id {id_str:?}")));
                 };
                 match a11y.window_for_node(&bus, &path, window_id).await {
-                    Ok((w, frame_origin)) => {
+                    Ok((w, place)) => {
                         a11y.check_pin(params, &w, Access::Read)?;
                         check_pages_gone(&mut a11y, session, &w).await?;
-                        read_node(&a11y, &w, frame_origin, &bus, &path, DEFAULT_MAX_TEXT)
-                            .await
-                            .filter(|n| include_hidden || n.states.is_visible())
-                            .map(|n| (w, n))
+                        let node = read_node(&a11y, &w, place, &bus, &path, DEFAULT_MAX_TEXT).await;
+                        complete = node.is_some() || a11y.attached(&bus, &path).await == Some(false);
+                        node.filter(|n| include_hidden || n.states.is_visible()).map(|n| (w, n))
                     }
                     Err(err) if matches!(err.code, "secret_protected" | "ambiguous_window" | "invalid_params") => {
                         return Err(err);
                     }
-                    Err(_) => None,
+                    // Gone, or no longer in a window of the session; unclear only if there was no answer in time.
+                    Err(err) => {
+                        complete = err.code != "timeout";
+                        None
+                    }
                 }
             } else {
                 match a11y.frame_for_window(&window).await {
-                    Ok(Some((fbus, fpath, frame_origin))) => {
+                    Ok(Some((fbus, fpath, place))) => {
                         let mut visited = 0usize;
                         let mut seen = HashSet::new();
-                        find_first_matching(
+                        let mut cut = false;
+                        let found = find_first_matching(
                             &a11y,
                             &window,
-                            frame_origin,
+                            place,
                             &fbus,
                             &fpath,
                             0,
@@ -2696,43 +2729,61 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
                             include_hidden,
                             &mut visited,
                             &mut seen,
+                            &mut cut,
                         )
-                        .await
-                        .map(|n| (window.clone(), n))
+                        .await;
+                        complete = !cut;
+                        found.map(|n| (window.clone(), n))
                     }
-                    Ok(None) => None,
+                    Ok(None) => {
+                        complete = false;
+                        None
+                    }
                     Err(err) if err.code == "ambiguous_window" => return Err(err),
-                    Err(_) => None,
+                    Err(_) => {
+                        complete = false;
+                        None
+                    }
                 }
             };
 
-            if let Some((win, node)) = found {
-                a11y.refresh(session)?;
-                a11y.deadline = Instant::now() + VERIFY_DEADLINE;
-                check_pages_gone(&mut a11y, session, &win).await?;
-                let serials: Vec<u64> = a11y.guards_of(&win).iter().map(|g| g.serial).collect();
-                if !serials.is_empty() {
-                    to_session(session, json!({ "action": "secret_guard_lift", "serials": serials }))?;
+            match found {
+                None if absent && complete => return Ok(gone(started)),
+                Some((win, node)) if !absent => {
+                    a11y.refresh(session)?;
+                    a11y.deadline = Instant::now() + VERIFY_DEADLINE;
+                    check_pages_gone(&mut a11y, session, &win).await?;
+                    let serials: Vec<u64> = a11y.guards_of(&win).iter().map(|g| g.serial).collect();
+                    if !serials.is_empty() {
+                        to_session(session, json!({ "action": "secret_guard_lift", "serials": serials }))?;
+                    }
+                    let waited_ms = started.elapsed().as_millis() as u64;
+                    return Ok(json!({
+                        "success": true,
+                        "element": node.to_json(None),
+                        "window": win.summary(),
+                        "waited_ms": waited_ms,
+                    }));
                 }
-                let waited_ms = started.elapsed().as_millis() as u64;
-                return Ok(json!({
-                    "success": true,
-                    "element": node.to_json(None),
-                    "window": win.summary(),
-                    "waited_ms": waited_ms,
-                }));
+                _ => {}
             }
 
             if Instant::now() >= overall_deadline {
-                return Err(Failure::new(
-                    "timeout",
-                    format!(
-                        "no matching element appeared within {timeout_s} s (id={:?}, role={:?}, name={:?})",
-                        id.as_deref().unwrap_or("*"),
-                        role.as_deref().unwrap_or("*"),
-                        name.as_deref().unwrap_or("*"),
+                let what = format!(
+                    "(id={:?}, role={:?}, name={:?})",
+                    id.as_deref().unwrap_or("*"),
+                    role.as_deref().unwrap_or("*"),
+                    name.as_deref().unwrap_or("*"),
+                );
+                let message = match (absent, complete) {
+                    (false, _) => format!("no matching element appeared within {timeout_s} s {what}"),
+                    (true, true) => format!("a matching element is still there after {timeout_s} s {what}"),
+                    (true, false) => format!(
+                        "could not tell within {timeout_s} s that no matching element is left {what}: the accessibility \
+                         tree did not answer in full"
                     ),
-                ));
+                };
+                return Err(Failure::new("timeout", message));
             }
             let sleep_for = WAIT_POLL.min(overall_deadline.saturating_duration_since(Instant::now()));
             if !sleep_for.is_zero() {
@@ -2846,6 +2897,296 @@ pub fn wait_for_value(session: &str, params: &Value) -> Reply {
             }
             a11y.refresh(session)?;
         }
+    })
+}
+
+/// The states `wait_for_state` waits for, as agents name them.
+pub const WAITABLE_STATES: &[(&str, u32)] = &[
+    ("checked", STATE_CHECKED),
+    ("selected", STATE_SELECTED),
+    ("enabled", STATE_ENABLED),
+    ("focused", STATE_FOCUSED),
+    ("expanded", STATE_EXPANDED),
+    ("pressed", STATE_PRESSED),
+    ("editable", STATE_EDITABLE),
+    ("busy", STATE_BUSY),
+    ("indeterminate", STATE_INDETERMINATE),
+    ("invalid", STATE_INVALID_ENTRY),
+    ("visible", STATE_SHOWING),
+];
+
+/// Short summary of an element for replies: without its name where its window may show a secret.
+fn summary(a11y: &SessionA11y, window: &WindowInfo, node: &NodeData) -> Value {
+    if a11y.guards_of(window).is_empty() {
+        json!({ "id": node.id, "role": node.role, "name": node.name, "rect": node.rect })
+    } else {
+        json!({ "id": node.id, "role": node.role, "rect": node.rect })
+    }
+}
+
+/// Waits until an element (by `id` or `role`/`name`) has `state` (`value`: true, the default) or has not (false):
+/// checked, selected, enabled, focused, expanded …
+pub fn wait_for_state(session: &str, params: &Value) -> Reply {
+    let state = params["state"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    let Some(&(state_name, bit)) = WAITABLE_STATES.iter().find(|(name, _)| *name == state) else {
+        let names: Vec<&str> = WAITABLE_STATES.iter().map(|(name, _)| *name).collect();
+        return Err(Failure::new("invalid_params", format!("state must be one of {}", names.join(", "))));
+    };
+    let wanted = match &params["value"] {
+        Value::Null => true,
+        Value::Bool(b) => *b,
+        _ => return Err(Failure::from("value must be a boolean")),
+    };
+    let timeout_s = parse_wait_timeout(&params["timeout"])?;
+    zbus::block_on(async {
+        let started = Instant::now();
+        let overall_deadline = started + Duration::from_secs_f64(timeout_s);
+        let mut a11y = SessionA11y::connect(session, false).await?;
+        let mut last: Option<StateSet> = None;
+        loop {
+            let now = Instant::now();
+            a11y.deadline = now + overall_deadline.saturating_duration_since(now).clamp(Duration::from_millis(500), ACTION_DEADLINE);
+            let resolved = match a11y.action_window(params, Access::Read) {
+                Ok(window) => {
+                    check_pages_gone(&mut a11y, session, &window).await?;
+                    match resolve_element(&mut a11y, params, Prefer::Interactive, Access::Read).await {
+                        Ok(pair) => Some(pair),
+                        Err(err) if matches!(err.code, "invalid_params" | "ambiguous_window" | "secret_protected") => {
+                            return Err(err);
+                        }
+                        Err(_) => None,
+                    }
+                }
+                Err(err) if now >= overall_deadline => return Err(err),
+                Err(_) => None,
+            };
+            if let Some((window, node)) = resolved {
+                check_pages_gone(&mut a11y, session, &window).await?;
+                if node.states.has(bit) == wanted {
+                    return Ok(json!({
+                        "success": true,
+                        "element": summary(&a11y, &window, &node),
+                        "state": state_name,
+                        "value": wanted,
+                        "states": node.states.names(),
+                        "waited_ms": started.elapsed().as_millis() as u64,
+                    }));
+                }
+                last = Some(node.states);
+            }
+            if Instant::now() >= overall_deadline {
+                let seen = match last {
+                    Some(states) => format!("; its states: {}", states.names().join(", ")),
+                    None => "; no matching element was found".into(),
+                };
+                let not = if wanted { "" } else { "not " };
+                return Err(Failure::new("timeout", format!("the element was not {not}{state_name} within {timeout_s} s{seen}")));
+            }
+            std::thread::sleep(WAIT_POLL.min(overall_deadline.saturating_duration_since(Instant::now())));
+            a11y.refresh(session)?;
+        }
+    })
+}
+
+/// Roles of the options in a list or a combo box.
+fn is_option_role(role: &str) -> bool {
+    matches!(role, "list item" | "menu item" | "check menu item" | "radio menu item" | "tree item" | "option")
+}
+
+/// An option of a list: where it is in the tree, its name, its parent, and its place among its parent's children
+/// and among all options.
+struct ListOption {
+    bus: String,
+    path: String,
+    name: String,
+    parent: (String, String),
+    in_parent: i32,
+    ordinal: i32,
+}
+
+/// The options of a list or a combo box (a `<select>` has them in a hidden menu), shown or not, at most 500.
+async fn list_options(a11y: &SessionA11y, bus: &str, path: &str) -> Vec<ListOption> {
+    let mut options = Vec::new();
+    let mut queue = vec![((bus.to_string(), path.to_string()), 0usize)];
+    let mut visited = 0;
+    while let Some(((pbus, ppath), depth)) = queue.pop() {
+        let children = a11y.get_children_capped(&pbus, &ppath, MAX_CHILDREN_PER_NODE).await.list;
+        let mut later = Vec::new();
+        for (index, (cbus, cpath)) in children.into_iter().enumerate() {
+            visited += 1;
+            if visited > 2000 || options.len() >= 500 || a11y.is_expired() {
+                return options;
+            }
+            let Some(role) = a11y.get_role_name(&cbus, &cpath).await else { continue };
+            if is_option_role(&role) {
+                let name = a11y.get_name(&cbus, &cpath).await.unwrap_or_default().trim().to_string();
+                let ordinal = options.len() as i32;
+                options.push(ListOption {
+                    bus: cbus,
+                    path: cpath,
+                    name,
+                    parent: (pbus.clone(), ppath.clone()),
+                    in_parent: index as i32,
+                    ordinal,
+                });
+            } else if depth < 3 && !role.contains("separator") {
+                later.push(((cbus, cpath), depth + 1));
+            }
+        }
+        // Depth first, in order.
+        queue.extend(later.into_iter().rev());
+    }
+    options
+}
+
+/// Whether `option` is the one chosen in `list`: it has the state, and the list says so where it says (a `<select>`).
+async fn option_chosen(a11y: &SessionA11y, list: &NodeData, option: &ListOption) -> bool {
+    a11y.get_states(&option.bus, &option.path).await.has(STATE_SELECTED)
+        && chosen_option(a11y, &list.bus, &list.path).await.is_none_or(|shown| shown == option.name)
+}
+
+/// Chooses an option (`option` by name: exact, ignoring case, else the first that starts with it, else contains it;
+/// or `option_index`) in a list or combo box by id or role/name: through the list's AT-SPI `Selection`, the option's
+/// action (Chromium's `select`), or its parent's `Selection`; and checks that the list then shows it.
+pub fn select_option(session: &str, params: &Value) -> Reply {
+    let wanted_name = params["option"].as_str().map(|s| s.trim().to_lowercase());
+    let wanted_index = params["option_index"].as_u64();
+    if wanted_name.is_none() == wanted_index.is_none() {
+        return Err(Failure::from("select_option needs option (a name) or option_index"));
+    }
+    zbus::block_on(async {
+        let mut a11y = SessionA11y::connect(session, true).await?;
+        let (window, node) = resolve_element(&mut a11y, params, Prefer::Choice, Access::Write).await?;
+        let options = list_options(&a11y, &node.bus, &node.path).await;
+        let tainted = !a11y.guards_of(&window).is_empty();
+        let pick = match (&wanted_name, wanted_index) {
+            (_, Some(index)) => options.iter().find(|o| o.ordinal as u64 == index),
+            (Some(name), None) => {
+                let lower = |o: &&ListOption| o.name.to_lowercase();
+                options
+                    .iter()
+                    .find(|o| lower(o) == *name)
+                    .or_else(|| options.iter().find(|o| lower(o).starts_with(name.as_str())))
+                    .or_else(|| options.iter().find(|o| lower(o).contains(name.as_str())))
+            }
+            (None, None) => None,
+        };
+        let Some(option) = pick else {
+            let mut message = format!("no such option in the {} ({} options", node.role, options.len());
+            if !tainted && !options.is_empty() {
+                let names: Vec<&str> = options.iter().take(20).map(|o| o.name.as_str()).collect();
+                message.push_str(&format!(": {}", names.join(", ")));
+            }
+            message.push(')');
+            return Err(Failure::new("not_found", message));
+        };
+        let mut reply = json!({ "success": true, "element": summary(&a11y, &window, &node), "option": option.name, "index": option.ordinal });
+        if tainted {
+            reply["option"] = Value::Null;
+        }
+        if option_chosen(&a11y, &node, option).await {
+            reply["method"] = json!("none");
+            return Ok(reply);
+        }
+        let has = |ifaces: &[String], iface: &str| ifaces.iter().any(|i| i == iface);
+        let option_ifaces = a11y.get_interfaces(&option.bus, &option.path).await;
+        let parent_ifaces = a11y.get_interfaces(&option.parent.0, &option.parent.1).await;
+        let mut tried = Vec::new();
+        for method in ["selection", "action", "parent_selection"] {
+            let done = match method {
+                // GTK's combo box chooses its n-th item so.
+                "selection" if has(&node.interfaces, IFACE_SELECTION) => {
+                    let index = if option.parent == (node.bus.clone(), node.path.clone()) { option.in_parent } else { option.ordinal };
+                    a11y.call::<_, bool>(&node.bus, &node.path, IFACE_SELECTION, "SelectChild", &(index,)).await
+                }
+                // Chromium's options of a <select> have `select`.
+                "action" if has(&option_ifaces, IFACE_ACTION) => {
+                    let actions = a11y.get_actions(&option.bus, &option.path).await;
+                    let wanted = ["select", "click", "activate", "press"];
+                    let index = wanted
+                        .iter()
+                        .find_map(|w| actions.iter().position(|a| a.eq_ignore_ascii_case(w)))
+                        .or_else(|| actions.first().filter(|a| a.is_empty()).map(|_| 0));
+                    match index {
+                        Some(i) => a11y.do_action(&option.bus, &option.path, i as i32).await.ok(),
+                        None => None,
+                    }
+                }
+                "parent_selection" if option.parent != (node.bus.clone(), node.path.clone()) && has(&parent_ifaces, IFACE_SELECTION) => {
+                    a11y.call::<_, bool>(&option.parent.0, &option.parent.1, IFACE_SELECTION, "SelectChild", &(option.in_parent,)).await
+                }
+                _ => continue,
+            };
+            tried.push(method);
+            if done != Some(true) {
+                continue;
+            }
+            // The list shows it once the app took it: a browser's renderer, or GTK's main loop.
+            let until = Instant::now() + Duration::from_millis(1500);
+            a11y.deadline = until + Duration::from_millis(500);
+            while Instant::now() < until {
+                if option_chosen(&a11y, &node, option).await {
+                    reply["method"] = json!(method);
+                    return Ok(reply);
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+        if tried.is_empty() {
+            return Err(Failure::new("failed", format!("the {} offers no way to choose an option through accessibility", node.role)));
+        }
+        Err(Failure::new(
+            "failed",
+            format!("the option was asked for ({}), but the {} did not show it as chosen within 1.5 s", tried.join(", "), node.role),
+        ))
+    })
+}
+
+/// Whether an element is on the screen: its middle on it, and shown (Chromium takes that away from what is scrolled
+/// out of its page or a box in it).
+fn on_screen(rect: Option<[i32; 4]>, states: StateSet, screen: (i32, i32)) -> bool {
+    center_on_screen(rect, screen).is_some() && states.has(STATE_SHOWING)
+}
+
+/// Scrolls an element (by `id` or `role`/`name`) into view: AT-SPI `Component.ScrollTo`, else by giving it the focus;
+/// checks that it is on the screen then, and gives its new rect.
+pub fn scroll_into_view(session: &str, params: &Value) -> Reply {
+    // AT-SPI's ATSPI_SCROLL_ANYWHERE.
+    const ANYWHERE: u32 = 6;
+    zbus::block_on(async {
+        let mut a11y = SessionA11y::connect(session, true).await?;
+        let mut params = params.clone();
+        params["include_hidden"] = json!(true);
+        let (window, node) = resolve_element(&mut a11y, &params, Prefer::Interactive, Access::Write).await?;
+        let mut reply = json!({ "success": true, "element": summary(&a11y, &window, &node) });
+        if on_screen(node.rect, node.states, a11y.screen) {
+            reply["method"] = json!("none");
+            return Ok(reply);
+        }
+        let has_component = node.interfaces.iter().any(|i| i == IFACE_COMPONENT);
+        for method in ["scroll_to", "focus"] {
+            let done = match method {
+                "scroll_to" if has_component => a11y.call::<_, bool>(&node.bus, &node.path, IFACE_COMPONENT, "ScrollTo", &(ANYWHERE,)).await,
+                "focus" if has_component && node.states.has(STATE_FOCUSABLE) => a11y.grab_focus(&node.bus, &node.path).await.ok(),
+                _ => continue,
+            };
+            if done != Some(true) {
+                continue;
+            }
+            let until = Instant::now() + Duration::from_millis(1500);
+            a11y.deadline = until + Duration::from_millis(500);
+            while Instant::now() < until {
+                let rect = a11y.get_extents(&node.bus, &node.path).await.and_then(|ext| a11y.map_rect(&window, node.place, ext));
+                let states = a11y.get_states(&node.bus, &node.path).await;
+                if on_screen(rect, states, a11y.screen) {
+                    reply["element"]["rect"] = json!(rect);
+                    reply["method"] = json!(method);
+                    return Ok(reply);
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+        Err(Failure::new("failed", "could not scroll the element into view: it is still off the screen"))
     })
 }
 

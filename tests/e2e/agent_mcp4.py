@@ -200,6 +200,273 @@ def dialogs(mcp):
     mcp.call("i3_command", command=f"[con_id={editor}] kill")
 
 
+FORM_PAGE = """<!doctype html><meta charset=utf-8><title>form-test</title>
+<body style="margin:0;font:16px sans-serif;background:#fff">
+<canvas id="bits" width="320" height="20" style="display:block"></canvas>
+<div id="status" role="status" aria-label="counter">0</div>
+<div style="display:flex;gap:20px;margin:20px 0 0 20px">
+<div style="width:420px;display:flex;flex-direction:column;gap:12px;align-items:flex-start">
+<label>Dropdown (select)<select id="fruit"><option>Apple</option><option>Banana</option><option>Cherry</option></select></label>
+<label><input type="checkbox" id="agree"> Agree</label>
+<button id="later" disabled>Later</button>
+<button id="go" style="width:200px;height:60px;background:#00ff00;border:0;color:#00ff00">Go</button>
+<div id="spinner" role="progressbar" aria-label="Loading">loading</div>
+</div>
+<textarea id="area" aria-label="editor" spellcheck="false" style="width:600px;height:200px;font:14px monospace"></textarea>
+</div>
+<div style="height:3000px"></div>
+<button id="far">Far away</button>
+<script>
+const ctx = document.getElementById('bits').getContext('2d');
+const area = document.getElementById('area');
+function drawBits(n) { for (let i = 0; i < 16; i++) { ctx.fillStyle = ((n >> i) & 1) ? '#00ffff' : '#ff00ff'; ctx.fillRect(i * 20, 0, 20, 20); } }
+drawBits(0);
+let keys = 0, heavy = 0;
+document.getElementById('fruit').addEventListener('change', (e) => { document.title = 'fruit:' + e.target.value; });
+document.getElementById('go').addEventListener('click', () => { document.title = 'clicked'; });
+document.getElementById('far').addEventListener('click', () => { document.title = 'far clicked'; });
+area.addEventListener('input', () => drawBits(area.value.length));
+// Letters on the page (not in the text area): x changes things a moment later, h makes keys take 1.5 ms each, r
+// counts keys from 0 again. (Function keys are the browser's: F6 moves the focus, F7 asks about caret browsing.)
+document.addEventListener('keydown', (e) => {
+  if (e.target === area) {
+    return;
+  } else if (e.key === 'x') {
+    setTimeout(() => {
+      document.getElementById('later').disabled = false;
+      document.getElementById('agree').checked = true;
+      document.getElementById('spinner').remove();
+    }, 300);
+  } else if (e.key === 'h' || e.key === 'r') {
+    heavy = e.key === 'h' ? 1.5 : heavy; keys = 0; drawBits(0); document.getElementById('status').textContent = 'K0';
+  } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    keys++; drawBits(keys); document.getElementById('status').textContent = 'K' + keys;
+    const t = performance.now(); while (performance.now() - t < heavy) {}
+  }
+});
+</script></body>"""
+
+
+def decode_bits(raw):
+    """The number the page draws as 16 cyan (1) and magenta (0) squares at its top left, as the picture shows it."""
+    img = next((c for c in raw.get("content", []) if c.get("type") == "image"), None)
+    if not img:
+        return None
+    im = Image.open(io.BytesIO(base64.b64decode(img["data"]))).convert("RGB")
+    strip = None
+    for y in range(0, min(im.height, 300)):
+        r, g, b = im.getpixel((12, y))
+        if (r < 40 and g > 200 and b > 200) or (r > 200 and g < 40 and b > 200):
+            strip = y + 8
+            break
+    if strip is None:
+        return None
+    x0 = next((x for x in range(0, 100) if (lambda p: (p[0] < 40 and p[1] > 200 and p[2] > 200) or (p[0] > 200 and p[1] < 40 and p[2] > 200))(im.getpixel((x, strip)))), 0)
+    value = 0
+    for i in range(16):
+        r, g, b = im.getpixel((x0 + i * 20 + 10, strip))
+        if r < 80 and g > 180 and b > 180:
+            value |= 1 << i
+    return value
+
+
+def picture(raw):
+    img = next((c for c in raw.get("content", []) if c.get("type") == "image"), None)
+    return Image.open(io.BytesIO(base64.b64decode(img["data"]))).convert("RGB") if img else None
+
+
+def title_of(mcp, wid):
+    return next((w.get("title") for w in windows(mcp) if w["id"] == wid), None)
+
+
+def open_form(mcp):
+    url = serve(FORM_PAGE)
+    mcp.call("launch", command=f"chromium --no-sandbox --test-type --no-first-run --force-renderer-accessibility {url}")
+    check("Chromium opens the form", wait_for(lambda: find_win(mcp, contains="form-test") is not None, 30), True)
+    win = find_win(mcp, contains="form-test")
+    mcp.call("i3_command", command=f"[con_id={win['id']}] focus")
+    check("the form is in the accessibility tree",
+          mcp.call("wait_for_element", role="button", name="Go", timeout=15).get("success"), True)
+    return win["id"]
+
+
+def coordinates(mcp, chromium):
+    """Page elements are where the picture shows them, also when the session is drawn at a scale."""
+    print("== coordinates: Chromium page elements in screenshot pixels")
+    go = next((e for e in mcp.call("elements", role="button", name="Go").get("elements", []) if e["name"] == "Go"), None)
+    check("the Go button is listed", go is not None, True)
+    if not go:
+        return
+    x, y, w, h = go["rect"]
+    print(f"     Go rect {go['rect']}")
+    check("its size is the page's 200x60", (abs(w - 200) <= 3, abs(h - 60) <= 3), (True, True))
+    center = [x + w // 2, y + h // 2]
+    shot = picture(mcp.call_raw("screenshot", settle="input"))
+    px = shot.getpixel(tuple(center)) if shot else None
+    check("the picture shows the button at its middle", bool(px) and px[0] < 60 and px[1] > 200 and px[2] < 60, True)
+    r = mcp.call("left_click", coordinate=center)
+    check("clicking its middle works", r.get("success"), True)
+    check("the page got the click", wait_for(lambda: title_of(mcp, chromium) == "clicked - Chromium", 5), True)
+
+
+def choices(mcp, chromium):
+    """<select>: its value, select_option, wait_for_state, wait_for_element absent, scroll_into_view, document."""
+    print("== choices: select value and select_option, states, absent, scroll_into_view, document")
+    r = mcp.call("wait_for_value", name="Dropdown (select)", equals="Apple", timeout=5)
+    check("wait_for_value by name reads the <select>, not its label",
+          (r.get("success"), (r.get("element") or {}).get("role")), (True, "combo box"))
+    combo = next((e for e in mcp.call("elements", role="combo box").get("elements", [])), None)
+    if combo:
+        r = mcp.call("wait_for_value", id=combo["id"], equals="Apple", timeout=5)
+        check("wait_for_value by id of the <select>", (r.get("success"), r.get("value")), (True, "Apple"))
+    r = mcp.call("select_option", name="Dropdown (select)", option="cherry")
+    check("select_option chooses Cherry", (r.get("success"), r.get("option")), (True, "Cherry"))
+    check("the page saw the change", wait_for(lambda: title_of(mcp, chromium) == "fruit:Cherry - Chromium", 5), True)
+    r = mcp.call("batch", actions=[
+        {"action": "select_option", "role": "combo box", "name": "Dropdown", "option_index": 1},
+        {"action": "wait_for_value", "role": "combo box", "name": "Dropdown", "equals": "Banana", "timeout": 5},
+    ])
+    check("select_option by index in a batch, then wait_for_value", r.get("success"), True)
+    r = mcp.call("select_option", name="Dropdown (select)", option="Durian")
+    check("select_option of a missing option: not_found with the options",
+          (r.get("code"), "Apple" in (r.get("error") or "")), ("not_found", True))
+
+    r = mcp.call("wait_for_state", role="check box", name="Agree", state="checked", value=False, timeout=1)
+    check("wait_for_state: not checked yet", r.get("success"), True)
+    r = mcp.call("batch", actions=[
+        {"action": "left_click", "coordinate": [1100, 700]},
+        {"action": "key", "text": "x"},
+        {"action": "wait_for_state", "role": "button", "name": "Later", "state": "enabled", "timeout": 5},
+        {"action": "wait_for_state", "role": "check box", "name": "Agree", "state": "checked", "timeout": 5},
+        {"action": "wait_for_element", "role": "progress bar", "name": "Loading", "absent": True, "timeout": 5},
+    ])
+    check("wait_for_state enabled and checked, wait_for_element absent", (r.get("success"), r.get("code")), (True, None))
+    states = [x for x in r.get("results", []) if x.get("action") == "wait_for_state"]
+    check("their waits are in the compact results", [x.get("state") for x in states], ["enabled", "checked"])
+    check("the click and key are not", [x.get("action") for x in r.get("results", [])],
+          ["wait_for_state", "wait_for_state", "wait_for_element"])
+    r = mcp.call("wait_for_element", role="button", name="Go", absent=True, timeout=0.3)
+    check("absent: an element that stays fails with timeout", (r.get("success"), r.get("code")), (False, "timeout"))
+    r = mcp.call("wait_for_state", role="button", name="Go", state="focused", timeout=0.2)
+    check("wait_for_state that never comes: timeout with the states", (r.get("code"), "states" in (r.get("error") or "")),
+          ("timeout", True))
+
+    far = next((e for e in mcp.call("elements", role="button", name="Far away").get("elements", [])), None)
+    check("the button below the page is off the screen", bool(far) and (far.get("rect") or [0, 9999])[1] > 800, True)
+    r = mcp.call("scroll_into_view", role="button", name="Far away")
+    rect = (r.get("element") or {}).get("rect") or [0, 0, 0, 0]
+    check("scroll_into_view brings it on the screen", (r.get("success"), 0 <= rect[1] + rect[3] // 2 < 800), (True, True))
+    mcp.call("left_click", coordinate=[rect[0] + rect[2] // 2, rect[1] + rect[3] // 2])
+    check("and it is where it says", wait_for(lambda: title_of(mcp, chromium) == "far clicked - Chromium", 5), True)
+    mcp.call("key", text="ctrl+Home")
+
+    page = mcp.call("elements", document=True, role="button")
+    names = [e["name"] for e in page.get("elements", [])]
+    check("elements document: the page's buttons only", ("Go" in names, "Reload" in names), (True, False))
+    all_names = [e["name"] for e in mcp.call("elements", role="button").get("elements", [])]
+    check("elements without document: also the browser's", "Reload" in all_names, True)
+
+    form_out = os.path.join(WORK, "form")
+    mcp.call("launch", command=f"python3 /src/tests/e2e/form_gtk.py gtk-form {form_out}")
+    check("GTK form opens", wait_for(lambda: find_win(mcp, title="gtk-form") is not None), True)
+    mcp.call("i3_command", command='[title="^gtk-form$"] focus')
+    r = mcp.call("select_option", role="combo box", option="Banana")
+    check("select_option in a GTK combo box", (r.get("success"), r.get("option")), (True, "Banana"))
+    check("GTK took it", wait_for(lambda: (read(form_out) or "").startswith("Banana"), 5), True)
+    r = mcp.call("wait_for_value", role="combo box", equals="Banana", timeout=5)
+    check("wait_for_value reads the GTK combo box", r.get("success"), True)
+    mcp.call("i3_command", command='[title="^gtk-form$"] kill')
+    mcp.call("i3_command", command=f"[con_id={chromium}] focus")
+
+
+def typing(mcp, chromium):
+    """Text that replaces a selection is confirmed; many keys into a browser never claim settled: true too early."""
+    print("== typing: selection replaced, key bursts into a busy page")
+    mcp.call("batch", actions=[
+        {"action": "focus_element", "role": "entry", "name": "editor"},
+        {"action": "key", "text": "ctrl+a"},
+        {"action": "type", "text": "a" * 2000},
+        {"action": "wait_for_value", "role": "entry", "name": "editor", "length": 2000, "timeout": 10},
+    ])
+    t0 = time.monotonic()
+    raw = mcp.call_raw("batch", actions=[{"action": "key", "text": "ctrl+a"}, {"action": "type", "text": "b" * 1000}],
+                       screenshot=True, settle="input")
+    took = (time.monotonic() - t0) * 1000
+    r = raw["structuredContent"]
+    shown = decode_bits(raw)
+    print(f"     1000 over a selection of 2000: {took:.0f} ms settled={r.get('settled')} reason={r.get('settle_reason')} shown={shown}")
+    check("1000 characters over a selection of 2000: settled, showing 1000, under 1.2 s",
+          (r.get("settled"), shown, took < 1200), (True, 1000, True))
+    raw = mcp.call_raw("batch", actions=[
+        {"action": "key", "text": "shift+Left", "repeat": 10}, {"action": "type", "text": "0123456789"},
+    ], screenshot=True, settle="input")
+    r = raw["structuredContent"]
+    check("10 characters over a selection of 10: settled, showing 1000",
+          (r.get("settled"), decode_bits(raw)), (True, 1000))
+
+    # Keys go to the page body: a busy page (1.5 ms a key) draws nothing while its renderer works through them.
+    mcp.call("left_click", coordinate=[1100, 700])
+    for n, mode in [(10, "input"), (1000, "input"), (1000, "reaction")]:
+        mcp.call("batch", actions=[{"action": "key", "text": "h"},
+                                   {"action": "wait_for_value", "role": "status", "equals": "K0", "timeout": 5}])
+        raw = mcp.call_raw("batch", actions=[{"action": "key", "text": "Right" if i % 2 else "Left"} for i in range(n)],
+                           screenshot=True, settle=mode)
+        r = raw["structuredContent"]
+        shown = decode_bits(raw)
+        print(f"     {n} keys {mode}: settled={r.get('settled')} reason={r.get('settle_reason')} waited={r.get('waited_ms')} shown={shown}")
+        check(f"{n} keys into a busy page ({mode}): settled only if the picture shows {n}",
+              (not r.get("settled")) or shown == n, True)
+        if n > 16:
+            check(f"{n} keys ({mode}): renderer_unconfirmed", (r.get("settled"), r.get("settle_reason")),
+                  (False, "renderer_unconfirmed"))
+        else:
+            check(f"{n} keys ({mode}): settled", r.get("settled"), True)
+        check(f"{n} keys: the page got them all",
+              mcp.call("wait_for_value", role="status", equals=f"K{n}", timeout=20).get("success"), True)
+
+
+def batches(mcp, chromium):
+    """Compact results by default, optional steps."""
+    print("== batches: compact by default, optional steps")
+    r = mcp.call("batch", actions=[
+        {"action": "key", "text": "r"},
+        {"action": "wait_for_value", "role": "status", "equals": "K0", "timeout": 5},
+        {"action": "expect_focus", "window_id": chromium},
+        {"action": "i3_command", "command": "nop"},
+    ])
+    check("compact by default: only the wait's result",
+          (r.get("success"), r.get("compact"), r.get("done"), [x.get("action") for x in r.get("results", [])]),
+          (True, True, 4, ["wait_for_value"]))
+    r = mcp.call("batch", compact=False, actions=[{"action": "key", "text": "r"}, {"action": "i3_command", "command": "nop"}])
+    check("compact: false lists every step", (r.get("success"), len(r.get("results", []))), (True, 2))
+    r = mcp.call("batch", actions=[
+        {"action": "click_element", "role": "button", "name": "Accept cookies", "optional": True},
+        {"action": "wait_for_element", "role": "dialog", "name": "Cookies", "timeout": 0.2, "optional": True},
+        {"action": "key", "text": "r"},
+    ])
+    check("optional steps that find nothing are skipped",
+          (r.get("success"), r.get("done"), r.get("skipped"), [x.get("skipped") for x in r.get("results", [])]),
+          (True, 1, 2, [True, True]))
+    r = mcp.call("batch", actions=[
+        {"action": "click_element", "role": "button", "name": "Accept cookies"},
+        {"action": "key", "text": "r"},
+    ])
+    check("the same step without optional stops the batch", (r.get("success"), r.get("code"), r.get("failed_at")),
+          (False, "not_found", 0))
+    r = mcp.call("batch", actions=[{"action": "key", "text": "r", "optional": "yes"}])
+    check("optional must be a boolean", r.get("code"), "invalid_params")
+
+
+def chromium_sections(mcp):
+    if not any(wanted(s) for s in ("coordinates", "choices", "typing", "batches")):
+        return
+    chromium = open_form(mcp)
+    for name, section in [("coordinates", coordinates), ("choices", choices), ("typing", typing), ("batches", batches)]:
+        if wanted(name):
+            section(mcp, chromium)
+    mcp.call("i3_command", command=f"[con_id={chromium}] kill")
+
+
 def main():
     mcp = Mcp()
     try:
@@ -207,9 +474,9 @@ def main():
         check("session starts", started.get("success"), True)
         if not started.get("success"):
             return
-        for name, section in [("dialogs", dialogs)]:
-            if wanted(name):
-                section(mcp)
+        if wanted("dialogs"):
+            dialogs(mcp)
+        chromium_sections(mcp)
         mcp.call("session_stop", name=SESSION)
     finally:
         mcp.close()

@@ -237,6 +237,7 @@ pub const ACTIONS: &[Action] = &[
             "name": { "type": "string", "description": "filter by name, description, or text (case-insensitive substring)" },
             "interactive": { "type": "boolean", "description": "only return interactive/focusable/editable elements" },
             "tree": { "type": "boolean", "description": "return nested tree with children instead of a flat list" },
+            "document": { "type": "boolean", "description": "only the web page shown (its document), without the browser's own tabs, toolbar and menus" },
             "include_hidden": { "type": "boolean", "description": "include elements that are not currently visible/showing" },
             "max_elements": { "type": "integer", "description": "maximum elements to return (default 100, max 500)" },
             "max_depth": { "type": "integer", "description": "maximum tree depth (default 20, max 64)" },
@@ -345,9 +346,11 @@ pub const ACTIONS: &[Action] = &[
     Action {
         name: "wait_for_element",
         description: "Wait until an AT-SPI accessibility element matching id or role/name appears in the focused (or \
-                      specified) window. Useful inside batch after clicks or navigation instead of blind sleeps. \
-                      Refuses secret-protected windows with secret_protected.",
+                      specified) window, or with absent: true until none is left (a dialog or spinner went away). Useful \
+                      inside batch after clicks or navigation instead of blind sleeps. Refuses secret-protected windows \
+                      with secret_protected.",
         params: || json!({
+            "absent": { "type": "boolean", "description": "wait until no matching element is left (the whole tree was searched, the element is gone, or its window closed), default false" },
             "id": { "type": "string", "description": "short element id from elements" },
             "role": { "type": "string", "description": "role filter (case-insensitive substring), e.g. \"button\", \"entry\"" },
             "name": { "type": "string", "description": "name/label/text filter (case-insensitive substring)" },
@@ -378,10 +381,45 @@ pub const ACTIONS: &[Action] = &[
         required: &[],
     },
     Action {
+        name: "wait_for_state",
+        description: "Wait until an AT-SPI element (by id or role/name) has a state, or with value: false no longer has \
+                      it: checked, selected, enabled, focused, expanded, pressed, editable, busy, indeterminate, invalid, \
+                      visible. E.g. a checkbox that became checked, a button that became enabled, a menu that expanded.",
+        params: || {
+            let mut p = element_selector();
+            p["state"] = json!({ "type": "string", "enum": crate::a11y::WAITABLE_STATES.iter().map(|(name, _)| *name).collect::<Vec<_>>() });
+            p["value"] = json!({ "type": "boolean", "description": "true (default): until it has the state; false: until it has not" });
+            p["include_hidden"] = json!({ "type": "boolean", "description": "also elements that are not shown (the options of a closed list)" });
+            p["timeout"] = json!({ "type": "number", "description": "seconds to wait, default 5" });
+            p
+        },
+        required: &["state"],
+    },
+    Action {
+        name: "select_option",
+        description: "Choose an option in a dropdown (<select>, GTK combo box) or list by its name or index, through \
+                      AT-SPI, without opening it; checks that the list then shows it. The list by id or role/name, e.g. \
+                      {\"role\": \"combo box\", \"name\": \"Country\", \"option\": \"Poland\"}.",
+        params: || {
+            let mut p = element_selector();
+            p["option"] = json!({ "type": "string", "description": "the option's name: exact (ignoring case), else the first that starts with it, else contains it" });
+            p["option_index"] = json!({ "type": "integer", "description": "0-based index of the option instead" });
+            p
+        },
+        required: &[],
+    },
+    Action {
+        name: "scroll_into_view",
+        description: "Scroll the page or list until an AT-SPI element (by id or role/name, also one off the screen) is \
+                      on the screen, and give its rect there. Then click it by coordinates or click_element.",
+        params: element_selector,
+        required: &[],
+    },
+    Action {
         name: "batch",
         description: "Run several actions in a row in one call — the fastest way to drive an app. Validates all options \
                       and actions upfront before running anything. Combine actions with wait_for_window, expect_focus, \
-                      wait_for_change (with a region), wait_for_idle, wait_for_element and wait_for_value, and end with \
+                      wait_for_change (with a region), wait_for_idle, wait_for_element, wait_for_value and wait_for_state, and end with \
                       screenshot: true or zoom to get the settled picture (with input_acked, settled, settle_reason and \
                       waited_ms). Input goes at the pace of the app: by default, if the window that received previous \
                       input disappears (closes or crashes), the batch stops with window_gone and a screenshot so nothing \
@@ -389,21 +427,23 @@ pub const ACTIONS: &[Action] = &[
                       focus switches to another existing or newly opened window continue into the new window. Pass \
                       target_window_id to strictly pin the whole batch (keyboard focus and pointer coordinates) to one \
                       window (failing with focus_changed if focus or pointer targets move elsewhere; add allow_dialogs: \
-                      true for same-process dialogs). Pass compact: true on large batches to return counts, \
-                      inspection/wait results, and errors instead of every ok entry.",
+                      true for same-process dialogs). Results are compact by default: counts, inspection/wait results, \
+                      errors and skipped steps, without plain successes of input actions (compact: false lists every \
+                      step). Give a step \"optional\": true to go on when it fails with not_found or timeout (an element \
+                      or dialog that may not be there): it is marked skipped.",
         params: || json!({
             "actions": {
                 "type": "array",
                 "description": "actions as for their own tools, with the name in \"action\": e.g. [{\"action\": \"key\", \"text\": \"ctrl+s\"}, \
                                 {\"action\": \"wait_for_window\", \"title\": \"Save As\", \"timeout\": 3}, \
                                 {\"action\": \"expect_focus\", \"title\": \"Save As\"}, {\"action\": \"type\", \"text\": \"out.txt\\n\"}]",
-                "items": { "type": "object", "properties": { "action": { "type": "string" } }, "required": ["action"] },
+                "items": { "type": "object", "properties": { "action": { "type": "string" }, "optional": { "type": "boolean", "description": "go on if this step fails with not_found or timeout" } }, "required": ["action"] },
             },
             "screenshot": { "type": "boolean", "description": "end with a screenshot once the picture settles after the last action" },
             "screenshot_scale": { "type": "number", "description": "optional scale factor 0.25-1.0 for the final screenshot (default 1.0)" },
             "zoom": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "end with this region at full resolution instead" },
             "settle": settle_param(),
-            "compact": { "type": "boolean", "description": "omit plain successful input entries from results; return counts, inspection/wait results, and errors (default false)" },
+            "compact": { "type": "boolean", "description": "default true: results without plain successes of input actions and of expect_focus, wait_for_change, wait_for_idle and i3_command; counts, inspection/wait results, errors and skipped steps stay. false: every step" },
             "target_window_id": { "type": "integer", "description": "strictly pin the whole batch (keyboard focus and pointer coordinates) to this window id; fails with focus_changed or window_gone if focus or pointer targets move elsewhere" },
             "allow_dialogs": { "type": "boolean", "description": "with target_window_id: allow focus and pointer actions on a dialog of the same process without failing with focus_changed (default false); accessibility actions then go to whichever of the two has the focus, never the window behind the dialog" },
         }),
@@ -412,7 +452,20 @@ pub const ACTIONS: &[Action] = &[
 ];
 
 /// AT-SPI actions a batch pinned to a window (`target_window_id`) keeps to it and, with `allow_dialogs`, its dialogs.
-const A11Y_PINNED: [&str; 5] = ["click_element", "focus_element", "set_text", "wait_for_element", "wait_for_value"];
+const A11Y_PINNED: [&str; 8] = [
+    "click_element", "focus_element", "set_text", "wait_for_element", "wait_for_value", "wait_for_state", "select_option",
+    "scroll_into_view",
+];
+
+/// Steps whose success compact results leave out: they only confirm that what was asked was done.
+fn only_confirms(name: &str, result: &Value) -> bool {
+    match name {
+        "wait" | "left_mouse_up" | "expect_focus" | "wait_for_change" | "i3_command" => true,
+        // `idle: false`: Return after typing went without the dialog being idle.
+        "wait_for_idle" => result["idle"] != false,
+        _ => INPUT.contains(&name),
+    }
+}
 
 /// Actions a batch may not contain: what manages sessions, and pictures, which come at its end.
 const NOT_IN_BATCH: [&str; 4] = ["batch", "screenshot", "zoom", "session_status"];
@@ -539,6 +592,9 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
         "set_text" => crate::a11y::set_text(session, params),
         "wait_for_element" => crate::a11y::wait_for_element(session, params),
         "wait_for_value" => crate::a11y::wait_for_value(session, params),
+        "wait_for_state" => crate::a11y::wait_for_state(session, params),
+        "select_option" => crate::a11y::select_option(session, params),
+        "scroll_into_view" => crate::a11y::scroll_into_view(session, params),
         "batch" => batch(session, params),
         _ => {
             request["action"] = json!(name);
@@ -1006,6 +1062,22 @@ fn check_timeout(v: &Value, max_s: f64) -> Result<(), String> {
     }
 }
 
+/// An element by id, or by role and/or name, with `index` and `window` as numbers.
+fn check_selector(name: &str, action: &Value) -> Result<(), String> {
+    let has_id = action["id"].as_str().is_some_and(|s| !s.trim().is_empty());
+    let has_role = action["role"].as_str().is_some_and(|s| !s.trim().is_empty());
+    let has_name = action["name"].as_str().is_some_and(|s| !s.trim().is_empty());
+    if !has_id && !has_role && !has_name {
+        return Err(format!("{name} needs id, or role and/or name"));
+    }
+    for key in ["index", "window"] {
+        if !action[key].is_null() && action[key].as_u64().is_none() {
+            return Err(format!("{key} must be a non-negative integer"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
     let Some(def) = find(name) else {
         return Err(format!("unknown action {name:?}"));
@@ -1156,7 +1228,7 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
                     return Err(format!("{key} must be a string"));
                 }
             }
-            for key in ["interactive", "tree", "include_hidden"] {
+            for key in ["interactive", "tree", "include_hidden", "document"] {
                 if !action[key].is_null() && !action[key].is_boolean() {
                     return Err(format!("{key} must be a boolean"));
                 }
@@ -1183,7 +1255,32 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
                 }
             }
         }
+        "wait_for_state" | "select_option" | "scroll_into_view" => {
+            check_selector(name, action)?;
+            match name {
+                "wait_for_state" => {
+                    let state = action["state"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+                    if !crate::a11y::WAITABLE_STATES.iter().any(|(known, _)| *known == state) {
+                        let names: Vec<&str> = crate::a11y::WAITABLE_STATES.iter().map(|(n, _)| *n).collect();
+                        return Err(format!("state must be one of {}", names.join(", ")));
+                    }
+                    if !action["value"].is_null() && !action["value"].is_boolean() {
+                        return Err("value must be a boolean".into());
+                    }
+                    check_timeout(&action["timeout"], 300.0)?;
+                }
+                "select_option" => match (&action["option"], &action["option_index"]) {
+                    (Value::String(_), Value::Null) => {}
+                    (Value::Null, index) if index.as_u64().is_some() => {}
+                    _ => return Err("select_option needs option (a string) or option_index (an integer), not both".into()),
+                },
+                _ => {}
+            }
+        }
         "wait_for_element" => {
+            if !action["absent"].is_null() && !action["absent"].is_boolean() {
+                return Err("absent must be a boolean".into());
+            }
             let has_id = action["id"].as_str().is_some_and(|s| !s.trim().is_empty());
             let has_role = action["role"].as_str().is_some_and(|s| !s.trim().is_empty());
             let has_name = action["name"].as_str().is_some_and(|s| !s.trim().is_empty());
@@ -1274,7 +1371,7 @@ fn validate_batch(params: &Value) -> Result<BatchConfig, Value> {
         _ => return Err(batch_invalid("settle must be \"reaction\", \"input\" or \"none\"", None)),
     }
     let compact = match &params["compact"] {
-        Value::Null => false,
+        Value::Null => true,
         Value::Bool(b) => *b,
         _ => return Err(batch_invalid("compact must be a boolean", None)),
     };
@@ -1299,6 +1396,9 @@ fn validate_batch(params: &Value) -> Result<BatchConfig, Value> {
         if find(name).is_none() || NOT_IN_BATCH.contains(&name) {
             let hint = if matches!(name, "screenshot" | "zoom") { "; end with \"screenshot\": true or \"zoom\" instead" } else { "" };
             return Err(batch_invalid(format!("action {index} ({name:?}) cannot be in a batch{hint}"), Some(index)));
+        }
+        if !action["optional"].is_null() && !action["optional"].is_boolean() {
+            return Err(batch_invalid(format!("action {index} ({name}): optional must be a boolean"), Some(index)));
         }
         if let Err(err) = validate_batch_action(name, action) {
             return Err(batch_invalid(format!("action {index} ({name}): {err}"), Some(index)));
@@ -1334,6 +1434,8 @@ fn tail_plain_type_start(actions: &[Value]) -> Option<usize> {
                 | "click_element"
                 | "focus_element"
                 | "set_text"
+                | "select_option"
+                | "scroll_into_view"
                 | "i3_command"
                 | "launch"
                 | "wait_for_window"
@@ -1362,6 +1464,7 @@ fn batch(session: &str, params: &Value) -> Reply {
 
     let mut results = Vec::new();
     let mut done_count = 0usize;
+    let mut skipped_count = 0usize;
     let mut plain_typed_chars = 0usize;
     // What those were, for the browser field to be compared with (never given out).
     let mut plain_typed_text = String::new();
@@ -1371,6 +1474,7 @@ fn batch(session: &str, params: &Value) -> Reply {
         let mut action_params = action.clone();
         let name = action_params.as_object_mut().and_then(|o| o.remove("action")).unwrap_or_default();
         let name = name.as_str().unwrap_or("");
+        let optional = action_params.as_object_mut().and_then(|o| o.remove("optional")) == Some(Value::Bool(true));
         let is_secret = name == "type" && action_params.get("from_command").is_some();
         let is_input = INPUT.contains(&name);
 
@@ -1425,6 +1529,12 @@ fn batch(session: &str, params: &Value) -> Reply {
         let mut result = run(session, name, &action_params).unwrap_or_else(|failure| failure.reply());
         let reported_focus = result.as_object_mut().and_then(|o| o.remove("_focused"));
         let ok = result["success"] == true;
+        // An optional step that found nothing, or nothing in time: the batch goes on.
+        let skipped = !ok && optional && matches!(result["code"].as_str(), Some("not_found" | "timeout"));
+        if skipped {
+            result["skipped"] = json!(true);
+            skipped_count += 1;
+        }
         if ok {
             done_count += 1;
             if let Some(focused) = reported_focus
@@ -1508,6 +1618,8 @@ fn batch(session: &str, params: &Value) -> Reply {
                     | "click_element"
                     | "focus_element"
                     | "set_text"
+                    | "select_option"
+                    | "scroll_into_view"
                     | "i3_command"
                     | "launch"
                     | "wait_for_window"
@@ -1516,7 +1628,7 @@ fn batch(session: &str, params: &Value) -> Reply {
                 plain_typed_text.clear();
             }
         }
-        let keep_in_compact = !ok || (!is_input && name != "wait");
+        let keep_in_compact = !ok || !only_confirms(name, &result);
         if !compact {
             results.push(result);
         } else if keep_in_compact {
@@ -1526,13 +1638,16 @@ fn batch(session: &str, params: &Value) -> Reply {
             }
             results.push(result);
         }
-        if !ok {
+        if !ok && !skipped {
             let failed = results.last().expect("pushed on failure");
             reply = json!({ "success": false, "failed_at": index, "error": failed["error"], "code": failed["code"] });
             break;
         }
     }
     reply["done"] = json!(done_count);
+    if skipped_count > 0 {
+        reply["skipped"] = json!(skipped_count);
+    }
     if compact {
         reply["compact"] = json!(true);
         reply["total"] = json!(actions.len());
@@ -1802,6 +1917,35 @@ mod tests {
         assert!(validate_batch(&json!({ "actions": [{ "action": "hold_key", "text": "Shift_L", "duration": 90.0 }] })).is_ok());
         assert_eq!(bad(json!({ "actions": [{ "action": "key", "text": "Right", "repeat": -1 }] }))["code"], "invalid_params");
         assert_eq!(bad(json!({ "actions": [{ "action": "wait", "duration": -1.0 }] }))["code"], "invalid_params");
+    }
+
+    #[test]
+    fn new_steps_are_checked_before_running() {
+        let bad = |actions: Value| validate_batch(&json!({ "actions": actions })).err().map(|r| r["code"].clone());
+        let invalid = Some(json!("invalid_params"));
+        assert_eq!(bad(json!([{ "action": "wait_for_state", "role": "button", "state": "shiny" }])), invalid);
+        assert_eq!(bad(json!([{ "action": "wait_for_state", "state": "checked" }])), invalid);
+        assert_eq!(bad(json!([{ "action": "wait_for_state", "role": "check box", "state": "checked", "value": "no" }])), invalid);
+        assert_eq!(bad(json!([{ "action": "select_option", "role": "combo box" }])), invalid);
+        assert_eq!(bad(json!([{ "action": "select_option", "role": "combo box", "option": "a", "option_index": 1 }])), invalid);
+        assert_eq!(bad(json!([{ "action": "key", "text": "a", "optional": 1 }])), invalid);
+        assert_eq!(bad(json!([{ "action": "wait_for_element", "role": "dialog", "absent": "yes" }])), invalid);
+        assert!(validate_batch(&json!({ "actions": [
+            { "action": "wait_for_state", "role": "check box", "state": "checked", "value": false },
+            { "action": "select_option", "role": "combo box", "option_index": 2 },
+            { "action": "scroll_into_view", "id": "1.2/3" },
+            { "action": "wait_for_element", "role": "dialog", "absent": true, "optional": true },
+        ] })).is_ok());
+    }
+
+    #[test]
+    fn compact_results_leave_out_only_confirmations() {
+        assert!(validate_batch(&json!({ "actions": [] })).unwrap().compact);
+        assert!(!validate_batch(&json!({ "actions": [], "compact": false })).unwrap().compact);
+        let ok = json!({ "success": true });
+        assert!(only_confirms("key", &ok) && only_confirms("i3_command", &ok) && only_confirms("wait_for_change", &ok));
+        assert!(!only_confirms("wait_for_idle", &json!({ "success": true, "idle": false })));
+        assert!(!only_confirms("wait_for_value", &ok) && !only_confirms("click_element", &ok) && !only_confirms("windows", &ok));
     }
 
     #[test]

@@ -185,14 +185,14 @@ check "batch launches and waits for window" "$(echo '{"actions": [
     {"action": "i3_command", "command": "exec foot -T Save\\ As sh -c \"exec sleep 60\""},
     {"action": "wait_for_window", "title": "^Save ", "app_id": "foot", "regex": true, "focused": true, "timeout": 5},
     {"action": "expect_focus", "title": "Save As", "app_id": "foot"}
-], "screenshot": true}' | $A batch -o "$E/agent-cond-2.png" | field "r['success'], r['done'], r['results'][1]['window']['title']")" "True 3 Save As"
+], "screenshot": true, "compact": false}' | $A batch -o "$E/agent-cond-2.png" | field "r['success'], r['done'], r['results'][1]['window']['title']")" "True 3 Save As"
 $A i3_command '[title="Save As"] kill' >/dev/null
 $A i3_command '[title="delayed-redraw"] focus' >/dev/null
 # wait_for_change catches a delayed redraw in a region and times out when nothing changes.
 check "batch wait_for_change catches delayed color change" "$(echo '{"actions": [
     {"action": "key", "text": "Return"},
     {"action": "wait_for_change", "region": [400, 200, 800, 600], "timeout": 2}
-], "screenshot": true}' | $A batch -o "$E/agent-cond-3.png" | field "r['success'], r['done'], r['results'][1]['changed']") $(pixel_name "$E/agent-cond-3.png")" "True 2 True green"
+], "screenshot": true, "compact": false}' | $A batch -o "$E/agent-cond-3.png" | field "r['success'], r['done'], r['results'][1]['changed']") $(pixel_name "$E/agent-cond-3.png")" "True 2 True green"
 check "wait_for_change times out when screen is still" "$($A wait_for_change 400 200 800 600 --timeout 0.15 | field "r['success'], r.get('code')")" "False timeout"
 
 # Pipelined IPC requests keep strict FIFO order even with a deferred wait, and survive shutdown(SHUT_WR).

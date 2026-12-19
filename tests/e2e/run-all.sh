@@ -101,6 +101,7 @@ run agent-timers 1280x800 test.config $(agent agent-timers)
 wrapper="dbus-run-session --"
 run agent-mcp 1280x720 test.config
 run agent-mcp4 1280x720 test.config
+run agent-mcp4-scaled 2560x1600 test.config
 wrapper=""
 # Services a session must not start, on a bus like the user's.
 wrapper="env XDG_DATA_HOME=/tmp/ri3-e2e/session-data dbus-run-session --"
