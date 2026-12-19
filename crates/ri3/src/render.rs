@@ -439,8 +439,9 @@ struct FillBuffers {
 }
 
 /// Fills what `contents` (the part of a window that is drawn) leaves free on the right and at the bottom of `place`.
-/// For `wl_shm` buffers this samples a 9×9 interior grid in CPU memory; for GPU/dmabuf textures it stretches a single
-/// interior pixel on the GPU without any CPU↔GPU readback.
+/// For `wl_shm` buffers ri3 still holds this samples a 9×9 interior grid in CPU memory; otherwise (GPU/dmabuf textures,
+/// and `wl_shm` buffers given back to the client) it stretches a single interior pixel of the renderer's copy, without
+/// any CPU↔GPU readback.
 #[allow(clippy::too_many_arguments)]
 fn push_background_fill<R>(
     renderer: &mut R,
@@ -546,7 +547,9 @@ fn content_surface(root: &WlSurface, offset: Point<i32, Logical>, drawn: Size<i3
     found.unwrap_or_else(|| root.clone())
 }
 
-/// Samples a grid of interior pixels directly from a `wl_shm` buffer (no GPU readback, < 1 µs).
+/// Samples a grid of interior pixels directly from a `wl_shm` buffer (no GPU readback, < 1 µs), while ri3 still holds
+/// it. One that went back to the client ([`crate::backend::release_shm`]) is the client's to draw the next picture into
+/// (or to free): the fill then takes a pixel of ri3's copy, as for GPU buffers.
 fn sample_shm_background(surface: &WlSurface) -> Option<[f32; 4]> {
     let (buffer, shown) = with_renderer_surface_state(surface, |state| {
         // The part of the buffer the window shows (a viewport may crop it), in its pixels, unless it is rotated.
@@ -556,7 +559,8 @@ fn sample_shm_background(surface: &WlSurface) -> Option<[f32; 4]> {
             let (x, y) = ((src.loc.x * scale).round() as i64, (src.loc.y * scale).round() as i64);
             (x, y, (src.size.w * scale).round() as i64, (src.size.h * scale).round() as i64)
         });
-        Some((state.buffer()?.clone(), shown))
+        let buffer = state.buffer().filter(|buffer| !buffer.is_released())?;
+        Some((buffer.clone(), shown))
     })
     .flatten()?;
     with_buffer_contents(&buffer, |ptr, len, spec| {
