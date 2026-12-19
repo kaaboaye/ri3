@@ -70,7 +70,7 @@ impl Peer {
     fn alive(&self) -> bool {
         match self {
             Peer::Wayland(toplevel) => toplevel.client().alive(),
-            Peer::X11(surface) => surface.alive(),
+            Peer::X11(surface) => surface.alive() && surface.is_mapped(),
         }
     }
 
@@ -359,6 +359,22 @@ impl Ri3 {
         }
     }
 
+    /// An X11 window was unmapped or destroyed: stop waiting on its `_NET_WM_PING`.
+    pub fn agent_x11_closed(&mut self, surface: &X11Surface) {
+        if self.agent_name.is_some() {
+            self.peer_gone(&Peer::X11(Box::new(surface.clone())));
+            self.after_agent_answer();
+        }
+    }
+
+    /// Xwayland ended: drop every X11 window we were waiting on.
+    pub fn agent_xwayland_gone(&mut self) {
+        if self.agent_name.is_some() {
+            self.agent_forget_gone();
+            self.after_agent_answer();
+        }
+    }
+
     fn answered(&mut self, peer: &Peer) {
         let Some(recipient) = self.agent.acks.recipients.iter_mut().find(|r| r.peer == *peer) else { return };
         let Some(asked) = recipient.asked.as_mut() else { return };
@@ -372,9 +388,17 @@ impl Ri3 {
                     let recipient = self.agent.acks.recipients.iter_mut().find(|r| r.peer == peer).expect("found above");
                     recipient.asked = Some(Asked { covers, rounds_left: 1, ours: true });
                 }
-                _ => {
+                Ok(false) => {
                     let recipient = self.agent.acks.recipients.iter_mut().find(|r| r.peer == peer).expect("found above");
                     recipient.fresh += covers;
+                    recipient.asked = Some(Asked { covers: 0, rounds_left: 1, ours: false });
+                }
+                Err(()) => {
+                    if let Some(recipient) = self.agent.acks.recipients.iter_mut().find(|r| r.peer == peer) {
+                        recipient.fresh = 0;
+                        recipient.quiet_rounds = u8::MAX;
+                    }
+                    self.agent_ask();
                 }
             }
             return;
@@ -456,6 +480,7 @@ impl Ri3 {
     /// means the app also went through what it queued for itself while it read the input (GTK handles what it read
     /// before it reads again). Returns whether all of them answered `rounds` times in a row since their last input.
     pub(super) fn agent_probe(&mut self, rounds: u8) -> bool {
+        self.agent_forget_gone();
         if let Some((peer, name)) = self.input_peer(Device::Keyboard)
             && !self.agent.acks.recipients.iter().any(|r| r.peer == peer)
         {

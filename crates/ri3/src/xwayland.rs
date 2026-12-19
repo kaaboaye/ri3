@@ -685,6 +685,7 @@ impl Ri3 {
         if let Some(window) = self.windows.find_x11(surface) {
             self.unmanage(&window);
         }
+        self.agent_x11_closed(surface);
     }
 
     /// i3's `handle_configure_request`: windows that are not managed yet and floating windows get what they
@@ -880,6 +881,7 @@ impl Ri3 {
         for window in x11 {
             self.unmanage(&window);
         }
+        self.agent_xwayland_gone();
     }
 
     // ----- selections between X11 and Wayland -----
