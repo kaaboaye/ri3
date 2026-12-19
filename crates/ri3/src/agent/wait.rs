@@ -39,16 +39,16 @@ const IDLE_QUIET: Duration = Duration::from_millis(250);
 /// Maximum time settling waits for small actions (e.g. during continuous animations or an unresponsive client).
 pub const STILL_AT_MOST: Duration = Duration::from_secs(2);
 /// Multi-process browsers (Chromium, Firefox, Electron) confirm Wayland pings in their browser process while their
-/// renderer process is still draining queued input.
+/// renderer process is still draining queued input. Matches whole identifier words (like `domain::is_browser_app_id`)
+/// so unrelated app IDs such as `"zenity"` or `"ledger"` are never treated as browsers.
 pub(super) fn is_multiprocess_browser(app_id: Option<&str>) -> bool {
+    const BROWSERS: &[&str] = &[
+        "browser", "chromium", "chrome", "firefox", "librewolf", "waterfox", "zen", "brave", "vivaldi", "opera",
+        "msedge", "edge", "epiphany", "falkon", "qutebrowser", "midori", "torbrowser", "mullvadbrowser", "floorp",
+        "thorium", "konqueror", "webkit", "seamonkey", "palemoon", "icecat", "electron",
+    ];
     let Some(id) = app_id else { return false };
-    let lower = id.to_ascii_lowercase();
-    [
-        "chromium", "chrome", "brave", "vivaldi", "opera", "edge", "firefox", "librewolf", "waterfox", "zen",
-        "electron", "epiphany",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    id.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|word| BROWSERS.contains(&word))
 }
 
 /// Cap adaptive quiet below typical 500 ms text-caret blink periods so focused editors can settle cleanly.
@@ -1207,6 +1207,20 @@ mod tests {
             adaptive_settle_params(SettleMode::Input, true, 5, 1, Duration::from_millis(200), true, true),
             (INPUT_WINDOW, QUIET_AFTER_INPUT, Duration::ZERO, false)
         );
+    }
+
+    #[test]
+    fn multiprocess_browser_matches_whole_words_only() {
+        assert!(is_multiprocess_browser(Some("chromium")));
+        assert!(is_multiprocess_browser(Some("org.mozilla.firefox")));
+        assert!(is_multiprocess_browser(Some("zen-browser")));
+        assert!(is_multiprocess_browser(Some("microsoft-edge")));
+        assert!(is_multiprocess_browser(Some("Electron")));
+        assert!(!is_multiprocess_browser(Some("zenity")));
+        assert!(!is_multiprocess_browser(Some("ledger")));
+        assert!(!is_multiprocess_browser(Some("knowledge-base")));
+        assert!(!is_multiprocess_browser(Some("foot")));
+        assert!(!is_multiprocess_browser(None));
     }
 
     #[test]

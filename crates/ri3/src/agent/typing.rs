@@ -409,13 +409,16 @@ impl Ri3 {
         text: &str,
         expected_window: Option<u64>,
         prev_window: Option<u64>,
+        prev_pid: Option<u32>,
+        prev_dialog: bool,
         expected_focus_serial: Option<u64>,
         allow_dialogs_pid: Option<u32>,
         is_secret: bool,
+        exact_window: bool,
         guard_alive_focused: bool,
     ) -> Result<(), Failure> {
         let live_serial = self.sync_focus_serial();
-        let exact = is_secret || expected_focus_serial.is_some();
+        let exact = is_secret || expected_focus_serial.is_some() || exact_window;
         if let Some(window) = expected_window {
             if exact {
                 if self.tree.focused(&Owner::User).map(|con| con.0) != Some(window) {
@@ -425,7 +428,7 @@ impl Ri3 {
                 self.check_target_window(window, allow_dialogs_pid)?;
             }
         } else if let Some(prev) = prev_window {
-            self.check_window_alive(prev)?;
+            self.check_window_alive(prev, prev_pid, prev_dialog)?;
         }
         if let Some(serial) = expected_focus_serial
             && serial != live_serial
@@ -470,7 +473,7 @@ impl Ri3 {
         if self.tree.all_windows().into_iter().any(|con| con.0 == window && self.tree.get(con).window.as_ref().is_some_and(|w| w.x11_id.is_some())) {
             return Err(Failure::new("x11_unsupported", "no secrets into X11 windows"));
         }
-        self.type_text_guarded(text, Some(window), None, Some(focus_serial), None, true, false)?;
+        self.type_text_guarded(text, Some(window), None, None, false, Some(focus_serial), None, true, true, false)?;
         let page = r["page"].clone();
         let known = self.agent.secret_guards.iter().find(|guard| guard.window == window && guard.page == page);
         let serial = match known {

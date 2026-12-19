@@ -204,6 +204,11 @@ impl Acks {
         self.gone.take().or_else(|| self.crash.take())
     }
 
+    /// Whether a client disconnected unexpectedly right after answering recent input.
+    pub fn has_crash(&self) -> bool {
+        self.crash.is_some()
+    }
+
     /// The next time what is known here changes by time alone, without an answer: input stops counting as recent
     /// ([`RECENT`]), for [`Acks::pending`] and for the apps [`Ri3::agent_probe`] waits for. Answers come as events, which
     /// have the waits looked at again anyway.

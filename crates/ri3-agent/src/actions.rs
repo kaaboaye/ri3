@@ -39,9 +39,10 @@ thread_local! {
 }
 
 /// Actions that give the apps input. A batch with some ends when the apps took it all (see `sync`).
-const INPUT: [&str; 14] = [
+/// Releases (`left_mouse_up`) are excluded so releasing a held button is never blocked by focus/window guards.
+const INPUT: [&str; 13] = [
     "mouse_move", "left_click", "right_click", "middle_click", "double_click", "triple_click", "left_mouse_down",
-    "left_mouse_up", "left_click_drag", "scroll", "type", "key", "hold_key", "key_down",
+    "left_click_drag", "scroll", "type", "key", "hold_key", "key_down",
 ];
 /// How long typing may take in ri3, and how often to ask whether it is done.
 const TYPING: Duration = Duration::from_secs(30);
@@ -560,8 +561,15 @@ fn submit_guard(session: &str) -> Reply {
 
 #[derive(Clone, Copy, Default)]
 struct TypeGuard {
-    window: Option<u64>,
+    /// Strict pinned window from `target_window_id` in a batch (`TypingGuard::Window`).
+    target_window: Option<u64>,
+    /// Exact focus-bound window from `set_text` / explicit `window` (`TypingGuard::Exact`).
+    exact_window: Option<u64>,
+    focus_serial: Option<u64>,
+    /// Unpinned batch anchor (`TypingGuard::Alive` + clean dialog/same-process transition).
     prev_window: Option<u64>,
+    prev_pid: Option<u32>,
+    prev_dialog: bool,
     pid: Option<u32>,
     allow_dialogs: bool,
     report_focus: bool,
@@ -569,9 +577,15 @@ struct TypeGuard {
 
 impl TypeGuard {
     fn from_params(params: &Value) -> TypeGuard {
+        let target_window = params["target_window"].as_u64();
+        let exact_window = if target_window.is_none() { params["window"].as_u64() } else { None };
         TypeGuard {
-            window: params["target_window"].as_u64().or_else(|| params["window"].as_u64()),
+            target_window,
+            exact_window,
+            focus_serial: params["focus_serial"].as_u64(),
             prev_window: params["prev_window"].as_u64(),
+            prev_pid: params["prev_pid"].as_u64().map(|p| p as u32),
+            prev_dialog: params["prev_dialog"] == true,
             pid: params["target_pid"].as_u64().map(|p| p as u32),
             allow_dialogs: params["allow_dialogs"] == true,
             report_focus: params["report_focus"] == true,
@@ -579,11 +593,22 @@ impl TypeGuard {
     }
 
     fn apply(self, request: &mut Value) {
-        if let Some(window) = self.window {
+        if let Some(window) = self.exact_window {
+            request["window"] = json!(window);
+        } else if let Some(window) = self.target_window {
             request["window"] = json!(window);
             request["target_window"] = json!(window);
         } else if let Some(prev) = self.prev_window {
             request["prev_window"] = json!(prev);
+            if let Some(pid) = self.prev_pid {
+                request["prev_pid"] = json!(pid);
+            }
+            if self.prev_dialog {
+                request["prev_dialog"] = json!(true);
+            }
+        }
+        if let Some(serial) = self.focus_serial {
+            request["focus_serial"] = json!(serial);
         }
         if let Some(pid) = self.pid {
             request["target_pid"] = json!(pid);
@@ -598,7 +623,7 @@ impl TypeGuard {
 }
 
 fn copy_guard_fields(from: &Value, to: &mut Value) {
-    for key in ["target_window", "prev_window", "target_pid", "allow_dialogs", "report_focus"] {
+    for key in ["target_window", "prev_window", "prev_pid", "prev_dialog", "target_pid", "allow_dialogs", "report_focus"] {
         if let Some(val) = from.get(key) {
             to[key] = val.clone();
         }
@@ -617,10 +642,13 @@ fn type_submitting(session: &str, text: &str, mut guard: TypeGuard) -> Reply {
     }
     let reported = reply.as_object_mut().and_then(|o| o.remove("_focused"));
     if let Some(focused) = &reported
-        && guard.window.is_none()
+        && guard.target_window.is_none()
+        && guard.exact_window.is_none()
         && let Some(id) = focused["id"].as_u64()
     {
         guard.prev_window = Some(id);
+        guard.prev_pid = focused["pid"].as_u64().map(|p| p as u32);
+        guard.prev_dialog = focused["dialog"] == true;
     }
     let submit = submit_guard(session)?;
     if submit["success"] != true {
@@ -636,9 +664,13 @@ fn type_submitting(session: &str, text: &str, mut guard: TypeGuard) -> Reply {
     Ok(ret)
 }
 
-/// Types text in pieces. `window`: only into the window with this id, which has to keep the focus.
-pub fn type_text(session: &str, text: &str, window: Option<u64>) -> Reply {
-    type_text_with_guard(session, text, TypeGuard { window, ..TypeGuard::default() })
+/// Types text in pieces, bound strictly to `window` and `focus_serial` (`TypingGuard::Exact`).
+pub fn type_text_exact(session: &str, text: &str, window: u64, focus_serial: Option<u64>) -> Reply {
+    type_text_with_guard(
+        session,
+        text,
+        TypeGuard { exact_window: Some(window), focus_serial, ..TypeGuard::default() },
+    )
 }
 
 fn type_text_with_guard(session: &str, text: &str, mut guard: TypeGuard) -> Reply {
@@ -661,10 +693,13 @@ fn type_text_with_guard(session: &str, text: &str, mut guard: TypeGuard) -> Repl
             return Ok(reply);
         }
         if let Some(focused) = reply.as_object_mut().and_then(|o| o.remove("_focused")) {
-            if guard.window.is_none()
+            if guard.target_window.is_none()
+                && guard.exact_window.is_none()
                 && let Some(id) = focused["id"].as_u64()
             {
                 guard.prev_window = Some(id);
+                guard.prev_pid = focused["pid"].as_u64().map(|p| p as u32);
+                guard.prev_dialog = focused["dialog"] == true;
             }
             reported_focus = Some(focused);
         }
@@ -879,12 +914,13 @@ fn settle(session: &str) -> Result<bool, Failure> {
 struct AnchorWindow {
     id: u64,
     pid: Option<u32>,
+    is_dialog: bool,
 }
 
 /// Checks `anchor` before running a secret command: when `pinned` (`target_window_id`), requires focus to stay on
-/// `anchor` (or a same-process dialog if `allow_dialogs`); otherwise only fails if `anchor` disappeared (`window_gone`),
-/// while `secret::type_output` enforces its own strict domain/window and `TypingGuard::Exact` checks.
-/// Uses fixed messages so nothing from a window leaks.
+/// `anchor` (or a same-process dialog if `allow_dialogs`); otherwise only fails if a non-dialog window of another
+/// process disappeared (`window_gone`), while `secret::type_output` enforces its own strict domain/window and
+/// `TypingGuard::Exact` checks. Uses fixed messages so nothing from a window leaks.
 fn check_secret_anchor(session: &str, anchor: AnchorWindow, pinned: bool, allow_dialogs: bool) -> Result<(), Value> {
     let Ok(reply) = to_session(session, json!({ "action": "windows" })) else { return Ok(()) };
     if reply["success"] != true {
@@ -892,20 +928,24 @@ fn check_secret_anchor(session: &str, anchor: AnchorWindow, pinned: bool, allow_
     }
     let Some(windows) = reply["windows"].as_array() else { return Ok(()) };
     let target = windows.iter().find(|w| w["id"].as_u64() == Some(anchor.id));
-    if !pinned {
-        return if target.is_none() {
-            Err(Failure::new("window_gone", "the target window went away; nothing was typed").reply())
-        } else {
-            Ok(())
-        };
-    }
     let focused = windows.iter().find(|w| w["focused"] == true);
+    if !pinned {
+        if target.is_some() {
+            return Ok(());
+        }
+        let same_process = anchor.pid.is_some()
+            && focused.and_then(|w| w["pid"].as_u64()).map(|p| p as u32) == anchor.pid;
+        if anchor.is_dialog || same_process {
+            return Ok(());
+        }
+        return Err(Failure::new("window_gone", "the target window went away; nothing was typed").reply());
+    }
     if focused.and_then(|w| w["id"].as_u64()) == Some(anchor.id) {
         return Ok(());
     }
     if allow_dialogs
         && let Some(fw) = focused
-        && fw["floating"] == true
+        && (fw["dialog"] == true || fw["floating"] == true)
     {
         let expected_pid = target.and_then(|w| w["pid"].as_u64()).or(anchor.pid.map(u64::from));
         if expected_pid.is_some() && fw["pid"].as_u64() == expected_pid {
@@ -1026,11 +1066,8 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
             if action["text"].as_str().is_none_or(|s| s.trim().is_empty()) {
                 return Err("key needs non-empty text".into());
             }
-            if !action["repeat"].is_null() {
-                match action["repeat"].as_u64() {
-                    Some(1..=100) => {}
-                    _ => return Err("repeat must be an integer between 1 and 100".into()),
-                }
+            if !action["repeat"].is_null() && action["repeat"].as_u64().is_none() {
+                return Err("repeat must be a non-negative integer".into());
             }
         }
         "hold_key" => {
@@ -1038,13 +1075,13 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
                 return Err("hold_key needs non-empty text".into());
             }
             match action["duration"].as_f64() {
-                Some(s) if s.is_finite() && (0.0..=60.0).contains(&s) => {}
-                _ => return Err("duration must be a number of seconds between 0 and 60".into()),
+                Some(s) if s.is_finite() && s >= 0.0 => {}
+                _ => return Err("duration must be a non-negative number of seconds".into()),
             }
         }
         "wait" => match action["duration"].as_f64() {
-            Some(s) if s.is_finite() && (0.0..=60.0).contains(&s) => {}
-            _ => return Err("duration must be a number of seconds between 0 and 60".into()),
+            Some(s) if s.is_finite() && s >= 0.0 => {}
+            _ => return Err("duration must be a non-negative number of seconds".into()),
         },
         "launch" | "i3_command" => {
             if action["command"].as_str().is_none_or(|s| s.trim().is_empty()) {
@@ -1276,7 +1313,7 @@ fn batch(session: &str, params: &Value) -> Reply {
     let pinned = config.pinned_id.is_some();
     let allow_dialogs = config.allow_dialogs;
     let compact = config.compact;
-    let mut anchor: Option<AnchorWindow> = config.pinned_id.map(|id| AnchorWindow { id, pid: None });
+    let mut anchor: Option<AnchorWindow> = config.pinned_id.map(|id| AnchorWindow { id, pid: None, is_dialog: false });
 
     let mut results = Vec::new();
     let mut done_count = 0usize;
@@ -1316,6 +1353,12 @@ fn batch(session: &str, params: &Value) -> Reply {
                 }
             } else if let Some(a) = anchor {
                 action_params["prev_window"] = json!(a.id);
+                if let Some(pid) = a.pid {
+                    action_params["prev_pid"] = json!(pid);
+                }
+                if a.is_dialog {
+                    action_params["prev_dialog"] = json!(true);
+                }
             }
         } else if pinned
             && matches!(name, "click_element" | "focus_element" | "set_text" | "wait_for_element" | "wait_for_value")
@@ -1334,6 +1377,7 @@ fn batch(session: &str, params: &Value) -> Reply {
                 && let Some(id) = focused["id"].as_u64()
             {
                 let pid = focused["pid"].as_u64().map(|p| p as u32);
+                let is_dialog = focused["dialog"] == true;
                 focused_is_browser = focused["browser"] == true;
                 if pinned {
                     if let Some(a) = &mut anchor
@@ -1343,7 +1387,7 @@ fn batch(session: &str, params: &Value) -> Reply {
                         a.pid = pid;
                     }
                 } else {
-                    anchor = Some(AnchorWindow { id, pid });
+                    anchor = Some(AnchorWindow { id, pid, is_dialog });
                 }
             }
             if !pinned {
@@ -1352,23 +1396,38 @@ fn batch(session: &str, params: &Value) -> Reply {
                         if result["window"]["focused"] == true
                             && let Some(id) = result["window"]["id"].as_u64()
                         {
-                            anchor = Some(AnchorWindow { id, pid: result["window"]["pid"].as_u64().map(|p| p as u32) });
+                            focused_is_browser = crate::domain::is_browser_app_id(result["window"]["app_id"].as_str());
+                            anchor = Some(AnchorWindow {
+                                id,
+                                pid: result["window"]["pid"].as_u64().map(|p| p as u32),
+                                is_dialog: result["window"]["dialog"] == true || result["window"]["floating"] == true,
+                            });
                         } else {
                             anchor = None;
                         }
                     }
                     "expect_focus" => {
                         if let Some(id) = result["focused"]["id"].as_u64() {
-                            anchor = Some(AnchorWindow { id, pid: result["focused"]["pid"].as_u64().map(|p| p as u32) });
+                            focused_is_browser = crate::domain::is_browser_app_id(result["focused"]["app_id"].as_str());
+                            anchor = Some(AnchorWindow {
+                                id,
+                                pid: result["focused"]["pid"].as_u64().map(|p| p as u32),
+                                is_dialog: result["focused"]["dialog"] == true || result["focused"]["floating"] == true,
+                            });
                         }
                     }
-                    "i3_command" | "launch" => anchor = None,
+                    "i3_command" | "launch" | "wait_for_idle" => anchor = None,
                     "click_element" | "focus_element" | "set_text"
                         if action_params.get("window").is_some_and(|w| !w.is_null()) =>
                     {
                         anchor = None;
                     }
                     _ => {}
+                }
+            } else if matches!(name, "wait_for_window" | "expect_focus") {
+                let win = if name == "wait_for_window" { &result["window"] } else { &result["focused"] };
+                if let Some(app_id) = win["app_id"].as_str() {
+                    focused_is_browser = crate::domain::is_browser_app_id(Some(app_id));
                 }
             }
             if name == "type" && !is_secret {

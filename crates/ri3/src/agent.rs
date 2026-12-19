@@ -632,12 +632,20 @@ impl Ri3 {
                 "surface_origin": [ox, oy],
             }))
         });
+        let input_busy = self.agent.typing.pending() > 0
+            || self.layouts.holds_frames()
+            || self.needs_redraw
+            || !self.damaged_outputs.is_empty()
+            || self.frame_clock.is_scheduled()
+            || self.agent.acks.pending();
         let mut reply = json!({
             "success": true,
             "user_in_control": in_control,
             "screen": [w as u32, h as u32],
             "scale": s,
             "still_ms": self.agent.changed.elapsed().as_millis() as u64,
+            "input_busy": input_busy,
+            "burst_had_backlog": self.agent.burst.had_backlog,
             "focused": focused,
             "focus_serial": focus_serial,
             "windows": self.tree.all_windows().len(),
@@ -862,7 +870,7 @@ impl Ri3 {
     }
 
     fn computer_use(&mut self, client_id: u64, message_type: u32, action: &str, r: &Value) -> Option<Value> {
-        // Letting go of a key is allowed as well, or it would stay down for the user.
+        // Letting go of a key or mouse button is allowed as well, or it would stay down for the user.
         let mutating = !matches!(
             action,
             "screenshot"
@@ -872,6 +880,7 @@ impl Ri3 {
                 | "status"
                 | "wait"
                 | "key_up"
+                | "left_mouse_up"
                 | "launch_status"
                 | "close_windows"
                 | "expect_focus"
@@ -887,7 +896,7 @@ impl Ri3 {
                 | "secret_guard_rearm"
                 | "secret_guard_forget"
         );
-        // Input for the apps: it waits for them (see [`ack`]).
+        // Input for the apps: it waits for them (see [`ack`]). Releases (`key_up`, `left_mouse_up`) bypass guards.
         let input = matches!(
             action,
             "mouse_move"
@@ -897,7 +906,6 @@ impl Ri3 {
                 | "double_click"
                 | "triple_click"
                 | "left_mouse_down"
-                | "left_mouse_up"
                 | "left_click_drag"
                 | "scroll"
                 | "type"
@@ -921,6 +929,8 @@ impl Ri3 {
         }
         let target_window = r["target_window"].as_u64();
         let prev_window = r["prev_window"].as_u64();
+        let prev_pid = r["prev_pid"].as_u64().map(|p| p as u32);
+        let prev_dialog = r["prev_dialog"] == true;
         let allow_dialogs_pid = if r["allow_dialogs"] == true {
             r["target_pid"]
                 .as_u64()
@@ -929,13 +939,14 @@ impl Ri3 {
         } else {
             None
         };
-        // Enforce strict target window binding (`target_window_id`) or default liveness check (`prev_window`)
-        // before sending any non-secret input action.
+        // Enforce strict target window binding (`target_window_id`, for both keyboard focus and pointer targets)
+        // or default liveness check (`prev_window`) before sending any non-secret input action.
         if input && !(action == "type" && r["secret"] == true) {
             let check = if let Some(tw) = target_window {
                 self.check_target_window(tw, allow_dialogs_pid)
+                    .and_then(|()| self.check_target_pointer_action(action, r, tw, allow_dialogs_pid))
             } else if let Some(pw) = prev_window {
-                self.check_window_alive(pw)
+                self.check_window_alive(pw, prev_pid, prev_dialog)
             } else {
                 Ok(())
             };
@@ -1115,6 +1126,7 @@ impl Ri3 {
                     // Text meant for another window, such as a password or a batch target, is not typed elsewhere.
                     false => {
                         let strict_window = r["window"].as_u64().or(target_window);
+                        let exact_window = r["window"].as_u64().is_some() && target_window.is_none();
                         let type_allow_pid = if r["allow_dialogs"] == true {
                             allow_dialogs_pid.or_else(|| strict_window.and_then(|id| self.window_pid(ConId(id))))
                         } else {
@@ -1126,9 +1138,12 @@ impl Ri3 {
                             text,
                             strict_window,
                             prev_window,
+                            prev_pid,
+                            prev_dialog,
                             r["focus_serial"].as_u64(),
                             type_allow_pid,
                             false,
+                            exact_window,
                             guard_alive_focused,
                         )
                         .map(|()| json!({ "success": true }))
@@ -1231,7 +1246,7 @@ impl Ri3 {
         self.sync_hidden_titles();
         self.apply_layout();
         let mut reply = result.unwrap_or_else(Failure::reply);
-        if (mutating || action == "key_up") && reply["success"] == true {
+        if (mutating || matches!(action, "key_up" | "left_mouse_up")) && reply["success"] == true {
             self.agent.record_action();
         }
         if input
@@ -1245,6 +1260,7 @@ impl Ri3 {
                 "id": con.0,
                 "pid": self.window_pid(con),
                 "browser": wait::is_multiprocess_browser(app_id),
+                "dialog": self.is_dialog_window(con),
             });
         }
         // The reply waits while the app is behind: the agent goes at its pace. `wait`: until the text is typed.
@@ -1386,32 +1402,107 @@ impl Ri3 {
         self.window_entry(con, false)
     }
 
+    /// Whether `con` is a dialog or floating transient window.
+    fn is_dialog_window(&self, con: ConId) -> bool {
+        let Some(win) = self.tree.get(con).window.as_ref() else { return false };
+        self.tree.is_floating(con) || win.window_type.as_deref() == Some("dialog") || win.transient_for.is_some()
+    }
+
     /// Whether `focused` is a dialog belonging to the same process as `target` (or `target_pid`).
     pub(super) fn is_dialog_of(&self, focused: ConId, target: ConId, target_pid: Option<u32>) -> bool {
-        let Some(win) = self.tree.get(focused).window.as_ref() else { return false };
-        let is_dialog = self.tree.is_floating(focused)
-            || win.window_type.as_deref() == Some("dialog")
-            || win.transient_for.is_some();
-        if !is_dialog {
+        if !self.is_dialog_window(focused) {
             return false;
         }
         let expected_pid = self.window_pid(target).or(target_pid);
         expected_pid.is_some() && self.window_pid(focused) == expected_pid
     }
 
-    /// Checks that the window that received the previous input in an unpinned batch still exists.
-    pub(super) fn check_window_alive(&mut self, window_id: u64) -> Result<(), Failure> {
+    /// Checks that the window that received the previous input in an unpinned batch still exists, allowing clean
+    /// closure of dialogs or same-process child windows (when no input went unconfirmed and no crash occurred) to act
+    /// like a normal focus return.
+    pub(super) fn check_window_alive(&mut self, window_id: u64, prev_pid: Option<u32>, prev_dialog: bool) -> Result<(), Failure> {
         let target = ConId(window_id);
         if self.tree.focused(&Owner::User) == Some(target) || self.tree.all_windows().contains(&target) {
-            Ok(())
-        } else {
-            let note = self
-                .agent
-                .acks
-                .take_gone_or_crash()
-                .unwrap_or_else(|| "the target window went away; nothing more was sent".into());
-            Err(Failure::new("window_gone", note))
+            return Ok(());
         }
+        if !self.agent.acks.has_crash()
+            && let Some(focused) = self.tree.focused(&Owner::User)
+        {
+            let same_process = prev_pid.is_some() && self.window_pid(focused) == prev_pid;
+            if prev_dialog || same_process {
+                return Ok(());
+            }
+        }
+        let note = self
+            .agent
+            .acks
+            .take_gone_or_crash()
+            .unwrap_or_else(|| "the target window went away; nothing more was sent".into());
+        Err(Failure::new("window_gone", note))
+    }
+
+    /// Checks that a pointer action pinned to `target_id` targets coordinates within `target_id` (or a same-process
+    /// dialog/popup when `allow_dialogs_pid` is set).
+    fn check_target_pointer_action(
+        &self,
+        action: &str,
+        r: &Value,
+        target_id: u64,
+        allow_dialogs_pid: Option<u32>,
+    ) -> Result<(), Failure> {
+        let mut points = Vec::new();
+        match action {
+            "mouse_move" => {
+                if let Some(p) = self.place(r, "coordinate")? {
+                    points.push(p);
+                }
+            }
+            "left_click_drag" => {
+                if let Some(a) = self.place(r, "start_coordinate")? {
+                    points.push(a);
+                }
+                if let Some(b) = self.place(r, "coordinate")? {
+                    points.push(b);
+                }
+            }
+            "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" | "left_mouse_down"
+            | "scroll" => {
+                let p = match self.place(r, "coordinate")? {
+                    Some(p) => p,
+                    None => self.seat.get_pointer().unwrap().current_location(),
+                };
+                points.push(p);
+            }
+            _ => return Ok(()),
+        }
+        let target = ConId(target_id);
+        let expected_pid = self.window_pid(target).or(allow_dialogs_pid);
+        for loc in points {
+            let mut allowed = false;
+            if let Some((win, _)) = self.space.element_under(loc) {
+                if let Some(wid) = crate::windows::Windows::id_of(win)
+                    && let Some(con) = self.tree.find_window(wid)
+                {
+                    allowed = con == target
+                        || (allow_dialogs_pid.is_some() && self.is_dialog_of(con, target, allow_dialogs_pid));
+                } else if let Some(x11) = win.x11_surface() {
+                    allowed = expected_pid.is_some() && x11.pid() == expected_pid;
+                }
+            } else if let Some(con) = self.tree.window_at(loc.x as i32, loc.y as i32) {
+                allowed =
+                    con == target || (allow_dialogs_pid.is_some() && self.is_dialog_of(con, target, allow_dialogs_pid));
+            }
+            if !allowed {
+                if !self.tree.all_windows().contains(&target) {
+                    return Err(Failure::new("window_gone", "the target window went away; nothing more was sent"));
+                }
+                return Err(Failure::new(
+                    "focus_changed",
+                    "pointer coordinate is outside the pinned target window; nothing more was sent",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Checks that keyboard focus is still on `target_id` (or on a same-process dialog when `allow_dialogs_pid` is set).
@@ -1488,6 +1579,7 @@ impl Ri3 {
             "focused": focused == Some(con),
             "visible": self.tree.is_window_visible(con),
             "floating": self.tree.is_floating(con),
+            "dialog": self.is_dialog_window(con),
             "rect": [(r.x as f64 * s).round(), (r.y as f64 * s).round(), (r.width as f64 * s).round(), (r.height as f64 * s).round()],
             "surface_origin": [ox, oy],
         }))

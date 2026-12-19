@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use zbus::proxy::CacheProperties;
 use zbus::{Connection, OwnedObjectPath, Proxy};
 
-use crate::actions::type_text;
+use crate::actions::type_text_exact;
 use crate::session::{Failure, Reply, to_session};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
@@ -1780,7 +1780,15 @@ pub fn set_text(session: &str, params: &Value) -> Reply {
             return Ok(clear);
         }
         if !text.is_empty() {
-            let typed = type_text(session, text, Some(window.id))?;
+            let status = to_session(session, json!({ "action": "status" }))?;
+            if status["success"] != true {
+                return Ok(status);
+            }
+            if status["focused"]["id"].as_u64() != Some(window.id) {
+                return Err(Failure::new("focus_changed", "another window has the focus now; nothing was typed"));
+            }
+            let focus_serial = status["focus_serial"].as_u64();
+            let typed = type_text_exact(session, text, window.id, focus_serial)?;
             if typed["success"] != true {
                 return Ok(typed);
             }
@@ -2363,7 +2371,7 @@ pub fn wait_for_value(session: &str, params: &Value) -> Reply {
         let started = Instant::now();
         let overall_deadline = started + Duration::from_secs_f64(timeout_s);
         let mut a11y = SessionA11y::connect(session, false).await?;
-        let mut last_preview: Option<(String, usize)> = None;
+        let mut last_len: Option<(WindowInfo, usize)> = None;
 
         loop {
             let now = Instant::now();
@@ -2424,12 +2432,16 @@ pub fn wait_for_value(session: &str, params: &Value) -> Reply {
                     }
                     return Ok(reply);
                 }
-                last_preview = Some((truncate_text(&text, 60), len));
+                last_len = Some((win, len));
             }
 
             if Instant::now() >= overall_deadline {
-                let observed = match last_preview {
-                    Some((val, len)) => format!("; last observed value={val:?} (length={len})"),
+                a11y.refresh(session)?;
+                a11y.deadline = Instant::now() + VERIFY_DEADLINE;
+                let check_win = last_len.as_ref().map_or(&window, |(w, _)| w);
+                check_pages_gone(&mut a11y, session, check_win).await?;
+                let observed = match last_len {
+                    Some((_, len)) => format!("; last observed length={len}"),
                     None => "; element not found".to_string(),
                 };
                 return Err(Failure::new(
