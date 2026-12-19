@@ -41,9 +41,8 @@ work (subagents leave it to whoever merges their branch).
 - You are not alone on it: the developer works on it and other agents test on it at the same time. Never put artificial
   load on it: no busy loops (`while true`, `while :; do :; done`), `yes`, `stress`/`stress-ng`, parallel builds or
   anything else run only to keep cores, memory or disks busy, also not inside a container or the VM (they share the
-  host's cores). A race that
-  shows only under load is reproduced deterministically (a delay in a test client, a forced ordering) or by running
-  the test many times as it is.
+  host's cores). A race that shows only under load is reproduced deterministically (a delay in a test client, a
+  forced ordering) or by running the test many times as it is.
 
 ## Disk hygiene (this is the developer's personal machine)
 - Clean up when something actually grows, without micromanaging: `./dev cargo clean` once `target/` passes ~15 GB.
