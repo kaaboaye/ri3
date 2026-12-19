@@ -2036,16 +2036,33 @@ fn find_first_matching<'a>(
     })
 }
 
-/// Result of checking a multi-process browser's focused editable field via AT-SPI after a `type` burst.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BrowserTypedStatus {
-    /// Whether `CharacterCount` reached at least the expected count within budget.
-    pub caught_up: bool,
-    /// Whether we had to wait (poll) because the immediate check was still behind.
-    pub waited: bool,
+/// Snapshot of a browser's focused editable non-password field captured before a `type` run, so post-type
+/// verification checks `CharacterCount >= initial_count + typed_chars` instead of comparing from zero.
+#[derive(Debug, Clone)]
+pub struct BrowserFieldBaseline {
+    dbus_address: String,
+    window_id: u64,
+    bus: String,
+    path: String,
+    pub initial_count: usize,
 }
 
-const CONFIRM_POLL: Duration = Duration::from_millis(15);
+/// Outcome of verifying a browser `type` burst via AT-SPI `CharacterCount` against its pre-type baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserTypedOutcome {
+    /// `CharacterCount` reached `initial_count + typed_chars`. `waited` is false if the immediate check already matched.
+    CaughtUp { waited: bool },
+    /// `CharacterCount` stopped changing below expected while `ri3` reported no drawing/input activity
+    /// (e.g. `maxlength`, `preventDefault()`, or a masked/clamped field).
+    Stalled,
+    /// Budget expired before `CharacterCount` reached the expected count.
+    TimedOut,
+    /// Could not read `CharacterCount` (field gone, became password/protected, or AT-SPI unavailable).
+    Unavailable,
+}
+
+const CONFIRM_POLL: Duration = Duration::from_millis(20);
+const STAGNANT_POLLS: u32 = 3;
 
 struct BrowserConfirmCache {
     dbus_address: String,
@@ -2056,21 +2073,58 @@ struct BrowserConfirmCache {
 
 static BROWSER_CONFIRM_CACHE: std::sync::Mutex<Option<BrowserConfirmCache>> = std::sync::Mutex::new(None);
 
-/// Checks via AT-SPI whether the focused editable non-password field in a multi-process browser (e.g. Chromium) has
-/// received at least `min_chars` characters.
-///
-/// Checks `CharacterCount` immediately first: if it already matches, returns `waited: false` with zero sleep.
-/// Only polls (up to `budget`) when the renderer is actually behind. Never inspects secret-protected windows or
-/// password fields, and never reads text content.
-pub fn confirm_browser_typed(session: &str, min_chars: usize, budget: Duration) -> Option<BrowserTypedStatus> {
+async fn get_or_connect_confirm_atspi(
+    dbus_address: &str,
+    window_id: u64,
+    focus_serial: Option<u64>,
+) -> Option<(zbus::Connection, Option<(String, String)>)> {
+    let call_timeout = Duration::from_millis(500);
+    let (cached_atspi, cached_elem) = {
+        let guard = BROWSER_CONFIRM_CACHE.lock().ok()?;
+        match guard.as_ref() {
+            Some(c) if c.dbus_address == dbus_address => {
+                let elem = focus_serial
+                    .filter(|&fs| c.focus_key == Some((window_id, fs)))
+                    .and_then(|_| c.elem.clone());
+                (Some(c.atspi.clone()), elem)
+            }
+            _ => (None, None),
+        }
+    };
+    let atspi = match cached_atspi {
+        Some(conn) => conn,
+        None => {
+            let session_bus = crate::bus::connect(dbus_address, call_timeout).await.ok()?;
+            let bus_proxy = Proxy::new(&session_bus, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus").await.ok()?;
+            let atspi_address: String = bus_proxy.call("GetAddress", &()).await.ok()?;
+            if atspi_address.is_empty() {
+                return None;
+            }
+            let conn = crate::bus::connect(&atspi_address, call_timeout).await.ok()?;
+            if let Ok(mut guard) = BROWSER_CONFIRM_CACHE.lock() {
+                *guard = Some(BrowserConfirmCache {
+                    dbus_address: dbus_address.to_string(),
+                    atspi: conn.clone(),
+                    focus_key: None,
+                    elem: None,
+                });
+            }
+            conn
+        }
+    };
+    Some((atspi, cached_elem))
+}
+
+/// Captures the focused editable non-password field and its current `CharacterCount` in a multi-process browser
+/// before typing. Returns `None` immediately (~0.15 ms, zero D-Bus) for non-browsers or secret-protected windows.
+pub fn capture_browser_field_baseline(session: &str) -> Option<BrowserFieldBaseline> {
     let status = to_session(session, json!({ "action": "status", "own_titles": true })).ok()?;
     if status["success"] != true || status["user_in_control"] == true {
         return None;
     }
     let focused = status.get("focused")?;
     let window_id = focused["id"].as_u64()?;
-    let app_id = focused["app_id"].as_str();
-    if !crate::domain::is_browser_app_id(app_id) {
+    if !crate::domain::is_browser_app_id(focused["app_id"].as_str()) {
         return None;
     }
     let dbus_address = status["dbus_address"].as_str().filter(|s| !s.is_empty())?.to_string();
@@ -2078,7 +2132,6 @@ pub fn confirm_browser_typed(session: &str, min_chars: usize, budget: Duration) 
     let focus_serial = status["focus_serial"].as_u64();
     let active_guards = guards(&status);
     let retired = retired_guards(&status);
-    // Never touch secret-protected windows or processes with active/retired guards.
     let guarded = active_guards
         .iter()
         .chain(retired.iter())
@@ -2088,45 +2141,7 @@ pub fn confirm_browser_typed(session: &str, min_chars: usize, budget: Duration) 
     }
 
     zbus::block_on(async {
-        let started = Instant::now();
-        let overall_deadline = started + budget;
-        let call_timeout = Duration::from_millis(500);
-
-        let (cached_atspi, cached_elem) = {
-            let guard = BROWSER_CONFIRM_CACHE.lock().ok()?;
-            match guard.as_ref() {
-                Some(c) if c.dbus_address == dbus_address => {
-                    let elem = focus_serial
-                        .filter(|&fs| c.focus_key == Some((window_id, fs)))
-                        .and_then(|_| c.elem.clone());
-                    (Some(c.atspi.clone()), elem)
-                }
-                _ => (None, None),
-            }
-        };
-
-        let atspi = match cached_atspi {
-            Some(conn) => conn,
-            None => {
-                let session_bus = crate::bus::connect(&dbus_address, call_timeout).await.ok()?;
-                let bus_proxy = Proxy::new(&session_bus, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus").await.ok()?;
-                let atspi_address: String = bus_proxy.call("GetAddress", &()).await.ok()?;
-                if atspi_address.is_empty() {
-                    return None;
-                }
-                let conn = crate::bus::connect(&atspi_address, call_timeout).await.ok()?;
-                if let Ok(mut guard) = BROWSER_CONFIRM_CACHE.lock() {
-                    *guard = Some(BrowserConfirmCache {
-                        dbus_address: dbus_address.clone(),
-                        atspi: conn.clone(),
-                        focus_key: None,
-                        elem: None,
-                    });
-                }
-                conn
-            }
-        };
-
+        let (atspi, cached_elem) = get_or_connect_confirm_atspi(&dbus_address, window_id, focus_serial).await?;
         let supervisor_pid = status["supervisor_pid"].as_i64().map(|p| p as i32);
         let screen = status["screen"]
             .as_array()
@@ -2143,10 +2158,9 @@ pub fn confirm_browser_typed(session: &str, min_chars: usize, budget: Duration) 
             windows: Vec::new(),
             atspi,
             verified_buses: HashMap::new(),
-            deadline: overall_deadline,
+            deadline: Instant::now() + Duration::from_millis(600),
         };
 
-        // Try cached focused node first if focus_serial matches; fall back to full lookup if stale.
         let mut target: Option<(String, String)> = None;
         if let Some((ebus, epath)) = cached_elem {
             let states = a11y.get_states(&ebus, &epath).await;
@@ -2213,21 +2227,106 @@ pub fn confirm_browser_typed(session: &str, min_chars: usize, budget: Duration) 
             target = Some((ebus, epath));
         }
 
-        let (ebus, epath) = target?;
-        // Immediate check first: if Chromium already processed everything, do not sleep at all.
-        let count = a11y.get_character_count(&ebus, &epath).await?;
-        if count >= 0 && count as usize >= min_chars {
-            return Some(BrowserTypedStatus { caught_up: true, waited: false });
+        let (bus, path) = target?;
+        let count = a11y.get_character_count(&bus, &path).await?;
+        if count < 0 {
+            return None;
         }
+        Some(BrowserFieldBaseline { dbus_address, window_id, bus, path, initial_count: count as usize })
+    })
+}
+
+/// Checks via AT-SPI whether the browser field captured in `baseline` reached `baseline.initial_count + typed_chars`.
+///
+/// Checks `CharacterCount` immediately first: if it already matches, returns `CaughtUp { waited: false }` with zero
+/// sleep. Otherwise polls up to `budget` (with `SessionA11y.deadline` strictly after `budget` so the final read never
+/// expires mid-call), breaking early with `Stalled` if the count stops advancing for [`STAGNANT_POLLS`] consecutive
+/// observations while `ri3` reports no input/drawing activity (e.g. `maxlength` or `preventDefault`).
+/// Never inspects secret-protected windows or password fields and never reads text content.
+pub fn confirm_browser_typed(
+    session: &str,
+    baseline: &BrowserFieldBaseline,
+    typed_chars: usize,
+    budget: Duration,
+    had_backlog_hint: bool,
+) -> BrowserTypedOutcome {
+    let Ok(status) = to_session(session, json!({ "action": "status", "own_titles": true })) else {
+        return BrowserTypedOutcome::Unavailable;
+    };
+    if status["success"] != true || status["user_in_control"] == true {
+        return BrowserTypedOutcome::Unavailable;
+    }
+    let focused_id = status["focused"]["id"].as_u64();
+    let window_pid = status["focused"]["pid"].as_u64().map(|p| p as u32);
+    let active_guards = guards(&status);
+    let retired = retired_guards(&status);
+    let guarded = active_guards
+        .iter()
+        .chain(retired.iter())
+        .any(|g| g.window == baseline.window_id || focused_id == Some(g.window) || (window_pid.is_some() && g.pid == window_pid));
+    if guarded {
+        return BrowserTypedOutcome::Unavailable;
+    }
+    let expected = baseline.initial_count.saturating_add(typed_chars);
+
+    zbus::block_on(async {
+        let started = Instant::now();
+        let overall_deadline = started + budget;
+        let Some((atspi, _)) = get_or_connect_confirm_atspi(&baseline.dbus_address, baseline.window_id, None).await else {
+            return BrowserTypedOutcome::Unavailable;
+        };
+        let a11y = SessionA11y {
+            screen: (1280, 800),
+            scale: 1.0,
+            supervisor_pid: None,
+            focus_serial: None,
+            guards: Vec::new(),
+            retired: Vec::new(),
+            windows: Vec::new(),
+            atspi,
+            verified_buses: HashMap::new(),
+            // Keep AT-SPI deadline strictly past the polling budget so the final probe cannot self-expire.
+            deadline: overall_deadline + Duration::from_millis(500),
+        };
+
+        let Some(first_count) = a11y.get_character_count(&baseline.bus, &baseline.path).await else {
+            return BrowserTypedOutcome::Unavailable;
+        };
+        if first_count >= 0 && first_count as usize >= expected {
+            return BrowserTypedOutcome::CaughtUp { waited: false };
+        }
+        let mut last_count = first_count;
+        let mut stagnant: u32 = 1;
+
         loop {
+            if stagnant >= STAGNANT_POLLS
+                && let Ok(st) = to_session(session, json!({ "action": "status" }))
+                && st["success"] == true
+            {
+                let input_busy = st["input_busy"] == true;
+                let still_ms = st["still_ms"].as_u64().unwrap_or(0);
+                let burst_backlog = st["burst_had_backlog"] == true;
+                let need_quiet = if had_backlog_hint || burst_backlog { 180 } else { 80 };
+                if !input_busy && still_ms >= need_quiet {
+                    return BrowserTypedOutcome::Stalled;
+                }
+            }
             let now = Instant::now();
             if now >= overall_deadline {
-                return Some(BrowserTypedStatus { caught_up: false, waited: true });
+                return BrowserTypedOutcome::TimedOut;
             }
             std::thread::sleep(CONFIRM_POLL.min(overall_deadline.saturating_duration_since(now)));
-            let count = a11y.get_character_count(&ebus, &epath).await?;
-            if count >= 0 && count as usize >= min_chars {
-                return Some(BrowserTypedStatus { caught_up: true, waited: true });
+            let Some(count) = a11y.get_character_count(&baseline.bus, &baseline.path).await else {
+                return BrowserTypedOutcome::Unavailable;
+            };
+            if count >= 0 && count as usize >= expected {
+                return BrowserTypedOutcome::CaughtUp { waited: true };
+            }
+            if count != last_count {
+                last_count = count;
+                stagnant = 1;
+            } else {
+                stagnant = stagnant.saturating_add(1);
             }
         }
     })

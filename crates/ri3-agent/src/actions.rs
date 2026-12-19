@@ -385,11 +385,12 @@ pub const ACTIONS: &[Action] = &[
                       screenshot: true or zoom to get the settled picture (with input_acked, settled, settle_reason and \
                       waited_ms). Input goes at the pace of the app: by default, if the window that received previous \
                       input disappears (closes or crashes), the batch stops with window_gone and a screenshot so nothing \
-                      leaks into another window, while normal focus switches to another existing or newly opened window \
-                      continue into the new window. Pass target_window_id to strictly pin the whole batch to one window \
-                      (failing with focus_changed if focus moves elsewhere; add allow_dialogs: true for same-process \
-                      dialogs). Pass compact: true on large batches to return counts, inspection/wait results, and \
-                      errors instead of every ok entry.",
+                      leaks into another window, while clean closure of a dialog or same-process child window and normal \
+                      focus switches to another existing or newly opened window continue into the new window. Pass \
+                      target_window_id to strictly pin the whole batch (keyboard focus and pointer coordinates) to one \
+                      window (failing with focus_changed if focus or pointer targets move elsewhere; add allow_dialogs: \
+                      true for same-process dialogs). Pass compact: true on large batches to return counts, \
+                      inspection/wait results, and errors instead of every ok entry.",
         params: || json!({
             "actions": {
                 "type": "array",
@@ -403,8 +404,8 @@ pub const ACTIONS: &[Action] = &[
             "zoom": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "end with this region at full resolution instead" },
             "settle": settle_param(),
             "compact": { "type": "boolean", "description": "omit plain successful input entries from results; return counts, inspection/wait results, and errors (default false)" },
-            "target_window_id": { "type": "integer", "description": "strictly pin the whole batch to this window id; fails with focus_changed or window_gone if focus moves elsewhere" },
-            "allow_dialogs": { "type": "boolean", "description": "with target_window_id: allow focus to move to a dialog of the same process without failing with focus_changed (default false)" },
+            "target_window_id": { "type": "integer", "description": "strictly pin the whole batch (keyboard focus and pointer coordinates) to this window id; fails with focus_changed or window_gone if focus or pointer targets move elsewhere" },
+            "allow_dialogs": { "type": "boolean", "description": "with target_window_id: allow focus and pointer actions on a dialog of the same process without failing with focus_changed (default false)" },
         }),
         required: &["actions"],
     },
@@ -1303,6 +1304,43 @@ fn validate_batch(params: &Value) -> Result<BatchConfig, Value> {
     Ok(BatchConfig { pinned_id, allow_dialogs, compact })
 }
 
+/// Returns the index of the first plain-text `type` action in a trailing run of plain `type` actions (with no
+/// intervening keys/clicks/commands) when that run totals at least 10 characters, so we capture the browser field's
+/// initial `CharacterCount` once right before the run starts.
+fn tail_plain_type_start(actions: &[Value]) -> Option<usize> {
+    let mut total = 0usize;
+    let mut first = None;
+    for (idx, action) in actions.iter().enumerate().rev() {
+        let name = action["action"].as_str().unwrap_or("");
+        if name == "type" && action.get("from_command").is_none() {
+            let text = action["text"].as_str().unwrap_or("");
+            if text.chars().all(|c| !matches!(c, '\n' | '\r' | '\t')) {
+                total = total.saturating_add(text.chars().count());
+                first = Some(idx);
+                continue;
+            }
+            break;
+        }
+        if matches!(
+            name,
+            "key"
+                | "hold_key"
+                | "left_click"
+                | "double_click"
+                | "triple_click"
+                | "click_element"
+                | "focus_element"
+                | "set_text"
+                | "i3_command"
+                | "launch"
+                | "wait_for_window"
+        ) {
+            break;
+        }
+    }
+    (total >= 10).then_some(first).flatten()
+}
+
 /// Runs a list of actions, as far as they work, and takes a picture at the end if asked to.
 fn batch(session: &str, params: &Value) -> Reply {
     let config = match validate_batch(params) {
@@ -1314,11 +1352,15 @@ fn batch(session: &str, params: &Value) -> Reply {
     let allow_dialogs = config.allow_dialogs;
     let compact = config.compact;
     let mut anchor: Option<AnchorWindow> = config.pinned_id.map(|id| AnchorWindow { id, pid: None, is_dialog: false });
+    let wants_settled_picture =
+        (params["zoom"].is_array() || params["screenshot"] == true) && params["settle"] != "none";
+    let baseline_at = wants_settled_picture.then(|| tail_plain_type_start(actions)).flatten();
+    let mut browser_baseline: Option<crate::a11y::BrowserFieldBaseline> = None;
 
     let mut results = Vec::new();
     let mut done_count = 0usize;
     let mut plain_typed_chars = 0usize;
-    let mut focused_is_browser = false;
+    let mut focused_is_browser: Option<bool> = None;
     let mut reply = json!({ "success": true });
     for (index, action) in actions.iter().enumerate() {
         let mut action_params = action.clone();
@@ -1326,6 +1368,10 @@ fn batch(session: &str, params: &Value) -> Reply {
         let name = name.as_str().unwrap_or("");
         let is_secret = name == "type" && action_params.get("from_command").is_some();
         let is_input = INPUT.contains(&name);
+
+        if baseline_at == Some(index) && focused_is_browser != Some(false) {
+            browser_baseline = crate::a11y::capture_browser_field_baseline(session);
+        }
 
         if is_secret
             && let Some(a) = anchor
@@ -1378,7 +1424,7 @@ fn batch(session: &str, params: &Value) -> Reply {
             {
                 let pid = focused["pid"].as_u64().map(|p| p as u32);
                 let is_dialog = focused["dialog"] == true;
-                focused_is_browser = focused["browser"] == true;
+                focused_is_browser = Some(focused["browser"] == true);
                 if pinned {
                     if let Some(a) = &mut anchor
                         && a.id == id
@@ -1396,7 +1442,7 @@ fn batch(session: &str, params: &Value) -> Reply {
                         if result["window"]["focused"] == true
                             && let Some(id) = result["window"]["id"].as_u64()
                         {
-                            focused_is_browser = crate::domain::is_browser_app_id(result["window"]["app_id"].as_str());
+                            focused_is_browser = Some(crate::domain::is_browser_app_id(result["window"]["app_id"].as_str()));
                             anchor = Some(AnchorWindow {
                                 id,
                                 pid: result["window"]["pid"].as_u64().map(|p| p as u32),
@@ -1404,11 +1450,12 @@ fn batch(session: &str, params: &Value) -> Reply {
                             });
                         } else {
                             anchor = None;
+                            focused_is_browser = None;
                         }
                     }
                     "expect_focus" => {
                         if let Some(id) = result["focused"]["id"].as_u64() {
-                            focused_is_browser = crate::domain::is_browser_app_id(result["focused"]["app_id"].as_str());
+                            focused_is_browser = Some(crate::domain::is_browser_app_id(result["focused"]["app_id"].as_str()));
                             anchor = Some(AnchorWindow {
                                 id,
                                 pid: result["focused"]["pid"].as_u64().map(|p| p as u32),
@@ -1416,18 +1463,22 @@ fn batch(session: &str, params: &Value) -> Reply {
                             });
                         }
                     }
-                    "i3_command" | "launch" | "wait_for_idle" => anchor = None,
+                    "i3_command" | "launch" | "wait_for_idle" => {
+                        anchor = None;
+                        focused_is_browser = None;
+                    }
                     "click_element" | "focus_element" | "set_text"
                         if action_params.get("window").is_some_and(|w| !w.is_null()) =>
                     {
                         anchor = None;
+                        focused_is_browser = None;
                     }
                     _ => {}
                 }
             } else if matches!(name, "wait_for_window" | "expect_focus") {
                 let win = if name == "wait_for_window" { &result["window"] } else { &result["focused"] };
                 if let Some(app_id) = win["app_id"].as_str() {
-                    focused_is_browser = crate::domain::is_browser_app_id(Some(app_id));
+                    focused_is_browser = Some(crate::domain::is_browser_app_id(Some(app_id)));
                 }
             }
             if name == "type" && !is_secret {
@@ -1505,57 +1556,79 @@ fn batch(session: &str, params: &Value) -> Reply {
         _ => json!(true),
     };
     if let Some(mut request) = picture_request.filter(|_| reply["code"] != "no_session") {
-        let mut browser_renderer_behind = false;
+        let mut unsettled_reason: Option<&'static str> = None;
+        let mut skip_settle = false;
         let mut extra_wait_ms = 0u64;
         let mut pre_settled: Option<Value> = None;
-        if reply["success"] == true && mode != "none" && focused_is_browser && plain_typed_chars >= 10 {
+        if reply["success"] == true
+            && mode != "none"
+            && focused_is_browser == Some(true)
+            && plain_typed_chars >= 10
+            && let Some(baseline) = browser_baseline.as_ref()
+        {
+            use crate::a11y::BrowserTypedOutcome;
+            let budget = if plain_typed_chars < 100 {
+                Duration::from_millis(800)
+            } else {
+                Duration::from_millis((800 + (plain_typed_chars as u64) / 2).min(3000))
+            };
             if plain_typed_chars < 100 {
                 // Non-backlogged browser typing (e.g. 10-50 chars): settle normally first (~50 ms for `input`),
-                // then immediately check AT-SPI CharacterCount (~1 ms cached). If already caught up, capture at once
-                // with zero extra wait; only if Chromium is still behind do we poll and re-settle for the final paint.
+                // then immediately check AT-SPI CharacterCount against pre-type baseline (~1 ms cached). If already
+                // caught up, capture at once with zero extra wait; if behind, poll (breaking quickly on stall).
                 let s = to_session(session, json!({ "action": "settle", "settle": mode }))?;
                 if s["success"] == true {
                     let started = Instant::now();
-                    match crate::a11y::confirm_browser_typed(session, plain_typed_chars, Duration::from_secs(6)) {
-                        Some(status) if status.caught_up && !status.waited => {
+                    let outcome = crate::a11y::confirm_browser_typed(session, baseline, plain_typed_chars, budget, false);
+                    let confirm_ms = started.elapsed().as_millis() as u64;
+                    match outcome {
+                        BrowserTypedOutcome::CaughtUp { waited: false } => {
                             pre_settled = Some(s);
+                            extra_wait_ms = confirm_ms;
                         }
-                        Some(status) if status.caught_up => {
-                            extra_wait_ms = s["waited_ms"]
-                                .as_u64()
-                                .unwrap_or(0)
-                                .saturating_add(started.elapsed().as_millis() as u64);
+                        BrowserTypedOutcome::CaughtUp { waited: true } => {
+                            extra_wait_ms = s["waited_ms"].as_u64().unwrap_or(0).saturating_add(confirm_ms);
                             request["renderer_caught_up"] = json!(true);
                             request["settle_from_now"] = json!(true);
                         }
-                        Some(_) => {
-                            extra_wait_ms = s["waited_ms"]
-                                .as_u64()
-                                .unwrap_or(0)
-                                .saturating_add(started.elapsed().as_millis() as u64);
-                            browser_renderer_behind = true;
-                        }
-                        None => {
+                        BrowserTypedOutcome::Stalled | BrowserTypedOutcome::Unavailable => {
                             pre_settled = Some(s);
+                            extra_wait_ms = confirm_ms;
+                            unsettled_reason = Some("text_unconfirmed");
+                        }
+                        BrowserTypedOutcome::TimedOut => {
+                            pre_settled = Some(s);
+                            extra_wait_ms = confirm_ms;
+                            unsettled_reason = Some("renderer_busy");
                         }
                     }
                 }
             } else {
                 let started = Instant::now();
-                if let Some(status) = crate::a11y::confirm_browser_typed(session, plain_typed_chars, Duration::from_secs(6)) {
-                    extra_wait_ms = started.elapsed().as_millis() as u64;
-                    if status.caught_up {
+                let outcome = crate::a11y::confirm_browser_typed(session, baseline, plain_typed_chars, budget, true);
+                extra_wait_ms = started.elapsed().as_millis() as u64;
+                match outcome {
+                    BrowserTypedOutcome::CaughtUp { waited } => {
                         request["renderer_caught_up"] = json!(true);
-                        if status.waited {
+                        if waited {
                             request["settle_from_now"] = json!(true);
                         }
-                    } else {
-                        browser_renderer_behind = true;
+                    }
+                    BrowserTypedOutcome::Stalled => {
+                        unsettled_reason = Some("text_unconfirmed");
+                        skip_settle = true;
+                    }
+                    BrowserTypedOutcome::TimedOut => {
+                        unsettled_reason = Some("renderer_busy");
+                        skip_settle = true;
+                    }
+                    BrowserTypedOutcome::Unavailable => {
+                        // Without AT-SPI confirmation, do NOT set renderer_caught_up: let ri3's backlog guard decide.
                     }
                 }
             }
         }
-        request["settle"] = if pre_settled.is_some() { json!("none") } else { mode.clone() };
+        request["settle"] = if pre_settled.is_some() || skip_settle { json!("none") } else { mode.clone() };
         let shot = picture(session, request.clone())?;
         // The app went away with input it never took: the batch did not do what it was for.
         if let Some(note) = pre_settled
@@ -1578,7 +1651,15 @@ fn batch(session: &str, params: &Value) -> Reply {
                     reply[key] = value.clone();
                 }
             }
-        } else if shot["success"] == true && (shot.get("settled").is_some() || mode == "none") {
+            if extra_wait_ms > 0 {
+                let prev = reply["waited_ms"].as_u64().unwrap_or(0);
+                reply["waited_ms"] = json!(prev.saturating_add(extra_wait_ms));
+            }
+            if let Some(reason) = unsettled_reason {
+                reply["settled"] = json!(false);
+                reply["settle_reason"] = json!(reason);
+            }
+        } else if shot["success"] == true && (shot.get("settled").is_some() || mode == "none" || skip_settle) {
             reply["settled"] = shot.get("settled").cloned().unwrap_or(json!(false));
             for key in ["input_acked", "settle_reason", "waited_ms", "width", "height", "png", "redacted"] {
                 if let Some(value) = shot.get(key) {
@@ -1589,9 +1670,9 @@ fn batch(session: &str, params: &Value) -> Reply {
                 let prev = reply["waited_ms"].as_u64().unwrap_or(0);
                 reply["waited_ms"] = json!(prev.saturating_add(extra_wait_ms));
             }
-            if browser_renderer_behind {
+            if let Some(reason) = unsettled_reason {
                 reply["settled"] = json!(false);
-                reply["settle_reason"] = json!("renderer_busy");
+                reply["settle_reason"] = json!(reason);
             }
         } else if shot["success"] == true {
             // Older ri3 that does not settle on its own.
@@ -1702,6 +1783,12 @@ mod tests {
         assert_eq!(r["code"], "invalid_params");
         let r = bad(json!({ "actions": [{ "action": "key", "text": "a" }], "zoom": [0, 0, -1, 10] }));
         assert_eq!(r["code"], "invalid_params");
+        // repeat > 100 and duration > 60 are accepted and clamped on execution (matching standalone actions).
+        assert!(validate_batch(&json!({ "actions": [{ "action": "key", "text": "Right", "repeat": 250 }] })).is_ok());
+        assert!(validate_batch(&json!({ "actions": [{ "action": "wait", "duration": 120.0 }] })).is_ok());
+        assert!(validate_batch(&json!({ "actions": [{ "action": "hold_key", "text": "Shift_L", "duration": 90.0 }] })).is_ok());
+        assert_eq!(bad(json!({ "actions": [{ "action": "key", "text": "Right", "repeat": -1 }] }))["code"], "invalid_params");
+        assert_eq!(bad(json!({ "actions": [{ "action": "wait", "duration": -1.0 }] }))["code"], "invalid_params");
     }
 
     #[test]

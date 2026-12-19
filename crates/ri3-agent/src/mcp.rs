@@ -140,10 +140,11 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                      on large batches to omit repetitive success entries. All batch options and actions are validated \
                      upfront before anything runs. By default, if the window that received previous input in a batch \
                      disappears (closes or crashes), the batch stops with window_gone (plus a screenshot) so nothing \
-                     leaks into another window, while normal focus switches to another existing or newly opened window \
-                     continue into the new window; pass target_window_id to strictly pin the whole batch to one window \
-                     (failing with focus_changed if focus moves elsewhere; add allow_dialogs: true to permit \
-                     same-process dialogs). Use wait_for_window, expect_focus (supports window_id, title, app_id), \
+                     leaks into another window, while clean closure of a dialog or same-process child window and normal \
+                     focus switches to another existing or newly opened window continue into the new window; pass \
+                     target_window_id to strictly pin the whole batch (keyboard focus and pointer coordinates) to one \
+                     window (failing with focus_changed if focus or pointer targets move elsewhere; add allow_dialogs: \
+                     true to permit same-process dialogs). Use wait_for_window, expect_focus (supports window_id, title, app_id), \
                      wait_for_change (always with a region), wait_for_idle, wait_for_element and wait_for_value inside \
                      the batch. Input goes at the pace of the app, and Return right after typing waits until a dialog is \
                      ready for it. Screenshots report input_acked, settled, settle_reason (when unsettled) and waited_ms; \

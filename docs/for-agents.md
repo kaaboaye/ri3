@@ -66,12 +66,14 @@ step in. It looks the same to you whatever they do with that window, also while 
   inside the batch instead of splitting into extra turns.
 - **Batches stop if the window receiving input disappears.** By default, if the window that received previous input in
   a `batch` closes or crashes before a later input action, the batch stops immediately with `window_gone` and captures
-  a screenshot (unless `"screenshot": false` was given) so nothing leaks into another window. Normal focus switches to
-  another existing or newly opened window (e.g. clicking another window, pressing a shortcut that opens a terminal or
-  new window, or `i3_command focus left`) do not stop the batch: subsequent input goes to the newly focused window and
-  tracks its liveness. Pass `"target_window_id": ID` to strictly pin the whole batch to one window (any focus move
-  outside it stops with `focus_changed`, plus a screenshot), and `"allow_dialogs": true` alongside `target_window_id`
-  to permit focus moving to a dialog of the same process.
+  a screenshot (unless `"screenshot": false` was given) so nothing leaks into another window. Clean closure of a dialog
+  or same-process child window (such as Save As closing on Return and returning focus to the main window) and normal
+  focus switches to another existing or newly opened window (e.g. clicking another window, pressing a shortcut that
+  opens a terminal or new window, or `i3_command focus left`) do not stop the batch: subsequent input goes to the newly
+  focused window and tracks its liveness. Pass `"target_window_id": ID` to strictly pin the whole batch (both keyboard
+  focus and pointer coordinates) to one window (any focus or pointer target outside it stops with `focus_changed`, plus
+  a screenshot), and `"allow_dialogs": true` alongside `target_window_id` to permit focus and pointer actions on a
+  dialog of the same process.
 - **Give `wait_for_change` the region where the result will appear** (`"region": [x0, y0, x1, y1]`: the search
   results, the status line, the list that fills). Without one any change on the screen counts, also a blinking text
   cursor or a hover effect, so it returns after a few milliseconds and tells you nothing.
@@ -85,7 +87,7 @@ step in. It looks the same to you whatever they do with that window, also while 
   input remained), the batch stops with `window_gone` and the picture shows what is left.
 - Screenshots wait for the screen to settle after the last action and report separate status fields: `input_acked`
   (whether the app confirmed the input), `settled` (whether the picture stabilized), `settle_reason` (present when
-  `settled` is `false`, e.g. `still_drawing`, `renderer_busy`, `input_unacked`, `settle_none`), and `waited_ms` (how
+  `settled` is `false`, e.g. `still_drawing`, `renderer_busy`, `text_unconfirmed`, `input_unacked`, `settle_none`), and `waited_ms` (how
   long it waited). For small actions, `"reaction"` (default) waits ~260 ms after the app took the input plus ~80 ms of
   stillness, while `"input"` waits ~50 ms plus ~40 ms (`"none"` takes the picture at once with `settled: false`). After
   large input bursts (such as typing hundreds or thousands of characters into a multi-process browser like Chromium,
