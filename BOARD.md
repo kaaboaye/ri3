@@ -145,6 +145,12 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-19 Apps do as little under ri3 as under i3: ri3 copies what changed of an app's shared-memory buffer when it
+  is committed and gives the buffer back at once (like weston, wlroots and mutter); before, the buffer came back only
+  with the next one, so GTK 3 and foot took a new buffer, mapped and cleared, for nearly every frame (2000 page faults
+  for a focus change, under i3 below 1). xfce4-terminal, the whole desktop in M instructions (i3 / before / now): focus
+  50 / 65 / 50, switch tab 95 / 119 / 79, switch workspace 104 / 91 / 64; a tab switch's finished picture 18.5 →
+  9.2 ms. Opening a window still costs GTK's Wayland start-up (theme, cursors, keymap), not ri3. smithay fork.
 - 2026-12-19 MCP round 3: a picture with `settled: true` from Chromium is no longer older than the keys typed (its
   browser process answered before the renderer had taken them: settling now watches the renderer, and big bursts into
   a browser field are checked by the field's character count through AT-SPI, from the count before typing); when that
