@@ -1893,10 +1893,7 @@ impl ValueCondition {
         {
             return false;
         }
-        if self.non_empty && len == 0 {
-            return false;
-        }
-        true
+        !(self.non_empty && len == 0)
     }
 }
 
@@ -1914,28 +1911,26 @@ async fn read_element_value(a11y: &SessionA11y, node: &NodeData, need_full: bool
         || node.interfaces.iter().any(|i| i == IFACE_EDITABLE_TEXT)
         || is_editable_role(&node.role);
     let has_text = node.interfaces.iter().any(|i| i == IFACE_TEXT);
-    if has_text {
-        if let Some(count) = a11y.get_character_count(&node.bus, &node.path).await {
-            if count <= 0 {
-                if editable {
-                    return (String::new(), 0);
-                }
-            } else {
-                let max_read = if need_full { MAX_REPLY.min(i32::MAX as usize) as i32 } else { DEFAULT_MAX_TEXT as i32 };
-                let end = count.min(max_read);
-                if let Some(raw) = a11y.call::<_, String>(&node.bus, &node.path, IFACE_TEXT, "GetText", &(0i32, end)).await {
-                    let cleaned = raw.replace('\u{fffc}', "");
-                    let text = if editable { cleaned } else { cleaned.trim().to_string() };
-                    if editable || !text.is_empty() {
-                        let len = if editable && end < count {
-                            count as usize
-                        } else if !raw.contains('\u{fffc}') && end < count {
-                            count as usize
-                        } else {
-                            text.chars().count()
-                        };
-                        return (text, len);
-                    }
+    if has_text
+        && let Some(count) = a11y.get_character_count(&node.bus, &node.path).await
+    {
+        if count <= 0 {
+            if editable {
+                return (String::new(), 0);
+            }
+        } else {
+            let max_read = if need_full { MAX_REPLY.min(i32::MAX as usize) as i32 } else { DEFAULT_MAX_TEXT as i32 };
+            let end = count.min(max_read);
+            if let Some(raw) = a11y.call::<_, String>(&node.bus, &node.path, IFACE_TEXT, "GetText", &(0i32, end)).await {
+                let cleaned = raw.replace('\u{fffc}', "");
+                let text = if editable { cleaned } else { cleaned.trim().to_string() };
+                if editable || !text.is_empty() {
+                    let len = if (editable || !raw.contains('\u{fffc}')) && end < count {
+                        count as usize
+                    } else {
+                        text.chars().count()
+                    };
+                    return (text, len);
                 }
             }
         }
@@ -2030,6 +2025,63 @@ fn find_first_matching<'a>(
             }
         }
         None
+    })
+}
+
+/// For a heavy plain-text `type` burst into a multi-process browser (e.g. Chromium), checks via AT-SPI whether the
+/// focused editable non-password field has received at least `min_chars` characters, waiting up to `budget` while the
+/// renderer drains its queue. Never inspects secret-protected windows or password fields and never reads text content.
+///
+/// Returns `Some(true)` once `CharacterCount >= min_chars`, `Some(false)` if still behind when `budget` expires, or
+/// `None` when not applicable (non-browser, protected window, password field, non-editable focus, or no AT-SPI).
+pub fn confirm_browser_typed(session: &str, min_chars: usize, budget: Duration) -> Option<bool> {
+    zbus::block_on(async {
+        let started = Instant::now();
+        let overall_deadline = started + budget;
+        let mut a11y = SessionA11y::connect_to(
+            session,
+            false,
+            budget.clamp(Duration::from_millis(500), Duration::from_secs(8)),
+            Duration::from_millis(500),
+            false,
+        )
+        .await
+        .ok()?;
+        let window = a11y.target_window(None).ok()?;
+        if !crate::domain::is_browser_app_id(window.app_id.as_deref()) {
+            return None;
+        }
+        // Never touch secret-protected windows.
+        if !a11y.guards_of(&window).is_empty() || !guards_of(&a11y.retired, &a11y.windows, window.id).is_empty() {
+            return None;
+        }
+        let (fbus, fpath, _) = a11y.frame_for_window(&window).await.ok()??;
+        let mut visited = 0usize;
+        let mut seen = HashSet::new();
+        let (ebus, epath) = find_focused_node(&a11y, &fbus, &fpath, 0, &mut visited, &mut seen).await?;
+        let role = a11y.get_role_name(&ebus, &epath).await?;
+        if role == "password text" {
+            return None;
+        }
+        let states = a11y.get_states(&ebus, &epath).await;
+        if states.is_defunct() || (!states.is_editable() && !is_editable_role(&role)) {
+            return None;
+        }
+        let ifaces = a11y.get_interfaces(&ebus, &epath).await;
+        if !ifaces.iter().any(|i| i == IFACE_TEXT) {
+            return None;
+        }
+        loop {
+            let count = a11y.get_character_count(&ebus, &epath).await?;
+            if count >= 0 && count as usize >= min_chars {
+                return Some(true);
+            }
+            let now = Instant::now();
+            if now >= overall_deadline {
+                return Some(false);
+            }
+            std::thread::sleep(WAIT_POLL.min(overall_deadline.saturating_duration_since(now)));
+        }
     })
 }
 

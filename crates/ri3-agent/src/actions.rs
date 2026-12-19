@@ -1264,6 +1264,7 @@ fn batch(session: &str, params: &Value) -> Reply {
 
     let mut results = Vec::new();
     let mut done_count = 0usize;
+    let mut plain_typed_chars = 0usize;
     let mut reply = json!({ "success": true });
     for (index, action) in actions.iter().enumerate() {
         let mut action_params = action.clone();
@@ -1341,13 +1342,36 @@ fn batch(session: &str, params: &Value) -> Reply {
                         }
                     }
                     "i3_command" | "launch" => anchor = None,
-                    "click_element" | "focus_element" | "set_text" => {
-                        if action_params.get("window").is_some_and(|w| !w.is_null()) {
-                            anchor = None;
-                        }
+                    "click_element" | "focus_element" | "set_text"
+                        if action_params.get("window").is_some_and(|w| !w.is_null()) =>
+                    {
+                        anchor = None;
                     }
                     _ => {}
                 }
+            }
+            if name == "type" && !is_secret {
+                let text = action_params["text"].as_str().unwrap_or("");
+                if text.chars().all(|c| !matches!(c, '\n' | '\r' | '\t')) {
+                    plain_typed_chars = plain_typed_chars.saturating_add(text.chars().count());
+                } else {
+                    plain_typed_chars = 0;
+                }
+            } else if matches!(
+                name,
+                "key"
+                    | "hold_key"
+                    | "left_click"
+                    | "double_click"
+                    | "triple_click"
+                    | "click_element"
+                    | "focus_element"
+                    | "set_text"
+                    | "i3_command"
+                    | "launch"
+                    | "wait_for_window"
+            ) {
+                plain_typed_chars = 0;
             }
         }
         let keep_in_compact = !ok || (!is_input && name != "wait");
@@ -1401,6 +1425,17 @@ fn batch(session: &str, params: &Value) -> Reply {
         _ => json!(true),
     };
     if let Some(mut request) = picture_request.filter(|_| reply["code"] != "no_session") {
+        let mut browser_renderer_behind = false;
+        let mut extra_wait_ms = 0u64;
+        if reply["success"] == true && mode != "none" && plain_typed_chars >= 50 {
+            let started = Instant::now();
+            if let Some(caught_up) = crate::a11y::confirm_browser_typed(session, plain_typed_chars, Duration::from_secs(6)) {
+                extra_wait_ms = started.elapsed().as_millis() as u64;
+                if !caught_up {
+                    browser_renderer_behind = true;
+                }
+            }
+        }
         request["settle"] = mode.clone();
         let shot = picture(session, request.clone())?;
         // The app went away with input it never took: the batch did not do what it was for.
@@ -1413,6 +1448,14 @@ fn batch(session: &str, params: &Value) -> Reply {
                 if let Some(value) = shot.get(key) {
                     reply[key] = value.clone();
                 }
+            }
+            if extra_wait_ms > 0 {
+                let prev = reply["waited_ms"].as_u64().unwrap_or(0);
+                reply["waited_ms"] = json!(prev.saturating_add(extra_wait_ms));
+            }
+            if browser_renderer_behind {
+                reply["settled"] = json!(false);
+                reply["settle_reason"] = json!("renderer_busy");
             }
         } else if shot["success"] == true {
             // Older ri3 that does not settle on its own.
