@@ -669,7 +669,7 @@ impl Ri3 {
         // Only the monitors whose part of it changed draw a new layout: the others go on answering an action as before.
         for output in &layout.outputs {
             if self.layouts.shown.output(&output.name) != Some(output)
-                && !self.layouts.layout_outputs.iter().any(|name| *name == output.name)
+                && !self.layouts.layout_outputs.contains(&output.name)
             {
                 self.layouts.layout_outputs.push(output.name.clone());
             }
