@@ -284,12 +284,20 @@ fixed once. In the virtual machine of `tests/vm`, on the real `udev` backend, wi
     tests/perf/suite.sh --check             every day on main: ri3 and i3, three rounds (about 25 minutes)
     tests/perf/suite.sh --update-baseline   this run becomes tests/perf/suite-baseline.json
     tests/perf/suite.sh --only pointer-across-1000,idle --desktops ri3,i3 --repeat 2
+    tests/perf/suite.sh --only switch-focus --ri3-env RUST_LOG=ri3::frames=debug --ri3 target/old
+    tests/perf/suite.sh --only video-window --profile video-window
     tests/perf/suite.sh --help
 
 It prints a table and what broke a limit, writes all numbers to `target/vm/suite.json` and its output to
 `target/vm/suite.log`, and with `--check` exits with 1 if ri3 broke a limit that is not a known one. It waits for any
 other benchmark on this machine to end first (`flock /tmp/claude-1000/ri3-perf.lock`, which `latency.py` users take too).
 `--report target/vm/suite.json` judges a saved run again without measuring, e.g. after limits changed.
+`--ri3 DIR` measures another build (a copy of `target/release` inside the worktree: the container sees nothing else),
+`--ri3-env NAME=VALUE` starts ri3 with that in its environment (its log goes to `target/vm/suite-ri3-1.log`), and
+`--profile WORKLOAD,…` samples where ri3's main thread (on i3: Xorg) spends its time during those workloads, into
+`target/vm/profile-DESKTOP-WORKLOAD.txt`: by library, by function, and with what each function calls. The guest has no
+PMU, so it samples by the clock, and DWARF call graphs often stop in Mesa and libc, which have no symbols there: trust
+the flat view more than the inclusive one. Sampling costs time, so the numbers of a profiled run do not count.
 
 The daily run, for the agent that does it: in the main checkout on `main`, `tests/perf/suite.sh --check`. If it fails,
 the `FAIL` lines say which workload and number; the baseline's `commit` is the last good one, `git log` from there and

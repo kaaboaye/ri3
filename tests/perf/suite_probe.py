@@ -383,6 +383,14 @@ def main():
         wanted = {name for members in groups.values() for name in members}
         names = find(wanted)
         windows = []
+        profiler = None
+        if plan.get("profile"):
+            # Only the window manager's own process: what ri3 (or Xorg) does with its time, sampled by the clock (the
+            # guest has no PMU), with DWARF call graphs (Rust keeps no frame pointers).
+            wm = [str(pid) for pid, name in names.items() if name == plan["profile"]]
+            profiler = subprocess.Popen(["perf", "record", "-q", "-e", "cpu-clock", "-F", "499", "--call-graph",
+                                         "dwarf,32768", "-o", "/tmp/suite-perf.data", "-p", ",".join(wm)],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         frames_before, system_before, before = frames(plan.get("frames")), system(), sample(names)
         began = time.monotonic()
         # Windows in which the host took more than `steal` ms a second from the guest's processors are noisy: up to
@@ -409,6 +417,9 @@ def main():
             # The next window starts where this one ended.
             began, frames_before, system_before, before = ended, frames_after, system_after, after
 
+        if profiler:
+            profiler.send_signal(signal.SIGINT)
+            profiler.wait(timeout=60)
         played = {}
         if child:
             os.kill(child, signal.SIGTERM)

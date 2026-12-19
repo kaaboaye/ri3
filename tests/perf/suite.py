@@ -389,9 +389,9 @@ class Desktop:
 class Ri3(Desktop):
     name, platform, vo = "ri3", "wayland", "wlshm"
 
-    def __init__(self, guest, monitors, programs, vm):
+    def __init__(self, guest, monitors, programs, vm, env=()):
         super().__init__(guest, monitors)
-        self.programs, self.vm = programs, vm
+        self.programs, self.vm, self.env = programs, vm, " ".join(env)
         self.msg_prefix = f"I3SOCK=$(ls /run/user/1000/ri3/ipc-socket.*) {programs}/ri3-msg"
         self.frames = (f"runuser -u dev -- sh -c 'I3SOCK=$(ls /run/user/1000/ri3/ipc-socket.*)"
                        f" {programs}/ri3-msg -t frames'")
@@ -407,7 +407,7 @@ class Ri3(Desktop):
         self.guest.wait("the shell on the console", lambda: self.guest.sh("pgrep -t tty1 -x bash || true"))
         time.sleep(0.5)
         self.vm.type(f"clear; cd /src; RI3_DRM_DEVICE=/dev/dri/card1 GSETTINGS_BACKEND=keyfile NO_AT_BRIDGE=1"
-                     f" {self.programs}/ri3-session -c /tmp/wm.config 2>/tmp/wm.log; echo $? >/tmp/exit\n")
+                     f" {self.env} {self.programs}/ri3-session -c /tmp/wm.config 2>/tmp/wm.log; echo $? >/tmp/exit\n")
         self.guest.wait("ri3", lambda: self.guest.sh("ls /run/user/1000/ri3/ipc-socket.* 2>/dev/null || true"))
         self.guest.wait(f"{self.monitors} monitors", lambda: len([o for o in self.msg("-t get_outputs") if o["active"]])
                         == self.monitors)
@@ -487,15 +487,29 @@ def measure(desktop, workload, seconds, runs, perf):
     plan = {"seconds": seconds, "runs": runs, "extra": runs, "steal": STEAL, "warmup": workload.warmup,
             "input": workload.input, "perf": perf,
             "groups": {"wm": WM[desktop.name], "bar": BAR[desktop.name], "clients": CLIENTS}, "frames": desktop.frames,
-            "trigger": workload.trigger and workload.trigger.format(seconds=round(workload.warmup + seconds * 2 * runs + 1))}
+            "trigger": workload.trigger and workload.trigger.format(seconds=round(workload.warmup + seconds * 2 * runs + 1)),
+            "profile": {"ri3": "ri3", "i3": "Xorg"}[desktop.name] if workload.name in PROFILE.get("workloads", ()) else None}
     guest.write("/tmp/plan.json", json.dumps(plan))
     try:
         output = guest.sh(f"python3 {HERE}/suite_probe.py /tmp/plan.json 2>/tmp/probe.err", root=True,
                           timeout=seconds * 2 * runs + 60)
         try:
-            return json.loads(output.splitlines()[-1])
+            numbers = json.loads(output.splitlines()[-1])
         except (ValueError, IndexError):
             raise Failed(f"the probe said: {output[-1000:]} {guest.sh('cat /tmp/probe.err', root=True)[-1000:]}")
+        if plan["profile"]:
+            # By library, by function alone and with what it calls (inclusive), of the main thread.
+            report = guest.sh(f"cd /tmp; p='perf report -i suite-perf.data --stdio --comm {plan['profile']} -g none"
+                              " --percentage relative';"
+                              " $p --no-children --sort dso 2>/dev/null | grep -v '^#' | head -30;"
+                              " $p --no-children --sort dso,sym --percent-limit 0.5 2>/dev/null | grep -v '^#' | head -80;"
+                              " $p --children --sort sym --percent-limit 1.5 2>/dev/null | grep -v '^#' | head -200;"
+                              " rm -f suite-perf.data", root=True, timeout=300)
+            path = f"{OUT}/profile-{desktop.name}-{workload.name}.txt"
+            with open(path, "w") as file:
+                file.write(report)
+            give_back(path)
+        return numbers
     finally:
         if workload.finish:
             getattr(desktop, workload.finish)()
@@ -645,6 +659,8 @@ def check(results, baseline, known):
 
 
 WORKLOADS_BY_NAME = {}
+# --profile: the workloads whose window manager's main process is sampled.
+PROFILE = {}
 
 
 # ----- report -----
@@ -675,7 +691,7 @@ def run_session(guest, vm, name, monitors, session, rep, runs, seconds, options,
     """One desktop with its windows, and the workloads of `session` on it. A workload that fails is noted in `errors`
     and the next one tried."""
     guest.monitors(monitors)
-    desktop = Ri3(guest, monitors, options.ri3, vm) if name == "ri3" else I3(guest, monitors)
+    desktop = Ri3(guest, monitors, options.ri3, vm, options.ri3_env) if name == "ri3" else I3(guest, monitors)
     try:
         desktop.start()
         desktop.arrange()
@@ -746,6 +762,13 @@ def main():
     parser.add_argument("--seconds", type=float, help="seconds of each window (default 4; --quick: 3)")
     parser.add_argument("--size", default="1920x1080", help="of each monitor")
     parser.add_argument("--ri3", default="target/release", help="the directory of the ri3 to measure")
+    parser.add_argument("--ri3-env", action="append", default=[], metavar="NAME=VALUE",
+                        help="for ri3 (and ri3-session), e.g. RUST_LOG=ri3::frames=debug; its log is in"
+                        " target/vm/suite-ri3-N.log")
+    parser.add_argument("--profile", metavar="WORKLOAD,…", help="sample where ri3's main process (on i3: Xorg) spends"
+                        " its time during these workloads (perf record, cpu-clock, DWARF call graphs), into"
+                        " target/vm/profile-DESKTOP-WORKLOAD.txt; the sampling costs time, so the numbers of those runs"
+                        " do not count")
     parser.add_argument("--perf", action="store_true", default=True, help=argparse.SUPPRESS)
     parser.add_argument("--json", default=f"{OUT}/suite.json", help="where all results go")
     parser.add_argument("--baseline", default=BASELINE)
@@ -759,6 +782,8 @@ def main():
     width, height = map(int, options.size.split("x"))
     chosen = workloads(width, height)
     WORKLOADS_BY_NAME.update({w.name: w for w in chosen})
+    if options.profile:
+        PROFILE.update(workloads=options.profile.split(","))
     if options.only:
         wanted = options.only.split(",")
         if unknown := set(wanted) - set(WORKLOADS_BY_NAME):
