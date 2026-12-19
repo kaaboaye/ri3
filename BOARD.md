@@ -59,9 +59,6 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
-- e2e `pacing` once stalled vkcube for 30 s in a full run under load (3 frames instead of 120; Mesa's FIFO barrier never
-  released) on 2026-12-18, right after idle without wakeups (one-shot timer for hidden windows) went in; it passes alone.
-  Being looked into.
 - e2e `restart` ("the same tree after a crash") fails about once in five, also alone: a crash right after `mark` loses
   the mark when the layout was saved less than 100 ms before (saves are rate-limited, `SAVE_INTERVAL`), so the saved
   layout is that much older. Seen 2026-12-18.
@@ -146,6 +143,12 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-18 A Vulkan app (vkcube) could stall for good: a FIFO barrier released by a frame drawn at the end of a loop
+  turn was let in by an idle callback that calloop had already run, and nothing woke the loop again; the hidden
+  windows' 1 Hz timer used to hide it. Released barriers are now let in at the start of the next turn, and the loop is
+  woken once if a frame released any (no timer). e2e `pacing` has a test for it.
+- `restart_apps` in the VM loses the foot tab now and then (2026-12-18/19, on several branches, passes alone): being
+  compared with `main` under the same conditions.
 - 2026-12-18 ri3 does less for each operation: IPC events are built only for types somebody subscribed to and written
   straight into the buffer, in i3's key order (checked against i3 4.25.1, a golden test keeps it); no allocations in
   criteria matching, tree walks, titles and decorations; fewer GL calls (no redundant `eglMakeCurrent`, cached FBOs, no
