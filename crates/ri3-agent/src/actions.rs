@@ -1363,6 +1363,8 @@ fn batch(session: &str, params: &Value) -> Reply {
     let mut results = Vec::new();
     let mut done_count = 0usize;
     let mut plain_typed_chars = 0usize;
+    // What those were, for the browser field to be compared with (never given out).
+    let mut plain_typed_text = String::new();
     let mut focused_is_browser: Option<bool> = None;
     let mut reply = json!({ "success": true });
     for (index, action) in actions.iter().enumerate() {
@@ -1373,6 +1375,11 @@ fn batch(session: &str, params: &Value) -> Reply {
         let is_input = INPUT.contains(&name);
 
         if baseline_at == Some(index) && focused_is_browser != Some(false) {
+            // What the input before did to the field (a selection the text replaces) is in its accessibility tree only
+            // once the browser's renderer took it and drew.
+            if actions[..index].iter().any(|a| INPUT.contains(&a["action"].as_str().unwrap_or(""))) {
+                let _ = to_session(session, json!({ "action": "settle", "settle": "input" }));
+            }
             browser_baseline = crate::a11y::capture_browser_field_baseline(session);
         }
 
@@ -1486,8 +1493,10 @@ fn batch(session: &str, params: &Value) -> Reply {
                 let text = action_params["text"].as_str().unwrap_or("");
                 if text.chars().all(|c| !matches!(c, '\n' | '\r' | '\t')) {
                     plain_typed_chars = plain_typed_chars.saturating_add(text.chars().count());
+                    plain_typed_text.push_str(text);
                 } else {
                     plain_typed_chars = 0;
+                    plain_typed_text.clear();
                 }
             } else if matches!(
                 name,
@@ -1504,6 +1513,7 @@ fn batch(session: &str, params: &Value) -> Reply {
                     | "wait_for_window"
             ) {
                 plain_typed_chars = 0;
+                plain_typed_text.clear();
             }
         }
         let keep_in_compact = !ok || (!is_input && name != "wait");
@@ -1582,7 +1592,7 @@ fn batch(session: &str, params: &Value) -> Reply {
                     let pre_waited = s["waited_ms"].as_u64().unwrap_or(0);
                     let started = Instant::now();
                     let outcome =
-                        crate::a11y::confirm_browser_typed(session, baseline, plain_typed_chars, budget, false, pre_waited);
+                        crate::a11y::confirm_browser_typed(session, baseline, &plain_typed_text, budget, false, pre_waited);
                     let confirm_ms = started.elapsed().as_millis() as u64;
                     match outcome {
                         BrowserTypedOutcome::CaughtUp { waited: false } => {
@@ -1608,7 +1618,7 @@ fn batch(session: &str, params: &Value) -> Reply {
                 }
             } else {
                 let started = Instant::now();
-                let outcome = crate::a11y::confirm_browser_typed(session, baseline, plain_typed_chars, budget, true, 0);
+                let outcome = crate::a11y::confirm_browser_typed(session, baseline, &plain_typed_text, budget, true, 0);
                 extra_wait_ms = started.elapsed().as_millis() as u64;
                 match outcome {
                     BrowserTypedOutcome::CaughtUp { waited } => {

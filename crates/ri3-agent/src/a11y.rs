@@ -227,6 +227,46 @@ impl WindowInfo {
     }
 }
 
+/// How AT-SPI coordinates of a window's elements map to the screen: from its frame's origin, and inside a web page
+/// from the page's, at the page's scale. Chromium gives a page's elements in device pixels, its own controls in logical
+/// ones: in a session drawn at scale 2.6 (a large window on the user's screen), a button of the page was 2.6 times as
+/// far from the page's corner and as large as it is.
+#[derive(Debug, Clone, Copy, Default)]
+struct Placement {
+    frame_origin: (i32, i32),
+    web: Option<WebScale>,
+}
+
+/// A page whose elements' coordinates are scaled: where its document is in them (`raw`) and on the screen (`at`, in
+/// the frame's coordinates), and by how much.
+#[derive(Debug, Clone, Copy)]
+struct WebScale {
+    raw: (i32, i32),
+    at: (i32, i32),
+    scale: f64,
+}
+
+impl WebScale {
+    /// The scale of a document from its extents and those of what holds it (Chromium's web view, which has the page's
+    /// size in logical pixels); none where they agree, or do not say the same in both directions.
+    fn of(doc: (i32, i32, i32, i32), holder: (i32, i32, i32, i32)) -> Option<WebScale> {
+        let (dx, dy, dw, dh) = doc;
+        let (hx, hy, hw, hh) = holder;
+        if dw <= 0 || dh <= 0 || hw <= 0 || hh <= 0 {
+            return None;
+        }
+        let (sx, sy) = (f64::from(dw) / f64::from(hw), f64::from(dh) / f64::from(hh));
+        let same = (sx - sy).abs() <= 0.03 * sx.max(sy) + 2.0 / f64::from(hw.min(hh));
+        (same && (sx - 1.0).abs() > 0.02).then_some(WebScale { raw: (dx, dy), at: (hx, hy), scale: (sx + sy) / 2.0 })
+    }
+
+    fn map(self, (x, y, w, h): (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        let along = |v: i32, raw: i32, at: i32| (f64::from(at) + f64::from(v - raw) / self.scale).round() as i32;
+        let size = |v: i32| (f64::from(v) / self.scale).round() as i32;
+        (along(x, self.raw.0, self.at.0), along(y, self.raw.1, self.at.1), size(w), size(h))
+    }
+}
+
 /// What an AT-SPI action does with what it finds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Access {
@@ -569,7 +609,7 @@ impl SessionA11y {
     /// Matches a session window to its AT-SPI frame `(bus_name, frame_path, frame_origin)`, for looking at it and acting
     /// on its elements. Refuses with `ambiguous_window` whenever multiple windows of the same process share the same title
     /// or multiple AT-SPI frames match equally.
-    async fn frame_for_window(&mut self, window: &WindowInfo) -> Result<Option<(String, String, (i32, i32))>, Failure> {
+    async fn frame_for_window(&mut self, window: &WindowInfo) -> Result<Option<(String, String, Placement)>, Failure> {
         if let Some(pid) = window.pid {
             let same_pid: Vec<&WindowInfo> = self.windows.iter().filter(|w| w.pid == Some(pid)).collect();
             if same_pid.len() > 1 {
@@ -620,7 +660,7 @@ impl SessionA11y {
         }
         let Some((fbus, fpath)) = pick_unique_frame(&candidates)? else { return Ok(None) };
         let origin = self.get_extents(&fbus, &fpath).await.map(|(x, y, _, _)| (x, y)).unwrap_or((0, 0));
-        Ok(Some((fbus, fpath, origin)))
+        Ok(Some((fbus, fpath, Placement { frame_origin: origin, web: None })))
     }
 
     /// The AT-SPI frame of a window a secret is typed into, only if it is bound to that window beyond doubt (see
@@ -646,8 +686,9 @@ impl SessionA11y {
     }
 
     /// Maps an AT-SPI element rect (in AT-SPI desktop coordinates) into screenshot pixels of the session.
-    fn map_rect(&self, window: &WindowInfo, frame_origin: (i32, i32), ext: (i32, i32, i32, i32)) -> Option<[i32; 4]> {
-        let (ex, ey, ew, eh) = ext;
+    fn map_rect(&self, window: &WindowInfo, place: Placement, ext: (i32, i32, i32, i32)) -> Option<[i32; 4]> {
+        let frame_origin = place.frame_origin;
+        let (ex, ey, ew, eh) = place.web.map_or(ext, |web| web.map(ext));
         if ew <= 0 || eh <= 0 {
             return None;
         }
@@ -658,6 +699,17 @@ impl SessionA11y {
         Some([sx, sy, sw, sh])
     }
 
+    /// The placement of a document's elements (see [`Placement`]): scaled if its extents and its holder's say so.
+    async fn document_placement(&self, place: Placement, bus: &str, path: &str) -> Placement {
+        if place.web.is_some() {
+            return place;
+        }
+        let Some(doc) = self.get_extents(bus, path).await else { return place };
+        let Some((hbus, hpath)) = self.get_parent(bus, path).await else { return place };
+        let Some(holder) = self.get_extents(&hbus, &hpath).await else { return place };
+        Placement { web: WebScale::of(doc, holder), ..place }
+    }
+
     /// Finds the confirmed window and frame origin for an arbitrary `(bus_name, path)` by walking up its `Parent`
     /// chain. Requires a confirmed window frame and matching PID/title window with NO fallback to an unrelated focused
     /// window, and checks `required_window` when specified.
@@ -666,7 +718,7 @@ impl SessionA11y {
         bus: &str,
         path: &str,
         required_window: Option<u64>,
-    ) -> Result<(WindowInfo, (i32, i32)), Failure> {
+    ) -> Result<(WindowInfo, Placement), Failure> {
         let Some(pid) = self.session_pid_for_bus(bus).await else {
             return Err(Failure::new("not_found", "element does not belong to this session"));
         };
@@ -677,6 +729,7 @@ impl SessionA11y {
         // chooser`); without an application above, the outermost one with a window's role.
         let mut top: Option<(String, String)> = None;
         let mut outermost_window: Option<(String, String)> = None;
+        let mut outermost_document: Option<(String, String)> = None;
         let mut reached_app = false;
         for _ in 0..MAX_DEPTH_LIMIT {
             if self.is_expired() {
@@ -695,6 +748,9 @@ impl SessionA11y {
             top = Some((cur_bus.clone(), cur_path.clone()));
             if is_window_role(&role) {
                 outermost_window = top.clone();
+            }
+            if is_document_role(&role) {
+                outermost_document = top.clone();
             }
             let Some((pbus, ppath)) = self.get_parent(&cur_bus, &cur_path).await else {
                 break;
@@ -719,7 +775,11 @@ impl SessionA11y {
             return Err(Failure::new("not_found", format!("element belongs to window {}, not window {expected_id}", win.id)));
         }
         let frame_origin = self.get_extents(&fb, &fp).await.map(|(x, y, _, _)| (x, y)).unwrap_or((0, 0));
-        Ok((win, frame_origin))
+        let mut place = Placement { frame_origin, web: None };
+        if let Some((dbus, dpath)) = outermost_document {
+            place = self.document_placement(place, &dbus, &dpath).await;
+        }
+        Ok((win, place))
     }
 
     // ----- low-level AT-SPI helpers -----
@@ -889,6 +949,19 @@ impl SessionA11y {
     async fn get_extents(&self, bus: &str, path: &str) -> Option<(i32, i32, i32, i32)> {
         // 0 = ATSPI_COORD_TYPE_SCREEN
         self.call(bus, path, IFACE_COMPONENT, "GetExtents", &(0u32,)).await
+    }
+
+    /// The selection of a text field, `(start, end)` in characters, or where the text cursor is if nothing is selected.
+    async fn text_selection(&self, bus: &str, path: &str) -> Option<(usize, usize)> {
+        let selections: i32 = self.call(bus, path, IFACE_TEXT, "GetNSelections", &()).await?;
+        if selections > 0 {
+            let (start, end): (i32, i32) = self.call(bus, path, IFACE_TEXT, "GetSelection", &(0i32,)).await?;
+            let (start, end) = (start.min(end), start.max(end));
+            return Some((usize::try_from(start).ok()?, usize::try_from(end).ok()?));
+        }
+        let caret: i32 = self.property(bus, path, IFACE_TEXT, "CaretOffset").await?;
+        let caret = usize::try_from(caret).ok()?;
+        Some((caret, caret))
     }
 
     /// How many characters a text field has (also a password field: no text is read).
@@ -1162,6 +1235,8 @@ struct NodeData {
     actions: Vec<String>,
     interfaces: Vec<String>,
     url: Option<String>,
+    /// How its children's coordinates map to the screen.
+    place: Placement,
 }
 
 impl NodeData {
@@ -1310,7 +1385,7 @@ fn is_editable_role(role: &str) -> bool {
 async fn read_node(
     a11y: &SessionA11y,
     window: &WindowInfo,
-    frame_origin: (i32, i32),
+    place: Placement,
     bus: &str,
     path: &str,
     max_text: usize,
@@ -1320,6 +1395,8 @@ async fn read_node(
         return None;
     }
     let role = a11y.get_role_name(bus, path).await?;
+    // A web page's elements, the document's own rect included, are placed by its scale.
+    let place = if is_document_role(&role) { a11y.document_placement(place, bus, path).await } else { place };
     let name = a11y.get_name(bus, path).await.unwrap_or_default();
     let description = a11y
         .get_description(bus, path)
@@ -1331,7 +1408,7 @@ async fn read_node(
     let has = |iface: &str| interfaces.iter().any(|i| i == iface);
 
     let rect = if has(IFACE_COMPONENT) {
-        a11y.get_extents(bus, path).await.and_then(|ext| a11y.map_rect(window, frame_origin, ext))
+        a11y.get_extents(bus, path).await.and_then(|ext| a11y.map_rect(window, place, ext))
     } else {
         None
     };
@@ -1365,6 +1442,7 @@ async fn read_node(
         actions,
         interfaces,
         url,
+        place,
     })
 }
 
@@ -1446,7 +1524,7 @@ pub fn elements(session: &str, params: &Value) -> Reply {
 fn walk_flat<'a>(
     a11y: &'a SessionA11y,
     window: &'a WindowInfo,
-    frame_origin: (i32, i32),
+    place: Placement,
     bus: &'a str,
     path: &'a str,
     depth: usize,
@@ -1477,7 +1555,7 @@ fn walk_flat<'a>(
             return;
         }
 
-        let Some(node) = read_node(a11y, window, frame_origin, bus, path, opts.max_text).await else { return };
+        let Some(node) = read_node(a11y, window, place, bus, path, opts.max_text).await else { return };
         if walk.doc_url.is_none()
             && is_document_role(&node.role)
             && let Some(url) = &node.url
@@ -1523,7 +1601,7 @@ fn walk_flat<'a>(
                     walk.truncated = true;
                     break;
                 }
-                walk_flat(a11y, window, frame_origin, &cbus, &cpath, depth + 1, next_parent, opts, walk, out).await;
+                walk_flat(a11y, window, node.place, &cbus, &cpath, depth + 1, next_parent, opts, walk, out).await;
             }
         }
     })
@@ -1533,7 +1611,7 @@ fn walk_flat<'a>(
 fn walk_tree<'a>(
     a11y: &'a SessionA11y,
     window: &'a WindowInfo,
-    frame_origin: (i32, i32),
+    place: Placement,
     bus: &'a str,
     path: &'a str,
     depth: usize,
@@ -1557,7 +1635,7 @@ fn walk_tree<'a>(
         if states.is_defunct() || (!opts.include_hidden && depth > 0 && !states.is_visible()) {
             return Vec::new();
         }
-        let Some(node) = read_node(a11y, window, frame_origin, bus, path, opts.max_text).await else {
+        let Some(node) = read_node(a11y, window, place, bus, path, opts.max_text).await else {
             return Vec::new();
         };
         if walk.doc_url.is_none()
@@ -1584,7 +1662,7 @@ fn walk_tree<'a>(
                     walk.truncated = true;
                     break;
                 }
-                child_nodes.extend(walk_tree(a11y, window, frame_origin, &cbus, &cpath, depth + 1, opts, walk).await);
+                child_nodes.extend(walk_tree(a11y, window, node.place, &cbus, &cpath, depth + 1, opts, walk).await);
             }
         }
 
@@ -1690,7 +1768,7 @@ async fn resolve_element(
 fn find_matching<'a>(
     a11y: &'a SessionA11y,
     window: &'a WindowInfo,
-    frame_origin: (i32, i32),
+    place: Placement,
     bus: &'a str,
     path: &'a str,
     depth: usize,
@@ -1714,7 +1792,8 @@ fn find_matching<'a>(
         if states.is_defunct() || (depth > 0 && !states.is_visible()) {
             return;
         }
-        let Some(node) = read_node(a11y, window, frame_origin, bus, path, DEFAULT_MAX_TEXT).await else { return };
+        let Some(node) = read_node(a11y, window, place, bus, path, DEFAULT_MAX_TEXT).await else { return };
+        let below = node.place;
         if node.matches(role, name, false) {
             let kind_rank = match prefer {
                 Prefer::Editable => u8::from(!(node.states.is_editable() || node.interfaces.iter().any(|i| i == IFACE_EDITABLE_TEXT))),
@@ -1732,7 +1811,7 @@ fn find_matching<'a>(
             if *visited >= MAX_VISITED || matches.len() >= 100 || a11y.is_expired() {
                 break;
             }
-            find_matching(a11y, window, frame_origin, &cbus, &cpath, depth + 1, role, name, prefer, visited, seen, matches).await;
+            find_matching(a11y, window, below, &cbus, &cpath, depth + 1, role, name, prefer, visited, seen, matches).await;
         }
     })
 }
@@ -2140,7 +2219,7 @@ async fn chosen_option(a11y: &SessionA11y, bus: &str, path: &str) -> Option<Stri
 fn find_first_matching<'a>(
     a11y: &'a SessionA11y,
     window: &'a WindowInfo,
-    frame_origin: (i32, i32),
+    place: Placement,
     bus: &'a str,
     path: &'a str,
     depth: usize,
@@ -2164,7 +2243,7 @@ fn find_first_matching<'a>(
         if states.is_defunct() || (!include_hidden && depth > 0 && !states.is_visible()) {
             return None;
         }
-        let node = read_node(a11y, window, frame_origin, bus, path, DEFAULT_MAX_TEXT).await?;
+        let node = read_node(a11y, window, place, bus, path, DEFAULT_MAX_TEXT).await?;
         if node.matches(role, name, interactive) {
             return Some(node);
         }
@@ -2175,7 +2254,7 @@ fn find_first_matching<'a>(
             if let Some(found) = find_first_matching(
                 a11y,
                 window,
-                frame_origin,
+                node.place,
                 &cbus,
                 &cpath,
                 depth + 1,
@@ -2195,8 +2274,9 @@ fn find_first_matching<'a>(
     })
 }
 
-/// Snapshot of a browser's focused editable non-password field captured before a `type` run, so post-type
-/// verification checks `CharacterCount >= initial_count + typed_chars` instead of comparing from zero.
+/// Snapshot of a browser's focused editable non-password field captured before a `type` run, so that post-type
+/// verification knows what the field has to show: its count less the selection the text replaces, plus the text, and
+/// the text where the selection (or the text cursor) was.
 #[derive(Debug, Clone)]
 pub struct BrowserFieldBaseline {
     dbus_address: String,
@@ -2204,6 +2284,17 @@ pub struct BrowserFieldBaseline {
     bus: String,
     path: String,
     pub initial_count: usize,
+    /// Where the typed text goes: the start of the selection, or the text cursor.
+    pub start: usize,
+    /// How many characters the selection has, which the typed text replaces.
+    pub selected: usize,
+}
+
+impl BrowserFieldBaseline {
+    /// How many characters the field has once it took `typed`.
+    fn expected(&self, typed: usize) -> usize {
+        self.initial_count.saturating_sub(self.selected).saturating_add(typed)
+    }
 }
 
 /// Outcome of verifying a browser `type` burst via AT-SPI `CharacterCount` against its pre-type baseline.
@@ -2391,21 +2482,25 @@ pub fn capture_browser_field_baseline(session: &str) -> Option<BrowserFieldBasel
         if count < 0 {
             return None;
         }
-        Some(BrowserFieldBaseline { dbus_address, window_id, bus, path, initial_count: count as usize })
+        let (start, end) = a11y.text_selection(&bus, &path).await?;
+        let selected = end.saturating_sub(start);
+        Some(BrowserFieldBaseline { dbus_address, window_id, bus, path, initial_count: count as usize, start, selected })
     })
 }
 
-/// Checks via AT-SPI whether the browser field captured in `baseline` reached `baseline.initial_count + typed_chars`.
+/// Checks via AT-SPI whether the browser field captured in `baseline` took `typed`: it has as many characters as it
+/// should then (see [`BrowserFieldBaseline::expected`]) and the text where the selection was. Where the text makes the
+/// field longer than it was, more characters also count (a field may add some).
 ///
-/// Checks `CharacterCount` immediately first: if it already matches, returns `CaughtUp { waited: false }` with zero
-/// sleep. Otherwise polls up to `budget` (with `SessionA11y.deadline` strictly after `budget` so the final read never
-/// expires mid-call), breaking early with `Stalled` if the count stops advancing for [`STAGNANT_POLLS`] consecutive
-/// observations while `ri3` reports no input/drawing activity (e.g. `maxlength` or `preventDefault`).
-/// Never inspects secret-protected windows or password fields and never reads text content.
+/// Checks immediately first: if it already matches, returns `CaughtUp { waited: false }` with zero sleep. Otherwise
+/// polls up to `budget` (with `SessionA11y.deadline` strictly after `budget` so the final read never expires mid-call),
+/// breaking early with `Stalled` if the count stops changing for [`STAGNANT_POLLS`] consecutive observations while
+/// `ri3` reports no input/drawing activity (e.g. `maxlength` or `preventDefault`). Never inspects secret-protected
+/// windows or password fields; the field's text is only compared, never given out.
 pub fn confirm_browser_typed(
     session: &str,
     baseline: &BrowserFieldBaseline,
-    typed_chars: usize,
+    typed: &str,
     budget: Duration,
     had_backlog_hint: bool,
     pre_waited_ms: u64,
@@ -2427,7 +2522,9 @@ pub fn confirm_browser_typed(
     if guarded {
         return BrowserTypedOutcome::Unavailable;
     }
-    let expected = baseline.initial_count.saturating_add(typed_chars);
+    let typed_chars = typed.chars().count();
+    let expected = baseline.expected(typed_chars);
+    let grows = expected > baseline.initial_count;
 
     zbus::block_on(async {
         let started = Instant::now();
@@ -2449,10 +2546,30 @@ pub fn confirm_browser_typed(
             deadline: overall_deadline + Duration::from_millis(500),
         };
 
+        // Taken: as many characters as it should have, and the text where it went. Before the browser took it, a field
+        // whose selection the text replaces may have as many characters as after, or more.
+        let a11y = &a11y;
+        let took = |count: i32| async move {
+            let Ok(count) = usize::try_from(count) else { return false };
+            if grows && count > expected {
+                return true;
+            }
+            if count != expected {
+                return false;
+            }
+            let (from, to) = (baseline.start, baseline.start + typed_chars);
+            match (i32::try_from(from), i32::try_from(to)) {
+                (Ok(from), Ok(to)) if typed.len() <= MAX_REPLY / 2 => a11y
+                    .call::<_, String>(&baseline.bus, &baseline.path, IFACE_TEXT, "GetText", &(from, to))
+                    .await
+                    .is_some_and(|text| text == typed),
+                _ => grows,
+            }
+        };
         let Some(first_count) = a11y.get_character_count(&baseline.bus, &baseline.path).await else {
             return BrowserTypedOutcome::Unavailable;
         };
-        if first_count >= 0 && first_count as usize >= expected {
+        if took(first_count).await {
             return BrowserTypedOutcome::CaughtUp { waited: false };
         }
         let mut last_count = first_count;
@@ -2492,7 +2609,7 @@ pub fn confirm_browser_typed(
             let Some(count) = a11y.get_character_count(&baseline.bus, &baseline.path).await else {
                 return BrowserTypedOutcome::Unavailable;
             };
-            if count >= 0 && count as usize >= expected {
+            if took(count).await {
                 return BrowserTypedOutcome::CaughtUp { waited: true };
             }
             if count != last_count {
@@ -3770,6 +3887,21 @@ mod tests {
                 false => Ok(None),
             }
         }
+    }
+
+    #[test]
+    fn web_pages_drawn_at_a_scale_are_placed_where_they_are() {
+        // Chromium in a session drawn at 2.6, as seen live: the page's document and its web view (logical pixels).
+        let web = WebScale::of((26, 252, 3318, 1792), (10, 97, 1276, 689)).expect("scaled");
+        assert!((web.scale - 2.6).abs() < 0.01, "{}", web.scale);
+        // Its Submit button: on the screen at 470, 487 in the frame, 79x38.
+        assert_eq!(web.map((1222, 1267, 206, 98)), (470, 487, 79, 38));
+        // The document itself is where its web view is.
+        assert_eq!(web.map((26, 252, 3318, 1792)), (10, 97, 1276, 689));
+        // At scale 1, or with sizes that disagree, nothing changes.
+        assert!(WebScale::of((10, 97, 1276, 689), (10, 97, 1276, 689)).is_none());
+        assert!(WebScale::of((10, 97, 1276, 1400), (10, 97, 1276, 689)).is_none());
+        assert!(WebScale::of((0, 0, 0, 0), (10, 97, 1276, 689)).is_none());
     }
 
     #[test]
