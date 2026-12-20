@@ -61,7 +61,7 @@ ri3 is a Cargo workspace designed to keep compile times short. Heavy dependencie
 ### Compositor backends
 
 - `udev`: Real hardware via DRM/KMS, libinput and logind/seatd (see [running.md](running.md)).
-- `headless` and `headless-gpu`: Offscreen CPU (pixman) and GPU render-node backends for end-to-end tests and benchmarks.
+- `headless` and `headless-gpu`: Offscreen CPU (pixman) and GPU render-node backends for end-to-end tests and benchmarks. Tests plug in and unplug their monitors at runtime (the IPC message `Ri3HeadlessOutputs`) and give them any mode, as monitors come and go on real hardware; `RI3_HEADLESS_MONITORS` keeps them across a restart under `ri3-session`.
 - `winit`: Runs inside an existing Wayland or X11 session as a regular window for development and testing.
 - `nested`: Used by agent sessions to run a CPU-rendered compositor inside a window of the parent `ri3`.
 

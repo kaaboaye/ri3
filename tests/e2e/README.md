@@ -9,7 +9,9 @@ End-to-end scenarios: shell scripts that run inside a headless ri3 session, so `
 `input-method.sh`, `restart-input.sh` and, with the real fcitx5, `fcitx.sh` are about input methods; their clients are
 `crates/ri3-bar/examples/input_method_client.rs` and `text_field_client.rs`, and `entry_gtk.py`.
 
-`restart.sh`, `restart-input.sh` and `restart-windows.sh` restart ri3 under `ri3-session`. The last one's app
+`restart.sh`, `restart-input.sh`, `restart-windows.sh`, `restart-outputs.sh` (monitors set with wlr-randr, and unplugged
+ones) and `restart-apps.sh` (foot, xterm, xfce4-terminal, GTK on Wayland and X11, Chromium, two monitors, restarts with
+menus and dialogs open, while dragging, opening a window, fullscreen) restart ri3 under `ri3-session`. `restart-windows.sh`'s app
 (`crates/ri3-bar/examples/restart_client.rs`) has several windows with icons, like Chromium. run-all.sh runs it once more
 as `restart-windows-old` under an older `ri3-session` if `target/e2e/old-ri3-session` is one: the developer's is from
 their last login, and ri3 has to cope with it (copy `target/debug/ri3-session` there before changing the keeper).
