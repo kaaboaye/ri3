@@ -336,7 +336,9 @@ pub const ACTIONS: &[Action] = &[
         description: "Wait until the window with the focus has taken all input and stopped changing (nothing drawn for \
                       0.25 s, or longer adaptively after heavy input). Use inside batch before a key that submits what \
                       was just typed (Return in a file dialog, a form with suggestions), or after opening a dialog, so \
-                      the app is ready for it.",
+                      the app is ready for it. After many keys into a browser it also waits, at most 2 s, until 5 ms \
+                      a key have passed (its renderer may still work through them); renderer_unconfirmed: true if \
+                      that was not enough, and the next picture says so too.",
         params: || json!({
             "timeout": { "type": "number", "description": "seconds to wait, default 5" },
             "quiet": { "type": "number", "description": "seconds the window has to draw nothing, default 0.25" },
@@ -427,7 +429,8 @@ pub const ACTIONS: &[Action] = &[
                       focus switches to another existing or newly opened window continue into the new window. Pass \
                       target_window_id to strictly pin the whole batch (keyboard focus and pointer coordinates) to one \
                       window (failing with focus_changed if focus or pointer targets move elsewhere; add allow_dialogs: \
-                      true for same-process dialogs). Results are compact by default: counts, inspection/wait results, \
+                      true for its dialogs: transient for it, also through another dialog, not those of another window \
+                      of the app). Results are compact by default: counts, inspection/wait results, \
                       errors and skipped steps, without plain successes of input actions (compact: false lists every \
                       step). Give a step \"optional\": true to go on when it fails with not_found or timeout (an element \
                       or dialog that may not be there): it is marked skipped.",
@@ -445,7 +448,7 @@ pub const ACTIONS: &[Action] = &[
             "settle": settle_param(),
             "compact": { "type": "boolean", "description": "default true: results without plain successes of input actions and of expect_focus, wait_for_change, wait_for_idle and i3_command; counts, inspection/wait results, errors and skipped steps stay. false: every step" },
             "target_window_id": { "type": "integer", "description": "strictly pin the whole batch (keyboard focus and pointer coordinates) to this window id; fails with focus_changed or window_gone if focus or pointer targets move elsewhere" },
-            "allow_dialogs": { "type": "boolean", "description": "with target_window_id: allow focus and pointer actions on a dialog of the same process without failing with focus_changed (default false); accessibility actions then go to whichever of the two has the focus, never the window behind the dialog" },
+            "allow_dialogs": { "type": "boolean", "description": "with target_window_id: allow focus and pointer actions on a dialog of that window (of its process, transient for it, also through another dialog; not a dialog of another window of the app) without failing with focus_changed (default false); accessibility actions then go to whichever of the two has the focus, never the window behind the dialog" },
         }),
         required: &["actions"],
     },
@@ -461,8 +464,9 @@ const A11Y_PINNED: [&str; 8] = [
 fn only_confirms(name: &str, result: &Value) -> bool {
     match name {
         "wait" | "left_mouse_up" | "expect_focus" | "wait_for_change" | "i3_command" => true,
-        // `idle: false`: Return after typing went without the dialog being idle.
-        "wait_for_idle" => result["idle"] != false,
+        // `idle: false`: Return after typing went without the dialog being idle; `renderer_unconfirmed`: a browser may
+        // still work through many keys.
+        "wait_for_idle" => result["idle"] != false && result["renderer_unconfirmed"] != true,
         _ => INPUT.contains(&name),
     }
 }
@@ -1945,6 +1949,7 @@ mod tests {
         let ok = json!({ "success": true });
         assert!(only_confirms("key", &ok) && only_confirms("i3_command", &ok) && only_confirms("wait_for_change", &ok));
         assert!(!only_confirms("wait_for_idle", &json!({ "success": true, "idle": false })));
+        assert!(!only_confirms("wait_for_idle", &json!({ "success": true, "renderer_unconfirmed": true })));
         assert!(!only_confirms("wait_for_value", &ok) && !only_confirms("click_element", &ok) && !only_confirms("windows", &ok));
     }
 

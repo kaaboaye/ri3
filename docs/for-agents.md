@@ -81,10 +81,14 @@ step in. It looks the same to you whatever they do with that window, also while 
   focused window and tracks its liveness. Pass `"target_window_id": ID` to strictly pin the whole batch (both keyboard
   focus and pointer coordinates) to one window (any focus or pointer target outside it stops with `focus_changed`, plus
   a screenshot), and `"allow_dialogs": true` alongside `target_window_id` to permit focus and pointer actions on a
-  dialog of the same process. Accessibility actions in such a batch (`click_element`, `set_text`, `wait_for_value` …)
+  dialog of that window: one of its process that names it as its parent, also through another dialog (the question a
+  Save As asks), as `windows` shows in `transient_for`. Another window of the same app is not that window, and its
+  dialogs are not its dialogs. Accessibility actions in such a batch (`click_element`, `set_text`, `wait_for_value` …)
   go to the window with the focus, the pinned one or its dialog: `set_text` by role in a Save As dialog fills the
   dialog's field, never the document behind it. An element (by id or `window`) in another window, or one they would
-  act on while another window has the focus, fails with `focus_changed` and nothing is done.
+  act on while another window has the focus, fails with `focus_changed` and nothing is done. Where the accessibility
+  tree cannot tell that window apart from another of its app (two with the same title), they fail with
+  `ambiguous_window`.
 - **Give `wait_for_change` the region where the result will appear** (`"region": [x0, y0, x1, y1]`: the search
   results, the status line, the list that fills). Without one any change on the screen counts, also a blinking text
   cursor or a hover effect, so it returns after a few milliseconds and tells you nothing.
@@ -92,7 +96,9 @@ step in. It looks the same to you whatever they do with that window, also while 
   in seconds for another time, `timeout` 5 s by default; after a large input burst it adapts its quiet period to the
   window's frame and text-input cadence). Put it before a key that submits something an app checks in the background, or
   after opening a heavy dialog. Return right after `type` (a `key` Return or a line end at the end of the text) does
-  that on its own in dialogs: GTK's file chooser ignores Return for ~0.2 s after a name was typed.
+  that on its own in dialogs: GTK's file chooser ignores Return for ~0.2 s after a name was typed. After many keys into a
+  browser it also waits for its renderer as a picture does (below, at most 2 s); if that was not enough it says
+  `"renderer_unconfirmed": true`, and the next picture does too.
 - Input goes at the pace of the app: a batch of a thousand keys takes as long as the app needs for them, and no app
   loses keys or its connection. If the window goes away before it took your input (its app crashed or exited while more
   input remained), the batch stops with `window_gone` and the picture shows what is left.
@@ -104,12 +110,16 @@ step in. It looks the same to you whatever they do with that window, also while 
   (`"none"` takes the picture at once with `settled: false`). A multi-process browser like Chromium confirms input in
   its browser process while its renderer may still work through it, and may draw nothing meanwhile (2000 arrow keys to
   a page that takes 1.5 ms for each: not a frame for 2.6 s). Typed text is checked in the field through the
-  accessibility tree, a selection it replaces included. More than 16 other keys into a browser are taken as done only
-  after 5 ms each since the last one: the picture waits for that if it is less than 2 s away, and otherwise comes when
-  the screen is still with `settled: false` and `settle_reason: "renderer_unconfirmed"` (usually right, but not
-  certain). `settled` is never `true` without that. For deterministic waits on DOM or app state (page loads,
-  counters, heavy browser updates, the result of many keys), put `wait_for_element`, `wait_for_value`,
-  `wait_for_state`, `wait_for_window` or `wait_for_change` in the batch. Screenshots default to 1280x800; pass `scale` (`--scale`, 0.25–1.0) for a smaller
+  accessibility tree, a selection it replaces included. Other keys into a browser are taken as done 5 ms each after
+  the one before (an assumption: a page may take longer): the picture waits for that, but at most 2 s, and then comes
+  when the screen is still with `settled: false` and `settle_reason: "renderer_unconfirmed"` (usually right, but not
+  certain). So 400 arrow keys wait about 2 s for a settled picture, 5000 about 2 s for an unconfirmed one, and a few
+  nothing beyond the usual. `settled` is never `true` without that, unless you waited for the result: a
+  `wait_for_value` with `equals` or `length` in the window that got the keys, or a `wait_for_state` or
+  `wait_for_element` (also `absent`) that was not so at its first look, counts as the browser having taken them, so wait
+  for what your last key does (the counter at 2000, not one that contains `K`). For deterministic waits on DOM or app
+  state (page loads, counters, heavy browser updates, the result of many keys), put `wait_for_element`,
+  `wait_for_value`, `wait_for_state`, `wait_for_window` or `wait_for_change` in the batch. Screenshots default to 1280x800; pass `scale` (`--scale`, 0.25–1.0) for a smaller
   preview — action coordinates always stay in 1280x800 pixels.
 - `ri3-agent --help` lists all actions, `ri3-agent mcp` is the same as an MCP server.
 - Accessibility tree (AT-SPI): `elements` inspects the focused (or `--window ID`) window in your session—GTK, Chromium,

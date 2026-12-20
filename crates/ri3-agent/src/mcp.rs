@@ -146,14 +146,17 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                      focus switches to another existing or newly opened window continue into the new window; pass \
                      target_window_id to strictly pin the whole batch (keyboard focus and pointer coordinates) to one \
                      window (failing with focus_changed if focus or pointer targets move elsewhere; add allow_dialogs: \
-                     true to permit same-process dialogs; accessibility actions then go to whichever has the focus). \
+                     true to permit its dialogs, those transient for it, not those of another window of the app; \
+                     accessibility actions then go to whichever has the focus). \
                      Use wait_for_window, expect_focus (supports window_id, title, app_id), \
                      wait_for_change (always with a region), wait_for_idle, wait_for_element, wait_for_value and wait_for_state inside \
                      the batch. Input goes at the pace of the app, and Return right after typing waits until a dialog is \
                      ready for it. Screenshots report input_acked, settled, settle_reason (when unsettled) and waited_ms; \
-                     settled: true only with confidence: typed text is checked in the browser field, and after more \
-                     than 16 other keys into a browser, whose renderer may still be busy with them, the picture says \
-                     renderer_unconfirmed unless 5 ms a key have passed; wait for the result with wait_for_value etc. \
+                     settled: true only with confidence: typed text is checked in the browser field, and other keys \
+                     into a browser, whose renderer may still be busy with them, count as taken 5 ms a key later: the \
+                     picture (and wait_for_idle) waits for that up to 2 s, else says renderer_unconfirmed. A wait for \
+                     the result of the last key (wait_for_value equals/length, or a wait_for_state/wait_for_element \
+                     that came true while waiting) confirms it. \
                      Errors have a code in structuredContent: user_in_control means the user is working in the session \
                      and nothing was done, so call wait_for_control and take a new screenshot. To type a secret, focus \
                      the field and give type from_command (e.g. op read) with where it may go: expect_domain (and \

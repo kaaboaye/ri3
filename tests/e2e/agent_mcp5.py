@@ -5,10 +5,11 @@ RI3_SECTIONS=dialogs,… runs only those sections. Helpers come from agent_mcp4.
 import os
 import shutil
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agent_mcp4 as base  # noqa: E402
-from agent_mcp4 import Mcp, check, find_win, read, wait_for, wanted  # noqa: E402
+from agent_mcp4 import Mcp, check, decode_bits, find_win, read, wait_for, wanted  # noqa: E402
 
 SESSION = "agent-mcp5"
 WORK = base.WORK
@@ -86,6 +87,80 @@ def dialogs(mcp):
     mcp.call("i3_command", command=f"[con_id={first}] kill")
 
 
+def arrows(n):
+    return [{"action": "key", "text": "Right" if i % 2 else "Left"} for i in range(n)]
+
+
+def counter_reset(mcp, heavy):
+    """Keys go to the page body: `h` makes each arrow take 1.5 ms, `r` only counts from 0 again."""
+    r = mcp.call("batch", actions=[{"action": "left_click", "coordinate": [1100, 700]},
+                                   {"action": "key", "text": "h" if heavy else "r"},
+                                   {"action": "wait_for_value", "role": "status", "equals": "K0", "timeout": 5}])
+    check("the counter starts at 0", r.get("success"), True)
+
+
+def bursts(mcp, chromium):
+    """Many keys into a browser: wait_for_idle keeps what is known about its renderer, the wait for it grows without a
+    step, and a wait for the result confirms it."""
+    print("== bursts: wait_for_idle, no step at 400 keys, explicit confirmation")
+    # Astra: 5000 arrows, wait_for_idle, then a picture with settled: true that showed 267 of them. 2000 to a page that
+    # takes 1.5 ms for each: 3 s for the renderer, 10 s by the rule.
+    counter_reset(mcp, heavy=True)
+    t0 = time.monotonic()
+    raw = mcp.call_raw("batch", actions=arrows(2000) + [{"action": "wait_for_idle"}], screenshot=True, settle="input")
+    took = (time.monotonic() - t0) * 1000
+    r = raw["structuredContent"]
+    idle = next((x for x in r.get("results", []) if x.get("action") == "wait_for_idle"), {})
+    shown = decode_bits(raw)
+    print(f"     2000 + wait_for_idle: {took:.0f} ms idle={idle} settled={r.get('settled')} reason={r.get('settle_reason')} shown={shown}")
+    check("wait_for_idle after 2000 keys says the renderer is unconfirmed", idle.get("renderer_unconfirmed"), True)
+    check("and the picture after it too", (r.get("settled"), r.get("settle_reason")), (False, "renderer_unconfirmed"))
+    check("the page got them all", mcp.call("wait_for_value", role="status", equals="K2000", timeout=20).get("success"),
+          True)
+
+    # Round 4: 398 arrows waited 2060 ms for a settled picture, 402 arrows 262 ms for renderer_unconfirmed.
+    waited = {}
+    for n in (398, 402):
+        counter_reset(mcp, heavy=False)
+        raw = mcp.call_raw("batch", actions=arrows(n), screenshot=True, settle="input")
+        r = raw["structuredContent"]
+        waited[n] = r.get("waited_ms") or 0
+        print(f"     {n} keys: settled={r.get('settled')} reason={r.get('settle_reason')} waited={waited[n]} shown={decode_bits(raw)}")
+        check(f"{n} keys: the page got them all",
+              mcp.call("wait_for_value", role="status", equals=f"K{n}", timeout=10).get("success"), True)
+    check("398 and 402 keys wait about as long", abs(waited[398] - waited[402]) < 500, True)
+    check("and not more than about 2 s", max(waited.values()) < 2600, True)
+
+    # Astra: after 2000 arrows wait_for_value saw K2000 and the picture was right, but said renderer_unconfirmed.
+    counter_reset(mcp, heavy=True)
+    raw = mcp.call_raw("batch", actions=arrows(2000) + [
+        {"action": "wait_for_value", "role": "status", "equals": "K2000", "timeout": 20}], screenshot=True, settle="input")
+    r = raw["structuredContent"]
+    shown = decode_bits(raw)
+    print(f"     2000 + wait_for_value equals: settled={r.get('settled')} reason={r.get('settle_reason')} waited={r.get('waited_ms')} shown={shown}")
+    check("a wait for the result (equals) confirms the renderer: settled, showing 2000",
+          (r.get("success"), r.get("settled"), shown), (True, True, 2000))
+    # What holds on the way there proves nothing.
+    counter_reset(mcp, heavy=True)
+    raw = mcp.call_raw("batch", actions=arrows(2000) + [
+        {"action": "wait_for_value", "role": "status", "contains": "K", "timeout": 5}], screenshot=True, settle="input")
+    r = raw["structuredContent"]
+    check("a wait with contains does not: renderer_unconfirmed", (r.get("settled"), r.get("settle_reason")),
+          (False, "renderer_unconfirmed"))
+    check("the page got them all", mcp.call("wait_for_value", role="status", equals="K2000", timeout=20).get("success"),
+          True)
+
+
+def chromium_sections(mcp):
+    if not any(wanted(s) for s in ("bursts",)):
+        return
+    chromium = base.open_form(mcp)
+    for name, section in [("bursts", bursts)]:
+        if wanted(name):
+            section(mcp, chromium)
+    mcp.call("i3_command", command=f"[con_id={chromium}] kill")
+
+
 def main():
     mcp = Mcp()
     try:
@@ -96,6 +171,7 @@ def main():
         for name, section in [("dialogs", dialogs)]:
             if wanted(name):
                 section(mcp)
+        chromium_sections(mcp)
         mcp.call("session_stop", name=SESSION)
     finally:
         mcp.close()

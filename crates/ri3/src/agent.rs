@@ -119,8 +119,12 @@ pub(super) struct BurstTracker {
     last_update: Option<Instant>,
     /// Longest gap observed between consecutive updates in this burst (`updates_in_burst >= 2`).
     pub inter_update_gap: Duration,
-    /// Keys pressed in this burst while a multi-process browser had the keyboard (see `wait::RENDERER_KEYS`).
-    pub browser_keys: u32,
+    /// Until when a multi-process browser's renderer may still be working through the keys it got (see
+    /// `wait::RENDERER_PER_KEY`). Not a matter of this burst only: it stays across pauses until it passed, a settled
+    /// picture or `wait_for_idle` saw it pass, or `ri3-agent` confirmed that the renderer took them.
+    renderer_until: Option<Instant>,
+    /// When `ri3-agent` confirmed that: what a picture waits for after input counts from then.
+    pub renderer_confirmed_at: Option<Instant>,
 }
 
 impl BurstTracker {
@@ -161,13 +165,27 @@ impl BurstTracker {
         self.updates_after_input = self.updates_after_input.saturating_add(1);
     }
 
-    /// When the last input of this burst went out.
-    pub fn last_input(&self) -> Option<Instant> {
-        self.last_input
+    /// A key pressed into a multi-process browser: its renderer takes it after those before it.
+    pub fn record_browser_key(&mut self, now: Instant) {
+        let from = self.renderer_until.map_or(now, |until| until.max(now));
+        self.renderer_until = Some(from + wait::RENDERER_PER_KEY);
     }
 
+    /// Until when a browser's renderer may still be busy with keys, if that has not passed by `now`.
+    pub fn renderer_until(&self, now: Instant) -> Option<Instant> {
+        self.renderer_until.filter(|until| now < *until)
+    }
+
+    /// Starts anew, also with the renderer: it took everything before (`confirmed_at`), or surely did by now.
+    pub fn renderer_done(&mut self, confirmed_at: Option<Instant>) {
+        self.reset();
+        self.renderer_until = None;
+        self.renderer_confirmed_at = confirmed_at;
+    }
+
+    /// Starts a new burst. What a browser's renderer may still have to work through stays.
     pub fn reset(&mut self) {
-        self.browser_keys = 0;
+        self.renderer_confirmed_at = None;
         self.had_backlog = false;
         self.updates_in_burst = 0;
         self.updates_after_input = 0;
@@ -906,6 +924,7 @@ impl Ri3 {
                 | "secret_verify_done"
                 | "secret_guard_rearm"
                 | "secret_guard_forget"
+                | "renderer_confirmed"
         );
         // Input for the apps: it waits for them (see [`ack`]). Releases (`key_up`, `left_mouse_up`) bypass guards.
         let input = matches!(
@@ -1246,6 +1265,7 @@ impl Ri3 {
                 Ok(json!({ "success": true, "user_in_control": self.agent.control.is_active(), "windows": windows }))
             }
             "status" => Ok(self.status(r["own_titles"] == true, &r["release"])),
+            "renderer_confirmed" => Ok(self.renderer_confirmed(r)),
             "close_windows" => Ok(self.close_windows()),
             "wait" => Ok(json!({ "success": true })),
             other => Err(Failure::new("unknown_action", format!("unknown action {other:?}"))),
@@ -1308,7 +1328,7 @@ impl Ri3 {
         self.handle_key(keycode.into(), state, InputTime::now());
         self.agent_input(ack::Device::Keyboard, 1);
         if pressed && self.focused_is_browser() {
-            self.agent.burst.browser_keys = self.agent.burst.browser_keys.saturating_add(1);
+            self.agent.burst.record_browser_key(Instant::now());
         }
     }
 

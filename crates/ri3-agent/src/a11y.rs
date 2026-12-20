@@ -2148,6 +2148,12 @@ impl ValueCondition {
         Ok(ValueCondition { equals, not_equals, contains, length, min_length, non_empty })
     }
 
+    /// An exact value (`equals`, `length`): what input leads to, not a moment on the way there (see
+    /// [`confirm_renderer`]).
+    fn is_exact(&self) -> bool {
+        self.equals.is_some() || self.length.is_some()
+    }
+
     fn needs_full_text(&self) -> bool {
         self.equals.is_some() || self.not_equals.is_some() || self.contains.is_some()
     }
@@ -2705,6 +2711,23 @@ pub fn confirm_browser_typed(
 /// Waits until an AT-SPI element matching `id` or `role`/`name` exists in the focused (or specified) window, or with
 /// `absent` until there is none: a search of the whole tree found none, the element is gone, or the window it was asked
 /// for closed. Refuses immediately with `secret_protected` if the window may still show a secret.
+/// Tells ri3 that the browser in `window` took the keys it got (`renderer_confirmed`): a wait for what they do
+/// succeeded there, so a picture after a burst of keys need not wait 5 ms a key for its renderer (ri3 `wait.rs`,
+/// `RENDERER_PER_KEY`), nor say `renderer_unconfirmed`. ri3 takes it only for the window with the focus, which got the
+/// keys.
+///
+/// Honest where the wait saw the end of the input, not a moment on the way: a renderer takes its input in order, and
+/// its accessibility tree is what it made of it, so a value only the last key leads to is there only once it took that
+/// key. What the agent waited for is its word, and the guide asks for what the last key does. Of the waits that count:
+/// - `wait_for_value` with `equals` or `length`: one exact value. `contains`, `min_length`, `non_empty` and `not_equals`
+///   hold on the way too (`K1` is in `K12`), and do not count.
+/// - `wait_for_state` and `wait_for_element` (also `absent`) only where what they waited for was not so at their first
+///   look and came while they waited: a state or an element that was there before (a button that is always enabled)
+///   says nothing about the keys.
+fn confirm_renderer(session: &str, window: &WindowInfo) {
+    let _ = to_session(session, json!({ "action": "renderer_confirmed", "window": window.id }));
+}
+
 pub fn wait_for_element(session: &str, params: &Value) -> Reply {
     let id = params["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let role = params["role"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
@@ -2718,6 +2741,8 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
     let window_id = params["window"].as_u64();
     let timeout_s = parse_wait_timeout(&params["timeout"])?;
     let gone = |started: Instant| json!({ "success": true, "absent": true, "waited_ms": started.elapsed().as_millis() as u64 });
+    // Whether what it waits for was so at the first look (see `confirm_renderer`).
+    let mut first_look: Option<bool> = None;
 
     zbus::block_on(async {
         let started = Instant::now();
@@ -2735,6 +2760,7 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
                 // The window it was asked for closed, and what was in it with it.
                 Err(err) if absent && window_id.is_some() && err.code == "not_found" => return Ok(gone(started)),
                 Err(_) if now < overall_deadline => {
+                    first_look.get_or_insert(false);
                     std::thread::sleep(WAIT_POLL.min(remaining));
                     a11y.refresh(session)?;
                     continue;
@@ -2802,9 +2828,19 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
                 }
             };
 
+            let held = if absent { found.is_none() && complete } else { found.is_some() };
+            let changed = !*first_look.get_or_insert(held);
             match found {
-                None if absent && complete => return Ok(gone(started)),
+                None if absent && complete => {
+                    if changed {
+                        confirm_renderer(session, &window);
+                    }
+                    return Ok(gone(started));
+                }
                 Some((win, node)) if !absent => {
+                    if changed {
+                        confirm_renderer(session, &win);
+                    }
                     a11y.refresh(session)?;
                     a11y.deadline = Instant::now() + VERIFY_DEADLINE;
                     check_pages_gone(&mut a11y, session, &win).await?;
@@ -2904,6 +2940,9 @@ pub fn wait_for_value(session: &str, params: &Value) -> Reply {
                     a11y.refresh(session)?;
                     a11y.deadline = Instant::now() + VERIFY_DEADLINE;
                     check_pages_gone(&mut a11y, session, &win).await?;
+                    if cond.is_exact() {
+                        confirm_renderer(session, &win);
+                    }
                     let serials: Vec<u64> = a11y.guards_of(&win).iter().map(|g| g.serial).collect();
                     if !serials.is_empty() {
                         to_session(session, json!({ "action": "secret_guard_lift", "serials": serials }))?;
@@ -2998,6 +3037,8 @@ pub fn wait_for_state(session: &str, params: &Value) -> Reply {
         let overall_deadline = started + Duration::from_secs_f64(timeout_s);
         let mut a11y = SessionA11y::connect(session, false).await?;
         let mut last: Option<StateSet> = None;
+        // Whether the element had the state at the first look (see `confirm_renderer`).
+        let mut first_look: Option<bool> = None;
         loop {
             let now = Instant::now();
             a11y.deadline = now + overall_deadline.saturating_duration_since(now).clamp(Duration::from_millis(500), ACTION_DEADLINE);
@@ -3015,9 +3056,14 @@ pub fn wait_for_state(session: &str, params: &Value) -> Reply {
                 Err(err) if now >= overall_deadline => return Err(err),
                 Err(_) => None,
             };
+            let held = resolved.as_ref().is_some_and(|(_, node)| node.states.has(bit) == wanted);
+            let changed = !*first_look.get_or_insert(held);
             if let Some((window, node)) = resolved {
                 check_pages_gone(&mut a11y, session, &window).await?;
                 if node.states.has(bit) == wanted {
+                    if changed {
+                        confirm_renderer(session, &window);
+                    }
                     return Ok(json!({
                         "success": true,
                         "element": summary(&a11y, &window, &node),
