@@ -15,7 +15,7 @@ from wl import Wayland  # noqa: E402
 from wm import VERSION  # noqa: E402
 from x11 import X11  # noqa: E402
 
-wayland_fuzz.SCRATCH = "/tmp/claude-1000/ri3/incr-test"
+wayland_fuzz.SCRATCH = "/tmp/claude-1000/ri3/fuzz-x11-dnd-incr-hostile-clients"
 SIZE = 3 * 1024 * 1024 + 97
 CHUNK = 32768
 MIME = "text/plain;charset=utf-8"
@@ -39,7 +39,7 @@ def request(x, target, timeout=3):
 
 
 def x11_to_wayland(wm, x, receiver, abort_after=None, chunk_size=CHUNK, terminate_after=None,
-                   overlap=False):
+                   overlap=False, stall_after=None):
     owner = x.create()
     x.request(22, 0, struct.pack("<III", owner, x.atom("CLIPBOARD"), 0))
     x.sync()
@@ -80,6 +80,13 @@ def x11_to_wayland(wm, x, receiver, abort_after=None, chunk_size=CHUNK, terminat
                                      f"X11 errors={x.errors}, log={wm.log()[-1500:]}")
             x.property(requestor, "_WL_SELECTION", "UTF8_STRING", 8, data[at:at + chunk_size])
             x.sync()
+            if stall_after is not None and at + chunk_size >= stall_after:
+                # The owner stays alive but never sends the required zero-length chunk.
+                reader.join(3)
+                if reader.is_alive():
+                    raise AssertionError("X11 owner withheld final INCR chunk; Wayland receiver stayed open")
+                wm.ipc.ask(VERSION)
+                return time.monotonic() - started
             if overlap:
                 # The owner sends the next value without waiting for its property to be deleted.
                 x.property(requestor, "_WL_SELECTION", "CARDINAL", 32, struct.pack("<I", 0xffffffff))
@@ -233,11 +240,15 @@ def stalled_x11_requestor(wm, x):
         marker = x.reply(x.request(20, 0, struct.pack("<IIIII", requestor, x.atom("RI3_STALLED_DATA"), 0, 0, 8)))
         if not marker or struct.unpack_from("<I", marker, 8)[0] != x.atom("INCR"):
             raise AssertionError("stalled X11 requestor did not receive INCR marker")
-        writer.join(0.8)
+        writer.join(0.4)
         wm.ipc.ask(VERSION)
         after = resources(wm.process.pid)
         if after[0] > before[0] + 4096:
             raise AssertionError(f"stalled X11 INCR held too much memory: {before} -> {after}")
+        writer.join(3)
+        if writer.is_alive():
+            raise AssertionError("X11 requestor kept its INCR property; Wayland writer stayed open")
+        wm.ipc.ask(VERSION)
         return before, after
     finally:
         if requestor:
@@ -273,9 +284,14 @@ def main():
         print(f"X11 large INCR chunk then early zero: 131072 bytes in {duration:.3f} s")
         duration = x11_to_wayland(wm, x, receiver, overlap=True)
         print(f"X11 overlapping INCR chunks then owner vanished: receiver closed in {duration:.3f} s")
+        duration = x11_to_wayland(wm, x, receiver, stall_after=CHUNK)
+        print(f"X11 owner withheld final INCR chunk: receiver closed in {duration:.3f} s")
+        duration = x11_to_wayland(wm, x, receiver, terminate_after=CHUNK)
+        print(f"Next X11 -> Wayland paste succeeded in {duration:.3f} s")
         for repeat in range(2):
             before, after = stalled_x11_requestor(wm, x)
             wm.ipc.ask(VERSION)
+            wm.wait(lambda: resources(wm.process.pid)[1] <= before[1] + 1, 1)
             settled = resources(wm.process.pid)
             if settled[1] > before[1] + 1:
                 raise AssertionError(f"descriptors remained after stalled transfer: {before} -> {settled}")

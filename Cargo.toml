@@ -21,3 +21,7 @@ opt-level = 2
 # data): vendor/reis/RI3.md.
 [patch.crates-io]
 reis = { path = "vendor/reis" }
+
+[patch."https://github.com/kaaboaye/smithay"]
+smithay = { path = "refs/smithay" }
+smithay-drm-extras = { path = "refs/smithay/smithay-drm-extras" }

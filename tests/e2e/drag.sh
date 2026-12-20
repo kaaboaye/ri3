@@ -33,6 +33,17 @@ as_source() { said "$1" '^(drag|icon (on|off|scale)|cancelled|finished|failed|en
 as_target() { said "$1" '^(enter|over|leave|drop|got)'; }
 heard() { wc -l <"$work/$1" >"$work/$1.seen"; }
 windows() { $M -t get_tree | grep -o '"name":"[^"]*-win"' | wc -l; }
+center() { $M -t get_tree | python3 -c '
+import json, sys
+def find(node):
+    if node.get("name") == sys.argv[1]:
+        rect = node["rect"]
+        return rect["x"] + rect["width"] // 2
+    for child in node.get("nodes", []) + node.get("floating_nodes", []):
+        found = find(child)
+        if found is not None:
+            return found
+print(find(json.load(sys.stdin)))' "$1"; }
 down() { $A left_mouse_down "$1" "$2" >/dev/null; }
 move() { $A mouse_move "$1" "$2" >/dev/null; }
 up() { $A left_mouse_up >/dev/null; }
@@ -135,6 +146,18 @@ check "the source knows" "drag end" as_source gtk
 drag x11 640 gtk 200; up
 check "X11 to Wayland" "over leave got 'from x11-win'" as_target gtk
 check "the source knows" "drag end" as_source x11
+heard gtk; heard x11
+move 640 300; down 640 300; move 660 300; move 680 300; sleep 0.2
+check "an X11 drag starts" "drag" as_source x11
+python3 /src/tests/e2e/xdnd_bad.py
+move 420 320; move 200 320; sleep 0.1; move 220 335; sleep 0.3; up
+check "wrong-window XDND leave preserves the drag" "over leave got 'from x11-win'" as_target gtk
+heard gtk; heard x11
+move 640 300; down 640 300; move 660 300; move 680 300; sleep 0.2
+check "another X11 drag starts" "drag" as_source x11
+python3 /src/tests/e2e/xdnd_bad.py --large-types
+move 420 320; move 200 320; sleep 0.1; move 220 335; sleep 0.3; up
+check "oversized XDND type list preserves the drop" "over leave got 'from x11-win'" as_target gtk
 drag x11 640 gtk 200
 python3 /src/tests/e2e/xdnd_bad.py
 sleep 0.2
@@ -156,6 +179,28 @@ check "and a Wayland app's over an X11 one" "over leave" as_target x22
 up; sleep 0.2
 drag gtk 200 x11 640; up
 check "afterwards it works as before" "over leave got 'from gtk-win'" said x11
+
+# A target disappears while the pointer is over it, in each cross-protocol direction.
+heard gtk; heard x11
+drag gtk 200 x11 640
+pkill -f 'drag_gtk.py x11-win'
+$A key Escape >/dev/null; up
+check "vanished X11 target cancels Wayland source" "drag failed end" as_source gtk
+GDK_BACKEND=x11 /src/tests/e2e/drag_gtk.py x11-win >>"$work/x11" 2>>"$work/x11.err" &
+check "X11 target restarts" 3 windows
+$M '[title="x11-win"] move left' >/dev/null
+heard gtk; heard x11
+drag x11 "$(center x11-win)" gtk "$(center gtk-win)"
+check "X11 source starts before Wayland target vanishes" "drag" as_source x11
+pkill -f 'drag_gtk.py gtk-win'
+$A key Escape >/dev/null; up
+check "vanished Wayland target cancels X11 source" "drag failed end" as_source x11
+/src/tests/e2e/drag_gtk.py gtk-win >>"$work/gtk" 2>>"$work/gtk.err" &
+check "Wayland target restarts" 3 windows
+$M '[title="gtk-win"] move left, move left' >/dev/null
+drag gtk "$(center gtk-win)" x11 "$(center x11-win)"; up
+check "restarted Wayland source starts a drag" "drag end" as_source gtk
+check "a drag works after both targets vanished" "over leave got 'from gtk-win'" as_target x11
 
 # ri3's own drags: gtk's window goes to the right edge.
 $M '[title="gtk-win"] focus, border normal' >/dev/null; sleep 0.3
