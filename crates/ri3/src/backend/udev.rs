@@ -914,7 +914,11 @@ impl Udev {
                     _ => None,
                 };
                 reset = err.as_ref().is_some_and(test_failed);
-                tracing::warn!(output = %output.name(), ?err, "rendering failed");
+                if err.as_ref().is_some_and(not_permitted) {
+                    tracing::debug!(output = %output.name(), "another VT took over while drawing this frame");
+                } else {
+                    tracing::warn!(output = %output.name(), ?err, "rendering failed");
+                }
                 RenderOutcome::Failed
             }
         };
@@ -1007,9 +1011,13 @@ fn test_failed(err: &SwapBuffersError) -> bool {
     matches!(err, SwapBuffersError::ContextLost(err) if matches!(err.downcast_ref::<DrmError>(), Some(DrmError::TestFailed(_))))
 }
 
-/// Whether a frame failed because the kernel gave the GPU to another VT; the pause event is on its way.
+/// Whether a frame failed because the kernel gave the GPU to another VT (the pause event is on its way), or smithay
+/// already knows the device is paused (`DeviceInactive`, when that happened while the frame was being drawn).
 fn not_permitted(err: &SwapBuffersError) -> bool {
     matches!(err, SwapBuffersError::TemporaryFailure(err) if matches!(
+        err.downcast_ref::<DrmError>(),
+        Some(DrmError::DeviceInactive)
+    ) || matches!(
         err.downcast_ref::<DrmError>(),
         Some(DrmError::Access(err)) if err.source.kind() == std::io::ErrorKind::PermissionDenied
     ))
