@@ -33,6 +33,23 @@ as_source() { said "$1" '^(drag|icon (on|off|scale)|cancelled|finished|failed|en
 as_target() { said "$1" '^(enter|over|leave|drop|got)'; }
 heard() { wc -l <"$work/$1" >"$work/$1.seen"; }
 windows() { $M -t get_tree | grep -o '"name":"[^"]*-win"' | wc -l; }
+ri3_pid=$(awk '/^PPid:/ { print $2 }' /proc/$$/status)
+resources() {
+    rss=$(awk '/^VmRSS:/ { print $2 }' "/proc/${ri3_pid}/status")
+    fds=$(ls "/proc/${ri3_pid}/fd" | wc -l)
+pipes_and_handles=$(python3 -c '
+import os, sys
+path = "/proc/" + sys.argv[1] + "/fd"
+pipes = handles = 0
+for fd in os.listdir(path):
+    try:
+        target = os.readlink(path + "/" + fd)
+        pipes += target.startswith("pipe:[")
+        handles += not target.startswith("/memfd:")
+    except FileNotFoundError: pass
+print(pipes, handles)' "${ri3_pid}")
+    echo "${rss} ${fds} ${pipes_and_handles}"
+}
 center() { $M -t get_tree | python3 -c '
 import json, sys
 def find(node):
@@ -132,6 +149,11 @@ check "one on X11" 2 windows
 GDK_BACKEND=x11 /src/tests/e2e/drag_gtk.py x22-win >"$work/x22" 2>"$work/x22.err" &
 check "another one on X11" 3 windows
 sleep 0.5
+check "the resource check sees ri3" ri3 cat "/proc/${ri3_pid}/comm"
+python3 /src/tests/e2e/xdnd_bad.py --idle
+$M -t get_version >/dev/null
+set -- $(resources)
+base_rss=${1} base_pipes=${3} base_handles=${4}
 touch "$work/nobody"
 drag() { # FROM x TO x: each window is a third of the screen
     heard "$1"; heard "$3"
@@ -164,6 +186,10 @@ sleep 0.2
 move 220 335; sleep 0.2
 up
 check "a foreign XDND drop does not cancel the real drag" "over leave got 'from x11-win'" as_target gtk
+set -- $(resources)
+check "forged messages leave no transfer descriptors" yes sh -c "[ '${3}' -le '${base_pipes}' ] && echo yes || echo no"
+check "forged messages leave no other handles" yes sh -c "[ '${4}' -le '$((base_handles + 1))' ] && echo yes || echo no"
+check "forged messages keep ri3 memory bounded" yes sh -c "[ '${1}' -le '$((base_rss + 8192))' ] && echo yes || echo no"
 heard gtk; heard x11
 drag x11 640 x22 1060; up
 check "X11 to X11" "over leave got 'from x11-win'" as_target x22
@@ -201,6 +227,10 @@ $M '[title="gtk-win"] move left, move left' >/dev/null
 drag gtk "$(center gtk-win)" x11 "$(center x11-win)"; up
 check "restarted Wayland source starts a drag" "drag end" as_source gtk
 check "a drag works after both targets vanished" "over leave got 'from gtk-win'" as_target x11
+set -- $(resources)
+check "vanishing targets leave no transfer descriptors" yes sh -c "[ '${3}' -le '${base_pipes}' ] && echo yes || echo no"
+check "vanishing targets leave no other handles" yes sh -c "[ '${4}' -le '$((base_handles + 1))' ] && echo yes || echo no"
+check "vanishing targets keep ri3 memory bounded" yes sh -c "[ '${1}' -le '$((base_rss + 16384))' ] && echo yes || echo no"
 
 # ri3's own drags: gtk's window goes to the right edge.
 $M '[title="gtk-win"] focus, border normal' >/dev/null; sleep 0.3
