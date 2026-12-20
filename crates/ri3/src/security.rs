@@ -24,9 +24,9 @@ use smithay::wayland::security_context::{
 
 use crate::state::{ClientState, Ri3};
 
-/// `wp_security_context_manager_v1`, for clients that are not in a sandbox already.
+/// `wp_security_context_manager_v1`, for the user's own clients on this compositor.
 pub fn create_global(dh: &DisplayHandle) -> SecurityContextState {
-    SecurityContextState::new::<Ri3, _>(dh, |client| !is_sandboxed(client))
+    SecurityContextState::new::<Ri3, _>(dh, |client| matches!(origin(client), Origin::User))
 }
 
 /// Without `ri3-session`, ri3 listens on the sandbox's socket itself.
@@ -156,11 +156,6 @@ pub fn may(client: &Client, what: Capability) -> bool {
 /// Whether the client may make input as if it were the user: a virtual keyboard or pointer, an input method.
 pub fn may_make_input(client: &Client) -> bool {
     may(client, Capability::Input)
-}
-
-/// Whether the client is in a sandbox already, which must not make another (`security-context`).
-pub fn is_sandboxed(client: &Client) -> bool {
-    matches!(origin(client), Origin::Sandboxed(_))
 }
 
 #[cfg(test)]
