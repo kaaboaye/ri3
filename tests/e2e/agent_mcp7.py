@@ -283,6 +283,38 @@ def double_wait(mcp):
     wait_for(lambda: find_win(mcp, contains="round5") is None, 10)
 
 
+def timings(mcp):
+    """Every reply says how long it took (elapsed_ms), and a batch with timings: true how long each step took (round 6:
+    no times in the replies, so the agent could only guess what was slow)."""
+    print("== timings: elapsed_ms and the times of a batch's steps")
+    t0 = time.monotonic()
+    r = mcp.call("windows")
+    took = (time.monotonic() - t0) * 1000
+    check("windows says elapsed_ms", isinstance(r.get("elapsed_ms"), (int, float)), True)
+    check("within what the call took", 0 <= r.get("elapsed_ms", -1) <= took, True)
+    raw = mcp.call_raw("screenshot", scale=0.25)
+    check("a screenshot says it too, in its text as well",
+          ("elapsed_ms" in raw["structuredContent"], '"elapsed_ms"' in raw["content"][-1]["text"]), (True, True))
+    steps = [{"action": "wait", "duration": 0.1}, {"action": "i3_command", "command": "nop"},
+             {"action": "wait", "duration": 0.05, "if": {"window": {"title": "no such window"}}},
+             {"action": "cursor_position"}]
+    r = mcp.call("batch", actions=steps, screenshot=True, screenshot_scale=0.25)
+    check("without timings: true one field more than before, elapsed_ms",
+          ("timings" in r, "elapsed_ms" in r), (False, True))
+    r = mcp.call("batch", actions=steps, screenshot=True, screenshot_scale=0.25, timings=True)
+    times = r.get("timings") or []
+    print(f"     timings: {times} elapsed_ms={r.get('elapsed_ms')}")
+    check("a time for each step and the picture",
+          [(t.get("index"), t.get("action")) for t in times],
+          [(0, "wait"), (1, "i3_command"), (2, "wait"), (3, "cursor_position"), (None, "screenshot")])
+    check("the wait took its 100 ms", 95 <= (times[0].get("ms", 0) if times else 0) < 1000, True)
+    check("the skipped one did not wait", (times[2].get("ms", 99) if len(times) > 2 else 99) < 50, True)
+    check("they add up to no more than the call",
+          sum(t.get("ms", 0) for t in times) <= r.get("elapsed_ms", 0), True)
+    r = mcp.call("batch", actions=steps, timings="yes")
+    check("timings must be a boolean", (r.get("code"), r.get("done")), ("invalid_params", 0))
+
+
 def main():
     mcp = Mcp()
     try:
@@ -291,7 +323,7 @@ def main():
         if not started.get("success"):
             return
         for name, section in [("x11_unicode", x11_unicode), ("wtype_x11", wtype_x11), ("enter", enter),
-                              ("double_wait", double_wait)]:
+                              ("double_wait", double_wait), ("timings", timings)]:
             if wanted(name):
                 try:
                     t0 = time.monotonic()

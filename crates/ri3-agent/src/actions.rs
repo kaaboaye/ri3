@@ -516,6 +516,7 @@ pub const ACTIONS: &[Action] = &[
             "zoom": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "end with this region at full resolution instead" },
             "settle": settle_param(),
             "compact": { "type": "boolean", "description": "default true: results without plain successes of input actions and of expect_focus, wait_for_change, wait_for_idle and i3_command; counts, inspection/wait results, errors and skipped steps stay. false: every step" },
+            "timings": { "type": "boolean", "description": "default false: also timings, how long each step took ({index, action, ms}, skipped ones too) and the picture or the wait for the apps at the end ({action: \"screenshot\"|\"zoom\"|\"sync\", ms})" },
             "target_window_id": { "type": "integer", "description": "strictly pin the whole batch (keyboard focus and pointer coordinates) to this window id; fails with focus_changed or window_gone if focus or pointer targets move elsewhere" },
             "allow_dialogs": { "type": "boolean", "description": "with target_window_id: allow focus and pointer actions on a dialog of that window (of its process, transient for it, also through another dialog; not a dialog of another window of the app) without failing with focus_changed (default false); accessibility actions then go to whichever of the two has the focus, never the window behind the dialog" },
         }),
@@ -1603,6 +1604,7 @@ struct BatchConfig {
     pinned_id: Option<u64>,
     allow_dialogs: bool,
     compact: bool,
+    timings: bool,
 }
 
 /// Validates every batch-level parameter and every action upfront before executing anything.
@@ -1653,6 +1655,11 @@ fn validate_batch(params: &Value) -> Result<BatchConfig, Value> {
         Value::Bool(b) => *b,
         _ => return Err(batch_invalid("allow_dialogs must be a boolean", None)),
     };
+    let timings = match &params["timings"] {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => return Err(batch_invalid("timings must be a boolean", None)),
+    };
 
     for (index, action) in actions.iter().enumerate() {
         if !action.is_object() {
@@ -1675,7 +1682,7 @@ fn validate_batch(params: &Value) -> Result<BatchConfig, Value> {
             return Err(batch_invalid(format!("action {index} ({name}): {err}"), Some(index)));
         }
     }
-    Ok(BatchConfig { pinned_id, allow_dialogs, compact })
+    Ok(BatchConfig { pinned_id, allow_dialogs, compact, timings })
 }
 
 /// Returns the index of the first plain-text `type` action in a trailing run of plain `type` actions (with no
@@ -1741,10 +1748,21 @@ fn batch(session: &str, params: &Value) -> Reply {
     let mut plain_typed_text = String::new();
     let mut focused_is_browser: Option<bool> = None;
     let mut reply = json!({ "success": true });
+    // `timings`: each step, from when it began to when the next one began (or the batch's steps ended).
+    let mut timings: Vec<Value> = Vec::new();
+    let mut step: Option<(usize, &str, Instant)> = None;
     for (index, action) in actions.iter().enumerate() {
         let mut action_params = action.clone();
-        let name = action_params.as_object_mut().and_then(|o| o.remove("action")).unwrap_or_default();
-        let name = name.as_str().unwrap_or("");
+        if let Some(o) = action_params.as_object_mut() {
+            o.remove("action");
+        }
+        let name = action["action"].as_str().unwrap_or("");
+        if config.timings {
+            if let Some((index, name, started)) = step.take() {
+                timings.push(json!({ "index": index, "action": name, "ms": millis(started.elapsed()) }));
+            }
+            step = Some((index, name, Instant::now()));
+        }
         let optional = action_params.as_object_mut().and_then(|o| o.remove("optional")) == Some(Value::Bool(true));
         let condition = action_params.as_object_mut().and_then(|o| o.remove("if"));
         // A step whose condition does not hold is skipped; one that cannot be told (a secret-protected window, the
@@ -1944,6 +1962,10 @@ fn batch(session: &str, params: &Value) -> Reply {
             break;
         }
     }
+    if let Some((index, name, started)) = step.take() {
+        timings.push(json!({ "index": index, "action": name, "ms": millis(started.elapsed()) }));
+    }
+    let end_started = Instant::now();
     reply["done"] = json!(done_count);
     if skipped_count > 0 {
         reply["skipped"] = json!(skipped_count);
@@ -1981,7 +2003,12 @@ fn batch(session: &str, params: &Value) -> Reply {
         mode @ Value::String(_) => mode.clone(),
         _ => json!(true),
     };
-    if let Some(mut request) = picture_request.filter(|_| reply["code"] != "no_session") {
+    let picture_request = picture_request.filter(|_| reply["code"] != "no_session");
+    let end_action = match &picture_request {
+        Some(request) => Some(if request["action"] == "zoom" { "zoom" } else { "screenshot" }),
+        None => (gave_input && reply["success"] == true).then_some("sync"),
+    };
+    if let Some(mut request) = picture_request {
         let mut unsettled_reason: Option<&'static str> = None;
         let mut skip_settle = false;
         let mut extra_wait_ms = 0u64;
@@ -2135,7 +2162,18 @@ fn batch(session: &str, params: &Value) -> Reply {
             }
         }
     }
+    if config.timings {
+        if let Some(action) = end_action {
+            timings.push(json!({ "action": action, "ms": millis(end_started.elapsed()) }));
+        }
+        reply["timings"] = json!(timings);
+    }
     Ok(reply)
+}
+
+/// A duration in milliseconds, to a hundredth.
+pub fn millis(duration: Duration) -> f64 {
+    (duration.as_secs_f64() * 100_000.0).round() / 100.0
 }
 
 /// The batch failed after its last action: the app did not take all of it.

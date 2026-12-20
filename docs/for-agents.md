@@ -65,7 +65,9 @@ step in. It looks the same to you whatever they do with that window, also while 
   `done: 0`), runs dozens or thousands of steps on one connection, and takes a single settled picture at the end. Its
   `results` are compact unless you pass `"compact": false`: counts (`done`, `total`), what inspections and waits
   found, errors and skipped steps, without the plain successes of input actions, `expect_focus`, `wait_for_change`,
-  `wait_for_idle` and `i3_command`. Use `wait_for_window` (`window_id`, `title` and/or `app_id`, exact or with
+  `wait_for_idle` and `i3_command`. With `"timings": true` it also gives `timings`, how long each step took (`{"index",
+  "action", "ms"}`, skipped ones too) and then the picture or the wait for the apps at its end (`{"action": "screenshot"
+  | "zoom" | "sync", "ms"}`); every MCP reply says how long the call took in `elapsed_ms`. Use `wait_for_window` (`window_id`, `title` and/or `app_id`, exact or with
   `"regex": true`, optional `"focused": true` and `"timeout"`), `expect_focus` (accepts `window_id`, `title` and/or
   `app_id`; stops with `focus_changed`), `wait_for_change`, `wait_for_idle`, `wait_for_element`, `wait_for_value` and
   `wait_for_state` inside the batch instead of splitting into extra turns. A step with `"optional": true` that fails

@@ -67,6 +67,21 @@ fn hint(mut failure: Failure) -> Failure {
     failure
 }
 
+/// A tool's result with how long it took, from the call to the reply (`elapsed_ms`, to a hundredth).
+fn timed_call(name: &str, args: &Value, current: &mut Option<String>) -> Value {
+    let started = std::time::Instant::now();
+    let mut result = call(name, args, current);
+    let elapsed = json!(crate::actions::millis(started.elapsed()));
+    if let Some(reply) = result.get_mut("structuredContent").and_then(Value::as_object_mut) {
+        reply.insert("elapsed_ms".into(), elapsed);
+        let text = Value::Object(reply.clone()).to_string();
+        if let Some(content) = result["content"].as_array_mut().and_then(|c| c.last_mut()) {
+            content["text"] = json!(text);
+        }
+    }
+    result
+}
+
 fn call(name: &str, args: &Value, current: &mut Option<String>) -> Value {
     match name {
         "session_start" => {
@@ -139,7 +154,8 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                      them deterministically. Action coordinates are always in full 1280x800 pixels (even if screenshot \
                      scale < 1). For speed, group multi-step sequences into one batch call with screenshot: true (or \
                      zoom) at the end instead of making separate calls (each separate MCP call pays a full harness round \
-                     trip); its results are compact (no plain successes of input actions) unless compact: false, and a \
+                     trip; every reply says how long it took in elapsed_ms, a batch with timings: true also each step); \
+                     its results are compact (no plain successes of input actions) unless compact: false, and a \
                      step with optional: true that fails with not_found or timeout is skipped, and one with if: \
                      {{element|absent|window: {{…}}, timeout}} runs only when that holds (else skipped with reason \
                      condition_false, or tree_incomplete where the accessibility tree was too large to tell). All batch options and \
@@ -183,7 +199,7 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                 let name = request["params"]["name"].as_str().unwrap_or("");
                 let args = request["params"].get("arguments").cloned().unwrap_or(json!({}));
                 called_tool = Some(name.to_string());
-                Some(Ok(call(name, &args, &mut current)))
+                Some(Ok(timed_call(name, &args, &mut current)))
             }
             _ if id.is_none() => None, // notifications
             _ => Some(Err(json!({ "code": -32601, "message": format!("unknown method {method}") }))),
