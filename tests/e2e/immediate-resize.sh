@@ -1,6 +1,8 @@
 #!/bin/sh
 # immediate_resize enabled: a layout is shown at once, as on X11, also while a window has not drawn its new size. Its old
-# contents are cut off at its place, or its background fills the rest. Only a new window is waited for.
+# contents are cut off at its place, or its background fills the rest. Only a new window is waited for, and the next
+# layout waits until the windows drew the one before (or the time is up), so that a border dragged with the mouse asks
+# a window for a new size only once it has drawn the last one.
 # Needs RI3_LAYOUT_TIMEOUT_MS=2000, so that waiting would show.
 M=/src/target/debug/ri3-msg
 SHOT=/src/target/e2e/immediate-resize.png
@@ -32,8 +34,13 @@ check "the layout does not wait for a hung window" "$(split)" 321
 check "its old contents are cut off at its place" "$(pixel 317 400) $(pixel 319 400) $(pixel 321 400)" "242424 222222 285577"
 $M 'resize set width 25 ppt' >/dev/null
 sleep 0.3
-check "nor when it grows" "$(split)" 961
+check "the next layout waits for it to draw the one before" "$(split)" 321
+sleep 2
+check "but not longer than a layout waits for a window" "$(split)" 961
 check "its background fills the rest of its place" "$(pixel 800 400) $(pixel 957 715)" "242424 242424"
+$M 'resize set width 30 ppt' >/dev/null
+sleep 0.3
+check "a window that was too slow is not waited for any more" "$(split)" 897
 kill -CONT $LEFT
 sleep 0.5
 $M 'resize set width 50 ppt' >/dev/null

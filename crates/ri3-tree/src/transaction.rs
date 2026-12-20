@@ -107,6 +107,11 @@ impl<L> Transactions<L> {
         self.queued = Some(layout);
     }
 
+    /// Whether a layout is queued and nothing is in flight: [`Transactions::take_next`] would return it.
+    pub fn has_next(&self) -> bool {
+        self.in_flight.is_none() && self.queued.is_some()
+    }
+
     /// The queued layout, if nothing is in flight. The caller configures its windows, then calls
     /// [`Transactions::begin`].
     pub fn take_next(&mut self) -> Option<L> {

@@ -3,7 +3,9 @@
 //! Every change of the tree ends in [`Ri3::apply_layout`]: the new layout becomes a snapshot, its windows are
 //! asked for their new sizes, and it replaces the one on screen once they have drawn themselves (see
 //! `ri3_tree::transaction`). Until then the old layout stays, with the old contents: commits of windows that are
-//! ready early are held back, so everything changes in the same frame.
+//! ready early are held back, so everything changes in the same frame. With `immediate_resize` (the default) a layout
+//! waits only for new windows' first pictures and for a new focus; windows that have contents get their place at
+//! once, as on X11, and show their new size when they have drawn it.
 //!
 //! That is worth a frame or two, which most windows do not need, but not more ([`TIMEOUT`]). A window that took longer
 //! the last time is not waited for at all, until it is quick again. It gets its place at once, where its old contents
@@ -123,6 +125,8 @@ pub struct Layouts {
     /// [`Ri3::configure_hidden_soon`]), at the latest when this fires.
     hidden_timer: Option<Alarm>,
     hidden_pending: bool,
+    /// Starts the queued layout once the windows had their time to draw the one before, see [`Ri3::paced_until`].
+    pace_timer: Option<Alarm>,
 }
 
 /// A window a change told something (a new size, the focus, another state) or brought into view, so that what it draws
@@ -209,6 +213,7 @@ impl Layouts {
             shown: Rc::default(),
             hidden_timer: Alarm::new(loop_handle, Ri3::configure_hidden_now),
             hidden_pending: false,
+            pace_timer: Alarm::new(loop_handle, Ri3::start_layouts),
         }
     }
 
@@ -359,7 +364,14 @@ impl Ri3 {
 
     /// Starts the queued layout, unless another one is still waiting for its windows.
     fn start_layouts(&mut self) {
-        while let Some(layout) = self.layouts.transactions.take_next() {
+        while self.layouts.transactions.has_next() {
+            if let Some(until) = self.paced_until() {
+                if self.layouts.pace_timer.as_ref().is_some_and(|t| t.set_earlier(&self.loop_handle, until)) {
+                    return;
+                }
+            }
+            self.slow_to_pace();
+            let Some(layout) = self.layouts.transactions.take_next() else { break };
             let now = Instant::now();
             let previous = self.layouts.current();
             let (mut configured, woken) = self.configure_windows(&layout, &previous, now);
@@ -409,6 +421,50 @@ impl Ri3 {
             }
             self.release_x11_commits();
             self.show_layout();
+        }
+    }
+
+    /// Until when the queued layout waits, if at all. A layout shown at once (`immediate_resize`) does not wait for its
+    /// windows, but the next one waits until the visible windows drew the size the one before gave them, at most as long
+    /// as a layout waits for them: a border dragged with the mouse asks a window for a new size only once it has drawn
+    /// the last one, as when layouts wait for their windows (see `ri3_tree::transaction`), instead of at every move of
+    /// the mouse. Not for windows that are slow: they are not waited for either way.
+    fn paced_until(&self) -> Option<Instant> {
+        if !self.config.config.immediate_resize {
+            return None;
+        }
+        let layout = self.layouts.transactions.current();
+        let now = Instant::now();
+        let drawing = self.layouts.asked.iter().filter(|(id, _)| {
+            !self.layouts.slow.contains(*id) && layout.placement(**id).is_some_and(|p| layout.is_seen(p))
+        });
+        drawing.map(|(_, since)| *since + self.layouts.timeout).filter(|due| *due > now).max()
+    }
+
+    /// Windows that a layout waited for (see [`Ri3::paced_until`]) until the time was up are slow: the next layouts do not
+    /// wait for them, until they are quick again.
+    fn slow_to_pace(&mut self) {
+        if !self.config.config.immediate_resize {
+            return;
+        }
+        let now = Instant::now();
+        let timeout = self.layouts.timeout;
+        let late = self.layouts.asked.iter().filter(|(_, since)| **since + timeout <= now).map(|(id, _)| *id);
+        let late: Vec<WindowId> = late.filter(|id| self.windows.has_content(*id)).collect();
+        if !late.is_empty() {
+            tracing::debug!(?late, "next layout shown without waiting any longer");
+            self.layouts.slow.extend(late);
+        }
+    }
+
+    /// A window drew what it was asked for: a layout that waits for that (see [`Ri3::paced_until`]) may start.
+    fn pace_layouts(&mut self) {
+        if self.layouts.transactions.has_next()
+            && self.paced_until().is_none()
+            && let Some(timer) = &self.layouts.pace_timer
+        {
+            // Not in the middle of handling a commit.
+            timer.set(&self.loop_handle, Instant::now());
         }
     }
 
@@ -594,6 +650,7 @@ impl Ri3 {
             if self.layouts.hidden_pending && !self.visible_still_drawing() {
                 self.configure_hidden_now();
             }
+            self.pace_layouts();
         }
     }
 
@@ -619,6 +676,7 @@ impl Ri3 {
         if self.layouts.hidden_pending && !self.visible_still_drawing() {
             self.configure_hidden_now();
         }
+        self.pace_layouts();
         self.layouts.slow.remove(&window);
         self.layouts.focus_told.remove(&window);
         self.layouts.slow_answers.retain(|(id, _), _| *id != window);

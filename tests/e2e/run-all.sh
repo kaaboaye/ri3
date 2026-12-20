@@ -50,7 +50,7 @@ run xwayland-stuck 1280x720 test.config
 RI3_LAYOUT_TIMEOUT_MS=500 RI3_HEADLESS_RECORD=/src/target/e2e/x11-frames run x11-frames 3840x2160 test.config
 # Long waits, so that a busy machine does not make xterm late: what is looked for is the number of frames.
 RI3_X11_HOLD_MS=300 RI3_FOCUS_WAIT_MS=3000 RI3_LAYOUT_TIMEOUT_MS=4000 RI3_HEADLESS_RECORD=/src/target/e2e/x11-redraw \
-    run x11-redraw 1280x720 test.config
+    run x11-redraw 1280x720 transactions.config
 # X11 pagers, wmctrl and xdotool, compared with the real i3 on Xvfb.
 run ewmh 1280x720,1024x768 ewmh.config
 run moveresize 1280x720 test.config $(agent moveresize)
@@ -115,7 +115,7 @@ run a11y 1280x720 test.config
 wrapper="dbus-run-session --"
 run tray 1280x720 tray.config $(agent tray)
 wrapper=""
-RI3_LAYOUT_TIMEOUT_MS=2000 run transactions 1280x720 test.config
+RI3_LAYOUT_TIMEOUT_MS=2000 run transactions 1280x720 transactions.config
 run answers 1280x720 test.config
 RI3_LAYOUT_TIMEOUT_MS=2000 run immediate-resize 1280x720 immediate-resize.config
 RI3_LAYOUT_TIMEOUT_MS=4000 RI3_FOCUS_WAIT_MS=3000 run focus 1280x720 test.config $(agent focus)
@@ -141,7 +141,7 @@ RI3_E2E_PROGRAM=ri3-session run restart-apps 1280x720,1280x720 test.config $(age
 mkdir -p /tmp/ri3-upgrade && cp target/debug/ri3 target/debug/ri3-nagbar /tmp/ri3-upgrade/
 RI3_PROGRAM=/tmp/ri3-upgrade/ri3 RI3_E2E_PROGRAM=ri3-session run upgrade 1280x720 test.config
 # On the GPU, where there is one (any scenario runs there with RI3_E2E_BACKEND=headless-gpu).
-[ -e /dev/dri/renderD128 ] && RI3_E2E_BACKEND=headless-gpu RI3_LAYOUT_TIMEOUT_MS=2000 run fences 1280x720 test.config
+[ -e /dev/dri/renderD128 ] && RI3_E2E_BACKEND=headless-gpu RI3_LAYOUT_TIMEOUT_MS=2000 run fences 1280x720 transactions.config
 # What goes through the desktop portal needs that, a session bus and PipeWire around ri3.
 portal() { # name [config [outputs]]
     wanted "$1" || return 0

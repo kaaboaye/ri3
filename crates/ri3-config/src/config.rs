@@ -115,8 +115,9 @@ pub struct Config {
     /// `primary_selection` (ri3 extension, sway's syntax): selected text can be pasted with a middle click.
     pub primary_selection: bool,
     pub tearing_on_input: bool,
-    /// `immediate_resize` (ri3 extension): show a new layout immediately without waiting for existing windows to draw
-    /// their new size (clipped and filled with each window's background color until they commit).
+    /// `immediate_resize` (ri3 extension, enabled by default): show a new layout immediately without waiting for existing
+    /// windows to draw their new size (their old contents cut off at their place, the rest filled with each window's
+    /// background color until they commit), as on X11. Disabled, the layout waits for them (at most 30 ms).
     pub immediate_resize: bool,
     /// `sandbox_allow APP_ID WHAT` (ri3 extension): what apps in a sandbox may use beyond their own windows, by
     /// their app id. One of [`SANDBOX_CAPABILITIES`].
@@ -166,7 +167,7 @@ impl Default for Config {
             bars: Vec::new(),
             primary_selection: true,
             tearing_on_input: true,
-            immediate_resize: false,
+            immediate_resize: true,
             sandbox_allow: Vec::new(),
             outputs: Vec::new(),
             inputs: Vec::new(),
