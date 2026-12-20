@@ -198,6 +198,24 @@ if "closing" not in (reply.get("error") or ""):
     print(f"     error: {reply.get('error')!r}")
 os.kill(app, signal.SIGTERM)
 
+# A window a secret was typed into has a placeholder as its title in the tree: the note of its going names it so too,
+# not by the title it had when the agent first gave it input.
+print("== a window with a secret that goes away with its app")
+launch(f"python3 {EDITOR} guarded 6", "guarded")
+app_id = next(w["app_id"] for w in agent("windows")["windows"] if w["title"] == "guarded")
+check("it gets input before", batch(keys(1)).get("success"), True)
+typed = agent("type", "--command", "--expect-app-id", app_id, "printf", "abc")
+check("a secret typed into it", (typed.get("success"), typed.get("code")), (True, None))
+check("hides its title", [w["title"] for w in agent("windows")["windows"] if w["app_id"] == app_id], [None])
+reply = batch(keys(10))
+error = reply.get("error") or ""
+check("a batch stops where it went away", (reply.get("success"), reply.get("code")), (False, "window_gone"))
+check("  and names it as the tree does", ("hidden: a secret was typed" in error, "with its app" in error, "guarded" in error),
+      (True, True, False))
+if "hidden: a secret was typed" not in error:
+    print(f"     error: {error!r}")
+agent("unlock_screenshots")
+
 print("== submitting in a file dialog")
 docs = os.path.join(WORK, "docs")
 os.makedirs(docs)

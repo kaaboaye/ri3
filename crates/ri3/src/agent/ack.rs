@@ -34,9 +34,11 @@ use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::{ShellClient, ToplevelSurface, XdgToplevelSurfaceData};
 use smithay::xwayland::{X11Surface, XWaylandClientData};
 
+use ri3_tree::{ConId, WindowId};
+
 use crate::focus::KeyboardFocusTarget;
 use crate::state::Ri3;
-use crate::windows::root_surface;
+use crate::windows::{Windows, root_surface};
 
 /// Input events an app may have unconfirmed before the agent's next action waits: some 60 key presses. Well below what
 /// fills a socket: each turn of ri3's event loop goes out on its own, which costs the socket ~1 KiB of its ~200, and
@@ -91,7 +93,8 @@ impl Peer {
 
 struct Recipient {
     peer: Peer,
-    /// The window, as the agent knows it: for messages.
+    /// The window it got input in last, and its name then as the tree has it (see [`Ri3::window_name`]): for messages.
+    con: Option<ConId>,
     name: String,
     /// Events since the last question went out.
     fresh: u32,
@@ -116,9 +119,20 @@ struct Asked {
 }
 
 impl Recipient {
-    fn new(peer: Peer, name: String) -> Recipient {
+    fn new(peer: Peer, (con, name): (Option<ConId>, String)) -> Recipient {
         let touched_at = Instant::now();
-        Recipient { peer, name, fresh: 0, asked: None, owing_since: None, quiet_rounds: 0, touched: 0, touched_at, closed_at: None }
+        Recipient {
+            peer,
+            con,
+            name,
+            fresh: 0,
+            asked: None,
+            owing_since: None,
+            quiet_rounds: 0,
+            touched: 0,
+            touched_at,
+            closed_at: None,
+        }
     }
 
     /// Whether it got input in the last [`RECENT`]: an app that has not answered for longer hangs, and is not waited for.
@@ -246,12 +260,16 @@ impl Ri3 {
     pub(super) fn agent_input(&mut self, device: Device, events: u32) {
         let now = Instant::now();
         self.agent.burst.record_input(now);
-        let Some((peer, name)) = self.input_peer(device) else { return };
+        let Some((peer, window)) = self.input_peer(device) else { return };
         let acks = &mut self.agent.acks;
         let recipient = match acks.recipients.iter_mut().position(|r| r.peer == peer) {
-            Some(i) => &mut acks.recipients[i],
+            Some(i) => {
+                let recipient = &mut acks.recipients[i];
+                (recipient.con, recipient.name) = window;
+                recipient
+            }
             None => {
-                acks.recipients.push(Recipient::new(peer, name));
+                acks.recipients.push(Recipient::new(peer, window));
                 acks.recipients.last_mut().expect("just pushed")
             }
         };
@@ -269,11 +287,11 @@ impl Ri3 {
         }
     }
 
-    /// The app with the keyboard or the pointer, if it can be asked, and its window's name.
-    fn input_peer(&self, device: Device) -> Option<(Peer, String)> {
+    /// The app with the keyboard or the pointer, if it can be asked, and its window with its name.
+    fn input_peer(&self, device: Device) -> Option<(Peer, (Option<ConId>, String))> {
         let surface = match device {
             Device::Keyboard => match self.seat.get_keyboard()?.current_focus()? {
-                KeyboardFocusTarget::X11(surface) => return Some(x11_peer(&surface)),
+                KeyboardFocusTarget::X11(surface) => return Some(self.x11_peer(&surface)),
                 KeyboardFocusTarget::Surface(surface) => surface,
             },
             Device::Pointer => self.seat.get_pointer()?.current_focus()?.surface,
@@ -281,21 +299,43 @@ impl Ri3 {
         self.peer_of_surface(&surface)
     }
 
-    fn peer_of_surface(&self, surface: &WlSurface) -> Option<(Peer, String)> {
+    fn peer_of_surface(&self, surface: &WlSurface) -> Option<(Peer, (Option<ConId>, String))> {
         let client = surface.client()?;
         if client.get_data::<XWaylandClientData>().is_some() {
-            return self.windows.find_x11_by_surface(&root_surface(surface)).map(|x11| x11_peer(&x11));
+            return self.windows.find_x11_by_surface(&root_surface(surface)).map(|x11| self.x11_peer(&x11));
         }
         let toplevels = self.xdg_shell_state.toplevel_surfaces();
         let mine = |t: &&ToplevelSurface| t.wl_surface().client().as_ref() == Some(&client);
         // The window the input is for, or else any window of the app (input to a popup).
         let root = root_surface(surface);
         let toplevel = toplevels.iter().find(|t| *t.wl_surface() == root).or_else(|| toplevels.iter().find(mine))?;
-        let name = with_states(toplevel.wl_surface(), |states| {
-            let data = states.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?;
-            Some(describe(data.title.as_deref(), data.app_id.as_deref()))
+        let window = self.windows.find_by_surface(toplevel.wl_surface());
+        let app_id = with_states(toplevel.wl_surface(), |states| {
+            states.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?.app_id.clone()
         });
-        Some((Peer::Wayland(toplevel.clone()), name.unwrap_or_else(|| describe(None, None))))
+        let name = self.window_name(window.as_ref().and_then(Windows::id_of), app_id.as_deref());
+        Some((Peer::Wayland(toplevel.clone()), name))
+    }
+
+    fn x11_peer(&self, surface: &X11Surface) -> (Peer, (Option<ConId>, String)) {
+        let id = self.windows.find_x11(surface).as_ref().and_then(Windows::id_of);
+        (Peer::X11(Box::new(surface.clone())), self.window_name(id, Some(&surface.class())))
+    }
+
+    /// A window as the tree has it, a placeholder where its title is hidden after a secret: never what the app calls it
+    /// meanwhile. Outside the tree only by its app.
+    fn window_name(&self, id: Option<WindowId>, app_id: Option<&str>) -> (Option<ConId>, String) {
+        let con = id.and_then(|id| self.tree.find_window(id));
+        match con.and_then(|con| self.tree_name(con)) {
+            Some(name) => (con, name),
+            None => (con, describe(None, app_id)),
+        }
+    }
+
+    /// The name of `con` as the tree has it now (see [`Ri3::window_name`]).
+    fn tree_name(&self, con: ConId) -> Option<String> {
+        let window = self.tree.try_get(con)?.window.as_ref()?;
+        Some(describe(window.title.as_deref(), window.class.as_deref()))
     }
 
     /// Asks every app about the input it got since it was asked last. Runs at the end of every turn of the event loop,
@@ -451,8 +491,11 @@ impl Ri3 {
 
     fn peer_gone(&mut self, peer: &Peer) {
         let Some(i) = self.agent.acks.recipients.iter().position(|r| r.peer == *peer) else { return };
+        let recipient = self.agent.acks.recipients.remove(i);
+        // As the tree has the window now, or had it when it left; its title may have been hidden since the input.
+        let closed = |con: ConId| self.agent.closed.iter().rev().find(|(c, _)| *c == con).map(|(_, name)| name.clone());
+        let name = recipient.con.and_then(|con| self.tree_name(con).or_else(|| closed(con))).unwrap_or(recipient.name.clone());
         let acks = &mut self.agent.acks;
-        let recipient = acks.recipients.remove(i);
         // It closed a window of its own after its last input, while it was still there: it quit, as apps that quit
         // because of a key do, also where it never read the question about that key.
         let quit = recipient.closed_at.is_some_and(|closed| closed >= recipient.touched_at);
@@ -464,7 +507,7 @@ impl Ri3 {
             format!(
                 "the window {} went away with its app, before or right after it took your input: the app crashed or \
                  lost its connection (or quit without closing its windows). Take a screenshot to see what is there now",
-                recipient.name
+                name
             )
         };
         if matches!(peer, Peer::Wayland(_)) && recipient.unconfirmed() > 0 && !quit {
@@ -497,10 +540,10 @@ impl Ri3 {
     /// before it reads again). Returns whether all of them answered `rounds` times in a row since their last input.
     pub(super) fn agent_probe(&mut self, rounds: u8) -> bool {
         self.agent_forget_gone();
-        if let Some((peer, name)) = self.input_peer(Device::Keyboard)
+        if let Some((peer, window)) = self.input_peer(Device::Keyboard)
             && !self.agent.acks.recipients.iter().any(|r| r.peer == peer)
         {
-            self.agent.acks.recipients.push(Recipient::new(peer, name));
+            self.agent.acks.recipients.push(Recipient::new(peer, window));
         }
         if self.agent.acks.quiet_for(rounds) {
             return true;
@@ -526,11 +569,6 @@ impl Ri3 {
         self.type_queued(false);
         self.poll_agent_waits();
     }
-}
-
-fn x11_peer(surface: &X11Surface) -> (Peer, String) {
-    let (title, class) = (surface.title(), surface.class());
-    (Peer::X11(Box::new(surface.clone())), describe(Some(&title), Some(&class)))
 }
 
 #[cfg(test)]

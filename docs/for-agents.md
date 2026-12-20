@@ -237,7 +237,7 @@ step in. It looks the same to you whatever they do with that window, also while 
     that window with grey stripes and list it in `redacted` (also a `batch`'s picture), `elements` gives none of that
     window's text (`secret_protected`), and its title is hidden: `windows` and `session_status` say `"title": null,
     "secret_protected": true`, and the session's own `ri3-msg -t get_tree`, its events and window lists show a
-    placeholder. Pictures programs inside the session take (`grim`) are covered the same way. All of that holds for
+    placeholder, as do errors that name the window (`window_gone`). Pictures programs inside the session take (`grim`) are covered the same way. All of that holds for
     every other window of that browser too, and a window it opens afterwards stays covered until it closes.
     `wait_for_window`, `expect_focus` and a batch's `"if": {"window": …}` match such a window by its title only once
     its page is gone, by the title `windows` shows then, so a `wait_for_window` for the page after the login (`"title":
