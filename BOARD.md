@@ -14,7 +14,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| MCP: the agent that gave the feedback (GPT Astra, 8.5/10 after round 5, 9 after round 4) found that `set_text` on a field it cannot focus (a disabled one) still typed, into the field focused before, and said it worked; round 6 fixes that first, then a visible heading at the end of a real Wikipedia article that the tree does not give (and `if.element` and `if.absent` both false there), pinned AT-SPI actions in Chromium Incognito (its title differs), `Ctrl+L`, typing and Return losing the navigation, a value that was already right confirming the renderer, why a step with `if` was skipped, an X11 dialog of the agent session 40 px above the screen. Then Astra tests again, round after round, until the MCP is the best there is | subagent "MCP runda 6" (Opus), then Astra | asked by the developer 2026-12-18 |
+| MCP: the agent that gave the feedback (GPT Astra, 8.5/10 after round 5, 9 after round 4) tests round 6 (see Done), then again, round after round, until the MCP is the best there is | Astra | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
 | Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`) and X11 clients (`tests/fuzz/x11_clients.py`) from a buggy or hostile app are done; not yet: a whole X11 → Wayland transfer through INCR and a whole XDND drag. The tests that failed in full runs are fixed (see Done); four that failed once in 8–13 runs are in Later | done | next to it the hourly `./health` |
 
@@ -149,6 +149,19 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 MCP round 6: `set_text` on a field that does not take the focus (a disabled one) typed into the field
+  focused before and said it worked; now `focus_element` and `set_text` go on only once the tree shows the focus on
+  the element (else `disabled`, `not_focusable` or `focus_unconfirmed`, no key sent), and `click_element`,
+  `select_option` refuse a disabled element. The end of a long real Wikipedia article is found (its content is in a
+  container the size of the window at the top of the page, which Chromium does not mark showing; `elements` ~1 s,
+  `wait_for_element` 96 ms). Pinned AT-SPI actions work in Chromium Incognito (frame "TITLE (Incognito)"). After
+  `Ctrl+L` into a browser `type` waits until it acted on it, and Return right after typing waits until the field shows
+  the text, else `text_unconfirmed` and no Return (it had gone into the page's field). Only a wait whose condition did
+  not hold at its start confirms the renderer, or one with `confirm_renderer: true`; a skipped step says why
+  (`condition_false`, `tree_incomplete`). A new floating window that sticks out of its monitor is fit onto it, its
+  title at the top: GTK put a Save As that kept its size from a larger monitor 68 px above the screen, as it would under
+  i3 (an allowed difference in i3diff, in docs/moving-from-i3.md). Test: e2e `agent-mcp6` (31 failures with the
+  ri3-agent before).
 - 2026-12-20 The tests that failed in full runs and passed alone (13 full runs, 5 on the GPU, before 0–3 failures
   each): three were ri3's. A command of the user (a key, `i3-msg`, an agent's `i3_command`) is saved at once, also
   right after another save, so a crash right after two `mark`s no longer loses the second (e2e `restart`; drags and
