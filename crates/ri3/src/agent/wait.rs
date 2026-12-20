@@ -600,7 +600,7 @@ impl Ri3 {
         let now = Instant::now();
         let (_, _, deadline_extra, _) = adaptive_settle_params(
             mode,
-            self.renderer_backlog(options),
+            self.renderer_backlog(),
             self.agent.burst.updates_in_burst,
             self.agent.burst.updates_after_input,
             self.agent.burst.inter_update_gap,
@@ -647,7 +647,7 @@ impl Ri3 {
         };
         let (window, quiet, _, require_update) = adaptive_settle_params(
             wait.mode,
-            self.renderer_backlog(wait.options),
+            self.renderer_backlog(),
             self.agent.burst.updates_in_burst,
             self.agent.burst.updates_after_input,
             self.agent.burst.inter_update_gap,
@@ -691,7 +691,7 @@ impl Ri3 {
     }
 
     /// Whether a browser's renderer may be behind with input: its answers came late.
-    fn renderer_backlog(&self, _options: SettleOptions) -> bool {
+    fn renderer_backlog(&self) -> bool {
         self.agent.burst.had_backlog
     }
 
@@ -909,12 +909,11 @@ impl Ri3 {
         let waited_ms = now.saturating_duration_since(wait.started).as_millis() as u64;
         if answered && now >= self.idle_due(wait, now) {
             let mut reply = json!({ "success": true, "waited_ms": waited_ms });
-            if wait.submit {
-            } else if self.idle_renderer(wait, now).is_some() {
+            if !wait.submit && self.idle_renderer(wait, now).is_some() {
                 // Not through with the keys yet as far as anyone knows: the picture after says so too.
                 reply["renderer_unconfirmed"] = json!(true);
                 self.agent.burst.reset();
-            } else {
+            } else if !wait.submit {
                 self.agent.burst.renderer_done(None);
             }
             return Some(reply);

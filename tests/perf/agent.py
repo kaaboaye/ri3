@@ -107,6 +107,17 @@ TEN = [
 ]
 
 
+# The same in Chromium (--browser): a page with a text field at the top and dense colored text below.
+BENCH_PAGE = """<!doctype html><meta charset=utf-8><title>Agent Benchmark Page</title>
+<body style="margin:0;background:#1e222a;color:#abb2bf;font:12px monospace">
+<div style="background:#282c34;padding:6px"><input aria-label="search" value="ready" style="width:1000px"></div>
+""" + "".join(
+    f'<div style="color:{("#c678dd", "#61afef", "#98c379", "#d19a66", "#5c6370")[i % 5]}">{i:03d}  fn process_frame_{i}'
+    f"(ctx: &amp;mut Context, rect: Rect) -&gt; Result&lt;Frame, Error&gt; {{ let score = {(i * 37) % 997}; }}</div>"
+    for i in range(60)
+) + "</body>"
+
+
 def percentile(values, p):
     if not values:
         return 0.0
@@ -272,15 +283,24 @@ def run_benchmark(args):
         mcp = McpClient(agent_bin, env, timings_path=timings_path)
         mcp.request("initialize", protocolVersion="2025-06-18")
         mcp.call("session_start", name="bench")
-        mcp.call("launch", command=f"python3 {app_path}")
+        if args.browser:
+            page_path = os.path.join(work, "bench.html")
+            with open(page_path, "w") as f:
+                f.write(BENCH_PAGE)
+            mcp.call("launch", command=f"chromium --no-sandbox --test-type --no-first-run "
+                                       f"--force-renderer-accessibility file://{page_path}")
+            title = "Agent Benchmark Page - Chromium"
+        else:
+            mcp.call("launch", command=f"python3 {app_path}")
+            title = "Agent Benchmark Editor"
         # Wait until the window is focused and drawn.
-        for _ in range(100):
+        for _ in range(600 if args.browser else 100):
             res, _, _ = mcp.call("windows")
             wins = res["structuredContent"].get("windows", [])
-            if any(w.get("title") == "Agent Benchmark Editor" for w in wins):
+            if any(w.get("title") == title for w in wins):
                 break
             time.sleep(0.05)
-        time.sleep(0.2)
+        time.sleep(1.0 if args.browser else 0.2)
 
         shot_extra = {}
         if args.format:
@@ -352,6 +372,8 @@ def run_benchmark(args):
         # The same batch with a picture that only waits for what the app drew for the input (older ri3-agents ignore
         # settle and wait for reactions as above).
         cases.append(("batch(10+input)", lambda: mcp.call("batch", actions=TEN, screenshot=True, settle="input", **shot_extra), None))
+        if args.only:
+            cases = [case for case in cases if case[0] in args.only.split(",")]
 
         if args.big_batch:
             big_actions = [{"action": "key", "text": "Right" if i % 2 == 0 else "Left"} for i in range(500)]
@@ -411,6 +433,8 @@ def main():
     p.add_argument("--format", help="optional screenshot format parameter (e.g. png, jpeg, webp)")
     p.add_argument("--scale", type=float, help="optional screenshot scale parameter")
     p.add_argument("--json", help="write full results as JSON to this file")
+    p.add_argument("--browser", action="store_true", help="drive a page in Chromium instead of a GTK 3 window")
+    p.add_argument("--only", help="only these calls, e.g. zoom,screenshot")
     args = p.parse_args()
 
     results = run_benchmark(args)

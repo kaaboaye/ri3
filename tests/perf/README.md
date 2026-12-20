@@ -273,6 +273,8 @@ on the CPU (pixman), so "animating" numbers measure pixman, not what the GPU doe
     ./dev tests/perf/agent.py                          p50 and p95 per call, with phase breakdown
     ./dev tests/perf/agent.py --rounds 30 --big-batch  also a 500-action batch
     ./dev tests/perf/agent.py --json target/agent.json
+    ./dev tests/perf/agent.py --browser                the same calls on a page in Chromium
+    ./dev tests/perf/agent.py --only zoom,screenshot   only these calls
 
 It opens a GTK 3 text window inside a 1280×800 nested session so screenshots have realistic content and actions cause
 real redraws. With `RI3_AGENT_TIMINGS_FILE` (a path set by the script, unset in normal runs), `ri3` and `ri3-agent`

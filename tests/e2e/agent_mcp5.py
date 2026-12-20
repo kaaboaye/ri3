@@ -349,7 +349,31 @@ def bursts(mcp, chromium):
           True)
 
 
+def everyday(mcp):
+    """tests/perf/agent.py --browser: ten everyday steps (20 key presses into a text field) and a picture. Round 4 took
+    3 s for the first and 6 s (its deadline, renderer_busy) for each after it: more than 16 keys took the path for a
+    renderer that answers late, which waits for a frame after the last input."""
+    print("== everyday: ten steps into a browser and a picture")
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "perf"))
+    import agent as bench  # tests/perf/agent.py
+
+    win = open_page(mcp, bench.BENCH_PAGE, "Agent Benchmark Page", "search")
+    mcp.call("left_click", coordinate=[640, 20])
+    for i in range(3):
+        t0 = time.monotonic()
+        r = mcp.call("batch", actions=bench.TEN, screenshot=True, settle="input")
+        took = (time.monotonic() - t0) * 1000
+        print(f"     ten steps: {took:.0f} ms settled={r.get('settled')} reason={r.get('settle_reason')} waited={r.get('waited_ms')}")
+        check(f"ten everyday steps and a picture ({i + 1}): settled in under a second",
+              (r.get("success"), r.get("settled"), took < 1000), (True, True, True))
+    mcp.call("i3_command", command=f"[con_id={win}] kill")
+    wait_for(lambda: find_win(mcp, contains="Agent Benchmark Page") is None, 10)
+
+
 def chromium_sections(mcp):
+    # First, in a browser of its own: with another window of it open the steps never took 6 s.
+    if wanted("everyday"):
+        everyday(mcp)
     sections = [("choices", choices), ("conditions", conditions), ("emoji", emoji), ("bursts", bursts), ("big_tree", big_tree)]
     if not any(wanted(name) for name, _ in sections):
         return
