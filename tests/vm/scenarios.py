@@ -1186,6 +1186,8 @@ def restart_late_bar(run):
     before = run.sh("pgrep -x i3bar")
     run.msg(f"exec swaylock -c {LOCK_COLOR} --no-unlock-indicator")
     run.eventually("locked", lambda: run.shows(LOCK_COLOR, at_least=99))
+    # It forks a child that checks passwords.
+    locker = run.sh("pgrep -o -x swaylock")
     run.msg("'output * power off'")
     run.eventually("the monitor is off", lambda: run.crtcs()[0], False)
     old = run.sh("pgrep -x ri3")
@@ -1195,7 +1197,7 @@ def restart_late_bar(run):
     run.check("the bar goes on", run.sh("pgrep -x i3bar") == before, run.sh("pgrep -x i3bar"))
     ended = [line for line in run.log().splitlines() if "disconnected" in line]
     run.check("no app was ended for what it drew", not ended, "\n".join(ended))
-    run.check("the locker goes on", run.sh("pgrep -c -x swaylock") == "1", run.sh("pgrep -a -x swaylock"))
+    run.check("the locker goes on", run.sh("pgrep -o -x swaylock") == locker, run.sh("pgrep -a -x swaylock"))
     vm.move(5, 5)
     run.eventually("the monitor is on again, still locked", lambda: run.shows(LOCK_COLOR, at_least=99))
     vm.key("ret")  # The test user has no password.
