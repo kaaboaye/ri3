@@ -741,8 +741,10 @@ impl Ri3 {
             // A tab behind a visible one of its workspace, in the same place: it may draw its new size in the background,
             // but no more often than hidden windows draw anyway, so that resizing its container does not wake all tabs
             // at every step.
-            let workspace = self.tree.workspace_of(p.con);
-            let behind = |o: &Placement| layout.is_seen(o) && o.rect == p.rect && self.tree.workspace_of(o.con) == workspace;
+            // The snapshot may be older than the tree: a window that closed while it waited has no container any more.
+            let workspace_of = |con| self.tree.exists(con).then(|| self.tree.workspace_of(con)).flatten();
+            let workspace = workspace_of(p.con);
+            let behind = |o: &Placement| layout.is_seen(o) && o.rect == p.rect && workspace_of(o.con) == workspace;
             let background_tab = needs_resize && layout.windows.iter().any(behind);
             if let Some((_, focus)) = configure_toplevel(toplevel, p) {
                 if focus && !needs_resize {

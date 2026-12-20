@@ -1422,3 +1422,19 @@ fn a_window_that_takes_an_empty_container_and_floats_is_announced() {
     tree.manage(WindowInfo { window_type: Some("toolbar".into()), requested_size: Some((640, 480)), ..window(3) });
     assert_eq!(focus_events(&mut tree), ["w3"]);
 }
+
+#[test]
+fn a_fullscreen_split_container_made_floating_gets_no_border_in_its_size() {
+    // Fuzzing seed 3420: con_descend_focused stops at the focused container (i3/src/con.c), here the fullscreen stack
+    // itself, whose border style is none: floating_check_size adds no border to floating_minimum_size.
+    let cfg = ri3_config::Config::from_str("workspace_layout stacking\nfloating_minimum_size 200 x 150\n", "<test>").config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    tree.manage(WindowInfo { requested_size: Some((90, 60)), ..window(1) });
+    tree.render(&[]);
+    tree.run_command_str("focus parent; fullscreen", &Owner::User);
+    tree.run_command_str("floating enable", &Owner::User);
+    let fc = tree.get(tree.focused(&Owner::User).unwrap()).parent.unwrap();
+    assert_eq!(tree.get(fc).kind, ConKind::FloatingCon);
+    assert_eq!(tree.get(fc).rect, Rect::new(540, 285, 200, 150));
+}

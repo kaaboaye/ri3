@@ -387,11 +387,13 @@ impl Tree {
     /// Applies the window's and the config's size limits to a floating container (i3's
     /// `floating_check_size`; Wayland has no size increments or aspect ratios).
     pub fn floating_check_size(&mut self, fc: ConId) {
-        let focused = self.descend_focused(fc);
+        // i3's con_descend_focused stops at the focused container (a fullscreen split container made floating has no
+        // border then, seed 3420).
+        let owner = self.get(fc).owner.clone();
+        let focused = self.descend_focused_for(fc, &owner);
         let border = self.border_rect(focused);
         let (bw, bh) = (-border.width, -border.height);
         let limits = self.get(focused).window.as_ref().map(|w| (w.min_size, w.max_size));
-        let owner = self.get(fc).owner.clone();
         let total = self
             .outputs_of(&owner)
             .iter()
