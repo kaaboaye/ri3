@@ -420,11 +420,14 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None, at=None, i3_before=No
     if found[0].field == "reply" and "Invalid match: regular expression" in str(found[0].ri3):
         return "criteria with an invalid pattern: i3 leaves the pattern out and takes every window, ri3 refuses"
     if found[0].field == "reply" and "Invalid match:" in str(found[0].ri3) and re.search(
-        r"\b(unmark|layout toggle|scratchpad show)\b|\]\s*focus\s*($|[;,])", command
+        r"\b(unmark|layout toggle|scratchpad show)\b|\]\s*focus(\s+workspace)?\s*($|[;,])", command
     ):
-        return "i3's cmd_unmark, cmd_layout_toggle, cmd_scratchpad_show and cmd_focus do not check criteria (no HANDLE_EMPTY_MATCH, i3/src/commands.c:967, 1628, 1939, 1431)"
+        return "i3's cmd_unmark, cmd_layout_toggle, cmd_scratchpad_show and cmd_focus (also `focus workspace`) do not check criteria (no HANDLE_EMPTY_MATCH, i3/src/commands.c:967, 1628, 1939, 1431)"
     if re.search(r"(^|[];,]) *output ", command):
         return "ri3 has the command `output`"
+    if fields == {"gaps"} and assigned_by_number_with_output(case, at, found):
+        return ("i3 gives a workspace with a number the gaps of the last line for that number, which a `workspace N "
+                "output` line has none of (gaps_for_workspace, i3/src/gaps.c:128-137)")
     if re.search(r"\bkill client\b", command) and killed_with_its_client(case, at, i3_before, i3_tree, ri3_tree):
         return ("i3's `kill client` only asks the one window to close when it supports WM_DELETE_WINDOW (x_window_kill, "
                 "i3/src/x.c:328-358), its other windows stay; ri3 ends the whole client, as KILL_CLIENT means (i3/include/data.h:71-75)")
@@ -515,6 +518,23 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None, at=None, i3_before=No
     ):
         return "i3 sends window::move for an assigned output before the container has its window (i3/src/manage.c:355, 392)"
     return None
+
+
+def assigned_by_number_with_output(case, at, found):
+    """Whether every workspace whose gaps differ has a name that is not its number, which has a `gaps` line and an
+    `output` line after it in the config."""
+    config = [line for line in case["config"]] + [line for s in case["steps"][:at + 1] if s[0] == "reload" for line in s[1]]
+    for d in found:
+        name = d.where.rsplit("/", 1)[-1]
+        number = re.match(r"(\d+)", name)
+        if not number or name == number.group(1):
+            return False
+        lines = [i for i, line in enumerate(config) if re.match(rf'workspace "?{number.group(1)}"? ', line)]
+        gaps = [i for i in lines if " gaps " in config[i]]
+        output = [i for i in lines if " output " in config[i]]
+        if not gaps or not output or max(output) < min(gaps):
+            return False
+    return True
 
 
 def clients(case, at):

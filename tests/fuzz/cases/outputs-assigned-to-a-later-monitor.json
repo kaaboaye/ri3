@@ -1,0 +1,48 @@
+{
+ "seed": 33,
+ "x11": false,
+ "monitors": [
+  [
+   1024,
+   768,
+   0,
+   0
+  ],
+  [
+   1080,
+   1920,
+   1024,
+   0
+  ],
+  [
+   2560,
+   1440,
+   2104,
+   0
+  ]
+ ],
+ "outputs": [
+  [
+   1024,
+   768,
+   0,
+   0
+  ],
+  [
+   1080,
+   1920,
+   1024,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "mode \"resize\" {",
+  "bindsym Escape mode default",
+  "}",
+  "workspace 1 output {out1} {out0}"
+ ],
+ "steps": []
+}

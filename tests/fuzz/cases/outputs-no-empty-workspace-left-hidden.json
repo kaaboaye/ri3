@@ -1,0 +1,65 @@
+{
+ "seed": 248,
+ "x11": false,
+ "monitors": [
+  [
+   800,
+   600,
+   0,
+   0
+  ],
+  [
+   1920,
+   1080,
+   800,
+   0
+  ],
+  [
+   800,
+   600,
+   640,
+   1080
+  ],
+  [
+   2560,
+   1440,
+   640,
+   1680
+  ]
+ ],
+ "outputs": [
+  [
+   800,
+   600,
+   0,
+   0
+  ],
+  [
+   1920,
+   1080,
+   800,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "mode \"resize\" {",
+  "bindsym Escape mode default",
+  "}",
+  "workspace mail output {out0}",
+  "workspace 2 output {out2}",
+  "workspace 1 output {out2} {out1}"
+ ],
+ "steps": [
+  [
+   "plug",
+   3
+  ],
+  [
+   "plug",
+   2
+  ]
+ ]
+}

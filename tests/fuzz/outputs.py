@@ -394,9 +394,11 @@ def check(ri3, monitors, before, output_step, log_start):
             if compare.rect(node["rect"]) != compare.rect(root):
                 problems.append(Problem("fullscreen", f"{node['name']} is fullscreen globally at {compare.rect(node['rect'])}, all outputs are {compare.rect(root)}"))
         if node["type"] == "floating_con" and ws["name"] != "__i3_scratch":
+            # Monitors that change keep a window's middle where it was relative to them (floating_fix_coordinates), so
+            # one whose middle was on its monitor stays on it.
             label = node["nodes"][0]["name"] if node["nodes"] else "?"
-            seen[label] = overlap(node["rect"], output["rect"])
-            if output_step and before.get(label) and not seen[label]:
+            seen[label] = contains(output["rect"], center(node["rect"]))
+            if output_step and before.get(label) and not overlap(node["rect"], output["rect"]):
                 problems.append(Problem("floating", f"{label} at {compare.rect(node['rect'])} left {output['name']} {compare.rect(output['rect'])}"))
     before.clear()
     before.update(seen)
@@ -418,7 +420,10 @@ def check(ri3, monitors, before, output_step, log_start):
 
 # What ri3 rightly warns about because of what the case asked for: a config the generator made, commands with names that
 # are not there.
-CASE_WARNINGS = ["ri3::config", "no such binding mode"]
+CASE_WARNINGS = ["ri3::config", "no such binding mode",
+                 # smithay: an X11 window that went right after Xwayland paired it with its surface (the pairing stays
+                 # in `unpaired_surfaces`, refs/smithay/src/wayland/xwayland_shell.rs:340-361). Open, see the report.
+                 "Unknown X11 window associated to wl_surface"]
 
 
 def caused_by_the_case(line):
@@ -500,6 +505,49 @@ def i3_apart(i3, ri3):
             return ("i3 keeps the empty workspace that was shown on the output that took the focused one of a monitor that "
                     "went: move_content's workspace_show hides it, but returns before closing it as the focus is there "
                     "already (i3/src/randr.c:893-894, workspace.c:441-462)")
+    return None
+
+
+def output_excuse(step, found, i3_before, i3_tree):
+    """Why i3 ends a change of the monitors otherwise, None if it must not."""
+    fields = {d.field for d in found}
+    comes = step[0] == "plug" or (step[0] == "randr" and step[2].get("on"))
+    if fields <= {"urgent"} and all(d.i3 is False and d.ri3 is True for d in found):
+        return ("i3 shows the workspace that is left on the output a workspace moves from and focuses it for a moment, "
+                "which ends the urgency of its window (workspace_move_to_output, i3/src/workspace.c:1115-1123)")
+    if comes and fields <= {"focused", "focus"}:
+        return ("i3 shows the new output's workspace and then the focused one again with workspace_show, which focuses "
+                "what that one's focus stack has first, not what had the focus (init_ws_for_output, i3/src/randr.c:521-535)")
+    fullscreen = any(n["fullscreen_mode"] == 1 and n["type"] in ("con", "floating_con") for n, _ in walk(i3_before))
+    def floats(where):
+        node, parents = compare.node_at(i3_tree, where)
+        return node is not None and any(p["type"] == "floating_con" for p in [*parents, node])
+    floating_only = all(floats(d.where) for d in found)
+    if fields <= {"rect", "deco_rect", "window_rect"} and fullscreen and floating_only:
+        return ("i3 moves floating windows from the rectangle a workspace or output content had when it was last laid "
+                "out, which a fullscreen window keeps old (i3/src/randr.c:552, workspace.c:1129; render.c:347-353)")
+    return None
+
+
+def step_excuse(case, at, found, states):
+    """Why i3 ends a step of windows or commands otherwise in a case with monitors that come and go."""
+    what = case["steps"][at]
+    command = what[1] if what[0] == "command" else ""
+    if re.search(r"\bback_and_forth\b", command) and any(s[0] in OUTPUT_STEPS for s in case["steps"][:at]):
+        return ("i3 showed the workspace of a monitor that came for a moment, which made it the previous one for "
+                "back_and_forth (init_ws_for_output, i3/src/randr.c:521-535; workspace.c:476-480)")
+    fields = {d.field for d in found}
+    if (not case.get("x11") and re.search(r"\bmove (absolute )?position\b", command) and fields == {"reply"}
+            and "out of bounds" in str(found[0].i3)):
+        return ("a floating Wayland window that did not choose its size is half the workspace, an X11 one as large as it "
+                "asked, so one reaches an output from where the other does not (floating_reposition, i3/src/floating.c:757)")
+    if fields <= {"rect", "deco_rect", "window_rect"}:
+        outputs = [o for o in states[1]["raw_outputs"][0] if o["active"]]
+        width, height = sum(o["rect"]["width"] for o in outputs), sum(o["rect"]["height"] for o in outputs)
+        clamped = [d for d in found if d.field == "window_rect" and (d.ri3[2] == width < d.i3[2] or d.ri3[3] == height < d.i3[3])]
+        if clamped:
+            return ("i3 limits a floating window to the outputs it has ever seen together, inactive ones and the root "
+                    "window's included (total_outputs_dimensions, i3/src/floating.c:22-35, 209-232)")
     return None
 
 
@@ -605,10 +653,12 @@ def run(case, verbose=False, steps_done=None, with_i3=True):
                 # (init_ws_for_output, i3/src/randr.c:521-535); after the step both are where they were.
                 for state in states:
                     state["events"] = [e for e in state["events"] if not e.startswith("workspace focus")]
-                # i3 closes the empty workspaces of a monitor that goes without a word (tree_close_internal in
-                # move_content, i3/src/randr.c:874-877); ri3 says `empty`, as when it closes them otherwise.
-                if not any(e.startswith("workspace empty") for e in states[0]["events"]):
-                    states[1]["events"] = [e for e in states[1]["events"] if not e.startswith("workspace empty")]
+                # i3 closes the empty workspaces of a monitor that goes and moves the others without a word
+                # (tree_close_internal and con_attach in move_content, i3/src/randr.c:874-881); ri3 says `empty` and
+                # `move`, as for those commands.
+                for kind in ("workspace empty", "workspace move"):
+                    if not any(e.startswith(kind) for e in states[0]["events"]):
+                        states[1]["events"] = [e for e in states[1]["events"] if not e.startswith(kind)]
             found = compare.replies(*replies) if replies[0] is not None or replies[1] is not None else []
             found += differences(*states)
             if found and {d.field for d in found} <= {"rect", "deco_rect", "window_rect", "workspaces", "events"}:
@@ -618,8 +668,11 @@ def run(case, verbose=False, steps_done=None, with_i3=True):
             if verbose and compare.picture(states[0]["tree"]) != compare.picture(states[1]["tree"]):
                 print(f"      i3  {compare.picture(states[0]['tree'])}")
             if found:
-                excuse = None if output_step else compare.excuse(what, case, found, states[0]["tree"], states[1]["tree"], at=step,
-                                                                 i3_before=previous and previous["tree"])
+                if output_step:
+                    excuse = output_excuse(what, found, previous["tree"], states[0]["tree"])
+                else:
+                    excuse = compare.excuse(what, case, found, states[0]["tree"], states[1]["tree"], at=step,
+                                            i3_before=previous and previous["tree"]) or step_excuse(case, step, found, states)
                 if excuse:
                     ended, comparing = excuse, False
                     continue

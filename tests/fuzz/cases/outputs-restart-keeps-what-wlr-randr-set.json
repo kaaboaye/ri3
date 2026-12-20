@@ -1,0 +1,66 @@
+{
+ "seed": 125,
+ "x11": false,
+ "monitors": [
+  [
+   2560,
+   1440,
+   0,
+   0
+  ],
+  [
+   1024,
+   768,
+   2560,
+   0
+  ],
+  [
+   1920,
+   1080,
+   640,
+   1440
+  ]
+ ],
+ "outputs": [
+  [
+   2560,
+   1440,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "mode \"resize\" {",
+  "bindsym Escape mode default",
+  "}"
+ ],
+ "steps": [
+  [
+   "randr",
+   0,
+   {
+    "scale": 1.25
+   }
+  ],
+  [
+   "restart"
+  ],
+  [
+   "randr",
+   0,
+   {
+    "off": true
+   }
+  ],
+  [
+   "plug",
+   1
+  ],
+  [
+   "restart"
+  ]
+ ]
+}
