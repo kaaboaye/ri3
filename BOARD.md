@@ -16,7 +16,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | MCP: the agent that gave the feedback (GPT Astra, 8.5/10 after round 5, 9 after round 4) found that `set_text` on a field it cannot focus (a disabled one) still typed, into the field focused before, and said it worked; round 6 fixes that first, then a visible heading at the end of a real Wikipedia article that the tree does not give (and `if.element` and `if.absent` both false there), pinned AT-SPI actions in Chromium Incognito (its title differs), `Ctrl+L`, typing and Return losing the navigation, a value that was already right confirming the renderer, why a step with `if` was skipped, an X11 dialog of the agent session 40 px above the screen. Then Astra tests again, round after round, until the MCP is the best there is | subagent "MCP runda 6" (Opus), then Astra | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
-| Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`) and X11 clients (`tests/fuzz/x11_clients.py`) from a buggy or hostile app are done; not yet: a whole X11 → Wayland transfer through INCR and a whole XDND drag. Next: the tests that fail in full runs and pass alone (`a11y` waiting for its xterm in almost every full run, `session`, `fences`, `restart` losing a mark after a crash), so that each merge is not rerun by hand | subagent "niestabilne testy" (Opus) | next to it the hourly `./health` |
+| Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`) and X11 clients (`tests/fuzz/x11_clients.py`) from a buggy or hostile app are done; not yet: a whole X11 → Wayland transfer through INCR and a whole XDND drag. The tests that failed in full runs are fixed (see Done); four that failed once in 8–13 runs are in Later | done | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -66,9 +66,14 @@ tell the developer what to try, remove the worktree.
 - A new window that takes longer than 30 ms with its first picture (gtk3-demo in 3–4 % of opens) is shown for a frame
   with an empty tile: since 2026-12-20 in the background color of that app's last picture (white for gtk3-demo), but an
   app's first window gets `client.background`, black by default as in i3.
-- e2e `restart` ("the same tree after a crash") fails about once in five, also alone: a crash right after `mark` loses
-  the mark when the layout was saved less than 100 ms before (saves are rate-limited, `SAVE_INTERVAL`), so the saved
-  layout is that much older. Seen 2026-12-18.
+- e2e `agent-input` failed twice in 13 full runs: when the app took all keys before it died, the batch stops with the
+  general "the target window went away; nothing more was sent" of the check of the previous window, without naming
+  the window. It stops right; the message should name the window.
+- e2e `screencast` failed once in 13 full runs: xdg-desktop-portal ended in the middle of the test, right after an
+  unlock. Its log now gives its exit code.
+- e2e `move` on the GPU failed once in 5 runs: the last `unlock()` hung, a new locker took the lock but the session did
+  not unlock, until the 180 s limit.
+- e2e `session-management` failed once in 13 full runs: a floating window came back at a wrong place. Not looked at.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
   `display_manager` watches for it.
 - `Failed to render texture …, import for wrong devices` in the log now and then: a window's contents were not drawn for a
@@ -98,8 +103,6 @@ tell the developer what to try, remove the worktree.
 - A frame drawn when a layout stopped waiting for a slow window is not counted in the reserve before vblank: if that
   takes longer than the reserve, such changes of focus come a refresh late every time. Look at `extra` in
   `RUST_LOG=ri3::frames=debug` on the real monitor.
-- e2e `session` ("the process that looks after it: starts again") failed 6 times in 14 full runs on the branch of the
-  speed work, 0 in 3 on `main` before it: a new agent session ended 80 ms after it started. No link found.
 - Chromium puts its "press Esc" hint off center when a window in tabs goes fullscreen.
 - Programs started after the first login complain that they cannot reach the accessibility bus: it still belongs to the X
   session before.
@@ -146,6 +149,14 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 The tests that failed in full runs and passed alone (13 full runs, 5 on the GPU, before 0–3 failures
+  each): three were ri3's. A command of the user (a key, `i3-msg`, an agent's `i3_command`) is saved at once, also
+  right after another save, so a crash right after two `mark`s no longer loses the second (e2e `restart`; drags and
+  what apps do still wait 100 ms). A killed agent session whose supervisor's main thread ended while another thread
+  had not counts as stopping, so a new session of that name waits for it instead of ending at once (e2e `session`).
+  `--no-xwayland` leaves the agent sessions of that ri3 without X11 too, and the portal scenarios run without it: a
+  full run had taken all 33 X display numbers, so `a11y`'s session got no Xwayland. The rest were tests that assumed a
+  pace instead of waiting for a condition (`agent-mcp`, `immediate-resize`, `fcitx`).
 - 2026-12-20 The bar died at a restart (07:00, session locked, monitors off): after a restart `ri3-session` gives
   each window, panel and lock surface of an app that stays its size again and acks it for the app, but waited at most
   1 s; a surface whose size came later was let go unacked, and the bar's next commit with a buffer was a protocol
