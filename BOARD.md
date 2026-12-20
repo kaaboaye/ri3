@@ -44,23 +44,8 @@ tell the developer what to try, remove the worktree.
 
 ## Waiting for the developer
 
-- The MCP after round 8 (GPT Astra gave 9.2/10 after round 7; its findings were real each time, each reproduced by a
-  test that failed on main): go on round after round, or stop and test once with another model on a real task, then
-  fix only what real use finds? (asked 2026-12-20; recommended: stop)
-- Showing a resized layout at once (`immediate_resize enabled` in the config, then `ri3-msg reload`): the first change
-  after a key in under 2 ms as on i3, old contents in place and the window's background beside them until the app drew.
-  In the VM it made the finished picture later; on the real GPU with tearing it may not. How does it look and feel to
-  you? (`ri3-msg -t timings` and `ri3-msg -t frames` show the numbers.)
-- The speed work is live: do focus, tabs and workspaces feel as quick as on i3, and is the first frame after a key
-  torn where you can see it? (`tearing_on_input disabled` turns that off; `RUST_LOG=ri3::frames=debug` shows frames that
-  miss the refresh.)
-- Try on the real hardware: suspend and wake up (blocked while agents work, the app running them asks for that), the second
-  monitor, sharing a window group in a call.
-- One line about ri3 in the global instructions of the developer's agents? (asked, no answer yet)
-- The efficiency suite's VM cannot count instructions: the host's KVM module has `enable_pmu=N`. With `kvm.enable_pmu=1`
-  (a module option of the host) the suite would catch small CPU regressions too, now only ones that about double the
-  cost. Switch it on?
-- pasystray shows no icon: the distribution builds it without libappindicator. Build it with, or live without?
+- Nothing to decide. Just use ri3 and say when something is slower than on i3, flickers or breaks; only the real
+  hardware shows: waking up from sleep, a second monitor, sharing a window in a call, tearing after a key.
 
 ## Later
 
@@ -136,6 +121,11 @@ tell the developer what to try, remove the worktree.
 
 ## Decided
 
+- 2026-12-20 Decided by the lead, as the developer asked not to be asked: no more MCP rounds with GPT Astra (her findings
+  were real, but each round added less and the tool descriptions cost every agent ~10k tokens); the MCP gets fixes from
+  real use. Not done: a line about ri3 in the developer's private agent instructions, `kvm.enable_pmu=1` on the host
+  (the nightly suite catches regressions that about double the cost without it), pasystray rebuilt with its icon (the
+  volume keys work without it). `immediate_resize` stays off until it can be measured on the real monitor.
 - 2026-12-18 A secret typed by an agent (`type` with `from_command`) is guarded against the web page and against coming
   back to the model by accident (screenshots, titles, error messages), not against native programs in the agent
   session: they run as the user, like everything on ri3's IPC socket. Guarding must not make anything wait: what is not
