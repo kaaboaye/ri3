@@ -385,9 +385,9 @@ def main():
         windows = []
         profiler = None
         if plan.get("profile"):
-            # Only the window manager's own process: what ri3 (or Xorg) does with its time, sampled by the clock (the
-            # guest has no PMU), with DWARF call graphs (Rust keeps no frame pointers).
-            wm = [str(pid) for pid, name in names.items() if name == plan["profile"]]
+            # Only the window manager's own processes: what ri3 and ri3-session (or Xorg) do with their time, sampled
+            # by the clock (the guest has no PMU), with DWARF call graphs (Rust keeps no frame pointers).
+            wm = [str(pid) for pid, name in names.items() if name in plan["profile"]]
             profiler = subprocess.Popen(["perf", "record", "-q", "-e", "cpu-clock", "-F", "499", "--call-graph",
                                          "dwarf,32768", "-o", "/tmp/suite-perf.data", "-p", ",".join(wm)],
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -488,7 +488,7 @@ def measure(desktop, workload, seconds, runs, perf):
             "input": workload.input, "perf": perf,
             "groups": {"wm": WM[desktop.name], "bar": BAR[desktop.name], "clients": CLIENTS}, "frames": desktop.frames,
             "trigger": workload.trigger and workload.trigger.format(seconds=round(workload.warmup + seconds * 2 * runs + 1)),
-            "profile": {"ri3": "ri3", "i3": "Xorg"}[desktop.name] if workload.name in PROFILE.get("workloads", ()) else None}
+            "profile": PROFILED[desktop.name] if workload.name in PROFILE.get("workloads", ()) else None}
     guest.write("/tmp/plan.json", json.dumps(plan))
     try:
         output = guest.sh(f"python3 {HERE}/suite_probe.py /tmp/plan.json 2>/tmp/probe.err", root=True,
@@ -497,18 +497,21 @@ def measure(desktop, workload, seconds, runs, perf):
             numbers = json.loads(output.splitlines()[-1])
         except (ValueError, IndexError):
             raise Failed(f"the probe said: {output[-1000:]} {guest.sh('cat /tmp/probe.err', root=True)[-1000:]}")
-        if plan["profile"]:
+        for comm in plan["profile"] or ():
             # By library, by function alone and with what it calls (inclusive), of the main thread.
-            report = guest.sh(f"cd /tmp; p='perf report -i suite-perf.data --stdio --comm {plan['profile']} -g none"
+            report = guest.sh(f"cd /tmp; p='perf report -i suite-perf.data --stdio --comm {comm} -g none"
                               " --percentage relative';"
                               " $p --no-children --sort dso 2>/dev/null | grep -v '^#' | head -30;"
                               " $p --no-children --sort dso,sym --percent-limit 0.5 2>/dev/null | grep -v '^#' | head -80;"
-                              " $p --children --sort sym --percent-limit 1.5 2>/dev/null | grep -v '^#' | head -200;"
-                              " rm -f suite-perf.data", root=True, timeout=300)
-            path = f"{OUT}/profile-{desktop.name}-{workload.name}.txt"
+                              " $p --children --sort sym --percent-limit 1.5 2>/dev/null | grep -v '^#' | head -200",
+                              root=True, timeout=300)
+            name = desktop.name if comm == plan["profile"][0] else comm
+            path = f"{OUT}/profile-{name}-{workload.name}.txt"
             with open(path, "w") as file:
                 file.write(report)
             give_back(path)
+        if plan["profile"]:
+            guest.sh("rm -f /tmp/suite-perf.data", root=True)
         return numbers
     finally:
         if workload.finish:
@@ -659,8 +662,10 @@ def check(results, baseline, known):
 
 
 WORKLOADS_BY_NAME = {}
-# --profile: the workloads whose window manager's main process is sampled.
+# --profile: the workloads whose window manager's main processes are sampled, and which processes (the first one's
+# report is named after the desktop, the others' after themselves).
 PROFILE = {}
+PROFILED = {"ri3": ["ri3", "ri3-session"], "i3": ["Xorg"]}
 
 
 # ----- report -----
@@ -765,10 +770,11 @@ def main():
     parser.add_argument("--ri3-env", action="append", default=[], metavar="NAME=VALUE",
                         help="for ri3 (and ri3-session), e.g. RUST_LOG=ri3::frames=debug; its log is in"
                         " target/vm/suite-ri3-N.log")
-    parser.add_argument("--profile", metavar="WORKLOAD,…", help="sample where ri3's main process (on i3: Xorg) spends"
+    parser.add_argument("--profile", metavar="WORKLOAD,…", help="sample where ri3's main thread (on i3: Xorg) spends"
                         " its time during these workloads (perf record, cpu-clock, DWARF call graphs), into"
-                        " target/vm/profile-DESKTOP-WORKLOAD.txt; the sampling costs time, so the numbers of those runs"
-                        " do not count")
+                        " target/vm/profile-DESKTOP-WORKLOAD.txt, and ri3-session's into"
+                        " target/vm/profile-ri3-session-WORKLOAD.txt; the sampling costs time, so the numbers of those"
+                        " runs do not count")
     parser.add_argument("--perf", action="store_true", default=True, help=argparse.SUPPRESS)
     parser.add_argument("--json", default=f"{OUT}/suite.json", help="where all results go")
     parser.add_argument("--baseline", default=BASELINE)

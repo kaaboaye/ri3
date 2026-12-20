@@ -309,7 +309,8 @@ other benchmark on this machine to end first (`flock /tmp/claude-1000/ri3-perf.l
 `--ri3 DIR` measures another build (a copy of `target/release` inside the worktree: the container sees nothing else),
 `--ri3-env NAME=VALUE` starts ri3 with that in its environment (its log goes to `target/vm/suite-ri3-1.log`), and
 `--profile WORKLOAD,…` samples where ri3's main thread (on i3: Xorg) spends its time during those workloads, into
-`target/vm/profile-DESKTOP-WORKLOAD.txt`: by library, by function, and with what each function calls. The guest has no
+`target/vm/profile-DESKTOP-WORKLOAD.txt`, and ri3-session's into `target/vm/profile-ri3-session-WORKLOAD.txt`: by
+library, by function, and with what each function calls. The guest has no
 PMU, so it samples by the clock, and DWARF call graphs often stop in Mesa and libc, which have no symbols there: trust
 the flat view more than the inclusive one. Sampling costs time, so the numbers of a profiled run do not count.
 
