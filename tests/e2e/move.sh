@@ -15,12 +15,23 @@ screen() { /src/target/debug/ri3-agent user-screenshot -o $E/move-$1.png >/dev/n
 wait_for() { i=0; while [ $i -lt 50 ]; do eval "$1" && return 0; sleep 0.1; i=$((i + 1)); done; echo "FAIL: waited in vain for: $1"; }
 # Processes of this scenario; others run at the same time.
 mine() { for p in $(pgrep -x "$1"); do grep -qz "^XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR\$" /proc/$p/environ 2>/dev/null && echo "$p"; done; }
+# Whether the process ended (a child that ended is a zombie until it is waited for).
+ended() { [ "$(cut -d' ' -f3 /proc/$1/stat 2>/dev/null || echo Z)" = Z ]; }
 # Unlocks by taking over from swaylock, which could not check a password here.
 unlock() {
     kill $(mine swaylock); rm -f /tmp/ri3-unlock-move
     $T lock /tmp/ri3-unlock-move >$E/move-locker.txt & LOCKER=$!
     wait_for "grep -q locked $E/move-locker.txt"
-    touch /tmp/ri3-unlock-move; wait $LOCKER; rm -f /tmp/ri3-unlock-move
+    touch /tmp/ri3-unlock-move
+    # Once it hung here until the scenario's limit (on the GPU, in a full run): then say where things are.
+    wait_for "ended $LOCKER"
+    ended $LOCKER || {
+        echo "     locker: $(tr '\n' ' ' <$E/move-locker.txt)"
+        grep -o 'ri3::lock.*' $E/move.log | tail -n 4 | sed 's/^/     /'
+        ps -o pid=,stat=,wchan:24=,args= -p "$(echo $(mine swaylock) $LOCKER $(mine ri3) | tr ' ' ,)" | sed 's/^/     /'
+        kill $LOCKER
+    }
+    wait $LOCKER; rm -f /tmp/ri3-unlock-move
 }
 
 sleep 2
