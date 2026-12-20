@@ -44,7 +44,8 @@ use crate::windows::Windows;
 
 /// Minimum time between routine saves so a burst of layout changes (such as dragging a floating window
 /// with a 1000 Hz mouse) does not serialize and write on every dispatch. Isolated changes still save
-/// immediately; the final state of a burst saves once this interval elapses.
+/// immediately; the final state of a burst saves once this interval elapses. Commands of the user are saved at once
+/// (see [`Ri3::save_at_once`]).
 const SAVE_INTERVAL: Duration = Duration::from_millis(100);
 /// How long the focus has to stay where the pointer put it before that is saved: moving the pointer over windows saves
 /// nothing on its way. A restart saves it anyway (see [`Ri3::leave`]); only a crash in between forgets it.
@@ -87,6 +88,8 @@ pub struct Keeper {
     /// Windows of the previous ri3 that are not back yet.
     expected: Vec<SavedWindow>,
     save_pending: bool,
+    /// What is pending is saved at the end of this turn, also right after another save.
+    save_at_once: bool,
     last_save: Option<Instant>,
     save_alarm: Option<Alarm>,
     /// Reused across saves: 8-byte length prefix followed by the serialized JSON.
@@ -232,6 +235,7 @@ impl Keeper {
             when_back: false,
             expected: Vec::new(),
             save_pending: false,
+            save_at_once: false,
             last_save: None,
             save_alarm: None,
             save_buffer: Vec::new(),
@@ -529,6 +533,17 @@ impl Ri3 {
         }
     }
 
+    /// A command of the user's (a key binding, `i3-msg`, an agent's `i3_command`) changed something: saved at the end of
+    /// this turn even if another save just ran, so that a crash a moment later does not lose it (a mark, a move). Only
+    /// what keeps changing (a drag, what apps do) waits for [`SAVE_INTERVAL`]. Commands come at the pace of a person or a
+    /// script, and switching workspaces ten times a second already saved each of them.
+    pub fn save_at_once(&mut self) {
+        if let Some(keeper) = &mut self.keeper {
+            keeper.save_pending = true;
+            keeper.save_at_once = true;
+        }
+    }
+
     /// The pointer moved the focus: saved once it stays there for [`POINTER_FOCUS_SAVE_DELAY`], not for every window
     /// the pointer crosses on its way.
     pub fn save_focus_later(&mut self) {
@@ -546,7 +561,9 @@ impl Ri3 {
             return;
         }
         let now = Instant::now();
-        if let Some(wait) = save_cooldown(keeper.last_save, now) {
+        if !keeper.save_at_once
+            && let Some(wait) = save_cooldown(keeper.last_save, now)
+        {
             if let Some(alarm) = &keeper.save_alarm {
                 alarm.set_earlier(&self.loop_handle, now + wait);
             }
@@ -607,6 +624,7 @@ impl Ri3 {
         buffer[..8].copy_from_slice(&len.to_ne_bytes());
         let keeper = self.keeper.as_mut().unwrap();
         keeper.save_pending = false;
+        keeper.save_at_once = false;
         keeper.last_save = Some(Instant::now());
         for alarm in [&keeper.save_alarm, &keeper.focus_save_alarm].into_iter().flatten() {
             alarm.cancel(&self.loop_handle);

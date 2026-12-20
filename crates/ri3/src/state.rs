@@ -561,6 +561,7 @@ impl Ri3 {
         let outcome = self.tree.run_command_str(input, &Owner::User);
         self.apply_effects(outcome.effects);
         self.apply_layout();
+        self.save_at_once();
         outcome.results
     }
 

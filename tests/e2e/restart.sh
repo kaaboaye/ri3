@@ -13,8 +13,8 @@ SESSION=$(awk '{ print $4 }' "/proc/$PPID/stat")
 [ "$(cat "/proc/$SESSION/comm")" = ri3-session ] || SESSION=$(pgrep -o -x ri3-session)
 ri3_pid() { pgrep -x ri3 -P "$SESSION"; }
 shot() { /src/target/debug/ri3-agent user-screenshot -o "$E/restart-$1.png" >/dev/null; }
-# The whole tree without what may change: the layout as i3 clients see it.
-tree() { $M -t get_tree | python3 -c "
+# The whole tree without what may change: the layout as i3 clients see it, from get_tree.
+layout() { python3 -c "
 import json, sys
 def show(n, d=0):
     r = n['rect']
@@ -22,6 +22,7 @@ def show(n, d=0):
           'focused' if n['focused'] else '', r['x'], r['y'], r['width'], r['height'])))
     for c in n['nodes'] + n['floating_nodes']: show(c, d + 1)
 show(json.load(sys.stdin))"; }
+tree() { $M -t get_tree | layout; }
 focused() { $M -t get_tree | python3 -c "
 import json, sys
 def find(n):
@@ -115,11 +116,14 @@ $M restart >/dev/null
 wait_restart "$old"
 check "which is focused after a restart right away" "$(focused)" west
 
-# A crash right after a layout change (no delay waiting for a save timer).
-$M 'mark instant' >/dev/null
-tree >"$E/restart-tree-3"
+# A crash right after a layout change (no delay waiting for a save timer), also when it came right after another one:
+# what a command did is saved at once, not after the 100 ms between saves of what keeps changing (a drag).
+$M 'mark --add before' >/dev/null
+$M 'mark --add instant' >/dev/null
+$M -t get_tree >"$work/tree-3"
 old=$(ri3_pid)
 kill -ABRT "$old"
+layout <"$work/tree-3" >"$E/restart-tree-3"
 wait_restart "$old"
 check "the user is told" "$(pkill -x ri3-nagbar -P "$(ri3_pid)" && echo yes)" yes
 sleep 0.5 # the bar takes some space until it is closed
