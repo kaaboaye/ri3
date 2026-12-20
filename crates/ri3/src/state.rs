@@ -265,6 +265,7 @@ impl Ri3 {
         let backend = match options.backend {
             BackendKind::Headless | BackendKind::HeadlessGpu => Backend::Headless(crate::backend::headless::Headless::new(
                 &dh,
+                &loop_handle,
                 &mut space,
                 &options.headless_outputs,
                 options.backend == BackendKind::HeadlessGpu,

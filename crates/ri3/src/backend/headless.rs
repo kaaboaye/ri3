@@ -1,5 +1,6 @@
 //! Outputs without a screen, drawn by the CPU (pixman) or by a GPU through its render node. For tests,
-//! benchmarks and machines without a monitor.
+//! benchmarks and machines without a monitor. Tests can plug in and unplug outputs at runtime and give them other
+//! modes ([`Headless::plug`], `tests/fuzz/outputs.py`), as monitors on real hardware come and go.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -15,11 +16,14 @@ use smithay::desktop::{Space, Window};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::pixman;
 use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::reexports::calloop::LoopHandle;
+use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::utils::{DeviceFd, Physical, Rectangle, Transform};
 
 use super::gpu::Gpus;
 use super::record::{self, Recording};
 use super::{CLEAR_COLOR, RendererJob};
+use ri3_config::config::OutputConfig;
 use crate::frames::frame_time;
 use crate::render::Scene;
 use crate::state::Ri3;
@@ -28,16 +32,27 @@ use crate::state::Ri3;
 /// anything around them. Other programs can watch the screen there without asking ri3 (`tests/perf/latency.py`).
 const FRAMEBUFFERS_ENV: &str = "RI3_HEADLESS_FRAMEBUFFERS";
 
+/// Names a file where the backend keeps the monitors that are plugged in, a `NAME WIDTHxHEIGHT SERIAL` line each, and
+/// starts with them if it is there: after a restart under ri3-session the same monitors are there, as on real hardware
+/// (`tests/fuzz/outputs.py`).
+const MONITORS_ENV: &str = "RI3_HEADLESS_MONITORS";
+
 pub struct Headless {
+    /// The connected outputs, also the disabled ones.
     outputs: Vec<Output>,
+    /// The `wl_output` global of each output, while it is enabled.
+    globals: Vec<Option<GlobalId>>,
     painter: Painter,
+    dh: DisplayHandle,
+    loop_handle: LoopHandle<'static, Ri3>,
 }
 
 enum Painter {
     Cpu {
         renderer: PixmanRenderer,
+        format: Fourcc,
         screens: Vec<Screen<pixman::Image<'static, 'static>>>,
-        /// One per screen, when recording.
+        /// One per screen, when recording (the outputs there from the start).
         recordings: Vec<Option<Recording>>,
     },
     Gpu { gpus: Box<Gpus>, device: DrmDeviceFd, screens: Vec<Screen<GlesTexture>> },
@@ -53,8 +68,12 @@ struct Screen<B> {
 
 impl<B> Screen<B> {
     fn create<R: Offscreen<B>>(renderer: &mut R, outputs: &[Output], format: Fourcc) -> Result<Vec<Screen<B>>, String> {
-        let mut buffer = |size: (i32, i32)| renderer.create_buffer(format, size.into()).map_err(|err| format!("{err:?}"));
-        outputs.iter().map(|output| Ok(Screen::new(output, buffer(size(output))?))).collect()
+        outputs.iter().map(|output| Screen::create_one(renderer, output, format)).collect()
+    }
+
+    fn create_one<R: Offscreen<B>>(renderer: &mut R, output: &Output, format: Fourcc) -> Result<Screen<B>, String> {
+        let buffer = renderer.create_buffer(format, size(output).into()).map_err(|err| format!("{err:?}"))?;
+        Ok(Screen::new(output, buffer))
     }
 
     fn new(output: &Output, buffer: B) -> Screen<B> {
@@ -87,21 +106,21 @@ impl<B> Screen<B> {
 impl Headless {
     pub fn new(
         dh: &DisplayHandle,
+        loop_handle: &LoopHandle<'static, Ri3>,
         space: &mut Space<Window>,
         sizes: &[(i32, i32)],
         gpu: bool,
     ) -> Result<Headless, Box<dyn std::error::Error>> {
+        let monitors = saved_monitors().unwrap_or_else(|| {
+            sizes.iter().enumerate().map(|(i, &size)| (format!("HEADLESS-{}", i + 1), size, String::new())).collect()
+        });
         let mut outputs = Vec::new();
+        let mut globals = Vec::new();
         let mut x = 0;
-        for (i, &(w, h)) in sizes.iter().enumerate() {
-            let output = Output::new(
-                format!("HEADLESS-{}", i + 1),
-                PhysicalProperties { size: (0, 0).into(), subpixel: Subpixel::Unknown, make: "ri3".into(), model: "headless".into(), serial_number: String::new() },
-            );
-            let mode = Mode { size: (w, h).into(), refresh: 60_000 };
-            output.change_current_state(Some(mode), Some(Transform::Normal), None, Some((x, 0).into()));
-            output.set_preferred(mode);
-            output.create_global::<Ri3>(dh);
+        for (name, (w, h), serial) in monitors {
+            let output = new_output(&name, (w, h), &serial);
+            output.change_current_state(None, None, None, Some((x, 0).into()));
+            globals.push(Some(output.create_global::<Ri3>(dh)));
             space.map_output(&output, (x, 0));
             outputs.push(output);
             x += w;
@@ -127,9 +146,117 @@ impl Headless {
                     .collect::<Result<_, String>>()?,
                 None => Screen::create(&mut renderer, &outputs, format)?,
             };
-            Painter::Cpu { renderer, screens, recordings }
+            Painter::Cpu { renderer, format, screens, recordings }
         };
-        Ok(Headless { outputs, painter })
+        let headless = Headless { outputs, globals, painter, dh: dh.clone(), loop_handle: loop_handle.clone() };
+        headless.save_monitors();
+        Ok(headless)
+    }
+
+    /// See [`MONITORS_ENV`].
+    fn save_monitors(&self) {
+        let Some(path) = std::env::var_os(MONITORS_ENV) else { return };
+        let lines: String = self
+            .outputs
+            .iter()
+            .map(|o| {
+                let (w, h) = o.preferred_mode().map_or((0, 0), |m| (m.size.w, m.size.h));
+                format!("{} {w}x{h} {}\n", o.name(), o.physical_properties().serial_number)
+            })
+            .collect();
+        if let Err(err) = std::fs::write(&path, lines) {
+            tracing::warn!(%err, path = %Path::new(&path).display(), "could not note the headless monitors");
+        }
+    }
+
+    /// Connects a monitor of `size` called `name` (a new one, or one unplugged before) and makes its `wl_output`. The
+    /// layout learns of it from [`Ri3::configure_outputs`].
+    pub fn plug(&mut self, name: &str, size: (i32, i32), serial: &str) -> Result<Output, String> {
+        if self.outputs.iter().any(|o| o.name() == name) {
+            return Err(format!("{name} is connected already"));
+        }
+        if size.0 <= 0 || size.1 <= 0 {
+            return Err(format!("no monitor is {}x{}", size.0, size.1));
+        }
+        let output = new_output(name, size, serial);
+        match &mut self.painter {
+            Painter::Cpu { renderer, format, screens, recordings } => {
+                let screen = match std::env::var_os(FRAMEBUFFERS_ENV) {
+                    Some(dir) => Screen::new(&output, shared_framebuffer(&Path::new(&dir).join(name), size)?),
+                    None => Screen::create_one(renderer, &output, *format)?,
+                };
+                screens.push(screen);
+                recordings.push(None);
+            }
+            Painter::Gpu { gpus, screens, .. } => {
+                let mut renderer = gpus.renderer(gpus.primary).map_err(|err| err.to_string())?;
+                screens.push(Screen::create_one(&mut renderer, &output, Fourcc::Abgr8888)?);
+            }
+        }
+        self.globals.push(Some(output.create_global::<Ri3>(&self.dh)));
+        self.outputs.push(output.clone());
+        self.save_monitors();
+        Ok(output)
+    }
+
+    /// Disconnects the output called `name` and takes its `wl_output` away.
+    pub fn unplug(&mut self, name: &str) -> Option<Output> {
+        let index = self.outputs.iter().position(|o| o.name() == name)?;
+        match &mut self.painter {
+            Painter::Cpu { screens, recordings, .. } => {
+                screens.remove(index);
+                recordings.remove(index);
+            }
+            Painter::Gpu { screens, .. } => {
+                screens.remove(index);
+            }
+        }
+        if let Some(global) = self.globals.remove(index) {
+            super::remove_global_later(&self.dh, &self.loop_handle, global);
+        }
+        let output = self.outputs.remove(index);
+        self.save_monitors();
+        Some(output)
+    }
+
+    /// Applies the mode the config asks for (any size: a headless output has every mode) and enables or disables the
+    /// output, which has a `wl_output` only while enabled, as a monitor on real hardware. Returns whether it is enabled.
+    pub fn apply_output_config(&mut self, output: &Output, config: &OutputConfig) -> bool {
+        let Some(index) = self.outputs.iter().position(|o| o == output) else { return false };
+        if config.enabled == Some(false) {
+            if let Some(global) = self.globals[index].take() {
+                super::remove_global_later(&self.dh, &self.loop_handle, global);
+            }
+            return false;
+        }
+        let wanted = match config.mode {
+            Some(mode) if mode.width > 0 && mode.height > 0 => Some((mode.width, mode.height)),
+            _ => output.preferred_mode().map(|m| (m.size.w, m.size.h)),
+        };
+        if let Some(wanted) = wanted.filter(|&w| w != size(output)) {
+            let refresh = config.mode.and_then(|m| m.refresh).unwrap_or(60_000);
+            let mode = Mode { size: wanted.into(), refresh };
+            output.add_mode(mode);
+            output.change_current_state(Some(mode), None, None, None);
+            let screen = match &mut self.painter {
+                Painter::Cpu { renderer, format, screens, .. } => match std::env::var_os(FRAMEBUFFERS_ENV) {
+                    Some(dir) => shared_framebuffer(&Path::new(&dir).join(output.name()), wanted)
+                        .map(|buffer| screens[index] = Screen::new(output, buffer)),
+                    None => Screen::create_one(renderer, output, *format).map(|screen| screens[index] = screen),
+                },
+                Painter::Gpu { gpus, screens, .. } => gpus
+                    .renderer(gpus.primary)
+                    .map_err(|err| err.to_string())
+                    .and_then(|mut renderer| Screen::create_one(&mut renderer, output, Fourcc::Abgr8888))
+                    .map(|screen| screens[index] = screen),
+            };
+            match screen {
+                Ok(()) => tracing::info!(output = %output.name(), mode = ?wanted, "mode changed"),
+                Err(err) => tracing::error!(output = %output.name(), %err, "could not change mode"),
+            }
+        }
+        self.globals[index].get_or_insert_with(|| output.create_global::<Ri3>(&self.dh));
+        true
     }
 
     pub fn outputs(&self) -> Vec<Output> {
@@ -153,7 +280,7 @@ impl Headless {
         let mut changed = false;
         let mut primary_damage = Vec::new();
         match &mut self.painter {
-            Painter::Cpu { renderer, screens, recordings } => {
+            Painter::Cpu { renderer, screens, recordings, .. } => {
                 for (index, ((screen, output), recording)) in
                     screens.iter_mut().zip(&self.outputs).zip(recordings).enumerate()
                 {
@@ -214,6 +341,41 @@ fn record(recording: &mut Option<Recording>, image: &pixman::Image<'static, 'sta
         tracing::warn!(%err, "recording failed, stopped");
         *recording = None;
     }
+}
+
+/// A monitor: its name, its size and its serial number.
+type Monitor = (String, (i32, i32), String);
+
+/// The monitors [`MONITORS_ENV`] names, if it does and the file has any.
+fn saved_monitors() -> Option<Vec<Monitor>> {
+    let text = std::fs::read_to_string(std::env::var_os(MONITORS_ENV)?).ok()?;
+    let monitors: Vec<_> = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, ' ');
+            let name = parts.next()?.to_string();
+            let (w, h) = parts.next()?.split_once('x')?;
+            Some((name, (w.parse().ok()?, h.parse().ok()?), parts.next().unwrap_or("").to_string()))
+        })
+        .collect();
+    (!monitors.is_empty()).then_some(monitors)
+}
+
+/// A headless monitor that can show `size`, and shows it.
+fn new_output(name: &str, (w, h): (i32, i32), serial: &str) -> Output {
+    let properties = PhysicalProperties {
+        size: (0, 0).into(),
+        subpixel: Subpixel::Unknown,
+        make: "ri3".into(),
+        model: "headless".into(),
+        serial_number: serial.into(),
+    };
+    let output = Output::new(name.to_string(), properties);
+    let mode = Mode { size: (w, h).into(), refresh: 60_000 };
+    output.add_mode(mode);
+    output.change_current_state(Some(mode), Some(Transform::Normal), None, None);
+    output.set_preferred(mode);
+    output
 }
 
 /// An output's size in pixels.

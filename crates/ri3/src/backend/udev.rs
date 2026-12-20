@@ -458,7 +458,7 @@ impl Udev {
 
         if config.enabled == Some(false) {
             if let Some(global) = conn.global.take() {
-                remove_global_later(&self.dh, &self.loop_handle, global);
+                super::remove_global_later(&self.dh, &self.loop_handle, global);
             }
             conn.frame.set_idle(&self.loop_handle);
             if let Some(alarm) = &conn.no_damage_callbacks {
@@ -977,21 +977,6 @@ fn physical_properties(drm: &DrmDevice, info: &connector::Info) -> PhysicalPrope
     }
 }
 
-/// Withdraws a `wl_output` global now and destroys it a bit later, so clients binding it at this moment are not
-/// disconnected for binding a dead global.
-fn remove_global_later(dh: &DisplayHandle, loop_handle: &LoopHandle<'static, Ri3>, global: GlobalId) {
-    dh.disable_global::<Ri3>(global.clone());
-    let dh = dh.clone();
-    let removal = Timer::from_duration(Duration::from_secs(5));
-    let inserted = loop_handle.insert_source(removal, move |_, _, _| {
-        dh.remove_global::<Ri3>(global.clone());
-        TimeoutAction::Drop
-    });
-    if let Err(err) = inserted {
-        tracing::warn!(?err, "could not schedule removing an output global");
-    }
-}
-
 /// How long a monitor shows a picture.
 fn refresh_period(output: &Output) -> Duration {
     let refresh = output.current_mode().map_or(60_000, |m| m.refresh.max(1000));
@@ -1489,7 +1474,7 @@ impl Ri3 {
         let Some(conn) = device.connectors.remove(&crtc) else { return };
         tracing::info!(output = %conn.output.name(), connector = ?info.handle(), "monitor disconnected");
         if let Some(global) = conn.global {
-            remove_global_later(&udev.dh, &self.loop_handle, global);
+            super::remove_global_later(&udev.dh, &self.loop_handle, global);
         }
         conn.frame.remove(&self.loop_handle);
         if let Some(alarm) = conn.no_damage_callbacks {

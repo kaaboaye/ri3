@@ -133,6 +133,7 @@ impl Backend {
     pub fn apply_output_config(&mut self, output: &Output, config: &OutputConfig) -> bool {
         match self {
             Backend::Udev(b) => b.apply_output_config(output, config),
+            Backend::Headless(b) => b.apply_output_config(output, config),
             _ => config.enabled != Some(false),
         }
     }
@@ -470,6 +471,26 @@ where
         rgba.extend_from_slice(&bytes[row * stride..row * stride + width * 4]);
     }
     Ok(Screenshot { width: width as u32, height: height as u32, rgba })
+}
+
+/// Withdraws a `wl_output` global now and destroys it a bit later, so clients binding it at this moment are not
+/// disconnected for binding a dead global.
+pub(crate) fn remove_global_later(
+    dh: &smithay::reexports::wayland_server::DisplayHandle,
+    loop_handle: &smithay::reexports::calloop::LoopHandle<'static, crate::state::Ri3>,
+    global: smithay::reexports::wayland_server::backend::GlobalId,
+) {
+    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+    dh.disable_global::<crate::state::Ri3>(global.clone());
+    let dh = dh.clone();
+    let removal = Timer::from_duration(std::time::Duration::from_secs(5));
+    let inserted = loop_handle.insert_source(removal, move |_, _, _| {
+        dh.remove_global::<crate::state::Ri3>(global.clone());
+        TimeoutAction::Drop
+    });
+    if let Err(err) = inserted {
+        tracing::warn!(?err, "could not schedule removing an output global");
+    }
 }
 
 #[cfg(test)]

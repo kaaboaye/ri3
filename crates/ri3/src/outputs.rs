@@ -124,6 +124,47 @@ impl Ri3 {
         self.confirm_lock();
     }
 
+    /// For tests (`tests/fuzz/outputs.py`): plugs a monitor into the headless backend, `{"plug": "NAME", "size": [W, H],
+    /// "serial": "…"}`, or unplugs one, `{"unplug": "NAME"}`, the way the udev backend handles a monitor that comes or goes.
+    pub fn headless_outputs_ipc(&mut self, payload: &[u8]) -> serde_json::Value {
+        use serde_json::json;
+        let request: serde_json::Value = match serde_json::from_slice(payload) {
+            Ok(request) => request,
+            Err(err) => return json!({ "success": false, "error": format!("invalid JSON: {err}") }),
+        };
+        let Backend::Headless(headless) = &mut self.backend else {
+            return json!({ "success": false, "error": "only the headless backend has monitors to plug in" });
+        };
+        if let Some(name) = request["plug"].as_str() {
+            let size = |i: usize| request["size"][i].as_i64().and_then(|n| i32::try_from(n).ok()).unwrap_or(0);
+            let serial = request["serial"].as_str().unwrap_or("");
+            let output = match headless.plug(name, (size(0), size(1)), serial) {
+                Ok(output) => output,
+                Err(err) => return json!({ "success": false, "error": err }),
+            };
+            tracing::info!(output = %name, identifier = %identifier(&output), "monitor connected");
+            if self.output_power.was_asleep(name) {
+                tracing::info!(output = %name, "stays off like the other monitors");
+                self.output_power.plugged_in_asleep(output);
+            }
+        } else if let Some(name) = request["unplug"].as_str() {
+            let Some(output) = headless.unplug(name) else {
+                return json!({ "success": false, "error": format!("{name} is not connected") });
+            };
+            tracing::info!(output = %name, "monitor disconnected");
+            if let Some(keeper) = &mut self.keeper {
+                keeper.lost_output = true;
+            }
+            crate::layer_shell::close_layers(&output);
+            output.leave_all();
+            self.space.unmap_output(&output);
+        } else {
+            return json!({ "success": false, "error": "neither \"plug\" nor \"unplug\"" });
+        }
+        self.configure_outputs();
+        json!({ "success": true })
+    }
+
     /// Moves the pointer to the middle of the focused output if the one it was on is gone.
     fn keep_pointer_on_screen(&mut self) {
         let Some(location) = self.seat.get_pointer().map(|p| p.current_location()) else { return };

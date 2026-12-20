@@ -68,6 +68,8 @@ pub enum MessageType {
     Ri3Timings = 0x7269_0020,
     /// ri3 extension: frames sent to each monitor since ri3 started, and how many of them ri3 drew anew (JSON out).
     Ri3Frames = 0x7269_0021,
+    /// ri3 extension for tests: plugs in or unplugs a monitor of the headless backend (JSON in, JSON out).
+    Ri3HeadlessOutputs = 0x7269_0030,
 }
 
 impl MessageType {
@@ -95,6 +97,7 @@ impl MessageType {
             0x7269_0014 => Ri3InputCapture,
             0x7269_0020 => Ri3Timings,
             0x7269_0021 => Ri3Frames,
+            0x7269_0030 => Ri3HeadlessOutputs,
             _ => return None,
         })
     }

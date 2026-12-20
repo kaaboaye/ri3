@@ -164,6 +164,7 @@ impl Ri3 {
             Some(MessageType::Ri3InputCapture) => json(&self.handle_input_capture_ipc(payload)),
             Some(MessageType::Ri3Timings) => self.timings_reply(payload),
             Some(MessageType::Ri3Frames) => self.frames_reply(),
+            Some(MessageType::Ri3HeadlessOutputs) => json(&self.headless_outputs_ipc(payload)),
             // SYNC is an X11 mechanism.
             Some(MessageType::Sync) | None => json(&reply::Success { success: false }),
         };
