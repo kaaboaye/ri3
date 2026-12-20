@@ -14,7 +14,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| MCP: the agent that gave the feedback (GPT Astra, 9/10 after round 6, 8.5 after round 5) found that `type` into an X11 app turns letters outside the layout into digits (`Zażółć` → `Za1234`, a file `próba 01.txt` saved as `pr2ba 01.txt`) and says it worked; round 7 fixes that first, then Return after `set_text` (or after typing text the field already held) that submits a value the field did not take, the second 2 s wait of a screenshot after a `wait_for_idle` that already gave up, `elapsed_ms` and step times, `zoom` in Chromium maybe slower. Then Astra tests again, round after round, until the MCP is the best there is | subagent "MCP runda 7" (Opus), then Astra | asked by the developer 2026-12-18 |
+| MCP: the agent that gave the feedback (GPT Astra, 9/10 after round 6, 8.5 after round 5) tests round 7 (see Done), then again, round after round, until the MCP is the best there is | Astra, testing round 7 | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
 | Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Not covered yet: forged `XdndEnter/Position/Leave/Finished`, a drop target that vanishes in the middle, an X11 owner that stays but never sends the last INCR chunk. The tests that failed in full runs are fixed (see Done); left in Later: the agent's taking over of control once in 8 full runs, and three seen once | done | next to it the hourly `./health` |
 
@@ -71,6 +71,8 @@ tell the developer what to try, remove the worktree.
   or `axis` sent to it. Not looked into.
 - Seen once each in full runs: a panic in `screencast-client.log` (the log was overwritten), `protocols` (`held` instead
   of `reused` for an shm buffer), `agent-mcp6` (`page A opens`: Chromium opened no window in 30 s).
+- An agent's screenshot takes 11–15 ms instead of ~1 ms while a window with a secret it typed is guarded: each one reads
+  the accessibility tree. It could skip that when nothing was drawn and the focus stayed.
 - The note "went away with its app" of an agent's `window_gone` names the window by its title when the agent first
   gave it input, not by the placeholder the tree has where the title is hidden.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
@@ -148,6 +150,17 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 MCP round 7: letters the layout lacks, typed into an X11 app, came as digits (`Zażółć` → `Za1234`): ri3
+  put its keymap back right after the keys, and an X11 app looks a key up in the X server's keymap only when it
+  handles it. Now the temporary keymap stays until the X11 window answered two `_NET_WM_PING` sent after the keys;
+  text that needs it is refused (`x11_unsupported`) where a window cannot answer (xterm). The developer's `wtype` into
+  an X11 window typed digits even for ASCII, for the same reason and because Xwayland did not load its keymap (no
+  `interpret`, so `xkbcomp` left out the compatibility map); both fixed, a real keyboard never waits. Return goes only
+  where a browser field shows exactly the text expected (no more `contains`), and `set_text` checks the value it set by
+  default (`verify: false` turns it off, `verified: false` where it cannot be read). One wait for the renderer for the
+  same keys (a screenshot after a `wait_for_idle` that gave up waited 2 s more). `elapsed_ms` in every reply, step
+  times with `timings: true`. `zoom` in Chromium was not slower (p50 ~1 ms); screenshots take 11–15 ms while a window
+  with a typed secret is guarded (Later). Test: e2e `agent-mcp7` (47 failures with main before).
 - 2026-12-20 The four e2e failures once in 8–13 full runs: two were ri3's. A Wayland window that got `floating enable,
   resize set …, move position …` before it drew (`for_window`, or a window shown again by session management) was
   given the size of its first picture and centered, whatever the commands said; now a size or a place a command (or
