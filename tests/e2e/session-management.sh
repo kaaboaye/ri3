@@ -75,10 +75,16 @@ check "restored workspace and geometry" "$saved_state" win_state sess-win2
 # Hide via null buffer commit, re-map, and verify session tracking + rename still work.
 echo "hide" >&4
 check "window 2 hidden" "none" win_state sess-win2
+# It answers its sizes late now, like an app on a busy machine: the command below comes before its next picture. Once
+# in a full run that picture undid the command (the window was centered with its own size, and came back so in step 4).
+echo "slow 300" >&4
 echo "show" >&4
 check "window 2 shown again" "yes" win_open sess-win2
+drew=$(grep -c '^drew ' "$work/out2")
 $M '[title="^sess-win2$"] move container to workspace 3; workspace 3; [title="^sess-win2$"] floating enable, resize set 500 350, move position 200 120' >/dev/null
-sleep 0.2
+check "window 2 answered after the command" "yes" sh -c "[ \$(grep -c '^drew ' '$work/out2') -ge $((drew + 2)) ] && echo yes || echo no"
+check "window 2 keeps the place the command gave it" "$saved_state" win_state sess-win2
+echo "slow 0" >&4
 
 # Rename toplevel while active and verify the new name persists.
 echo "rename renamed-main" >&4

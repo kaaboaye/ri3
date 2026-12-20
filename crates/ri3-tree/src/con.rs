@@ -375,8 +375,11 @@ pub struct Con {
     pub geometry: Rect,
     /// The window has drawn something (see [`crate::Tree::window_drew`]).
     pub drawn: bool,
-    /// A new floating window chooses its own size: its first contents tell which.
+    /// A new floating window chooses its own size: its first contents tell which, unless a command gave it one before.
     pub natural_size: bool,
+    /// A new floating window is centered once its first contents came (see `natural_size`), unless a command placed it
+    /// before.
+    pub natural_place: bool,
     /// Whether layout placed this container on screen.
     pub mapped: bool,
     /// Whether the last layout that reached it showed it with a window (i3's `con->mapped` as x_push_node leaves it:
@@ -431,6 +434,7 @@ impl Con {
             geometry: Rect::default(),
             drawn: false,
             natural_size: false,
+            natural_place: false,
             mapped: false,
             shown_with_window: false,
         }

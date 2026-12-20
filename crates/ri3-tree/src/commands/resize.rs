@@ -69,6 +69,7 @@ impl Tree {
         if r == old {
             return;
         }
+        self.floating_decided(fc, true);
         match direction {
             ResizeDirection::Up => self.get_mut(fc).rect.y -= r.height - old.height,
             ResizeDirection::Left => self.get_mut(fc).rect.x -= r.width - old.width,

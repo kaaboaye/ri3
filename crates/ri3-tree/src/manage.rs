@@ -237,12 +237,12 @@ impl Tree {
             if let Some(rect) = floating_rect
                 && let Some(fc) = self.floating_con_of(con)
             {
-                self.get_mut(con).natural_size = false;
                 self.floating_resize(fc, rect.width, rect.height);
                 if self.output_containing_rect(rect, owner).is_some() {
                     let r = &mut self.get_mut(fc).rect;
                     r.x = rect.x;
                     r.y = rect.y;
+                    self.floating_decided(fc, false);
                 }
             }
             if sticky {

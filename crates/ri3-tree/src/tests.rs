@@ -1662,3 +1662,54 @@ fn a_floating_window_in_a_stacked_container_keeps_its_size_when_it_draws_it() {
         assert_eq!(tree.get(fc).rect, before);
     }
 }
+
+#[test]
+fn a_command_that_sizes_and_places_a_window_that_has_not_drawn_yet_is_not_undone_by_its_first_picture() {
+    // A Wayland window made floating before it drew anything chooses its size with its first picture, and is centered
+    // then. A size and a place a command gave it meanwhile stay: e2e session-management (once in 13 full runs: a window
+    // shown again got `floating enable, resize set, move position` before its next picture) and
+    // `for_window [...] floating enable, resize set 500 350, move position 200 120`.
+    let (mut tree, _) = tree_with_output();
+    // What a Wayland window draws next: the size the layout asks for, or 300x200 where it leaves the choice to it.
+    let draws = |tree: &mut Tree, con: ConId| {
+        tree.render(&[]);
+        let id = tree.get(con).window.as_ref().and_then(|w| w.id).unwrap();
+        let p = tree.snapshot(&[]).placement(id).unwrap().clone();
+        let (width, height) = if p.natural_size { (300, 200) } else { (p.rect.width, p.rect.height) };
+        tree.window_drew(con, width, height);
+        tree.render(&[]);
+    };
+    let rect = |tree: &Tree, con: ConId| {
+        let r = tree.get(tree.floating_con_of(con).unwrap()).rect;
+        (r.x, r.y, r.width, r.height)
+    };
+
+    let w = tree.manage(window(1));
+    tree.render(&[]);
+    tree.run_command_str("floating enable, resize set 500 350, move position 200 120", &Owner::User);
+    draws(&mut tree, w);
+    assert_eq!(rect(&tree, w), (200, 120, 500, 350));
+
+    // Given only a place, it chooses its size, and stays where it was put.
+    let w = tree.manage(window(2));
+    tree.render(&[]);
+    tree.run_command_str("floating enable, move position 100 50", &Owner::User);
+    draws(&mut tree, w);
+    let border = tree.border_rect(w);
+    assert_eq!(rect(&tree, w), (100, 50, 300 - border.width, 200 - border.height));
+
+    // Given only a size, it keeps it, and is centered with it.
+    let w = tree.manage(window(3));
+    tree.render(&[]);
+    tree.run_command_str("floating enable, resize set 400 300", &Owner::User);
+    draws(&mut tree, w);
+    assert_eq!(rect(&tree, w), (300, 150, 400, 300));
+
+    // Given neither, it chooses its size and is centered, as before.
+    let w = tree.manage(window(4));
+    tree.render(&[]);
+    tree.run_command_str("floating enable", &Owner::User);
+    draws(&mut tree, w);
+    let (width, height) = (300 - border.width, 200 - border.height);
+    assert_eq!(rect(&tree, w), ((1000 - width) / 2, (600 - height) / 2, width, height));
+}

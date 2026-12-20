@@ -5,7 +5,8 @@
 //!       ACTION: add | restore
 //!       Prints `created ID` or `restored`, `toplevel_restored before_configure|after_configure`,
 //!       `configure WxH`, `replaced`. Reads optional stdin commands: `rename NEW`, `remove_toplevel NAME`,
-//!       `remove_session`, `quit`.
+//!       `remove_session`, `hide`, `show`, `slow MS` (answers every configure that much later, like an app on a busy
+//!       machine, and says `drew WxH` once it did), `quit`.
 //!
 //!     session_client error in_use|already_mapped|already_added|name_in_use
 
@@ -74,6 +75,8 @@ struct App {
     session_id: Option<String>,
     title: String,
     configured: bool,
+    /// How late it answers configures (`slow MS`).
+    slow: Option<std::time::Duration>,
     exit: bool,
 }
 
@@ -100,6 +103,7 @@ fn main() {
         session_id: None,
         title: String::new(),
         configured: false,
+        slow: None,
         exit: false,
     };
 
@@ -185,6 +189,11 @@ fn main() {
                                 s.remove();
                                 say("removed_session");
                             }
+                        }
+                        Some("slow") => {
+                            let ms = parts.next().and_then(|ms| ms.parse().ok()).unwrap_or(0);
+                            app.slow = (ms > 0).then(|| std::time::Duration::from_millis(ms));
+                            say(&format!("slow {ms}"));
                         }
                         Some("quit") => app.exit = true,
                         _ => {}
@@ -314,9 +323,15 @@ impl WindowHandler for App {
             self.configured = true;
             say(&format!("configure {w}x{h}"));
         }
+        if let Some(late) = self.slow {
+            std::thread::sleep(late);
+        }
         let surface = window.wl_surface().clone();
         self.fill(&surface, w, h);
         surface.commit();
+        if self.slow.is_some() {
+            say(&format!("drew {w}x{h}"));
+        }
     }
 }
 

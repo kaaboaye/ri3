@@ -47,6 +47,8 @@ impl Tree {
         let r = &mut self.get_mut(fc).rect;
         r.x = if corner.left() { start.x + start.width - r.width } else { current.x };
         r.y = if corner.top() { start.y + start.height - r.height } else { current.y };
+        self.floating_decided(fc, true);
+        self.floating_decided(fc, false);
         self.mark_scratchpad_changed(fc);
     }
 

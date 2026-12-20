@@ -84,6 +84,7 @@ impl Tree {
             (rect.width, rect.height) = (area.width / 2, area.height * 3 / 4);
             let drawn = self.get(con).drawn;
             self.get_mut(con).natural_size = !drawn;
+            self.get_mut(con).natural_place = !drawn;
         }
         self.get_mut(nc).rect = rect;
         self.get_mut(nc).nodes.push(con);
@@ -173,6 +174,7 @@ impl Tree {
     pub fn window_drew(&mut self, con: ConId, width: i32, height: i32) -> bool {
         self.get_mut(con).drawn = true;
         let natural = std::mem::take(&mut self.get_mut(con).natural_size);
+        let place = std::mem::take(&mut self.get_mut(con).natural_place);
         let Some(fc) = self.get(con).parent.filter(|&p| self.get(p).kind == ConKind::FloatingCon) else { return false };
         let Some(ws) = self.workspace_of(con) else { return false };
         if self.get(con).fullscreen != FullscreenMode::None || width <= 0 || height <= 0 {
@@ -197,12 +199,31 @@ impl Tree {
         let r = &mut self.get_mut(fc).rect;
         (r.width, r.height) = size;
         self.floating_check_size(fc);
-        if natural {
+        if natural || place {
             let area = self.workspace_area_on_output(ws);
-            self.floating_center(fc, self.floating_home(con, ws, area));
+            if place {
+                self.floating_center(fc, self.floating_home(con, ws, area));
+            }
             self.floating_keep_inside(fc, area);
         }
-        natural || self.get(fc).rect != before
+        natural || place || self.get(fc).rect != before
+    }
+
+    /// A command (or the mouse) gave the floating container `fc` its size (`size`), or its place: windows in it that
+    /// have not drawn yet no longer choose that with their first contents (see [`Tree::window_drew`]). A Wayland window
+    /// made floating by `for_window` (or a command right after it opened) was given the size it drew first and put in
+    /// the middle, whatever `resize set` and `move position` had said.
+    pub(crate) fn floating_decided(&mut self, fc: ConId, size: bool) {
+        let mut cons = vec![fc];
+        while let Some(id) = cons.pop() {
+            let c = self.get_mut(id);
+            if size {
+                c.natural_size = false;
+            } else {
+                c.natural_place = false;
+            }
+            cons.extend(c.nodes.iter().copied());
+        }
     }
 
     /// A new floating window that sticks out of its workspace on its output is made to fit it (as far as its minimum
@@ -387,6 +408,7 @@ impl Tree {
             r.x = new_x;
             r.y = new_y;
         }
+        self.floating_decided(fc, false);
         if let Some(output) = self.output_containing(cursor_x, cursor_y, owner)
             && let Some(target_ws) = self.visible_workspace(output)
             && self.workspace_of(fc) != Some(target_ws)
@@ -522,6 +544,7 @@ impl Tree {
             return false;
         }
         self.get_mut(fc).rect = rect;
+        self.floating_decided(fc, false);
         self.floating_maybe_reassign_ws(fc, owner);
         self.mark_scratchpad_changed(fc);
         true
@@ -548,6 +571,7 @@ impl Tree {
             r.height = height;
         }
         self.floating_check_size(fc);
+        self.floating_decided(fc, true);
         self.mark_scratchpad_changed(fc);
     }
 
