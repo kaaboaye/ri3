@@ -167,8 +167,9 @@ pub const ACTIONS: &[Action] = &[
     },
     Action {
         name: "type",
-        description: "Type text into the focused window. Any Unicode works, emoji included, regardless of the keyboard layout. \
-                      Line ends and tabs press Return and Tab. Give text, or from_command for a secret: the program's output \
+        description: "Type text into the focused window. Any Unicode works, emoji included, regardless of the keyboard layout, \
+                      also in X11 apps; an X11 window that cannot confirm keys (no _NET_WM_PING, like xterm) refuses \
+                      characters the layout lacks with x11_unsupported, nothing typed. Line ends and tabs press Return and Tab. Give text, or from_command for a secret: the program's output \
                       is typed but never shown to you, and only where expect_domain, expect_url or expect_window says. \
                       Right after a shortcut into a browser (Ctrl+L) it waits until the browser acted on it; Return right \
                       after typing into a browser's text field waits until the field shows the text, else it fails with \

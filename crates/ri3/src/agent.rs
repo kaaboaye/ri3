@@ -1245,6 +1245,12 @@ impl Ri3 {
             }
             "key" | "key_down" | "key_up" => match r["text"].as_str() {
                 Some(combo) => {
+                    // Keys need the session's keymap. One kept for an X11 window goes now, and what waited for it first
+                    // (`ri3-agent` waits until text is typed, so this is only for clients that do not).
+                    if self.agent.typing.pending() > 0 {
+                        self.release_typing_keymap();
+                        self.type_queued(true);
+                    }
                     let repeat = r["repeat"].as_u64().unwrap_or(1).clamp(1, 100);
                     let mut result = Ok(());
                     for _ in 0..repeat {

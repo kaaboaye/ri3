@@ -57,6 +57,10 @@ pub struct InputState {
     locks: (Option<bool>, Option<bool>),
     /// Set while the seat uses the keymap of a virtual keyboard.
     pub real_keymap: Option<SeatKeymap>,
+    /// A virtual keyboard's keymap that stays until an X11 window looked its keys up (see [`crate::x11_keymap`]), and
+    /// what virtual keyboards sent meanwhile.
+    pub virtual_barrier: Option<crate::x11_keymap::Barrier>,
+    pub held_virtual: std::collections::VecDeque<smithay::backend::input::InputEvent<smithay::wayland::virtual_keyboard::VirtualKeyboardBackend>>,
 }
 
 /// sway's device types of a libinput device: a pointer that can tap is a touchpad.

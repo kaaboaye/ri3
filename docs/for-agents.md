@@ -238,6 +238,11 @@ step in. It looks the same to you whatever they do with that window, also while 
 - Text with emoji and other characters beyond U+FFFF goes into the text field that has the text cursor. Right after a
   click `type` waits until the app put the cursor there; if no text field gets it within a second, nothing of that
   text is typed (`no_text_field`) rather than something wrong.
+- X11 apps (`windows` says `"x11": true`) get characters the keyboard layout lacks (`ż`, `ó`, Cyrillic) through a keymap
+  of their own, which stays until the app confirmed it took the keys: they arrive as in a Wayland app, a few
+  milliseconds later. An X11 window that cannot confirm that (it does not answer `_NET_WM_PING`, like `xterm`) refuses
+  such text with `x11_unsupported` and nothing of it is typed; type there only characters of the layout, use
+  `set_text`, or run the app on Wayland. If the app does not confirm within 10 s, `type` fails with `not_responding`.
 - Failures say `"success": false` with an `error` for you to read and a `code`: `user_in_control`; `no_session` (start
   it); `out_of_screen` (a coordinate beside the screenshot); `invalid_params`; `not_found`; `unknown_action`;
   `command_failed` (`launch` or `--command`); `focus_changed` (`expect_focus` failed, or a secret was not typed, or only
@@ -245,7 +250,8 @@ step in. It looks the same to you whatever they do with that window, also while 
   `not_responding` (the app did not take its input for 10 s; nothing more was sent); `no_text_field`;
   `a11y_unavailable` (no accessibility tree to look at); `domain_mismatch` (the field is not in a page of the expected
   domain; nothing was typed); `domain_changed` (the page or field changed while typing; the rest of the batch was not
-  run); `ambiguous_window`; `x11_unsupported`; `not_editable`; `not_password_field`; `not_focused`; `disabled` (an
+  run); `ambiguous_window`; `x11_unsupported` (no secret into an X11 window, or characters the layout lacks into one
+  that cannot confirm keys; nothing was typed); `not_editable`; `not_password_field`; `not_focused`; `disabled` (an
   element or an option that is disabled; nothing was done); `not_focusable` and `focus_unconfirmed` (the element did not
   take the focus; no key was sent); `text_unconfirmed` (Return after typing was not pressed: the browser's field does not
   show the text); `secret_protected`

@@ -66,6 +66,7 @@ mod virtual_keyboard;
 mod virtual_pointer;
 mod watchdog;
 mod windows;
+mod x11_keymap;
 mod xwayland;
 
 use std::io::IsTerminal;

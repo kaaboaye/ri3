@@ -690,6 +690,7 @@ impl Ri3 {
             self.unmanage(&window);
         }
         self.agent_x11_closed(surface);
+        self.x11_keymap_gone(surface);
     }
 
     /// i3's `handle_configure_request`: windows that are not managed yet and floating windows get what they
@@ -966,7 +967,9 @@ impl XwmHandler for Ri3 {
     }
 
     /// The window confirmed an agent's input (`crate::agent::ack`).
-    fn ping_acked(&mut self, _xwm: XwmId, surface: X11Surface, _timestamp: u32) {
+    /// Or that it looked up keys typed with a keymap that waits for that (`crate::x11_keymap`).
+    fn ping_acked(&mut self, _xwm: XwmId, surface: X11Surface, timestamp: u32) {
+        self.x11_keymap_answer(&surface, timestamp);
         self.agent_x11_pong(&surface);
     }
 

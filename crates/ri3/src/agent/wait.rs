@@ -787,9 +787,9 @@ impl Ri3 {
             return Some(Failure::new("window_gone", note).reply());
         }
         if wait.typed
-            && let Some(message) = self.agent.typing.take_failure()
+            && let Some((code, message)) = self.agent.typing.take_failure()
         {
-            return Some(Failure::new("no_text_field", message).reply());
+            return Some(Failure::new(code, message).reply());
         }
         // Text bound to a focus (`window`, `focus_serial`) that moved on was let go of.
         if wait.typed

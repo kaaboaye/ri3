@@ -20,6 +20,10 @@
 //! its renderer (another process) has put the text cursor there. Such text waits until the app took the click and
 //! enabled a field, as keys would cut those characters. If none is enabled within [`FIELD`], it is not typed at all
 //! (`no_text_field`).
+//!
+//! An X11 app looks up what a key types only when it handles it, in the keymap the X server has then: a temporary
+//! keymap stays until the app answered that it handled the keys (see [`crate::x11_keymap`]), and what follows waits.
+//! Into an X11 window that cannot answer (no `_NET_WM_PING`), text that needs one is not typed (`x11_unsupported`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -29,10 +33,13 @@ use ri3_tree::{ConId, Owner};
 use smithay::input::keyboard::{Keysym, xkb};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 
+use smithay::xwayland::X11Surface;
+
 use super::Failure;
 use crate::focus::KeyboardFocusTarget;
 use crate::state::Ri3;
 use crate::text_input::{Text, TextFieldFocus};
+use crate::x11_keymap::Barrier;
 
 /// Text for a field goes out in parts of at most so many bytes, as Wayland's messages are small.
 const COMMIT: usize = 1000;
@@ -198,6 +205,13 @@ enum TypingGuard {
     Alive(ConId),
 }
 
+/// A temporary keymap an X11 app still has to look its keys up in (see [`crate::x11_keymap`]).
+struct Hold {
+    barrier: Barrier,
+    /// The keymap to put back then.
+    restore: String,
+}
+
 /// Why a guarded typing queue was aborted mid-flight.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AbortReason {
@@ -217,8 +231,10 @@ pub struct Typing {
     waiting: bool,
     /// Since when text waits for the app to enable a text field.
     field_wait: Option<Instant>,
-    /// Why what was left was not typed, until the agent hears it.
-    failure: Option<String>,
+    /// Why what was left was not typed (its code and message), until the agent hears it.
+    failure: Option<(&'static str, String)>,
+    /// A temporary keymap that waits for an X11 app; what is queued waits for it.
+    hold: Option<Hold>,
     /// Last observed compositor focus tuple and its monotonic serial.
     last_focus: Option<FocusSnapshot>,
     focus_serial: u64,
@@ -231,9 +247,9 @@ pub struct Typing {
 }
 
 impl Typing {
-    /// How much is still to be typed.
+    /// How much is still to be typed, a keymap an X11 app has to answer for included.
     pub fn pending(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + usize::from(self.hold.is_some())
     }
 
     /// Forgets what is still to be typed.
@@ -243,8 +259,8 @@ impl Typing {
         self.guard = None;
     }
 
-    /// Why the rest of the text was not typed, once.
-    pub fn take_failure(&mut self) -> Option<String> {
+    /// Why the rest of the text was not typed (its code and message), once.
+    pub fn take_failure(&mut self) -> Option<(&'static str, String)> {
         self.failure.take()
     }
 
@@ -442,6 +458,10 @@ impl Ri3 {
             // The message quotes the character.
             return Err(if is_secret { Failure::new("invalid_params", "cannot type one of the characters") } else { Failure::from(err) });
         }
+        // Nothing of it is typed where the keymap the text needs would be gone before the window looked its keys up.
+        if self.keyboard_x11().is_some() && self.needs_keymap(text) && self.x11_keymap_barrier().is_err() {
+            return Err(Failure::new("x11_unsupported", format!("{X11_UNCONFIRMED}; nothing was typed")));
+        }
         self.agent.typing.aborted = None;
         self.agent.typing.failure = None;
         self.agent.typing.secret = is_secret;
@@ -492,7 +512,15 @@ impl Ri3 {
     /// Types what is waiting: into a text field with text-input where the focus is in one, else with keys. `hurry`: also
     /// what would have to wait for the app.
     pub fn type_queued(&mut self, hurry: bool) {
-        while !self.agent.typing.queue.is_empty() {
+        loop {
+            // A temporary keymap waits until an X11 app looked its keys up, and what comes after waits with it, also
+            // in a hurry: else it would be wrong.
+            if !self.typing_hold_released() {
+                return;
+            }
+            if self.agent.typing.queue.is_empty() {
+                break;
+            }
             self.sync_focus_serial();
             let Some(piece) = self.agent.typing.queue.pop_front() else { break };
             // The app takes what it got before first; an answer goes on.
@@ -522,15 +550,15 @@ impl Ri3 {
                         // Safety: zeroing the bytes of an owned String right before it is dropped.
                         unsafe { text.as_bytes_mut().fill(0) };
                         self.agent.typing.clear();
-                        self.agent.typing.failure = Some(format!(
+                        self.agent.typing.failure = Some(("no_text_field", format!(
                             "no text field has the text cursor: the window did not enable one within {} s, and \
                              characters beyond U+FFFF (most emoji) would arrive wrong as keys. Nothing was typed from \
                              {from} on ({left} parts). Click into a text field first",
                             FIELD.as_secs(),
-                        ));
+                        )));
                         return;
                     }
-                    None => keysyms(&text).and_then(|syms| self.type_with_keys(&syms)),
+                    None => self.type_text_with_keys(text),
                 },
                 Piece::Text(mut text) if commits.is_some() && needs_text_input(&text) => {
                     let answered = typing.sent.is_none_or(|(before, at)| before != commits || at.elapsed() >= ANSWER);
@@ -549,8 +577,8 @@ impl Ri3 {
                     self.text_fields.write(Text { commit: Some(text), ..Text::default() });
                     Ok(())
                 }
-                Piece::Text(text) => keysyms(&text).and_then(|syms| self.type_with_keys(&syms)),
-                Piece::Key(key) => self.type_with_keys(&[key]),
+                Piece::Text(text) => self.type_text_with_keys(text),
+                Piece::Key(key) => self.type_with_keys(&[key]).map(|_| ()),
             };
             let now = Instant::now();
             self.agent.typing.sent = Some((commits, now));
@@ -596,24 +624,55 @@ impl Ri3 {
         });
     }
 
-    fn type_with_keys(&mut self, syms: &[Keysym]) -> Result<(), String> {
+    /// Types a text with keys. What has to wait for an X11 app (see [`Ri3::type_with_keys`]) goes back to the queue.
+    fn type_text_with_keys(&mut self, mut text: String) -> Result<(), String> {
+        let syms = keysyms(&text)?;
+        let typed = self.type_with_keys(&syms)?;
+        if typed < syms.len() {
+            // A text piece has no line ends or tabs: a character is a key.
+            let rest: String = text.chars().skip(typed).collect();
+            self.agent.typing.queue.push_front(Piece::Text(rest));
+        }
+        // Safety: zeroing the bytes of an owned String right before it is dropped.
+        unsafe { text.as_bytes_mut().fill(0) };
+        Ok(())
+    }
+
+    /// Types `syms` with keys, and says how many. Characters the layout lacks are typed with a temporary keymap, put
+    /// back after them. Into an X11 window it stays until the window has looked its keys up (see [`crate::x11_keymap`]):
+    /// its keys are the last of this call, and what follows waits in the queue.
+    fn type_with_keys(&mut self, syms: &[Keysym]) -> Result<usize, String> {
         let layout = self.key_table()?;
         let keyboard = self.seat.get_keyboard().unwrap();
         let mut original: Option<String> = None;
         let mut replaced = false;
         let mut result = Ok(());
+        let mut typed = 0;
         for passage in passages(syms, &layout) {
             let keymap = passage.keymap(&layout);
+            let barrier = match keymap.is_some() {
+                true => match self.x11_keymap_barrier() {
+                    Ok(barrier) => barrier,
+                    Err(()) => {
+                        self.refuse_x11_keymap();
+                        result = Err("the X11 window cannot confirm keys typed with another keymap".to_string());
+                        break;
+                    }
+                },
+                false => None,
+            };
             if keymap.is_some() || replaced {
                 let saved = original.get_or_insert_with(|| self.keymap_string());
                 replaced = keymap.is_some();
-                result = keyboard.set_keymap_from_string(self, keymap.unwrap_or_else(|| saved.clone()));
+                result = keyboard
+                    .set_keymap_from_string(self, keymap.unwrap_or_else(|| saved.clone()))
+                    .map_err(|err| format!("cannot use a keymap for this text: {err:?}"));
                 self.agent_input(super::ack::Device::Keyboard, super::ack::KEYMAP);
                 if result.is_err() {
                     break;
                 }
             }
-            for (code, shift) in passage.strokes {
+            for &(code, shift) in &passage.strokes {
                 if shift {
                     self.key(SHIFT, true);
                 }
@@ -623,16 +682,101 @@ impl Ri3 {
                     self.key(SHIFT, false);
                 }
             }
+            typed += passage.strokes.len();
+            if let Some(mut barrier) = barrier {
+                // The keymap stays: the window asks the X server for it when it handles the keys.
+                self.flush_for_x11();
+                barrier.keys_out();
+                let restore = original.take().expect("a temporary keymap replaced it");
+                self.agent.typing.hold = Some(Hold { barrier, restore });
+                self.watch_typing_hold();
+                return Ok(typed);
+            }
         }
         if (replaced || result.is_err())
             && let Some(saved) = original
         {
-            result = result.and(keyboard.set_keymap_from_string(self, saved));
+            let restored = keyboard.set_keymap_from_string(self, saved);
             self.agent_input(super::ack::Device::Keyboard, super::ack::KEYMAP);
+            result = result.and(restored.map_err(|err| format!("cannot put the keymap back: {err:?}")));
         }
-        result.map_err(|err| format!("cannot use a keymap for this text: {err:?}"))
+        result.map(|()| typed)
+    }
+
+    /// Whether the text needs a temporary keymap: it has characters the layout does not have on keys for typing.
+    fn needs_keymap(&mut self, text: &str) -> bool {
+        let (Ok(layout), Ok(syms)) = (self.key_table(), keysyms(text)) else { return false };
+        passages(&syms, &layout).iter().any(|passage| passage.keymap(&layout).is_some())
+    }
+
+    /// The window cannot say when it looked keys up (no `_NET_WM_PING`): nothing more is typed.
+    fn refuse_x11_keymap(&mut self) {
+        let left = self.agent.typing.queue.len() + 1;
+        self.agent.typing.clear();
+        self.agent.typing.failure = Some(("x11_unsupported", format!("{X11_UNCONFIRMED}; {left} parts of the text were not typed")));
+    }
+
+    /// Puts back the keymap an X11 app had to look its keys up in once it has, or went away, or did not answer within
+    /// [`crate::x11_keymap::PATIENCE`]. Whether nothing waits for it any more.
+    fn typing_hold_released(&mut self) -> bool {
+        let Some(hold) = &self.agent.typing.hold else { return true };
+        let (through, alive) = (hold.barrier.through(), hold.barrier.alive());
+        let late = hold.barrier.started.elapsed() >= crate::x11_keymap::PATIENCE;
+        if !through && alive && !late {
+            return false;
+        }
+        if !through && alive {
+            let left = self.agent.typing.queue.len();
+            self.agent.typing.clear();
+            self.agent.typing.failure = Some(("not_responding", format!(
+                "the X11 window did not say within {} s that it took the keys typed into it, so it may show other \
+                 characters than were typed; {left} parts of the text were not typed",
+                crate::x11_keymap::PATIENCE.as_secs()
+            )));
+        }
+        self.release_typing_keymap();
+        true
+    }
+
+    /// An X11 window answered `_NET_WM_PING`: typing goes on once the keymap that waited for it may go.
+    pub fn typing_x11_answer(&mut self, surface: &X11Surface, stamp: u32) {
+        if self.agent.typing.hold.as_mut().is_some_and(|hold| hold.barrier.answered(surface, stamp)) {
+            self.type_queued(false);
+        }
+    }
+
+    /// An X11 window went away: typing goes on if a keymap waited for it.
+    pub fn typing_x11_gone(&mut self, surface: &X11Surface) {
+        if self.agent.typing.hold.as_ref().is_some_and(|hold| hold.barrier.is_for(surface)) {
+            self.type_queued(false);
+        }
+    }
+
+    /// Puts back at once the keymap that a temporary one for an X11 app replaced: before other keys, which need it.
+    pub fn release_typing_keymap(&mut self) {
+        let Some(hold) = self.agent.typing.hold.take() else { return };
+        let keyboard = self.seat.get_keyboard().unwrap();
+        if let Err(err) = keyboard.set_keymap_from_string(self, hold.restore) {
+            tracing::error!(?err, "cannot put the keymap back");
+        }
+        self.agent_input(super::ack::Device::Keyboard, super::ack::KEYMAP);
+    }
+
+    /// Looks again when an X11 app took too long to answer: answers come as events, silence does not.
+    fn watch_typing_hold(&mut self) {
+        let timer = Timer::from_duration(crate::x11_keymap::PATIENCE + Duration::from_millis(1));
+        let _ = self.loop_handle.insert_source(timer, |_, _, state| {
+            state.type_queued(false);
+            TimeoutAction::Drop
+        });
     }
 }
+
+/// Why text is not typed into an X11 window that cannot answer `_NET_WM_PING`.
+const X11_UNCONFIRMED: &str = "this X11 window cannot say when it took keys (it does not answer _NET_WM_PING), and \
+    characters the keyboard layout does not have reach X11 apps only through a keymap that has to stay until they did, \
+    so they would arrive as other characters. Type only characters of the layout there, use set_text (where the app has \
+    an accessibility tree), or run the app on Wayland";
 
 #[cfg(test)]
 mod tests {
