@@ -309,8 +309,12 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(command) = options.startup_command.as_ref().filter(|_| !restored) {
         state.spawn(command);
     }
-    state.listen_to_keeper()?;
+    // ri3-session gives the apps back once ri3 says it is ready, and waits a second for their windows' sizes. So ri3 says
+    // so only right before its event loop answers them: with the input devices opened in between, 0.8 to 1.3 s passed
+    // on the developer's desktop, and a window whose size did not come in time was shown without it. A panel that drew
+    // meanwhile was ended for that (ri3-bar on 2026-12-20, see `ri3_keeper::connection`).
     state.start_input()?;
+    state.listen_to_keeper()?;
     state.start_handover();
 
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;

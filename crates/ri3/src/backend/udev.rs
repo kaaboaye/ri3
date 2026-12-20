@@ -1202,7 +1202,11 @@ impl Ri3 {
         let Backend::Udev(udev) = &mut self.backend else { return Ok(()) };
         let Some(kept) = udev.session.kept() else { return Ok(()) };
         let seat = udev.session.seat();
+        let started = std::time::Instant::now();
         udev.libinput.udev_assign_seat(&seat).map_err(|()| format!("libinput could not use seat {seat}"))?;
+        if started.elapsed() > std::time::Duration::from_millis(100) {
+            tracing::info!(after = ?started.elapsed(), "the input devices are open");
+        }
         kept.missed.borrow_mut().look_again();
         Ok(())
     }
