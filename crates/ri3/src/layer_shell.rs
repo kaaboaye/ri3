@@ -14,6 +14,7 @@
 //! tree's focused window.
 
 use std::cell::Cell;
+use std::time::Duration;
 
 use ri3_tree::{ConId, Owner, Rect};
 use smithay::backend::renderer::element::AsRenderElements;
@@ -22,6 +23,7 @@ use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer};
 use smithay::desktop::{LayerSurface, WindowSurfaceType, layer_map_for_output};
 use smithay::output::Output;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
 use smithay::utils::{Logical, Point, Scale};
@@ -35,19 +37,29 @@ use smithay::wayland::shell::xdg::PopupSurface;
 use crate::render::OutputElements;
 use crate::state::Ri3;
 
+/// For tests: panels get their first size this many milliseconds late, like from a ri3 that is busy while the apps come
+/// back after a restart (`tests/e2e/restart-bar.sh`).
+const CONFIGURE_DELAY_ENV: &str = "RI3_LAYER_CONFIGURE_DELAY_MS";
+
 pub struct LayerShell {
     pub state: WlrLayerShellState,
     /// The layer surface that took the keyboard on demand, with the tree's focused container at that time:
     /// once the user focuses something else, the keyboard goes back to the tree.
     focus: Option<(WlSurface, Option<ConId>)>,
+    /// See [`CONFIGURE_DELAY_ENV`].
+    configure_delay: Option<Duration>,
 }
 
 impl LayerShell {
     pub fn new(dh: &DisplayHandle) -> LayerShell {
         let may = |c: &smithay::reexports::wayland_server::Client| crate::security::may(c, crate::security::Capability::LayerShell);
-        LayerShell { state: WlrLayerShellState::new_with_filter::<Ri3, _>(dh, may), focus: None }
+        let configure_delay = std::env::var(CONFIGURE_DELAY_ENV).ok().and_then(|ms| ms.parse().ok()).map(Duration::from_millis);
+        LayerShell { state: WlrLayerShellState::new_with_filter::<Ri3, _>(dh, may), focus: None, configure_delay }
     }
 }
+
+/// Its first size is on its way, see [`CONFIGURE_DELAY_ENV`].
+struct ConfigureLater;
 
 /// Whether a layer surface has a buffer, i.e. is visible. Kept in its user data to notice when it appears.
 struct Mapped(Cell<bool>);
@@ -184,8 +196,13 @@ impl Ri3 {
             states.data_map.get::<LayerSurfaceData>().is_some_and(|d| d.lock().unwrap().initial_configure_sent)
         });
         if !initial_configure_sent {
-            self.update_surface_scales();
-            layer.layer_surface().send_configure();
+            match self.layer_shell.configure_delay {
+                None => {
+                    self.update_surface_scales();
+                    layer.layer_surface().send_configure();
+                }
+                Some(delay) => self.configure_later(&layer, delay),
+            }
         }
 
         layer.user_data().insert_if_missing(|| Mapped(Cell::new(false)));
@@ -202,6 +219,30 @@ impl Ri3 {
         }
         self.damage_output(output);
         true
+    }
+
+    /// Sends a layer surface its first size only after `delay`, for tests.
+    fn configure_later(&mut self, layer: &LayerSurface, delay: Duration) {
+        if layer.user_data().get::<ConfigureLater>().is_some() {
+            return;
+        }
+        layer.user_data().insert_if_missing(|| ConfigureLater);
+        let surface = layer.layer_surface().clone();
+        let timer = self.loop_handle.insert_source(Timer::from_duration(delay), move |_, _, state| {
+            let sent = || {
+                with_states(surface.wl_surface(), |states| {
+                    states.data_map.get::<LayerSurfaceData>().is_some_and(|d| d.lock().unwrap().initial_configure_sent)
+                })
+            };
+            if surface.alive() && !sent() {
+                state.update_surface_scales();
+                surface.send_configure();
+            }
+            TimeoutAction::Drop
+        });
+        if let Err(err) = timer {
+            tracing::warn!(%err, "cannot send a layer surface its size later");
+        }
     }
 
     /// The layer surface that should have the keyboard instead of the tree's focused window, if any.

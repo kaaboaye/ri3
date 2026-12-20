@@ -16,6 +16,10 @@ menus and dialogs open, while dragging, opening a window, fullscreen) restart ri
 as `restart-windows-old` under an older `ri3-session` if `target/e2e/old-ri3-session` is one: the developer's is from
 their last login, and ri3 has to cope with it (copy `target/debug/ri3-session` there before changing the keeper).
 
+`restart-bar.sh` restarts ri3 under `ri3-session` while the session is locked and the monitor is off, with
+`RI3_LAYER_CONFIGURE_DELAY_MS`: ri3 gives the bar its size only after `ri3-session` stopped waiting for it, and the bar
+draws meanwhile. Its pictures have to wait for that size (ri3-bar was ended for them on 2026-12-20).
+
 `drag.sh` (drag and drop between Wayland and X11 apps) needs two outputs; its clients are
 `crates/ri3-bar/examples/drag_client.rs` and, for GTK on either protocol, `drag_gtk.py`.
 

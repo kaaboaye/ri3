@@ -131,6 +131,8 @@ if wanted busy; then
     RI3_E2E_PROGRAM=ri3-session run busy 1280x720 ../../target/e2e/busy.config
 fi
 RI3_E2E_PROGRAM=ri3-session run bar-crash 1280x720 bar.config
+# Panels get their size later than ri3-session waits for it after a restart, while locked and with the monitor off.
+RI3_E2E_PROGRAM=ri3-session RI3_LAYER_CONFIGURE_DELAY_MS=1500 run restart-bar 1280x720 bar.config
 RI3_E2E_PROGRAM=ri3-session run restart-input 1280x720 input-method.config
 RI3_E2E_PROGRAM=ri3-session run restart-windows 1280x720 test.config
 RI3_E2E_PROGRAM=ri3-session RI3_HEADLESS_MONITORS=/tmp/ri3-e2e/restart-outputs/monitors run restart-outputs 1280x720,1024x768 test.config
