@@ -1175,6 +1175,36 @@ def restart(run):
     run.check("the console is back", run.primary_plane_owner() == "[fbcon]", run.primary_plane_owner())
 
 
+def restart_late_bar(run):
+    """ri3 restarts while locked with the monitor off, and gives the bar its size later than ri3-session waits for it
+    (RI3_LAYER_CONFIGURE_DELAY_MS). The bar draws meanwhile, as it reconnects to ri3: on 2026-12-20 that ended it."""
+    vm = run.vm
+    run.start(BAR, env="RI3_LAYER_CONFIGURE_DELAY_MS=1500", program="ri3-session")
+    run.color_window("red", "aa0000")
+    bar = lambda: vm.shot().pixel(400, vm.shot().height - 5)
+    run.eventually("a bar", bar, "123456")
+    before = run.sh("pgrep -x i3bar")
+    run.msg(f"exec swaylock -c {LOCK_COLOR} --no-unlock-indicator")
+    run.eventually("locked", lambda: run.shows(LOCK_COLOR, at_least=99))
+    run.msg("'output * power off'")
+    run.eventually("the monitor is off", lambda: run.crtcs()[0], False)
+    old = run.sh("pgrep -x ri3")
+    run.msg("restart")
+    run.wait(lambda: run.sh("pgrep -x ri3") not in ("", old))
+    time.sleep(3)  # ri3-session waits a second for the size, which comes after one and a half
+    run.check("the bar goes on", run.sh("pgrep -x i3bar") == before, run.sh("pgrep -x i3bar"))
+    ended = [line for line in run.log().splitlines() if "disconnected" in line]
+    run.check("no app was ended for what it drew", not ended, "\n".join(ended))
+    run.check("the locker goes on", run.sh("pgrep -c -x swaylock") == "1", run.sh("pgrep -a -x swaylock"))
+    vm.move(5, 5)
+    run.eventually("the monitor is on again, still locked", lambda: run.shows(LOCK_COLOR, at_least=99))
+    vm.key("ret")  # The test user has no password.
+    vm.type("x\n")
+    run.eventually("unlocked", lambda: run.shows("aa0000", at_least=30))
+    run.eventually("with the bar", bar, "123456")
+    run.stop()
+
+
 def restart_input(run):
     """Typing and moving the mouse while ri3 restarts."""
     vm = run.vm
@@ -1730,7 +1760,8 @@ def accessibility_bus(run):
 SCENARIOS = [xwayland_stuck, hung, hung_x11, desktop, monitors, drag, input_method, shortcuts, hotplug, monitors_restart,
              power, asleep,
              vt_switch, lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, cursor_motion, gestures,
-             tablet, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain, restart_away,
+             tablet, crash, restart, restart_late_bar, restart_apps, restart_apps_old, restart_input, restart_plain,
+             restart_away,
              restart_never, app_shortcuts, screenshots, accessibility_bus, display_manager, start_errors]
 
 
