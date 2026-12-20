@@ -74,7 +74,15 @@ finished picture, medians):
 
 Terminals that draw at once: foot on ri3, xterm on i3; `monitor.sh` until the middle row of the monitor shows it.
 With `immediate_resize enabled` (`--ri3-config`), `latency.py` ri3 shows a layout that resizes windows first in
-0.4–1.5 ms, the finished picture about half a millisecond to two later than above.
+0.4–1.5 ms, the finished picture as without it or up to 4 ms later (2026-12-20, 10 rounds, same run: xterm resize
++2.3, Chromium to tabs +4.1). On the virtual monitor (`monitor.sh --ri3 'immediate=target/release:immediate_resize
+enabled'`, 2026-12-20) the first change came 1.7 ms (foot) and 4 ms (xfce4-terminal) earlier on average, the finished
+picture 5 ms later (foot 22.7 -> 28.0 ms in the middle of the monitor, xfce4-terminal 36.5 -> 41.9): the frame in
+between takes a vblank, and drawing it, with llvmpipe here, keeps the processors from the windows that draw their new
+size. That is why layouts wait for their windows by default. Where the finished picture's time goes then (`--details`):
+after ri3 asked, foot commits its new size in 5–6 ms (a new shared memory pool and a full redraw), gtk3-demo in 6–11
+ms, xfce4-terminal in 7–10 ms; ri3 takes 1–2 ms more to apply the commits it held back, copy and composite them with
+the processor. On i3, xterm redraws into its window in the X server in about 3 ms.
 
 - Headless, ri3 shows a frame as soon as it is drawn, like a monitor that tears. A change of focus, tab or workspace
   waits up to half a refresh for the windows to draw their new state (`RI3_FOCUS_WAIT_MS`), so the first frame has
