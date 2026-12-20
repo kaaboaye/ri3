@@ -1,0 +1,89 @@
+{
+ "seed": 6928,
+ "x11": false,
+ "monitors": [
+  [
+   1024,
+   768,
+   0,
+   0
+  ],
+  [
+   1080,
+   1920,
+   1024,
+   0
+  ]
+ ],
+ "outputs": [
+  [
+   1024,
+   768,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "mode \"resize\" {",
+  "bindsym Escape mode default",
+  "}"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w1",
+    "class": "red",
+    "size": [
+     640,
+     480
+    ],
+    "color": 4243520,
+    "fixed": true
+   }
+  ],
+  [
+   "open",
+   {
+    "name": "w2",
+    "class": "red",
+    "size": [
+     90,
+     60
+    ],
+    "color": 4219104,
+    "transient": "w1"
+   }
+  ],
+  [
+   "open",
+   {
+    "name": "w3",
+    "class": "red",
+    "size": [
+     300,
+     200
+    ],
+    "color": 13684784,
+    "transient": "w1"
+   }
+  ],
+  [
+   "unmap",
+   "w2"
+  ],
+  [
+   "restart"
+  ],
+  [
+   "remap",
+   "w2"
+  ],
+  [
+   "restart"
+  ]
+ ]
+}

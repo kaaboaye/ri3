@@ -445,8 +445,17 @@ impl Ri3 {
         };
         let mut windows = self.xdg_shell_state.toplevel_surfaces().iter().filter(of_client).filter(managed);
         let index = windows.position(|t| t == toplevel)?;
+        // Among the windows ri3 manages too: one the app took off the screen (a dialog it hides) comes back with the
+        // keeper, but is not managed until it shows again, so counting it put the windows after it one place off, and
+        // they came back as new windows (found by tests/fuzz/outputs.py).
         let order = self.windows.announced(toplevel).map(|mine| {
-            let announced = self.xdg_shell_state.toplevel_surfaces().iter().filter(of_client).filter_map(|t| self.windows.announced(t));
+            let announced = self
+                .xdg_shell_state
+                .toplevel_surfaces()
+                .iter()
+                .filter(of_client)
+                .filter(managed)
+                .filter_map(|t| self.windows.announced(t));
             announced.filter(|other| *other < mine).count()
         });
         Some(Place::Wayland { client: id, index, order })
