@@ -735,6 +735,9 @@ def restart_excuse(case, found, i3_tree, ri3_tree, at):
                  lambda d: d.field in LAYOUT)
     take("ri3 keeps the binding mode across a restart (tests/e2e/restart.sh checks it), i3 starts anew in the default one",
          lambda d: d.field == "mode" and d.i3 == "default")
+    if found and i3_tree is not None and ri3_tree is not None and floats_again(case, at, i3_tree, ri3_tree):
+        take("i3 floats a window that floats by itself (a fixed size, a dialog) again when it manages it after a restart, "
+             "also when the user had tiled it (i3/src/manage.c:463-474, 528-533)", lambda d: True)
     windows_now = [w for tree in (i3_tree, ri3_tree) if tree for w in windows(tree)]
     if found and any(rule_matches(criteria, w, p) for criteria, _ in rules(case, at) for w, p in windows_now):
         take("i3 runs the for_window rules again for the windows it manages after a restart (i3/src/manage.c:588, 746)",
@@ -752,6 +755,20 @@ def restart_excuse(case, found, i3_tree, ri3_tree, at):
         elif len(case["outputs"]) > 1 and any(d.where == "/root" and d.field == "focus" for d in found):
             take("after a restart i3 focuses the output with the pointer (i3/src/main.c:990-1005)", lambda d: True)
     return "; ".join(reasons) if reasons and not found else None
+
+
+def floats_again(case, at, i3_tree, ri3_tree):
+    """Whether a window that floats by itself floats in i3 and is tiled in ri3."""
+    automatic = {step[1]["name"] for step in case["steps"][:at] if step[0] == "open" and (
+        step[1].get("fixed") or step[1].get("transient") or step[1].get("type") in ("dialog", "utility", "toolbar", "splash"))}
+    automatic = {title_of(case, at, name) for name in automatic}
+
+    def floating(tree):
+        return {w["name"] for w, parents in windows(tree) if floats(w, parents)}
+
+    def tiled(tree):
+        return {w["name"] for w, parents in windows(tree) if not floats(w, parents)}
+    return bool(automatic & floating(i3_tree) & tiled(ri3_tree))
 
 
 def trees(i3, ri3):

@@ -387,7 +387,9 @@ def check(ri3, monitors, before, output_step, log_start):
         if node["type"] == "workspace" and visible and not fullscreen and not global_fullscreen and not contains(output["rect"], center(node["rect"])):
             problems.append(Problem("workspace rect", f"{node['name']} at {node['rect']} is not within {output['name']} {output['rect']}"))
         covering = [p for p in parents if p["type"] in ("con", "floating_con") and p["fullscreen_mode"]]
-        if node["type"] in ("con", "floating_con") and node["fullscreen_mode"] == 1 and visible and not covering and not global_fullscreen:
+        # (Moved across outputs, a fullscreen window can join another on a workspace, in i3 too: one of them shows.)
+        several = len([n for n, _ in walk(ws) if n["fullscreen_mode"] == 1 and n["type"] in ("con", "floating_con")]) > 1
+        if node["type"] in ("con", "floating_con") and node["fullscreen_mode"] == 1 and visible and not covering and not global_fullscreen and not several:
             if compare.rect(node["rect"]) != compare.rect(output["rect"]):
                 problems.append(Problem("fullscreen", f"{node['name']} is fullscreen at {compare.rect(node['rect'])}, its output {output['name']} is at {compare.rect(output['rect'])}"))
         if node["type"] in ("con", "floating_con") and node["fullscreen_mode"] == 2 and not covering:
@@ -512,7 +514,10 @@ def output_excuse(step, found, i3_before, i3_tree):
     """Why i3 ends a change of the monitors otherwise, None if it must not."""
     fields = {d.field for d in found}
     comes = step[0] == "plug" or (step[0] == "randr" and step[2].get("on"))
-    if fields <= {"urgent"} and all(d.i3 is False and d.ri3 is True for d in found):
+    urgent = [d for d in found if d.field == "urgent"]
+    layout = [d for d in found if d.field in ("rect", "deco_rect", "window_rect")]
+    if urgent and len(urgent) + len(layout) == len(found) and all(d.i3 is False and d.ri3 is True for d in urgent) and (
+            not layout or compare.centered_on_nothing(i3_tree, layout)):
         return ("i3 shows the workspace that is left on the output a workspace moves from and focuses it for a moment, "
                 "which ends the urgency of its window (workspace_move_to_output, i3/src/workspace.c:1115-1123)")
     if comes and fields <= {"focused", "focus"}:
@@ -533,7 +538,9 @@ def step_excuse(case, at, found, states):
     """Why i3 ends a step of windows or commands otherwise in a case with monitors that come and go."""
     what = case["steps"][at]
     command = what[1] if what[0] == "command" else ""
-    if re.search(r"\bback_and_forth\b", command) and any(s[0] in OUTPUT_STEPS for s in case["steps"][:at]):
+    back_and_forth = re.search(r"\bback_and_forth\b", command) or (
+        re.search(r"\bworkspace (number )?\S", command) and "workspace_auto_back_and_forth yes" in case["config"])
+    if back_and_forth and any(s[0] in OUTPUT_STEPS for s in case["steps"][:at]):
         return ("i3 showed the workspace of a monitor that came for a moment, which made it the previous one for "
                 "back_and_forth (init_ws_for_output, i3/src/randr.c:521-535; workspace.c:476-480)")
     fields = {d.field for d in found}
@@ -544,7 +551,9 @@ def step_excuse(case, at, found, states):
     if fields <= {"rect", "deco_rect", "window_rect"}:
         outputs = [o for o in states[1]["raw_outputs"][0] if o["active"]]
         width, height = sum(o["rect"]["width"] for o in outputs), sum(o["rect"]["height"] for o in outputs)
-        clamped = [d for d in found if d.field == "window_rect" and (d.ri3[2] == width < d.i3[2] or d.ri3[3] == height < d.i3[3])]
+        # (The window itself has that size, its container a few pixels more for borders.)
+        clamped = [d for d in found if (width <= d.ri3[2] <= width + 8 and d.ri3[2] < d.i3[2])
+                   or (height <= d.ri3[3] <= height + 30 and d.ri3[3] < d.i3[3])]
         if clamped:
             return ("i3 limits a floating window to the outputs it has ever seen together, inactive ones and the root "
                     "window's included (total_outputs_dimensions, i3/src/floating.c:22-35, 209-232)")
@@ -582,7 +591,7 @@ def look(wm, x11):
     return state
 
 
-def run(case, verbose=False, steps_done=None, with_i3=True):
+def run(case, verbose=False, steps_done=None, with_i3=True, checks=True):
     directory = new_directory("ri3-outputs-")
     compare.USED.clear()
     i3 = ri3 = None
@@ -632,7 +641,7 @@ def run(case, verbose=False, steps_done=None, with_i3=True):
                         window.connection.roundtrip()
             if "panicked at" in ri3.log():
                 raise Died("panic", wm="ri3")
-            problems = check(ri3, monitors, before, output_step, log_start)
+            problems = check(ri3, monitors, before, output_step, log_start) if checks else []
             log_start = len(ri3.log())
             if steps_done is not None:
                 steps_done.value += 1
@@ -659,6 +668,9 @@ def run(case, verbose=False, steps_done=None, with_i3=True):
                 for kind in ("workspace empty", "workspace move"):
                     if not any(e.startswith(kind) for e in states[0]["events"]):
                         states[1]["events"] = [e for e in states[1]["events"] if not e.startswith(kind)]
+                # i3 takes the workspaces that move in the order it made them, ri3 in the order of the tree.
+                if sorted(states[0]["events"]) == sorted(states[1]["events"]):
+                    states[1]["events"] = states[0]["events"]
             found = compare.replies(*replies) if replies[0] is not None or replies[1] is not None else []
             found += differences(*states)
             if found and {d.field for d in found} <= {"rect", "deco_rect", "window_rect", "workspaces", "events"}:
@@ -762,6 +774,7 @@ def main():
     parser.add_argument("--x11", type=float, default=0.3, help="share of the cases with X11 windows in ri3 too")
     parser.add_argument("--restarts", type=float, default=0.1, help="share of the cases with restarts")
     parser.add_argument("--no-i3", action="store_true", help="only check ri3, without comparing with i3")
+    parser.add_argument("--no-check", action="store_true", help="only compare with i3 (to see whether i3 ends so too)")
     parser.add_argument("--shrink", type=float, default=30, help="seconds to spend on making each kind of problem short")
     parser.add_argument("--kinds", type=int, default=12)
     parser.add_argument("--out", default="/src/target/fuzz/outputs")
@@ -778,7 +791,7 @@ def main():
                 os.makedirs(options.out, exist_ok=True)
                 json.dump(case, open(f"{options.out}/seed-{options.show}.json", "w"), indent=1, ensure_ascii=False)
                 describe(case, None)
-            result = run(case, verbose=True, with_i3=not options.no_i3)
+            result = run(case, verbose=True, with_i3=not options.no_i3, checks=not options.no_check)
             for problem in result.found:
                 print(f"  ! {problem}")
             if result.excuse:
