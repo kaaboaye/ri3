@@ -45,7 +45,8 @@ echo "== bar process and status command"
 $M -t get_bar_config; echo
 $M -t get_bar_config bar-0; echo
 check "bar processes" "$(bars -c)" 1
-check "i3status processes" "$(pgrep -c -x i3status)" 1
+# Each bar is the leader of a process group with its status command; other scenarios run their bars side by side.
+check "i3status processes" "$(pgrep -c -x -g "$(bars)" i3status)" 1
 
 echo "== the bar reserves its space"
 $M -t get_tree | rects 1
@@ -74,7 +75,8 @@ echo "== reload replaces the bar"
 old=$(bars)
 $M reload >/dev/null; sleep 2
 check "one bar after reload" "$(bars -c)" 1
-check "one i3status after reload" "$(pgrep -c -x i3status)" 1
+check "one i3status after reload" "$(pgrep -c -x -g "$(bars | paste -sd,)" i3status)" 1
+check "the old one ended" "$(pgrep -c -x -g "$old" i3status)" 0
 check "new bar process" "$([ "$(bars)" != "$old" ] && echo yes)" yes
 check "space still reserved" "$(ws_rect 1)" "0,23 1280x697"
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Under ri3-session: ri3 crashes right after it started its bar. The next one takes the bar over instead of starting
-# a second one.
+# a second one, and starts it again when it is killed.
 M=/src/target/debug/ri3-msg
 RI3=$PPID
 SESSION=$(ps -o ppid= -p $RI3 | tr -d ' ')
@@ -14,5 +14,10 @@ sleep 2
 check "the next ri3 runs" "$($M -t get_version >/dev/null && echo yes)" yes
 # Bars of this ri3 only: other scenarios run side by side.
 check "one bar" "$(pgrep -c -f -- "ri3-bar .*--socket=$I3SOCK")" 1
+# The bar it took over is not its child, and is started again too when it is killed.
+old=$(pgrep -f -- "ri3-bar .*--socket=$I3SOCK")
+kill -KILL "$old"
+for _ in $(seq 70); do new=$(pgrep -f -- "ri3-bar .*--socket=$I3SOCK"); [ -n "$new" ] && [ "$new" != "$old" ] && break; sleep 0.1; done
+check "a bar taken over is started again when it is killed" "$([ -n "$new" ] && [ "$new" != "$old" ] && echo yes)" yes
 echo "== $fails failures"
 $M exit >/dev/null

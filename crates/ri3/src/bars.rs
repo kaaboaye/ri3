@@ -4,20 +4,35 @@
 //! Like i3 starts i3bar, ri3 starts `<i3bar_command or ri3-bar> --bar_id=<id> --socket="<ipc socket>"` for every
 //! `bar {}` block, at startup and on reload (after stopping the previous ones). `i3bar` itself is X11-only, so an
 //! `i3bar_command` naming it runs `ri3-bar` instead.
+//!
+//! Unlike i3, ri3 starts a bar again that ended by itself with an error or was killed by something other than a request
+//! to end (`TERM`, `INT`, `HUP`): ri3 restarts many times a day with the bar going on, and without it the desktop has
+//! no workspaces, clock or tray until the next restart. At most every [`RESTART_EVERY`], and not after
+//! [`MAX_ENDS`] ends within [`ENDS_WINDOW`]: then the user is told.
 
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::Child;
+use std::time::{Duration, Instant};
 
 use ri3_config::command::{BarHiddenStateChange, BarModeChange, Command as I3Command};
 use ri3_config::config::{BarColorClass, BarConfig, BarHiddenState, BarMode, BarPosition, Color};
 use ri3_ipc::{EventType, reply};
 use serde::{Deserialize, Serialize};
 use smithay::input::keyboard::ModifiersState;
-use smithay::reexports::rustix::process::{Pid, Signal, kill_process_group};
+use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::calloop::{Interest, Mode, PostAction};
+use smithay::reexports::rustix::process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open};
 
 use crate::stand_ins::find_program;
 use crate::state::Ri3;
+
+/// A bar that ended by itself is started again at most this often.
+const RESTART_EVERY: Duration = Duration::from_secs(5);
+/// After this many ends of one bar within [`ENDS_WINDOW`], it stays ended until a reload or restart.
+const MAX_ENDS: usize = 3;
+const ENDS_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub struct Bars {
@@ -27,6 +42,8 @@ pub struct Bars {
     inherited: Vec<SavedBar>,
     /// Ids of `hide` mode bars whose modifier is held.
     shown_by_modifier: Vec<String>,
+    /// When bars that were not stopped by ri3 ended, by their id.
+    ends: Vec<(String, Instant)>,
 }
 
 impl Bars {
@@ -45,7 +62,11 @@ impl Bars {
 }
 
 struct Bar {
+    /// Of its `bar {}` block.
+    id: String,
     pid: Pid,
+    /// When this ri3 started it, or took it over.
+    since: Instant,
     /// Not for bars the previous ri3 started: they are not ri3's to wait for.
     child: Option<Child>,
     /// Its config as JSON, as it got it.
@@ -248,23 +269,16 @@ impl Ri3 {
         let mut inherited = std::mem::take(&mut self.bars.inherited);
         inherited.retain(|bar| Pid::from_raw(bar.pid).is_some_and(is_ri3_bar));
         let program = find_program("ri3-bar").map_or("ri3-bar".into(), |p| shell_quote(&p.display().to_string()));
-        for bar in &self.config.config.bars {
+        for bar in &self.config.config.bars.clone() {
             let config = config_text(bar);
             let same = inherited.iter().position(|b| b.config == config && Pid::from_raw(b.pid).is_some_and(runs_ri3_bar));
             if let Some(pid) = same.and_then(|i| Pid::from_raw(inherited.swap_remove(i).pid)) {
                 tracing::info!(id = %bar.id, "the bar goes on");
-                self.bars.processes.push(Bar { pid, child: None, config, is_ri3_bar: true });
+                let id = bar.id.clone();
+                self.watch_bar(Bar { id, pid, since: Instant::now(), child: None, config, is_ri3_bar: true });
                 continue;
             }
-            let line = bar_command_line(bar, &program, &self.ipc_socket);
-            tracing::info!(command = %line, "starting bar");
-            let mut cmd = self.session_command(&line);
-            // Own process group, so stopping the bar also stops its status command.
-            cmd.process_group(0);
-            match cmd.spawn() {
-                Ok(child) => self.bars.processes.push(Bar { pid: Pid::from_child(&child), child: Some(child), config, is_ri3_bar: false }),
-                Err(err) => tracing::warn!(?err, command = %line, "failed to start bar"),
-            }
+            self.spawn_bar(bar, &program);
         }
         let mut strays: Vec<Pid> = inherited.iter().filter_map(|bar| Pid::from_raw(bar.pid)).collect();
         if self.keeper.is_some() {
@@ -277,6 +291,79 @@ impl Ri3 {
             let _ = kill_process_group(pid, Signal::TERM);
         }
         // So the next ri3 knows about them in any case.
+        self.save();
+    }
+
+    /// Starts the process of one `bar {}` block.
+    fn spawn_bar(&mut self, bar: &BarConfig, program: &str) {
+        let line = bar_command_line(bar, program, &self.ipc_socket);
+        tracing::info!(command = %line, "starting bar");
+        let mut cmd = self.session_command(&line);
+        // Own process group, so stopping the bar also stops its status command.
+        cmd.process_group(0);
+        match cmd.spawn() {
+            Ok(child) => {
+                let (id, pid, config) = (bar.id.clone(), Pid::from_child(&child), config_text(bar));
+                self.watch_bar(Bar { id, pid, since: Instant::now(), child: Some(child), config, is_ri3_bar: false });
+            }
+            Err(err) => tracing::warn!(?err, command = %line, "failed to start bar"),
+        }
+    }
+
+    /// Keeps a bar process and notices when it ends.
+    fn watch_bar(&mut self, bar: Bar) {
+        let pid = bar.pid;
+        self.bars.processes.push(bar);
+        let Ok(process) = pidfd_open(pid, PidfdFlags::NONBLOCK) else { return };
+        let watch = self.loop_handle.insert_source(Generic::new(process, Interest::READ, Mode::OneShot), move |_, _, state| {
+            state.bar_ended(pid);
+            Ok(PostAction::Remove)
+        });
+        if let Err(err) = watch {
+            tracing::warn!(%err, "cannot watch the bar process");
+        }
+    }
+
+    /// A bar process ended. One that ri3 stopped is gone from its list already.
+    fn bar_ended(&mut self, pid: Pid) {
+        let Some(i) = self.bars.processes.iter().position(|bar| bar.pid == pid) else { return };
+        let mut bar = self.bars.processes.remove(i);
+        // Only ri3's own children tell how they ended; ri3-bar ends with 0 only when asked to.
+        let status = bar.child.as_mut().and_then(|child| child.wait().ok());
+        let asked = status.is_some_and(|s| s.success() || matches!(s.signal(), Some(libc::SIGTERM | libc::SIGINT | libc::SIGHUP)));
+        if asked {
+            tracing::info!(id = %bar.id, ?status, "the bar ended");
+            return;
+        }
+        let now = Instant::now();
+        self.bars.ends.retain(|(_, at)| now.duration_since(*at) < ENDS_WINDOW);
+        self.bars.ends.push((bar.id.clone(), now));
+        if self.bars.ends.iter().filter(|(id, _)| *id == bar.id).count() >= MAX_ENDS {
+            tracing::error!(id = %bar.id, ?status, "the bar keeps ending, it is not started again");
+            self.show_message("The bar keeps ending, so it is not started again until ri3 reloads or restarts. Its log says why.");
+            return;
+        }
+        let wait = (bar.since + RESTART_EVERY).saturating_duration_since(now);
+        tracing::warn!(id = %bar.id, ?status, ?wait, "the bar ended unexpectedly, starting it again");
+        let id = bar.id;
+        let timer = self.loop_handle.insert_source(Timer::from_duration(wait), move |_, _, state| {
+            state.start_bar_again(&id);
+            TimeoutAction::Drop
+        });
+        if let Err(err) = timer {
+            tracing::warn!(%err, "cannot start the bar again");
+        }
+    }
+
+    /// Starts a bar that ended again, unless a reload took it away or started it meanwhile.
+    fn start_bar_again(&mut self, id: &str) {
+        if self.bars.processes.iter().any(|bar| bar.id == id) {
+            return;
+        }
+        let Some(bar) = self.config.config.bars.iter().find(|bar| bar.id == id).cloned() else { return };
+        let program = find_program("ri3-bar").map_or("ri3-bar".into(), |p| shell_quote(&p.display().to_string()));
+        self.spawn_bar(&bar, &program);
+        // So the next ri3 knows about it.
         self.save();
     }
 
@@ -320,6 +407,8 @@ impl Ri3 {
     /// After a reload: replaces the bar processes and announces each bar's config, like i3.
     pub fn restart_bars(&mut self) {
         self.stop_bars();
+        // Bars that kept ending get another chance.
+        self.bars.ends.clear();
         for index in 0..self.config.config.bars.len() {
             self.broadcast_bar_config(index);
         }
@@ -432,8 +521,16 @@ mod tests {
     #[test]
     fn routine_saves_reuse_verified_ri3_bar_status() {
         let mut bars = Bars::default();
-        bars.processes.push(Bar { pid: Pid::from_raw(10).unwrap(), child: None, config: "a".into(), is_ri3_bar: false });
-        bars.processes.push(Bar { pid: Pid::from_raw(20).unwrap(), child: None, config: "b".into(), is_ri3_bar: false });
+        let bar = |pid, config: &str| Bar {
+            id: "bar-0".into(),
+            pid: Pid::from_raw(pid).unwrap(),
+            since: Instant::now(),
+            child: None,
+            config: config.into(),
+            is_ri3_bar: false,
+        };
+        bars.processes.push(bar(10, "a"));
+        bars.processes.push(bar(20, "b"));
 
         let mut probes = 0;
         let saved = bars.collect_saved(true, |pid| {

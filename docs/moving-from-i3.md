@@ -66,6 +66,7 @@ For building and starting ri3, see [running.md](running.md).
   - `nm-applet` automatically receives `--indicator` so its tray icon appears.
   - `pasystray` is only launched if built with libappindicator (see [configuring.md](configuring.md#tray)).
 - **Config errors:** Errors show up in a red `ri3-nagbar` banner at the top with a button to edit the config. ri3 continues running with the valid directives.
+- **A bar that ends by itself starts again:** i3 leaves the desktop without a bar when i3bar crashes, until the next reload or restart. ri3 starts it again after a few seconds (at most every 5 seconds), unless it was asked to end (`kill` with `TERM`, `INT` or `HUP`, or an exit code of 0). After three ends within a minute it stays ended and a banner says so; `ri3-msg reload` starts it again.
 
 ## What replaces what
 
