@@ -96,6 +96,8 @@ impl Ri3 {
     /// or `None` when the reply will be sent asynchronously later.
     pub fn handle_ipc(&mut self, client: u64, message_type: u32, payload: &[u8]) -> Option<Vec<u8>> {
         self.needs_refresh = true;
+        // What a client asks about or changes is the tree as it is, also in the middle of a drag.
+        self.apply_put_off_layout();
         let reply = match MessageType::from_u32(message_type) {
             Some(MessageType::RunCommand) => json(&self.run_user_command(&String::from_utf8_lossy(payload))),
             Some(MessageType::GetTree) => self.tree.dump_tree_json(),

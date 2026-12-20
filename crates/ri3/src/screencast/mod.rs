@@ -599,6 +599,7 @@ impl Ri3 {
         if self.lock.locked {
             return;
         }
+        self.apply_put_off_layout();
         let now = Instant::now();
         // A little early is on time, so timers that fire just before the deadline do not skip a frame.
         let soon = now + Duration::from_millis(1);

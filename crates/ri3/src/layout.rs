@@ -103,6 +103,9 @@ pub struct Layouts {
     skip_answer_wait: bool,
     /// Counts changes of the tree's layout and focus and of the layout on screen, see [`Layouts::changes`].
     changes: u64,
+    /// The tree changed in a way that only moves windows: it is laid out before the next picture, see
+    /// [`Ri3::apply_layout_before_drawing`].
+    put_off: bool,
     /// Visible windows and their rects in stacking order as last mapped into `space`.
     last_shown_windows: Vec<(WindowId, ri3_tree::Rect)>,
     /// X11 windows without `_NET_WM_SYNC_REQUEST` whose commits are held back (`_XWAYLAND_ALLOW_COMMITS = 0`) while
@@ -254,6 +257,7 @@ impl Layouts {
             chained: false,
             skip_answer_wait: false,
             changes: 0,
+            put_off: false,
             last_shown_windows: Vec::new(),
             x11_held_commits: Vec::new(),
             x11_commit_timer: Alarm::new(loop_handle, Ri3::release_x11_commits),
@@ -390,6 +394,7 @@ impl Ri3 {
 
     /// Computes the layout after a change of the tree and shows it as soon as its windows are ready.
     pub fn apply_layout(&mut self) {
+        self.layouts.put_off = false;
         self.layouts.changes += 1;
         let usable = self.usable_areas();
         self.tree.render(&usable);
@@ -416,6 +421,22 @@ impl Ri3 {
         self.update_foreign_toplevels();
         self.update_ewmh();
         self.update_ext_workspaces();
+    }
+
+    /// As [`Ri3::apply_layout`], but at the latest right before the next picture is drawn or anything else looks at the
+    /// layout (IPC, a screen cast), for a change that only moves windows: a floating window dragged with a mouse of
+    /// 1000 Hz moved at every event, laying out the tree, building and showing a layout each time, though a monitor
+    /// shows it 60 times a second. The window is where the pointer is when the picture is drawn, as it was.
+    pub fn apply_layout_before_drawing(&mut self) {
+        self.layouts.put_off = true;
+        self.needs_redraw = true;
+    }
+
+    /// Lays out the tree if [`Ri3::apply_layout_before_drawing`] put it off.
+    pub fn apply_put_off_layout(&mut self) {
+        if self.layouts.put_off {
+            self.apply_layout();
+        }
     }
 
     /// Starts the queued layout, unless another one is still waiting for its windows.

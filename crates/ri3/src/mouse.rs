@@ -707,12 +707,12 @@ impl Ri3 {
         let (dx, dy) = (delta.x.round() as i32, delta.y.round() as i32);
         let (x, y) = point(location);
         let mut overlays = Vec::new();
-        let mut relayout = false;
+        let (mut relayout, mut moved) = (false, false);
         match &mut drag.kind {
             DragKind::FloatingMove { con, rect } => {
                 if self.tree.exists(*con) {
                     self.tree.floating_drag_to(*con, *rect, dx, dy);
-                    relayout = true;
+                    moved = true;
                 }
             }
             DragKind::FloatingResize { con, rect, corner, proportional } => {
@@ -746,6 +746,8 @@ impl Ri3 {
         self.overlays = overlays;
         if relayout {
             self.apply_layout();
+        } else if moved {
+            self.apply_layout_before_drawing();
         }
         self.needs_redraw = true;
     }

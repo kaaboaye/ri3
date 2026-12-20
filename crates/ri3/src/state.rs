@@ -531,6 +531,7 @@ impl Ri3 {
     }
 
     pub fn scene(&mut self) -> (Scene<'_>, &mut Backend) {
+        self.apply_put_off_layout();
         self.sync_portal_indicators();
         let pointer = self.seat.get_pointer().unwrap().current_location();
         let release_shm = self.backend.releases_shm_early();
