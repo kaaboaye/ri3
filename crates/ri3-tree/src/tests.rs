@@ -1539,3 +1539,31 @@ fn the_output_that_gets_the_focused_workspace_is_first_in_the_roots_focus() {
     assert_eq!(tree.output_of(one), Some(first));
     assert_eq!(tree.get(tree.root).focus.first(), Some(&first));
 }
+
+#[test]
+fn a_monitor_that_takes_two_shown_workspaces_keeps_no_empty_one_hidden() {
+    // Found by tests/fuzz/outputs.py: i3 shows each shown workspace that moves to a new output in turn and closes the one
+    // shown before if it is empty (workspace_move_to_output, i3/src/workspace.c:1133-1159); ri3 kept workspace 1 hidden
+    // and empty. The workspace the old output gets instead comes before the move, as in i3 (workspace.c:1083-1112).
+    let cfg = ri3_config::Config::from_str(
+        "workspace mail output OUT-1\nworkspace 2 output OUT-3\nworkspace 1 output OUT-3 OUT-2\n",
+        "<test>",
+    )
+    .config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    let outputs = [("OUT-1", Rect::new(0, 0, 800, 600)), ("OUT-2", Rect::new(800, 0, 800, 600))];
+    tree.set_outputs(&outputs.map(|(n, r)| (n.to_string(), r)), &Owner::User);
+    tree.add_output("OUT-4", Rect::new(1600, 0, 800, 600), Owner::User);
+    let names = |tree: &Tree, output: &str| -> Vec<String> {
+        let content = tree.output_content(tree.output_by_name(output).unwrap());
+        tree.get(content).nodes.iter().map(|&w| tree.get(w).name().to_string()).collect()
+    };
+    assert_eq!(names(&tree, "OUT-2"), ["1"]);
+    assert_eq!(names(&tree, "OUT-4"), ["2"]);
+    tree.take_events();
+    let three = tree.add_output("OUT-3", Rect::new(0, 600, 800, 600), Owner::User);
+    assert_eq!(names(&tree, "OUT-3"), ["2"]);
+    assert_eq!(tree.get(tree.visible_workspace(three).unwrap()).name(), "2");
+    let changes: Vec<&str> = tree.take_events().iter().filter(|e| e.change != "focus").map(|e| e.change).collect();
+    assert_eq!(changes, ["init", "move", "init", "move", "empty", "unspecified"]);
+}

@@ -621,7 +621,12 @@ impl Tree {
                 continue;
             }
             let displaced = self.get(ws).displaced.as_ref().filter(|d| d.output == name);
-            let was_visible = displaced.is_some_and(|d| d.visible);
+            // One coming back is shown if it was when its output went; one assigned here if it was shown where it was,
+            // as i3's workspace_move_to_output does (i3/src/workspace.c:1133-1136).
+            let was_visible = match displaced {
+                Some(d) => d.visible,
+                None => self.is_visible_workspace(ws),
+            };
             let assigned = self.output_assigned_to(self.get(ws).name(), self.get(ws).num, &owner);
             if displaced.is_none() && assigned != Some(output) {
                 continue;
@@ -634,6 +639,13 @@ impl Tree {
         }
         if let Some(ws) = shown {
             self.show_workspace_on_output(ws);
+        }
+        // What was shown here before and is empty goes, as in i3 (on_remove_child of the previously visible one,
+        // i3/src/workspace.c:1142-1159): no empty workspace stays hidden.
+        for ws in self.get(self.output_content(output)).nodes.clone() {
+            if Some(ws) != focused_ws && !self.is_visible_workspace(ws) && self.workspace_is_empty(ws) {
+                self.close_workspace(ws);
+            }
         }
 
         // Return dock clients that were displaced when this output went away (e.g. a sleeping DisplayPort monitor).
@@ -989,11 +1001,14 @@ impl Tree {
     /// workspace visible and giving the old output a new workspace if it would be left without one.
     fn move_workspace_to_output(&mut self, ws: ConId, output: ConId) {
         let old_output = self.output_of(ws).unwrap();
-        self.transfer_workspace(ws, output);
-        if self.get(self.output_content(old_output)).nodes.is_empty() {
+        // The old output's new workspace first, as in i3 (its `init` before the `move`, i3/src/workspace.c:1083-1112).
+        if self.get(self.output_content(old_output)).nodes.len() == 1 {
             let name = self.free_workspace_name_for(old_output);
             let new_ws = self.create_workspace(&name, old_output);
+            self.transfer_workspace(ws, output);
             self.show_workspace_on_output(new_ws);
+        } else {
+            self.transfer_workspace(ws, output);
         }
     }
 
