@@ -16,7 +16,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | MCP: the agent that gave the feedback (GPT Astra, 9/10 after round 4) tests round 5; what it finds goes here and is fixed, round after round, until the MCP is the best there is. Left: a burst of more than about 400 keys to a browser always waits 2 s for its picture (`renderer_unconfirmed`) unless the agent waits for the result; 5 ms a key is still an assumption; a pointer move that redraws nothing after a real backlog of acks may hold a picture up to 6 s (as before round 4) | Astra's feedback thread | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | proofs in tests/security, to become regression tests |
-| Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors that come and go and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`) are done; left: smithay's `Unknown X11 window associated to wl_surface` (an X11 window gone right after it was paired), bars 1 px short at scale 1.25 (`LayerMap::arrange` rounds), `[criteria] focus prev sibling` gives the keyboard to a window of a hidden workspace (i3 cannot: X11 gives no focus to an unmapped window), i3diff seeds 3672, 3715, 3778, 3958, outputs.py seeds 20020, 20027, 20150 and two scratchpad cases, GTK 4 not covered (not in the dev image) | subagent "łowca błędów 5" (GPT Astra) | next to it the hourly `./health` |
+| Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`, seeds 1–6000), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps` with GTK 3 and 4, Chromium, X11) are done. Next: Wayland protocols fuzzed from a client that sends what a buggy or hostile app could (the security scan left them out): a panic or a hang there takes the whole desktop down | subagent "łowca błędów 6" (GPT-6 Sol, Daybreak) | next to it the hourly `./health` |
 | Next 1, the last operations slower than i3: a layout that resizes windows shown at once (6–8 ms first change, i3 1), foot close, float and open, gtk3-demo float, X11 apps' finished picture; and the new window's black tile when the app takes more than 30 ms (Later) if it has the same cause | subagent "dogonić i3 w ostatnich operacjach" (Opus) | measured anew first; the recording and the efficiency suite before merging |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -79,8 +79,6 @@ tell the developer what to try, remove the worktree.
   Places now wait 5 s for late windows, and the log says which window came back, which is late and which was not recognized.
   A likely cause was found and fixed 2026-12-20: a window an app hid (Thunderbird keeps hidden ones) put the app's
   windows after it one place off, so they came back as new ones. Watch whether it happens again.
-- e2e `restart-apps` lost the keys typed right after a restart in the middle of a drag once, on a busy machine (8 s, the
-  later round into the same window got them); passes alone 3 of 3.
 - A restart sometimes holds the old picture for a whole second instead of 50 ms (`the desktop is back on the monitors
   after=1.02s`): something did not have its contents in time.
 - `second_gpu` failed once in the VM: the new GPU could not be read yet when it was announced.
@@ -144,6 +142,13 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 What the bug hunts left open: bars at scale 1.25 reach the edge (smithay's layer map rounded the output
+  size down where the space rounds up); an X11 window gone right after it was paired, or withdrawn while fullscreen, no
+  longer leaves a pending pairing or its fullscreen state behind (smithay); `[criteria] focus prev sibling` onto a
+  hidden workspace moves the tree's focus as in i3 but gives the keyboard to no hidden window; i3diff seeds up to 6000,
+  outputs.py seeds 20020 and 28573 (workspaces of new monitors in creation order, scratchpad windows rescaled once per
+  output change); GTK 4 in the dev image and in `restart-apps`; a frame that found the GPU taken by another VT while
+  drawing is no warning. `restart-apps` losing keys after a restart during a drag was the test.
 - 2026-12-20 Monitors that come and go, and restarts with real apps (`tests/fuzz/outputs.py`: plugging, unplugging,
   wlr-randr, DPMS, windows, commands and restarts at random, compared with i3 on Xvfb with RandR monitors; e2e
   `restart-apps`: foot, xterm, xfce4-terminal, GTK on Wayland and X11, Chromium, two monitors, restarts with a menu, a
