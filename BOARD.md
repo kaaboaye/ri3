@@ -14,7 +14,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| ri3's own work where it does more than i3 (perf suite `known`): a floating window being dragged (3–4 ms a frame, half of it tree lookups and hashing), moving the mouse (1.6 times Xorg), wakeups while idle | now (Opus) | paired runs against main, recordings |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
 | Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Also forged `XdndEnter/Position/Leave/Drop`, drop targets that vanish and stalled INCR (2026-12-20); not covered: a forged `XdndFinished` after the drop, Xwayland's own memory. The tests that failed in full runs are fixed (see Done); the agent's taking over of control too (2026-12-20); left in Later: three seen once | done | next to it the hourly `./health` |
 
@@ -51,6 +50,10 @@ tell the developer what to try, remove the worktree.
   makes it one: `ri3-msg -t frames` on the developer's monitor. A playing video costs ri3 3 times Xorg's CPU a frame
   (64.5 against 18.9 ms/s): one copy into a texture, the rest protocol; shm buffers cannot be scanned out. A pointer
   crossing windows redraws what the clients redraw on a change of focus (whole windows, as under i3).
+- Moving the mouse costs ri3 and ri3-session about what it costs Xorg (pointer-terminal-1000: 77 against 76 ms a
+  second, the suite's budget is 62): every motion wakes each of them once, and a third of ri3-session's part is its
+  `ppoll` over all its sockets at each event (epoll would mean rewriting its loop). Idle: 2.0 wakeups a second where i3
+  has 0.2; one message of 8 bytes to some client every 10 s or so is not explained yet.
 - A new window that takes longer than 30 ms with its first picture (gtk3-demo in 3–4 % of opens) is shown for a frame
   with an empty tile: since 2026-12-20 in the background color of that app's last picture (white for gtk3-demo), but an
   app's first window gets `client.background`, black by default as in i3.
@@ -131,6 +134,16 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 Dragging and the mouse: a floating window dragged with the mouse is laid out once per picture instead of
+  at every mouse event, and the window under it no longer gets an enter and a leave at every event (i3 grabs the
+  pointer meanwhile); one resized with the mouse waits for the size before. The tree looks containers up without
+  SipHash and no longer searches it for fullscreen windows per window and per mouse event (a layout of 50 windows 530 →
+  15 µs). In the VM, paired with main: drag-floating ri3's own work 140 → 46 ms/s, the terminal's 43 → 1, wakeups 4150
+  → 1140; pointer-terminal 87 → 77 (Xorg 76), pointer-desktop 53 → 35. smithay upgrades only the focused client's
+  pointers at each motion. ri3-bar draws into the buffer it had (idle 2.2 → 2.0 wakeups a second). llvmpipe's time
+  during a drag went up in the VM, but already with the commit that only made look-ups cheaper: not more work (see
+  tests/perf/README.md). The first step of a drag was drawn up to a frame late because its layout was put off: fixed,
+  found with the new drag and resize of `tests/visual/record.py --mouse`.
 - 2026-12-20 Layouts waiting for windows: X11 apps that announce `_NET_WM_SYNC_REQUEST` and never answer no longer
   stay at their old size for half a second at every resize: after one missed answer they are asked but not waited for
   until they answer again (smithay fork; e2e `x11-sync`: 502 → 4–7 ms). A window a layout waits for that draws without
