@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end tests for ri3-agent MCP round 8 (agent-mcp8.sh), what GPT Astra found in round 7.
-RI3_SECTIONS=settled,… runs only those sections. Helpers come from agent_mcp4.py and agent_mcp5.py."""
+RI3_SECTIONS=verify,… runs only those sections. Helpers come from agent_mcp4.py and agent_mcp5.py."""
 
 import os
 import shutil
@@ -15,6 +15,189 @@ from agent_mcp4 import Mcp, check, find_win, wait_for, wanted  # noqa: E402
 
 SESSION = "agent-mcp8"
 WORK = base.WORK
+
+# Astra's form of round 7: a field that takes digits only, up to 12, one whose page stops every key but Enter, one that
+# takes everything, one that formats a phone number; Enters are counted in the title.
+VERIFY_PAGE = """<!doctype html><meta charset=utf-8><title>verify-test 0</title>
+<body style="font:16px sans-serif">
+<p>Enters: <span id=count>0</span></p>
+<p><input aria-label="digits" maxlength="12" inputmode="numeric" style="width:300px"
+   oninput="this.value = this.value.replace(/\\D/g, '')"></p>
+<p><input aria-label="blocked" style="width:300px" onkeydown="if (event.key !== 'Enter') event.preventDefault()"></p>
+<p><input aria-label="free" style="width:300px"></p>
+<p><input aria-label="phone" style="width:300px"
+   oninput="var d = this.value.replace(/\\D/g, '').slice(0, 10);
+            this.value = d.length > 6 ? '(' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6) : d"></p>
+<script>
+document.addEventListener('keydown', function (e) {
+  if (e.key !== 'Enter') return;
+  var c = document.getElementById('count');
+  c.textContent = String(+c.textContent + 1);
+  document.title = 'verify-test ' + c.textContent;
+});
+</script>"""
+
+
+def verify(mcp):
+    """Return after text, and set_text, check that the field shows exactly the text, unless verify: "formatted" lets a
+    field format it (round 7: letters and digits alone were compared, so 12,34 passed for 1234, -27.50 for 2750, a
+    character past maxlength for nothing, and !?! for an empty field, and Enter was pressed). Every check says how it
+    came out (verified)."""
+    print("== verify: exact by default, formatted when asked, said in verified")
+    win = r5.open_page(mcp, VERIFY_PAGE, "verify-test", "digits")
+    enters = {"n": 0}
+
+    def title():
+        return base.title_of(mcp, win)
+
+    def no_enter(what):
+        time.sleep(0.3)
+        check(f"{what}: no Enter", title(), f"verify-test {enters['n']} - Chromium")
+
+    def one_enter(what):
+        enters["n"] += 1
+        want = f"verify-test {enters['n']} - Chromium"
+        check(f"{what}: Enter", wait_for(lambda: title() == want, 5) or title(), True)
+
+    def emptied(name):
+        r = mcp.call("batch", screenshot=False, actions=[
+            {"action": "focus_element", "name": name, "document": True}, {"action": "key", "text": "ctrl+a"},
+            {"action": "key", "text": "BackSpace"},
+            {"action": "wait_for_value", "name": name, "document": True, "equals": "", "timeout": 5}])
+        check(f"{name} emptied", r.get("success"), True)
+
+    # type and Return into the field of digits: what it dropped changes the value.
+    for typed, shows in (("12,34", "1234"), ("-27.50", "2750"), ("123456789012!", "123456789012")):
+        for mode in (None, "formatted"):
+            emptied("digits")
+            step = {"action": "type", "text": typed}
+            if mode:
+                step["verify"] = mode
+            r = mcp.call("batch", screenshot=False, actions=[step, {"action": "key", "text": "Return"}])
+            print(f"     {typed} ({mode or 'default'}): {r.get('code')} {r.get('error', '')[:160]}")
+            check(f"type {typed} ({mode or 'default'}) and Return: text_unconfirmed at Return",
+                  (r.get("code"), r.get("failed_at")), ("text_unconfirmed", 1))
+            check(f"the field has {shows}",
+                  mcp.call("wait_for_value", name="digits", document=True, equals=shows, timeout=2).get("success"), True)
+            no_enter(f"{typed} ({mode or 'default'})")
+        emptied("digits")
+        r = mcp.call("type", text=typed + "\n")
+        check(f"{typed} with a line end: text_unconfirmed", (r.get("success"), r.get("code")), (False, "text_unconfirmed"))
+        no_enter(f"{typed} with a line end")
+    # What the field takes as it is.
+    emptied("digits")
+    r = mcp.call("type", text="2750\n")
+    check("2750 with a line end into the field of digits: verified exact", (r.get("success"), r.get("verified")),
+          (True, "exact"))
+    one_enter("2750")
+
+    # set_text !?! into a field whose page stops the keys: empty, which has the same letters and digits as !?!.
+    for mode in (None, "formatted"):
+        extra = {"verify": mode} if mode else {}
+        r = mcp.call("set_text", name="blocked", text="!?!", document=True, **extra)
+        print(f"     set_text !?! ({mode or 'default'}): {r}")
+        check(f"set_text !?! into the blocked field ({mode or 'default'}): text_unconfirmed",
+              (r.get("success"), r.get("code")), (False, "text_unconfirmed"))
+        r = mcp.call("key", text="Return")
+        check("Return after it: text_unconfirmed", r.get("code"), "text_unconfirmed")
+        no_enter(f"set_text !?! ({mode or 'default'})")
+        r = mcp.call("batch", screenshot=False, actions=[
+            {"action": "set_text", "name": "blocked", "text": "!?!", "document": True, **extra},
+            {"action": "key", "text": "Return"}])
+        check("in a batch: stops at set_text", (r.get("code"), r.get("failed_at")), ("text_unconfirmed", 0))
+        no_enter(f"batch set_text !?! ({mode or 'default'})")
+
+    # A field that formats a phone number: only with verify: "formatted".
+    r = mcp.call("set_text", name="phone", text="1234567890", document=True)
+    check("set_text into the phone field, by default: text_unconfirmed", (r.get("success"), r.get("code")),
+          (False, "text_unconfirmed"))
+    check("which says what the field shows", "(123) 456-7890" in r.get("error", ""), True)
+    r = mcp.call("set_text", name="phone", text="1234567890", document=True, verify="formatted")
+    check("with verify: formatted: verified formatted", (r.get("success"), r.get("verified")), (True, "formatted"))
+    r = mcp.call("key", text="Return")
+    check("Return after it: verified formatted", (r.get("success"), r.get("verified")), (True, "formatted"))
+    one_enter("set_text into the phone field, formatted")
+    emptied("phone")
+    r = mcp.call("batch", screenshot=False, actions=[{"action": "type", "text": "9876543210"},
+                                                     {"action": "key", "text": "Return"}])
+    check("type into the phone field and Return, by default: text_unconfirmed", (r.get("code"), r.get("failed_at")),
+          ("text_unconfirmed", 1))
+    no_enter("type into the phone field")
+    emptied("phone")
+    r = mcp.call("batch", screenshot=False, actions=[{"action": "type", "text": "9876543210", "verify": "formatted"},
+                                                     {"action": "key", "text": "Return"}])
+    check("with verify: formatted", (r.get("success"), r.get("code")), (True, None))
+    check("and a compact batch keeps what was not exact",
+          [(x.get("action"), x.get("verified")) for x in r.get("results", [])], [("key", "formatted")])
+    one_enter("type into the phone field, formatted")
+
+    # What takes the text as it is says so.
+    r = mcp.call("set_text", name="free", text="Zażółć 123", document=True)
+    check("set_text into the free field: verified exact", (r.get("success"), r.get("verified")), (True, "exact"))
+    r = mcp.call("key", text="Return")
+    check("Return after it: verified exact", (r.get("success"), r.get("verified")), (True, "exact"))
+    one_enter("set_text into the free field")
+    r = mcp.call("batch", screenshot=False, compact=False, actions=[
+        {"action": "focus_element", "name": "free", "document": True}, {"action": "key", "text": "End"},
+        {"action": "type", "text": ", -27.50!"}, {"action": "key", "text": "Return"}])
+    check("type and Return into it: verified exact",
+          (r.get("success"), (r.get("results") or [{}])[-1].get("verified")), (True, "exact"))
+    one_enter("type into the free field")
+    check("which has it all",
+          mcp.call("wait_for_value", name="free", equals="Zażółć 123, -27.50!", timeout=5).get("success"), True)
+
+    # verify: false checks nothing and says so.
+    r = mcp.call("set_text", name="digits", text="12,34", document=True, verify=False)
+    check("set_text with verify: false: verified skipped", (r.get("success"), r.get("verified")), (True, "skipped"))
+    emptied("digits")
+    r = mcp.call("type", text="12,34\n", verify=False)
+    check("type with verify: false and a line end: verified skipped", (r.get("success"), r.get("verified")),
+          (True, "skipped"))
+    one_enter("type with verify: false")
+    for bad in ("loose", 1):
+        r = mcp.call("set_text", name="free", text="x", document=True, verify=bad)
+        check(f"verify {bad!r}: invalid_params", r.get("code"), "invalid_params")
+        r = mcp.call("batch", screenshot=False, actions=[{"action": "type", "text": "x", "verify": bad}])
+        check(f"type in a batch with verify {bad!r}: invalid_params, nothing done", (r.get("code"), r.get("done")),
+              ("invalid_params", 0))
+    mcp.call("i3_command", command=f"[con_id={win}] kill")
+    wait_for(lambda: find_win(mcp, contains="verify-test") is None, 10)
+
+
+PAGE_ONE = "<!doctype html><meta charset=utf-8><title>address-one</title><p>one</p>"
+PAGE_TWO = "<!doctype html><meta charset=utf-8><title>address-two</title><p>two</p>"
+
+
+def address(mcp):
+    """The address bar completes what is typed with a suggestion after it, selected: Return takes it, as it does for a
+    person, and that counts as exact (round 7 let any field do that; now only the browser's own controls)."""
+    print("== address: the address bar's completion")
+    url_one = base.serve(PAGE_ONE)
+    win = r5.open_page(mcp, PAGE_TWO, "address-two", "two")
+    # Typed once, so that Chromium completes it; a fresh Chromium takes keys only after a click.
+    r = mcp.call("batch", screenshot=False, actions=[
+        {"action": "left_click", "coordinate": [640, 500]}, {"action": "key", "text": "ctrl+l"}, {"action": "type", "text": url_one + "\n"},
+        {"action": "wait_for_window", "title": "address-one - Chromium", "timeout": 10}])
+    check("to page one by its address", (r.get("success"), r.get("code")), (True, None))
+    # Part of its port: only the completion makes it an address that opens.
+    prefix = url_one.removeprefix("http://")[:-3]
+    completed = 0
+    for i in range(3):
+        mcp.call("batch", screenshot=False, actions=[{"action": "key", "text": "ctrl+l"},
+                                                     {"action": "type", "text": "about:blank\n"}])
+        r = mcp.call("batch", screenshot=False, actions=[{"action": "key", "text": "ctrl+l"},
+                                                         {"action": "type", "text": prefix}])
+        check(f"{i}: Ctrl+L and part of the address", r.get("success"), True)
+        bar = [e.get("text") or e.get("value") for e in mcp.call("elements", role="entry").get("elements", [])]
+        r = mcp.call("key", text="Return")
+        print(f"     {i}: {prefix!r} shows {bar}: {r}")
+        check(f"{i}: Return after the completed address: verified exact", (r.get("success"), r.get("verified")),
+              (True, "exact"))
+        completed += wait_for(lambda: find_win(mcp, title="address-one - Chromium") is not None, 10)
+    check("and it went to page one", completed, 3)
+    mcp.call("i3_command", command=f"[con_id={win}] kill")
+    wait_for(lambda: find_win(mcp, contains="address-") is None, 10)
+
 
 LOGIN_PAGE = """<!doctype html><meta charset=utf-8><title>login-test</title>
 <body style="font:16px sans-serif"><p><input aria-label="user" style="width:300px"></p>
@@ -78,7 +261,7 @@ def main():
         check("session starts", started.get("success"), True)
         if not started.get("success"):
             return
-        for name, section in [("settled", settled)]:
+        for name, section in [("verify", verify), ("address", address), ("settled", settled)]:
             if wanted(name):
                 try:
                     t0 = time.monotonic()

@@ -112,11 +112,20 @@ step in. It looks the same to you whatever they do with that window, also while 
   after opening a heavy dialog. Return right after `type` (a `key` Return or a line end at the end of the text) does
   that on its own in dialogs: GTK's file chooser ignores Return for ~0.2 s after a name was typed. In a browser it waits
   until the text field with the focus shows exactly what it should then (at most 2 s): what it had before with the text
-  in place of its selection or at its text cursor, or what `set_text` set (a field that formats what it takes, like a
-  phone number, counts by its letters and digits, and a suggestion the address bar completes after the text, selected,
-  is fine). If it does not, Return is not pressed and it fails with `text_unconfirmed`: the keys went elsewhere, or the
-  field did not take all of them (`maxlength`, a page that stops keys) or changed them. A full field that dropped
-  `123` does not count as showing it because it has `123` already. Look, and type it again. After
+  in place of its selection or at its text cursor, or what `set_text` set; in the address bar also with a suggestion it
+  completed after the text, selected (Return takes it, as it does for you). If it does not, Return is not pressed and
+  it fails with `text_unconfirmed`, saying what the field shows: the keys went elsewhere, or the field did not take all
+  of them or changed them. A field of digits only that dropped the comma of `12,34` or the sign and point of `-27.50`,
+  one with `maxlength` that dropped the last character, or a page that stops keys: all refused. A full field that
+  dropped `123` does not count as showing it because it has `123` already. Look, and type it again as the field takes
+  it. A field that formats what it takes (a phone number `(123) 456-7890` from `1234567890`, a card number in groups)
+  passes only with `"verify": "formatted"` on the `type` (or `set_text`): it may add spaces, brackets, and separators
+  (`- . , / :`) between letters or digits, and change their case, but every character typed has to be there in its
+  order, so type the digits without separators. `"verify": false` does not check at all. What pressed Return says how
+  the field was checked in `verified`: `exact`, `formatted`, `contains` (the focus came to the field only while typing,
+  so what it had before is not known: it contains the text), `unreadable` (there was no text to read, e.g. keys a page
+  takes itself, or a window a secret was typed into: not checked) or `skipped` (`verify: false`); outside a browser
+  there is none. A compact batch keeps such a step in `results` unless it was `exact` or `skipped`. After
   many keys into a browser it also waits for its renderer as a picture does (below, at most 2 s); if that was not enough
   it says `"renderer_unconfirmed": true`, and the next picture does too, at once: the 2 s are for those keys, whoever
   waited them out (`wait_for_idle` or a picture), and only keys after them are waited for anew.
@@ -163,11 +172,13 @@ step in. It looks the same to you whatever they do with that window, also while 
   where it has to type, go on only once the accessibility tree shows the focus on that element: a disabled one is
   refused with `disabled` (also by `click_element` and `select_option`), one that takes no focus with `not_focusable`,
   and one whose focus does not show within a second with `focus_unconfirmed`. No key is sent then, so a `type` after
-  `focus_element` in a batch never goes into another field. `set_text` then checks that the field shows the text (a few
-  milliseconds; formatted counts by letters and digits) and fails with `text_unconfirmed` where it does not, also past
-  `maxlength` or where the page stops the keys, and Return right after it is refused then as well; where the field's
-  text cannot be read it says `"verified": false`, and `"verify": false` skips the check (a field that shows what it
-  takes differently, like a date picker). `select_option` chooses an
+  `focus_element` in a batch never goes into another field. `set_text` then checks that the field shows exactly the
+  text (a few milliseconds) and fails with `text_unconfirmed` where it does not, saying what the field shows: past
+  `maxlength`, a field of digits only that dropped a comma or a sign, a page that stops the keys (`!?!` left it empty);
+  Return right after it is refused then as well. Its reply says how it was checked: `"verified": "exact"`,
+  `"formatted"` (with `"verify": "formatted"`, for a field that formats what it takes, as for Return above),
+  `"unreadable"` (the field's text cannot be read: not checked) or `"skipped"` (`"verify": false`, for a field that
+  shows what it takes differently, like a date picker). `select_option` chooses an
   option of a dropdown (`<select>`, a GTK combo box) or list by `option` (its name) or `option_index`, without opening
   it, and checks that the list shows it; a disabled option (`<option disabled>`) is refused at once with `disabled`,
   and nothing changes. `scroll_into_view` scrolls until an element is on the screen and gives its

@@ -61,7 +61,9 @@ actions (coordinates are pixels of the session's screenshots):
   focus_element [ID] [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document]
                                        focus an element from the accessibility tree
   set_text [ID TEXT] [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document] --text TEXT
-                                       set text in a non-password editable field
+           [--verify exact|formatted|false]
+                                       set text in a non-password editable field; it has to show exactly the text (or
+                                       formatted: spaces, brackets, separators added, nothing dropped)
   session_status                       who is in control, the screen size, the focused window, how still the picture is
   wait_for_control [SECONDS]           wait until the user is no longer in control (default 60 s)
   wait_for_window [--window-id ID] [--title T] [--app-id A] [--regex] [--focused] [--timeout S]
@@ -214,6 +216,14 @@ fn parse_selector_args(args: &[String], needs_text: bool) -> Option<Value> {
             }
             "--text" if needs_text => {
                 p["text"] = json!(args.get(i + 1)?);
+                i += 2;
+            }
+            "--verify" if needs_text => {
+                p["verify"] = match args.get(i + 1)?.as_str() {
+                    "false" => json!(false),
+                    mode @ ("exact" | "formatted") => json!(mode),
+                    _ => return None,
+                };
                 i += 2;
             }
             "--document" => {

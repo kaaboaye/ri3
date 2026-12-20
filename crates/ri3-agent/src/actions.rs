@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::a11y::{FieldExpectation, FieldSnapshot};
+use crate::a11y::{FieldExpectation, FieldSnapshot, Verify};
 use crate::session::{Failure, Reply, to_session};
 
 /// Pause before screenshots so the previous action's result is on screen.
@@ -57,6 +57,8 @@ thread_local! {
     static SUBMIT_MAY_FOLLOW: Cell<bool> = const { Cell::new(true) };
     /// What the `type` running now leaves in its field, for [`EXPECTED`] once it succeeded.
     static TYPING_EXPECTED: std::cell::RefCell<Option<FieldExpectation>> = const { std::cell::RefCell::new(None) };
+    /// How Return checks the field after the text: `verify` of the last `type` or `set_text`.
+    static VERIFY: Cell<Verify> = const { Cell::new(Verify::Exact) };
 }
 
 /// Actions that give the apps input. A batch with some ends when the apps took it all (see `sync`).
@@ -95,6 +97,21 @@ fn click() -> Value {
 
 fn at() -> Value {
     json!({ "coordinate": coordinate("[x, y] in screenshot pixels") })
+}
+
+/// `verify` of `set_text` and `type`: how the field is checked (see `a11y::Verify`).
+fn verify_param(what: &str) -> Value {
+    json!({
+        "enum": [true, false, "exact", "formatted"],
+        "description": format!(
+            "how {what} the text: true or \"exact\" (default): exactly, so that a field that dropped a character \
+             (12,34 → 1234, -27.50 → 2750, one past maxlength) fails with text_unconfirmed; \"formatted\" for a field \
+             that formats what it takes: it may add spaces, brackets, and separators (- . , / :) between letters or \
+             digits, and change their case ((123) 456-7890 for 1234567890), but every character typed has to be there \
+             in its order, so type the digits without separators; false: not at all (verified: skipped), for a field \
+             that shows what it takes differently (a date picker)"
+        ),
+    })
 }
 
 fn settle_param() -> Value {
@@ -180,11 +197,16 @@ pub const ACTIONS: &[Action] = &[
                       characters the layout lacks with x11_unsupported, nothing typed. Line ends and tabs press Return and Tab. Give text, or from_command for a secret: the program's output \
                       is typed but never shown to you, and only where expect_domain, expect_url or expect_window says. \
                       Right after a shortcut into a browser (Ctrl+L) it waits until the browser acted on it; Return right \
-                      after typing into a browser's text field waits until the field shows exactly what it had with the \
-                      text in place of its selection, else it fails with text_unconfirmed and Return is not pressed \
-                      (maxlength, a page that stops keys).",
+                      after typing into a browser's text field (a line end at the end of text, or key Return after it) \
+                      waits until the field shows exactly what it had with the text in place of its selection (the \
+                      address bar may complete it with a suggestion after it, selected), else it fails with \
+                      text_unconfirmed and Return is not pressed (a field that drops characters: maxlength, digits \
+                      only, a page that stops keys). The reply of what pressed Return says how the field was checked: \
+                      verified exact, formatted, contains (the focus came to the field while typing: it contains the \
+                      text), unreadable (no text to read; not checked) or skipped.",
         params: || json!({
             "text": { "type": "string" },
+            "verify": verify_param("Return after the text checks that the browser's text field shows"),
             "from_command": {
                 "type": "array",
                 "items": { "type": "string" },
@@ -307,19 +329,16 @@ pub const ACTIONS: &[Action] = &[
                       focus + select-all + type where EditableText is unavailable, only once the tree shows the focus \
                       on the field). A disabled field is refused with disabled, one that does not take the focus with \
                       not_focusable or focus_unconfirmed; no key is sent then. Then it checks that the field shows \
-                      the text (a few ms; a field that formats it, like a phone number, counts by its letters and \
-                      digits) and fails with text_unconfirmed where it does not (maxlength, a page that stops keys): \
-                      Return right after it is not pressed then either. Refuses password fields: use focus_element and \
+                      exactly the text (a few ms) and fails with text_unconfirmed where it does not (a field that drops \
+                      characters: maxlength, digits only, a page that stops keys; one that formats it, like a phone \
+                      number, passes with verify: \"formatted\"): Return right after it is not pressed then either. \
+                      The reply says how it was checked: verified exact, formatted, unreadable (its text cannot be \
+                      read; not checked) or skipped (verify: false). Refuses password fields: use focus_element and \
                       type with from_command and expect_domain for secrets.",
         params: || {
             let mut p = element_selector();
             p["text"] = json!({ "type": "string", "description": "new text for the field (never pass secrets here)" });
-            p["verify"] = json!({
-                "type": "boolean",
-                "description": "default true: fail with text_unconfirmed if the field does not show the text afterwards \
-                                (\"verified\": false in the reply where its text cannot be read); false for a field that \
-                                shows what it takes differently (a date picker)",
-            });
+            p["verify"] = verify_param("checks that the field shows");
             p
         },
         required: &["text"],
@@ -537,7 +556,8 @@ fn only_confirms(name: &str, result: &Value) -> bool {
         // `idle: false`: Return after typing went without the dialog being idle; `renderer_unconfirmed`: a browser may
         // still work through many keys.
         "wait_for_idle" => result["idle"] != false && result["renderer_unconfirmed"] != true,
-        _ => INPUT.contains(&name),
+        // Return after text whose field was not shown exactly as asked (or could not be read).
+        _ => INPUT.contains(&name) && !matches!(result["verified"].as_str(), Some("formatted" | "contains" | "unreadable")),
     }
 }
 
@@ -560,6 +580,7 @@ pub fn run(session: &str, name: &str, params: &Value) -> Reply {
         && let Some(expected) = crate::a11y::SET_EXPECTATION.take()
     {
         TYPED_TEXT.with_borrow_mut(|text| text.clone_from(&expected.value));
+        VERIFY.set(expected.verify);
         EXPECTED.set(Some(expected));
         TYPED.set(true);
         SHORTCUT.set(false);
@@ -588,6 +609,9 @@ pub fn run(session: &str, name: &str, params: &Value) -> Reply {
             None => text.clear(),
         });
         EXPECTED.set(if plain { TYPING_EXPECTED.take() } else { None });
+        if plain {
+            VERIFY.set(Verify::from_param(&params["verify"]).unwrap_or_default());
+        }
         TYPED.set(typed);
         SHORTCUT.set(name == "key" && ok && is_shortcut(params["text"].as_str().unwrap_or("")));
     }
@@ -637,6 +661,7 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
             }
             let guard = TypeGuard::from_params(params);
             let text = params["text"].as_str().ok_or("type needs text or from_command")?;
+            let verify = Verify::from_param(&params["verify"]).map_err(|e| Failure::new("invalid_params", e))?;
             if SHORTCUT.get() {
                 let waited = shortcut_guard(session)?;
                 if waited["success"] != true {
@@ -647,22 +672,24 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
             let submits = text.trim_end_matches(['\n', '\r']).len() < text.len();
             let before = match EXPECTED.with_borrow(Clone::clone).filter(|_| TYPED.get()) {
                 Some(expected) => Some(FieldBefore::Typed(expected)),
-                None if submits || SUBMIT_MAY_FOLLOW.get() => {
+                None if verify != Verify::Off && (submits || SUBMIT_MAY_FOLLOW.get()) => {
                     crate::a11y::browser_field_snapshot(session).map(FieldBefore::Unchanged)
                 }
                 None => None,
             };
-            type_submitting(session, text, guard, before)
+            type_submitting(session, text, guard, before, verify)
         }
         "key" if is_submit(params["text"].as_str().unwrap_or("")) && TYPED.get() => {
             let typed = TYPED_TEXT.with_borrow(Clone::clone);
             let expected = EXPECTED.with_borrow(Clone::clone);
-            let guard = submit_guard(session, &typed, expected.as_ref())?;
+            let guard = submit_guard(session, &typed, expected.as_ref(), VERIFY.get())?;
             if guard["success"] != true {
                 return Ok(guard);
             }
             request["action"] = json!(name);
-            to_session(session, request)
+            let mut reply = to_session(session, request)?;
+            with_verified(&mut reply, &guard);
+            Ok(reply)
         }
         "launch" => {
             request["action"] = json!("launch");
@@ -749,17 +776,34 @@ fn is_submit(combo: &str) -> bool {
 /// pressed and it fails with `text_unconfirmed`, as the keys went elsewhere (round 6: after Ctrl+L into the page's
 /// field, as Chromium gives the address bar the focus only once its page let the shortcut pass), and Return would submit
 /// what is there. A window that went away fails it too.
-fn submit_guard(session: &str, typed: &str, expected: Option<&FieldExpectation>) -> Reply {
+///
+/// `verify` says how (see `a11y::Verify`), and the reply how it came out (`verified`, see `a11y::Verified`; none outside
+/// a browser, where only the wait for a dialog was done).
+fn submit_guard(session: &str, typed: &str, expected: Option<&FieldExpectation>, verify: Verify) -> Reply {
     let reply = to_session(session, json!({ "action": "wait_for_idle", "submit": true, "timeout": SUBMIT_PATIENCE }))?;
     if matches!(reply["code"].as_str(), Some("window_gone" | "user_in_control")) {
         return Ok(reply);
     }
-    if (!typed.is_empty() || expected.is_some())
-        && let Err(failure) = crate::a11y::browser_field_shows(session, typed, expected, BROWSER_SUBMIT_PATIENCE)
-    {
-        return Ok(failure.reply());
+    if verify == Verify::Off {
+        return Ok(json!({ "success": true, "verified": crate::a11y::Verified::Skipped.as_str() }));
     }
-    Ok(json!({ "success": true }))
+    if typed.is_empty() && expected.is_none() {
+        return Ok(json!({ "success": true }));
+    }
+    match crate::a11y::browser_field_shows(session, typed, expected, verify, BROWSER_SUBMIT_PATIENCE) {
+        Ok(Some(verified)) => Ok(json!({ "success": true, "verified": verified.as_str() })),
+        Ok(None) => Ok(json!({ "success": true })),
+        Err(failure) => Ok(failure.reply()),
+    }
+}
+
+/// Says in `reply` how the field was checked before Return (`verified` of [`submit_guard`]'s reply), where it succeeded.
+fn with_verified(reply: &mut Value, guard: &Value) {
+    if reply["success"] == true
+        && let Some(verified) = guard.get("verified")
+    {
+        reply["verified"] = verified.clone();
+    }
 }
 
 /// A browser's text field before `type`: as it was read, or as text typed right before left it.
@@ -769,11 +813,11 @@ enum FieldBefore {
 }
 
 impl FieldBefore {
-    /// The field once it took `typed` (without line ends or tabs).
-    fn then(&self, typed: &str) -> FieldExpectation {
+    /// The field once it took `typed` (without line ends or tabs), checked as `verify` says.
+    fn then(&self, typed: &str, verify: Verify) -> FieldExpectation {
         match self {
-            FieldBefore::Unchanged(snapshot) => snapshot.typed(typed),
-            FieldBefore::Typed(expected) => expected.then(typed),
+            FieldBefore::Unchanged(snapshot) => snapshot.typed(typed, verify),
+            FieldBefore::Typed(expected) => expected.then(typed, verify),
         }
     }
 }
@@ -865,18 +909,24 @@ fn copy_guard_fields(from: &Value, to: &mut Value) {
     }
 }
 
-/// Types text; a line end at its end submits it, so it waits for the app first (see [`submit_guard`]). `before`: the
-/// browser's text field before it, where known.
-fn type_submitting(session: &str, text: &str, mut guard: TypeGuard, before: Option<FieldBefore>) -> Reply {
+/// Types text; a line end at its end submits it, so it waits for the app first and checks the field as `verify` says
+/// (see [`submit_guard`]). `before`: the browser's text field before it, where known.
+fn type_submitting(
+    session: &str,
+    text: &str,
+    mut guard: TypeGuard,
+    before: Option<FieldBefore>,
+    verify: Verify,
+) -> Reply {
     let text = text.replace("\r\n", "\n");
     let Some(line) = text.strip_suffix('\n').filter(|line| !line.is_empty() && !line.ends_with('\n')) else {
         // After a line end or a tab the focus may be elsewhere, and the field has changed: nothing is known then.
-        let expected = before.filter(|_| !text.contains(['\n', '\r', '\t'])).map(|before| before.then(&text));
+        let expected = before.filter(|_| !text.contains(['\n', '\r', '\t'])).map(|before| before.then(&text, verify));
         let reply = type_text_with_guard(session, &text, guard)?;
         TYPING_EXPECTED.set(expected);
         return Ok(reply);
     };
-    let expected = before.filter(|_| !line.contains(['\n', '\r', '\t'])).map(|before| before.then(line));
+    let expected = before.filter(|_| !line.contains(['\n', '\r', '\t'])).map(|before| before.then(line, verify));
     // Kept where Return is not pressed (see `run`).
     TYPING_EXPECTED.set(expected.clone());
     let mut reply = type_text_with_guard(session, line, guard)?;
@@ -899,7 +949,7 @@ fn type_submitting(session: &str, text: &str, mut guard: TypeGuard, before: Opti
     if let Some(at) = typed.rfind(['\n', '\r', '\t']) {
         typed.drain(..=at);
     }
-    let submit = submit_guard(session, &typed, expected.as_ref())?;
+    let submit = submit_guard(session, &typed, expected.as_ref(), verify)?;
     if submit["success"] != true {
         return Ok(submit);
     }
@@ -911,6 +961,7 @@ fn type_submitting(session: &str, text: &str, mut guard: TypeGuard, before: Opti
     {
         ret["_focused"] = focused;
     }
+    with_verified(&mut ret, &submit);
     Ok(ret)
 }
 
@@ -1408,6 +1459,7 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
                 let Some(text) = action["text"].as_str() else {
                     return Err("type needs text or from_command".into());
                 };
+                Verify::from_param(&action["verify"])?;
                 if let Some(c) = text.chars().find(|&c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
                     return Err(format!("cannot type the control character U+{:04X}; use the key action for keys", c as u32));
                 }
@@ -1517,7 +1569,7 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
                 if action.get("from_command").is_some() {
                     return Err("set_text does not accept from_command".into());
                 }
-                check_booleans(action, &["verify"])?;
+                Verify::from_param(&action["verify"])?;
             }
             let has_id = action["id"].as_str().is_some_and(|s| !s.trim().is_empty());
             let has_role = action["role"].as_str().is_some_and(|s| !s.trim().is_empty());

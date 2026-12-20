@@ -222,7 +222,7 @@ def enter(mcp):
 
     # What fields take goes on as before.
     r = mcp.call("set_text", name="free", text="Zażółć 123", document=True)
-    check("set_text into the free field", (r.get("success"), r.get("verified")), (True, None))
+    check("set_text into the free field", (r.get("success"), r.get("verified")), (True, "exact"))
     r = mcp.call("key", text="Return")
     check("Return after it", r.get("success"), True)
     one_enter("set_text into the free field")
@@ -238,11 +238,12 @@ def enter(mcp):
         {"action": "type", "text": "new\n"}])
     check("over a selection with a line end", (r.get("success"), r.get("code")), (True, None))
     one_enter("over a selection")
-    r = mcp.call("set_text", name="phone", text="1234567890", document=True)
+    # A field that formats what it takes: with verify: "formatted" since round 8.
+    r = mcp.call("set_text", name="phone", text="1234567890", document=True, verify="formatted")
     check("set_text into the phone field, which formats it", (r.get("success"), r.get("code")), (True, None))
     focus_end("phone")
     r = mcp.call("batch", screenshot=False, actions=[{"action": "key", "text": "ctrl+a"},
-                                                     {"action": "type", "text": "9876543210"},
+                                                     {"action": "type", "text": "9876543210", "verify": "formatted"},
                                                      {"action": "key", "text": "Return"}])
     check("type into the phone field and Return", (r.get("success"), r.get("code")), (True, None))
     one_enter("the phone field")

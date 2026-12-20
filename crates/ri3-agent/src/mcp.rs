@@ -171,11 +171,14 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                      wait_for_change (always with a region), wait_for_idle, wait_for_element, wait_for_value and wait_for_state inside \
                      the batch. focus_element and set_text succeed only once the focus is on the element, and fail with \
                      disabled, not_focusable or focus_unconfirmed without a key sent; set_text then checks the field \
-                     shows the text (else text_unconfirmed). Input goes at the pace of the app, \
+                     shows exactly the text (else text_unconfirmed). Input goes at the pace of the app, \
                      typing right after a shortcut into a browser (Ctrl+L) waits until it acted on it, and Return right \
                      after typing waits until a dialog is ready for it, and in a browser until its text field shows \
                      exactly what it had with the text in place of its selection, or what set_text set (else \
-                     text_unconfirmed, no Return: maxlength, a page that stops keys). Screenshots report input_acked, settled, settle_reason (when unsettled) and waited_ms; \
+                     text_unconfirmed, no Return: a field that dropped a character, like 1234 for 12,34, maxlength, a \
+                     page that stops keys); verify: \"formatted\" on type or set_text lets a field format it (a phone \
+                     number: spaces, brackets, separators added, nothing dropped), verify: false skips it, and set_text \
+                     and what pressed Return say verified: exact, formatted, contains, unreadable or skipped. Screenshots report input_acked, settled, settle_reason (only when unsettled) and waited_ms; \
                      settled: true only with confidence: typed text is checked in the browser field, and other keys \
                      into a browser, whose renderer may still be busy with them, count as taken 5 ms a key later: the \
                      picture (and wait_for_idle) waits for that up to 2 s, once for the same keys, else says \
