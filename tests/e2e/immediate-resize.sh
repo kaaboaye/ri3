@@ -6,14 +6,18 @@
 # Needs RI3_LAYOUT_TIMEOUT_MS=4000, so that waiting would show, also on a busy machine.
 M=/src/target/debug/ri3-msg
 SHOT=/src/target/e2e/immediate-resize.png
+NEXT=/src/target/e2e/immediate-resize-next.png
 fails=0
 check() { # description got want
     if [ "$2" = "$3" ]; then echo "ok   $1: $2"; else echo "FAIL $1: got '$2', want '$3'"; fails=$((fails + 1)); fi
 }
-# Where the focused (right) window's titlebar starts on screen, by its background color.
+shot() { /src/target/debug/ri3-agent user-screenshot -o "$1" >/dev/null; }
+# Where the focused (right) window's titlebar starts in a picture, by its background color.
+row() { python3 /src/tests/e2e/png.py "$1" row 18 285577; }
+# The same on the screen now.
 split() {
-    /src/target/debug/ri3-agent user-screenshot -o $SHOT >/dev/null
-    python3 /src/tests/e2e/png.py $SHOT row 18 285577
+    shot $SHOT
+    row $SHOT
 }
 
 pixel() { # X Y, after `split`
@@ -29,12 +33,19 @@ check "two windows side by side" "$(split)" 641
 
 kill -STOP $LEFT
 $M 'resize set width 75 ppt' >/dev/null
+start=$(date +%s%3N)
 sleep 0.3
-check "the layout does not wait for a hung window" "$(split)" 321
-check "its old contents are cut off at its place" "$(pixel 317 400) $(pixel 319 400) $(pixel 321 400)" "242424 222222 285577"
+shot $SHOT
+# The next one at once, and the pictures read after it: the hung window is waited for at most 4 s from the first one,
+# and reading a picture takes a quarter of a second here, much more on a busy machine.
 $M 'resize set width 25 ppt' >/dev/null
 sleep 0.3
-check "the next layout waits for it to draw the one before" "$(split)" 321
+shot $NEXT
+shown=$(date +%s%3N)
+check "the layout does not wait for a hung window" "$(row $SHOT)" 321
+check "its old contents are cut off at its place" "$(pixel 317 400) $(pixel 319 400) $(pixel 321 400)" "242424 222222 285577"
+check "the next layout waits for it to draw the one before" "$(row $NEXT)" 321
+echo "     the second picture $((shown - start)) ms after the first resize, reading them $(($(date +%s%3N) - shown)) ms" >&2
 sleep 4
 check "but not longer than a layout waits for a window" "$(split)" 961
 check "its background fills the rest of its place" "$(pixel 800 400) $(pixel 957 715)" "242424 242424"
