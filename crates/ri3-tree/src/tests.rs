@@ -1580,3 +1580,28 @@ fn the_workspace_an_output_gets_for_its_last_one_has_a_number_of_its_own() {
     tree.add_output("OUT-2", Rect::new(800, 0, 1080, 1920), Owner::User);
     assert_eq!(tree.get(tree.visible_workspace(one).unwrap()).name(), "1");
 }
+
+#[test]
+fn a_floating_window_in_a_stacked_container_keeps_its_size_when_it_draws_it() {
+    // Found by tests/fuzz/outputs.py: the floating container followed what the window drew plus its border, without the
+    // stack's header above it, so each answer to a size made it one header smaller (40 configures within a step).
+    let (mut tree, _) = tree_with_output();
+    let w = tree.manage(window(1));
+    tree.manage(window(2));
+    tree.run_command_str("[title=\"^w1$\"] focus", &Owner::User);
+    // It has drawn already, so it keeps the size it had (not one it chooses).
+    tree.window_drew(w, 500, 600);
+    tree.run_command_str("floating toggle", &Owner::User);
+    tree.render(&[]);
+    tree.run_command_str("layout toggle", &Owner::User);
+    tree.render(&[]);
+    let fc = tree.get(w).parent.unwrap();
+    assert_eq!(tree.get(fc).layout, Layout::Stacked);
+    let before = tree.get(fc).rect;
+    for _ in 0..3 {
+        let drawn = tree.get(w).window_rect;
+        tree.window_drew(w, drawn.width, drawn.height);
+        tree.render(&[]);
+        assert_eq!(tree.get(fc).rect, before);
+    }
+}

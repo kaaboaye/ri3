@@ -179,8 +179,17 @@ impl Tree {
             return false;
         }
         let before = self.get(fc).rect;
-        let border = self.border_rect(con);
-        let mut size = (width - border.width, height - border.height);
+        // What the container has around the window: its border and title, or the tabs or stack headers of a tabbed or
+        // stacked floating container, as the last layout has them. Only the border counted made a stacked one a header
+        // smaller with each answer of the window, down to its minimum size.
+        let laid_out = self.get(con).window_rect;
+        let (extra_w, extra_h) = if laid_out.width > 0 && laid_out.height > 0 && !natural {
+            (before.width - laid_out.width, before.height - laid_out.height)
+        } else {
+            let border = self.border_rect(con);
+            (-border.width, -border.height)
+        };
+        let mut size = (width + extra_w, height + extra_h);
         if natural {
             let area = self.workspace_area_on_output(ws);
             size = (size.0.min(area.width), size.1.min(area.height));
