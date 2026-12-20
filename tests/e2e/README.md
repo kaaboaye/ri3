@@ -55,6 +55,8 @@ restarts ri3), `app-shortcuts-chromium.sh` and `app-shortcuts-electron.sh` (the 
 `x11-frames.sh` records every frame (`RI3_HEADLESS_RECORD`) on a 3840x2160 output and looks for black where X11 windows
 (xterm, and GTK 3 with `_NET_WM_SYNC_REQUEST`) grow or open; `frames.py` reads the recording. `x11-redraw.sh` counts
 the frames of each change that resizes xterm: one, with what xterm drew, as its commits are held back while it draws.
+`x11-sync.sh` resizes an X11 window (`x11_sync.py`) that supports `_NET_WM_SYNC_REQUEST` and answers when told: one
+that missed an answer is not waited for until it answers again.
 
 `fullscreen.sh` is fullscreen as people use it (tabs, splits, two monitors, by the binding and by the window),
 `fullscreen-video.sh` a video in Chromium (`video-page.sh` makes the page, whose title says what it sees) and

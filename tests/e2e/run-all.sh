@@ -19,7 +19,7 @@ wanted() { [ "$only" = "  " ] || case "$only" in *" $1 "*) true ;; *) false ;; e
 # windows: the others do without Xwayland, as there are just 33 displays for all ri3s in here, agent sessions included
 # (a session has X11 only if the ri3 that started it has). `$wrapper` is put in front of ri3.
 wrapper=""
-x11="xwayland xwayland-stuck x11-paste hung drag fullscreen move restart restart-input restart-apps shortcuts window-list ewmh moveresize x11-frames focus x11-redraw a11y agent-mcp agent-mcp6 agent-mcp7"
+x11="xwayland xwayland-stuck x11-paste hung drag fullscreen move restart restart-input restart-apps shortcuts window-list ewmh moveresize x11-frames focus x11-redraw x11-sync a11y agent-mcp agent-mcp6 agent-mcp7"
 run() { # name outputs config [ri3 options…]
     wanted "$1" || return 0
     name=$1 outputs=$2 config=$3
@@ -51,6 +51,7 @@ RI3_LAYOUT_TIMEOUT_MS=500 RI3_HEADLESS_RECORD=/src/target/e2e/x11-frames run x11
 # Long waits, so that a busy machine does not make xterm late: what is looked for is the number of frames.
 RI3_X11_HOLD_MS=300 RI3_FOCUS_WAIT_MS=3000 RI3_LAYOUT_TIMEOUT_MS=4000 RI3_HEADLESS_RECORD=/src/target/e2e/x11-redraw \
     run x11-redraw 1280x720 transactions.config
+run x11-sync 1280x720 test.config
 # X11 pagers, wmctrl and xdotool, compared with the real i3 on Xvfb.
 run ewmh 1280x720,1024x768 ewmh.config
 run moveresize 1280x720 test.config $(agent moveresize)

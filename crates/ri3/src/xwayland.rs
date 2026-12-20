@@ -246,8 +246,17 @@ fn is_urgent(surface: &X11Surface) -> bool {
 }
 
 /// How long a window that supports `_NET_WM_SYNC_REQUEST` may take to draw a new size before Xwayland shows what it
-/// has. Until then its old contents stay, cut off or continued at the edge (see `crate::render::push_window`).
+/// has. Until then its old contents stay, cut off or continued at the edge (see `crate::render::push_window`). A window
+/// that took longer is not waited for until it answers again (see [`waits_for_sync`]).
 const SYNC_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Whether Xwayland shows a new size of `surface` only once the app said it has drawn it (`_NET_WM_SYNC_REQUEST`). Not
+/// for an app that did not say so within [`SYNC_TIMEOUT`] the last time, until it answers again (late, or a later
+/// request): one that never answers would stay at its old size for that long at every resize. Its commits are held
+/// back as those of an app without sync requests are, a few milliseconds at most (see `crate::layout`).
+pub fn waits_for_sync(surface: &X11Surface) -> bool {
+    surface.sync_request_supported() && !surface.sync_request_missed()
+}
 
 /// Marks the `wl_surface` of a managed X11 window (as opposed to an override-redirect menu or tooltip), so
 /// destroying or clearing it does not trigger a redraw before the layout without it is ready.
@@ -305,7 +314,8 @@ pub struct Configured {
 /// A window that supports `_NET_WM_SYNC_REQUEST` (GTK, Qt, Chromium, Firefox) is asked to say when it has drawn its
 /// new size, and Xwayland shows nothing of it before that: it would be the new part of the window without anything
 /// drawn in it yet, black or garbage for apps without a background of their own. Windows nobody sees are not asked,
-/// some apps do not draw then.
+/// some apps do not draw then. One that did not answer in time is still asked, but not waited for (see
+/// [`waits_for_sync`]).
 pub fn configure(
     surface: &X11Surface,
     rect: Rect,
@@ -645,7 +655,7 @@ impl Ri3 {
             .map_or_else(|| self.tree.is_window_visible(con), |ws| self.tree.is_visible_workspace(ws));
         if hold_commits
             && visible
-            && !x11.sync_request_supported()
+            && !waits_for_sync(&x11)
             && let Some(until) = self.x11_hold_deadline(std::time::Instant::now(), output.as_deref())
         {
             self.hold_x11_commits(id, until);
@@ -971,6 +981,10 @@ impl XwmHandler for Ri3 {
     fn ping_acked(&mut self, _xwm: XwmId, surface: X11Surface, timestamp: u32) {
         self.x11_keymap_answer(&surface, timestamp);
         self.agent_x11_pong(&surface);
+    }
+
+    fn sync_request_timeout(&mut self, _xwm: XwmId, surface: X11Surface) {
+        tracing::debug!(window = surface.window_id(), "X11 window late with a new size: not waited for until it answers");
     }
 
     fn configure_request(
