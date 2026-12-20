@@ -45,14 +45,14 @@ kill "$bar"
 $M reload >/dev/null; sleep 0.5
 
 # A monitor that is plugged in while the session is locked: black, then the locker's surface; never the desktop.
-rm -f /tmp/ri3-unlock-outputs
+rm -f $XDG_RUNTIME_DIR/unlock
 wlr-randr --output HEADLESS-2 --off
-/src/target/debug/examples/test_client lock /tmp/ri3-unlock-outputs >/dev/null &
+/src/target/debug/examples/test_client lock $XDG_RUNTIME_DIR/unlock >/dev/null &
 sleep 1
 wlr-randr --output HEADLESS-2 --on
 sleep 0.5
 for o in HEADLESS-1 HEADLESS-2; do
     grim -o $o "$E/outputs-locked-$o.png"; echo "locked $o: $($P "$E/outputs-locked-$o.png")"
 done
-touch /tmp/ri3-unlock-outputs; sleep 0.5; rm -f /tmp/ri3-unlock-outputs
+touch $XDG_RUNTIME_DIR/unlock; sleep 0.5; rm -f $XDG_RUNTIME_DIR/unlock
 $M exit >/dev/null

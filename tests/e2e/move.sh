@@ -17,13 +17,15 @@ wait_for() { i=0; while [ $i -lt 50 ]; do eval "$1" && return 0; sleep 0.1; i=$(
 mine() { for p in $(pgrep -x "$1"); do grep -qz "^XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR\$" /proc/$p/environ 2>/dev/null && echo "$p"; done; }
 # Whether the process ended (a child that ended is a zombie until it is waited for).
 ended() { [ "$(cut -d' ' -f3 /proc/$1/stat 2>/dev/null || echo Z)" = Z ]; }
-# Unlocks by taking over from swaylock, which could not check a password here.
+# Unlocks by taking over from swaylock, which could not check a password here. The file that makes the locker unlock
+# is in this scenario's runtime directory: lock.sh deleted /tmp/ri3-unlock-* while this one's locker waited for it.
 unlock() {
-    kill $(mine swaylock); rm -f /tmp/ri3-unlock-move
-    $T lock /tmp/ri3-unlock-move >$E/move-locker.txt & LOCKER=$!
+    kill $(mine swaylock); rm -f $XDG_RUNTIME_DIR/unlock
+    $T lock $XDG_RUNTIME_DIR/unlock >$E/move-locker.txt & LOCKER=$!
     wait_for "grep -q locked $E/move-locker.txt"
-    touch /tmp/ri3-unlock-move
-    # Once it hung here until the scenario's limit (on the GPU, in a full run): then say where things are.
+    touch $XDG_RUNTIME_DIR/unlock
+    # A locker that does not end fails after 5 s and says where things are, not at the scenario's limit (once lock.sh
+    # had deleted its file).
     wait_for "ended $LOCKER"
     ended $LOCKER || {
         echo "     locker: $(tr '\n' ' ' <$E/move-locker.txt)"
@@ -31,7 +33,7 @@ unlock() {
         ps -o pid=,stat=,wchan:24=,args= -p "$(echo $(mine swaylock) $LOCKER $(mine ri3) | tr ' ' ,)" | sed 's/^/     /'
         kill $LOCKER
     }
-    wait $LOCKER; rm -f /tmp/ri3-unlock-move
+    wait $LOCKER; rm -f $XDG_RUNTIME_DIR/unlock
 }
 
 sleep 2
