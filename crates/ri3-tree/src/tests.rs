@@ -1438,3 +1438,29 @@ fn a_fullscreen_split_container_made_floating_gets_no_border_in_its_size() {
     assert_eq!(tree.get(fc).kind, ConKind::FloatingCon);
     assert_eq!(tree.get(fc).rect, Rect::new(540, 285, 200, 150));
 }
+
+#[test]
+fn a_window_assigned_to_the_workspace_opens_next_to_its_focused_parent() {
+    // Fuzzing seed 2722: con_descend_tiling_focused stops at the focused container (i3/src/con.c:1709-1728), here the
+    // split container `focus parent` chose, so the assigned window opens next to it (i3/src/manage.c:305-310), as an
+    // unassigned one does; not inside it.
+    let cfg = ri3_config::Config::from_str("assign [class=\"app4\"] 1\nassign [class=\"app5\"] 1\n", "<test>").config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    let out = tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    let w1 = tree.manage(window(1));
+    tree.manage(window(2));
+    tree.run_command_str("split v", &Owner::User);
+    tree.manage(window(3));
+    tree.run_command_str("focus parent", &Owner::User);
+    let ws = tree.visible_workspace(out).unwrap();
+    let split = tree.get(ws).nodes[1];
+    assert_eq!(tree.focused(&Owner::User), Some(split));
+    let w4 = tree.manage(window(4));
+    assert_eq!(tree.get(ws).nodes, vec![w1, split, w4]);
+
+    // The same with the workspace itself focused (the seed), the split container first in its focus stack.
+    tree.run_command_str("focus left; focus parent; focus parent", &Owner::User);
+    assert_eq!(tree.focused(&Owner::User), Some(ws));
+    let w5 = tree.manage(window(5));
+    assert_eq!(tree.get(ws).nodes, vec![w1, split, w5, w4]);
+}

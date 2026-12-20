@@ -419,16 +419,10 @@ impl Tree {
         next
     }
 
-    /// Like [`Tree::descend_focused`] but skips floating containers (i3's `con_descend_tiling_focused`).
+    /// Like [`Tree::descend_focused`] but skips floating containers, and stops at the container its owner focused, a
+    /// split container or workspace after `focus parent` (i3's `con_descend_tiling_focused`).
     pub fn descend_tiling_focused(&self, con: ConId) -> ConId {
-        let mut next = con;
-        loop {
-            let found = self.get(next).focus.iter().copied().find(|&c| self.get(c).kind != ConKind::FloatingCon);
-            match found {
-                Some(c) => next = c,
-                None => return next,
-            }
-        }
+        self.descend_tiling_focused_for(con, &self.get(con).owner)
     }
 
     /// Sets or clears a container's urgency (i3's `con_set_urgency`), updating its parents and workspace.

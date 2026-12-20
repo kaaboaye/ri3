@@ -53,8 +53,8 @@ impl Tree {
         next
     }
 
-    /// Like [`Tree::descend_tiling_focused`], but stops at `owner`'s focused container (i3's
-    /// `con_descend_tiling_focused`).
+    /// i3's `con_descend_tiling_focused`: the focused tiling container in `con`, or `owner`'s focused container where
+    /// the way down passes it.
     pub(crate) fn descend_tiling_focused_for(&self, con: ConId, owner: &Owner) -> ConId {
         let focused = self.focused(owner);
         let mut next = con;

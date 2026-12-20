@@ -1,0 +1,88 @@
+{
+ "seed": 2722,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "mode \"resize\" {",
+  "bindsym Escape mode default",
+  "}",
+  "assign [all] 3"
+ ],
+ "steps": [
+  [
+   "command",
+   "workspace --no-auto-back-and-forth 3"
+  ],
+  [
+   "open",
+   {
+    "name": "w8",
+    "class": "green",
+    "size": [
+     1500,
+     900
+    ]
+   }
+  ],
+  [
+   "fullscreen",
+   "w8",
+   true
+  ],
+  [
+   "open",
+   {
+    "name": "w10",
+    "class": "green",
+    "size": [
+     90,
+     60
+    ]
+   }
+  ],
+  [
+   "command",
+   "split v"
+  ],
+  [
+   "open",
+   {
+    "name": "w11",
+    "class": "Grey Box",
+    "size": [
+     2000,
+     300
+    ]
+   }
+  ],
+  [
+   "command",
+   "floating toggle; workspace number 4"
+  ],
+  [
+   "command",
+   "focus prev sibling"
+  ],
+  [
+   "open",
+   {
+    "name": "w13",
+    "class": "green",
+    "size": [
+     300,
+     200
+    ]
+   }
+  ]
+ ]
+}
