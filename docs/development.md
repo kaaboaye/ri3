@@ -67,7 +67,7 @@ ri3 is a Cargo workspace designed to keep compile times short. Heavy dependencie
 
 ### Agent session supervisor
 
-Each agent session is managed by a dedicated `ri3-supervisor` process (invoked through `ri3 --agent-session`). It creates the session's runtime directory and D-Bus bus, starts the nested `ri3`, and tears everything down in order on exit (closing windows, signaling processes, then killing stragglers). It also cleans up if either compositor crashes and reaps orphaned grandchildren.
+Each agent session is managed by a dedicated `ri3-supervisor` process (invoked through `ri3 --agent-session`). It creates the session's runtime directory and D-Bus bus, starts the nested `ri3` (without Xwayland where the `ri3` that started the session runs with `--no-xwayland`, as the e2e scenarios without X11 do), and tears everything down in order on exit (closing windows, signaling processes, then killing stragglers). It also cleans up if either compositor crashes and reaps orphaned grandchildren.
 
 ### Layout snapshots and rendering
 

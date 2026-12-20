@@ -361,8 +361,13 @@ def x11_dialog(mcp):
     r = mcp.call("wait_for_value", role="text", equals="untitled.txt", timeout=10)
     rect = (r.get("element") or {}).get("rect") or [0, -1, 0, 0]
     check("its name field is on the screen", (r.get("success"), rect[1] >= 0), (True, True))
+    r = mcp.call("batch", screenshot=False, actions=[
+        {"action": "key", "text": "Escape"},
+        {"action": "wait_for_window", "title": "notes.txt - Editor", "focused": True, "timeout": 5},
+    ])
+    check("the dialog closes", (r.get("success"), find_win(mcp, title="Save As")), (True, None))
     mcp.call("i3_command", command=f"[con_id={editor['id']}] kill")
-    wait_for(lambda: find_win(mcp, title="notes.txt - Editor") is None, 10)
+    check("and the editor", wait_for(lambda: not any(w.get("x11") for w in base.windows(mcp)), 10), True)
 
 
 def main():
@@ -376,7 +381,9 @@ def main():
                               ("confirm", confirm), ("incognito", incognito)]:
             if wanted(name):
                 try:
+                    t0 = time.monotonic()
                     section(mcp)
+                    print(f"     ({name}: {time.monotonic() - t0:.1f} s)")
                 except Exception:  # noqa: BLE001 - the next sections still run, and it counts as a failure
                     traceback.print_exc(file=sys.stdout)
                     base.fails += 1
