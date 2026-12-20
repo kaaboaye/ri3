@@ -23,7 +23,7 @@ ri3 runs as a standalone desktop session from a text console (VT) or a display m
    The library most often missing is `libseat.so.1` from `seatd` (`sudo pacman -S seatd` on Arch). You do not need to enable the `seatd` service; `libseat` talks to `systemd-logind` automatically.
 
 3. **Recommended runtime tools.**
-   - `xorg-xwayland` for X11 applications (started automatically unless `--no-xwayland` is passed).
+   - `xorg-xwayland` for X11 applications (started automatically unless `--no-xwayland` is passed, which also leaves the agent sessions of that ri3 without X11).
    - A Wayland or GTK terminal such as `foot`, `alacritty`, `kitty` or `wezterm` on `$mod+Return`.
    - `swaylock`, `swayidle`, `grim`, `slurp` and `wl-clipboard` for locking, idle timeouts, screenshots and clipboard CLI access.
 

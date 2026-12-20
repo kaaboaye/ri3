@@ -50,8 +50,9 @@ const USERS: [&str; 14] = [
     "RI3_AGENT_SESSION",
 ];
 
-/// Runs the session called `name`, whose ri3 listens on `ipc_socket`, until it ends.
-pub fn run(name: &str, ipc_socket: &Path) -> io::Result<()> {
+/// Runs the session called `name`, whose ri3 listens on `ipc_socket`, until it ends. Without `xwayland` (the user's ri3
+/// has none) its ri3 has none either.
+pub fn run(name: &str, ipc_socket: &Path, xwayland: bool) -> io::Result<()> {
     // Not `ri3`, which is the name of what it looks after.
     let _ = smithay::reexports::rustix::thread::set_name(c"ri3-supervisor");
     let signals = Signals::new()?;
@@ -64,7 +65,8 @@ pub fn run(name: &str, ipc_socket: &Path) -> io::Result<()> {
     // The directory of the user's that this process was started with.
     let users = runtime_dir().parent().map(PathBuf::from).unwrap_or_default();
     let shared = Shared::new(&users, &dir)?;
-    let mut session = Session { signals, dir, ipc_socket: ipc_socket.into(), bus: 0, ri3: 0, settings: None, ended: HashSet::new() };
+    let mut session =
+        Session { signals, dir, ipc_socket: ipc_socket.into(), xwayland, bus: 0, ri3: 0, settings: None, ended: HashSet::new() };
     let result = session.start(name, &users, &shared);
     if result.is_ok() {
         session.look_after(&shared);
@@ -117,6 +119,7 @@ struct Session {
     signals: Signals,
     dir: PathBuf,
     ipc_socket: PathBuf,
+    xwayland: bool,
     /// Process ids.
     bus: i32,
     ri3: i32,
@@ -168,6 +171,9 @@ impl Session {
         let mut ri3 = command(&crate::program()?);
         ri3.args(["--agent", name, "--supervisor", &std::process::id().to_string(), "--ipc-socket"]).arg(&self.ipc_socket);
         ri3.env("WAYLAND_DISPLAY", parent);
+        if !self.xwayland {
+            ri3.arg("--no-xwayland");
+        }
         self.ri3 = ri3.spawn()?.id() as i32;
         Ok(())
     }

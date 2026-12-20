@@ -247,7 +247,7 @@ fn main() -> ExitCode {
         return if config::check(options.config.as_deref()) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
     let result = match (&options.agent_session, &options.ipc_socket) {
-        (Some(name), Some(socket)) => agent::supervisor::run(name, socket).map_err(Into::into),
+        (Some(name), Some(socket)) => agent::supervisor::run(name, socket, options.xwayland).map_err(Into::into),
         (Some(_), None) => usage(),
         _ => run(&options),
     };

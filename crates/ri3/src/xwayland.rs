@@ -57,6 +57,8 @@ use crate::windows::Windows;
 
 /// The Xwayland instance of this ri3 and its window manager.
 pub struct XwaylandState {
+    /// Not with `--no-xwayland`, which leaves the agent sessions this ri3 starts without X11 too.
+    pub wanted: bool,
     pub shell_state: XWaylandShellState,
     pub wm: Option<X11Wm>,
     /// The X11 display number, set from the moment Xwayland is spawned (see the module docs).
@@ -68,8 +70,9 @@ pub struct XwaylandState {
 }
 
 impl XwaylandState {
-    pub fn new(dh: &DisplayHandle) -> XwaylandState {
-        XwaylandState { shell_state: XWaylandShellState::new::<Ri3>(dh), wm: None, display: None, client: None, conn: None }
+    pub fn new(dh: &DisplayHandle, wanted: bool) -> XwaylandState {
+        let shell_state = XWaylandShellState::new::<Ri3>(dh);
+        XwaylandState { wanted, shell_state, wm: None, display: None, client: None, conn: None }
     }
 }
 

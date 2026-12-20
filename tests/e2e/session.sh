@@ -70,6 +70,8 @@ $A launch "echo \$XDG_RUNTIME_DIR \$WAYLAND_DISPLAY; ls -A \$XDG_RUNTIME_DIR" | 
 # 1Password's `op` proves who it is by its group.
 check "setgid programs keep their rights" "$($A launch 'grep NoNewPrivs /proc/self/status' | field "*r['output'].split()")" "NoNewPrivs: 0"
 check "no display of the user's inside" "$(grep -c "^$WAYLAND_DISPLAY\$" "$work/inside")" 0
+# This ri3 runs without Xwayland (run-all.sh), so its session has no X11 either, and no X11 display of its own.
+check "no X11 in the session of a ri3 without it" "$($A launch 'echo "[$DISPLAY]"' | field "r['output'].strip()")" "[]"
 
 echo "== a browser"
 echo '<title>loading</title><script>

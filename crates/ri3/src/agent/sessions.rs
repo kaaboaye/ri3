@@ -197,6 +197,9 @@ impl Ri3 {
         let display = runtime_dir().parent().map(|dir| dir.join(&self.socket_name)).unwrap_or_default();
         let mut cmd = Command::new(exe);
         cmd.arg("--agent-session").arg(name).arg("--ipc-socket").arg(&socket).env("WAYLAND_DISPLAY", display);
+        if !self.xwayland.wanted {
+            cmd.arg("--no-xwayland");
+        }
         // Signals from a terminal ri3 runs in are not for the session.
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let child = cmd.stdin(Stdio::null()).spawn().map_err(|e| format!("failed to start the session: {e}"))?;

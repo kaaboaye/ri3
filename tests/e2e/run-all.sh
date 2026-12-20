@@ -16,10 +16,10 @@ only=" $* "
 # Whether the scenario NAME is one of those asked for.
 wanted() { [ "$only" = "  " ] || case "$only" in *" $1 "*) true ;; *) false ;; esac; }
 # Scenarios run side by side, each with its own runtime directory (sockets, ri3 instances). Only those in $x11 have X11
-# windows: the others do without Xwayland, as there are just 33 displays for all ri3s in here, agent sessions included.
-# `$wrapper` is put in front of ri3.
+# windows: the others do without Xwayland, as there are just 33 displays for all ri3s in here, agent sessions included
+# (a session has X11 only if the ri3 that started it has). `$wrapper` is put in front of ri3.
 wrapper=""
-x11="xwayland xwayland-stuck x11-paste hung drag fullscreen move restart restart-input restart-apps shortcuts window-list ewmh moveresize x11-frames focus x11-redraw"
+x11="xwayland xwayland-stuck x11-paste hung drag fullscreen move restart restart-input restart-apps shortcuts window-list ewmh moveresize x11-frames focus x11-redraw a11y agent-mcp"
 run() { # name outputs config [ri3 options…]
     wanted "$1" || return 0
     name=$1 outputs=$2 config=$3

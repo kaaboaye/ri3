@@ -216,7 +216,7 @@ impl Ri3 {
         let shown = primary_selection_shown.clone();
         let primary_selection_state =
             PrimarySelectionState::new_with_filter::<Ri3, _>(&dh, move |_| shown.load(Ordering::Relaxed));
-        let xwayland = crate::xwayland::XwaylandState::new(&dh);
+        let xwayland = crate::xwayland::XwaylandState::new(&dh, options.xwayland);
         let mut dmabuf_state = DmabufState::new();
         let viewporter_state = ViewporterState::new::<Ri3>(&dh);
         let fractional_scale_state = FractionalScaleManagerState::new::<Ri3>(&dh);
