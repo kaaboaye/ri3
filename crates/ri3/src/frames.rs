@@ -19,7 +19,7 @@ use crate::state::Ri3;
 use crate::timer::Alarm;
 
 /// Shortest time between two frames of the headless and nested backends (60 Hz).
-const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+pub const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// How often hidden windows get frame callbacks.
 pub const HIDDEN_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 

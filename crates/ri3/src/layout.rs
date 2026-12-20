@@ -127,6 +127,58 @@ pub struct Layouts {
     hidden_pending: bool,
     /// Starts the queued layout once the windows had their time to draw the one before, see [`Ri3::paced_until`].
     pace_timer: Option<Alarm>,
+    /// When the layout in flight started.
+    started: Instant,
+    /// Windows the layout in flight waits for that drew something else than their answer, see
+    /// [`Ri3::let_waited_draw`].
+    waited_drew: HashMap<WindowId, WaitedDrew>,
+    /// Lets the windows of `waited_drew` draw again at the pace of their monitor.
+    waited_timer: Option<Alarm>,
+    /// Windows that drew more than [`WAITED_AT_ONCE`] other pictures before they answered the last layouts that waited
+    /// for them, and how long after they started they were not ready yet: when they were let draw the last of them.
+    late_answers: HashMap<WindowId, LateAnswers>,
+}
+
+/// How long after the last layouts that waited for a window it was not ready to answer yet, see
+/// [`Ri3::let_waited_draw`].
+#[derive(Default)]
+struct LateAnswers {
+    recent: [Duration; 4],
+    count: usize,
+}
+
+impl LateAnswers {
+    fn add(&mut self, late: Duration) {
+        self.recent[self.count % self.recent.len()] = late;
+        self.count += 1;
+    }
+
+    /// The earliest of them: on a busy machine a window may take a few milliseconds more to take in its new size now
+    /// and then, which says nothing about when it will be ready the next time.
+    fn earliest(&self) -> Duration {
+        self.recent.iter().take(self.count).min().copied().unwrap_or_default()
+    }
+}
+
+/// How many pictures in a row a window the layout waits for may draw at once instead of its answer, see
+/// [`Ri3::let_waited_draw`]. One is the picture it was busy with when it was told its new size.
+const WAITED_AT_ONCE: u8 = 2;
+
+/// How long before the moment a window was last seen not ready to answer the layout before it is let draw at once
+/// again, see [`Ri3::let_waited_draw`]: so much earlier it may be ready this time without answering later than without
+/// pacing.
+const LATE_ANSWER_MARGIN: Duration = Duration::from_millis(3);
+
+/// A window the layout in flight waits for drew something else than its answer.
+struct WaitedDrew {
+    /// How many such pictures, since the layout started.
+    pictures: u8,
+    /// When it was last let draw.
+    let_at: Instant,
+    /// When it was let draw the last of these pictures: it was not ready to answer then.
+    not_ready_at: Instant,
+    /// When it may draw again, if it waits for that.
+    due: Option<Instant>,
 }
 
 /// A window a change told something (a new size, the focus, another state) or brought into view, so that what it draws
@@ -214,6 +266,10 @@ impl Layouts {
             hidden_timer: Alarm::new(loop_handle, Ri3::configure_hidden_now),
             hidden_pending: false,
             pace_timer: Alarm::new(loop_handle, Ri3::start_layouts),
+            started: Instant::now(),
+            waited_drew: HashMap::new(),
+            waited_timer: Alarm::new(loop_handle, Ri3::let_waited_draw_due),
+            late_answers: HashMap::new(),
         }
     }
 
@@ -415,6 +471,7 @@ impl Ri3 {
                     self.layouts.held_outputs.push(output.to_owned());
                 }
             }
+            self.layouts.started = now;
             if !self.layouts.transactions.begin(layout, configured, now, now + self.layouts.timeout) {
                 self.arm_layout_timer();
                 return;
@@ -554,7 +611,20 @@ impl Ri3 {
             return false;
         }
         let Some(client) = surface.client() else { return false };
-        let first_picture = !self.windows.has_content(window) && !self.layouts.held.iter().any(|c| c.window == window);
+        let answer = !self.layouts.held.iter().any(|c| c.window == window);
+        // How long a window that drew other pictures meanwhile was not ready to answer at least, see `let_waited_draw`.
+        if answer {
+            match self.layouts.waited_drew.get(&window) {
+                Some(drew) if drew.pictures > WAITED_AT_ONCE => {
+                    let late = drew.not_ready_at.saturating_duration_since(self.layouts.started);
+                    self.layouts.late_answers.entry(window).or_default().add(late);
+                }
+                _ => {
+                    self.layouts.late_answers.remove(&window);
+                }
+            }
+        }
+        let first_picture = !self.windows.has_content(window) && answer;
         let barrier = Barrier::new(false);
         add_blocker(surface, barrier.clone());
         let fences = self.fences.pending_for(surface);
@@ -690,6 +760,8 @@ impl Ri3 {
         self.pace_layouts();
         self.layouts.slow.remove(&window);
         self.layouts.focus_told.remove(&window);
+        self.layouts.waited_drew.remove(&window);
+        self.layouts.late_answers.remove(&window);
         self.layouts.slow_answers.retain(|(id, _), _| *id != window);
         self.layouts.x11_held_commits.retain(|id| *id != window);
         if self.layouts.x11_held_commits.is_empty()
@@ -728,6 +800,11 @@ impl Ri3 {
         }
         if !self.layouts.transactions.complete() {
             return;
+        }
+        // The layout's own frame lets them draw again, on the monitor's pace.
+        self.layouts.waited_drew.clear();
+        if let Some(timer) = &self.layouts.waited_timer {
+            timer.cancel(&self.loop_handle);
         }
         let held = std::mem::take(&mut self.layouts.held);
         for commit in &held {
@@ -1020,8 +1097,80 @@ impl Ri3 {
     /// A window that a layout waits for committed something else than what the layout waits for, which is not drawn:
     /// it may draw the next picture at once instead of with the next frame, which waits for it. Toolkits that draw only
     /// when told to (a frame callback) would otherwise not answer before the layout stops waiting.
-    pub fn let_waited_draw(&self, window: &Window) {
-        if let Some(id) = Windows::id_of(window).filter(|id| self.layouts.transactions.waits_for(*id)) {
+    ///
+    /// A window that goes on drawing other pictures instead (a game or a video that answers late) would draw as fast as
+    /// it can for as long as the layout waits, and all the time an edge is dragged, for nothing: none of it is shown.
+    /// Holding its turn back would make it answer later, though, if it is ready while it waits for it. So it draws
+    /// [`WAITED_AT_ONCE`] pictures at once (one is what it was drawing when it was told, and with the next it answers
+    /// if it can), and after that at the pace of its monitor, as it would if nothing waited, until shortly
+    /// ([`LATE_ANSWER_MARGIN`]) before the moment it was still not ready to answer the last layouts that waited for it
+    /// (when it was let draw the last picture before its answer, which comes before it was ready, so that this cannot
+    /// creep later; the earliest of the last four): from then on at once again, so that it comes as quickly as before
+    /// if it takes as long, and at most a refresh later if it is much quicker. A window that was not late before draws
+    /// all of them at once: when it will be ready is not known yet. It also draws at once when it acknowledges its new
+    /// size (see [`Ri3::waited_acked`]): what it draws then is its answer.
+    pub fn let_waited_draw(&mut self, window: &Window) {
+        let Some(id) = Windows::id_of(window).filter(|id| self.layouts.transactions.waits_for(*id)) else { return };
+        let now = Instant::now();
+        // Woken when the layout started (`let_draw`).
+        let started = self.layouts.started;
+        let drew = self.layouts.waited_drew.entry(id).or_insert(WaitedDrew {
+            pictures: 0,
+            let_at: started,
+            not_ready_at: started,
+            due: None,
+        });
+        drew.pictures = drew.pictures.saturating_add(1);
+        drew.not_ready_at = drew.let_at;
+        let answers_from = self.layouts.late_answers.get(&id).map(|late| {
+            self.layouts.started + late.earliest().saturating_sub(LATE_ANSWER_MARGIN)
+        });
+        let due = answers_from
+            .filter(|_| drew.pictures > WAITED_AT_ONCE)
+            .map(|from| from.min(drew.let_at + refresh_interval(&self.space, window)));
+        if let Some(due) = due.filter(|due| *due > now)
+            && self.layouts.waited_timer.as_ref().is_some_and(|t| t.set_earlier(&self.loop_handle, due))
+        {
+            drew.due = Some(due);
+            return;
+        }
+        (drew.let_at, drew.due) = (now, None);
+        self.let_draw(std::iter::once(id));
+    }
+
+    /// The windows of [`Ri3::let_waited_draw`] whose turn has come draw.
+    fn let_waited_draw_due(&mut self) {
+        // A timer may fire a little early.
+        let now = Instant::now() + Duration::from_micros(500);
+        let mut next: Option<Instant> = None;
+        let mut due = Vec::new();
+        for (&id, drew) in &mut self.layouts.waited_drew {
+            match drew.due {
+                Some(at) if at <= now => {
+                    (drew.let_at, drew.due) = (Instant::now(), None);
+                    due.push(id);
+                }
+                Some(at) => next = Some(next.map_or(at, |n| n.min(at))),
+                None => (),
+            }
+        }
+        self.let_draw(due.into_iter());
+        if let (Some(next), Some(timer)) = (next, &self.layouts.waited_timer) {
+            timer.set(&self.loop_handle, next);
+        }
+    }
+
+    /// A toplevel acknowledged a configure: if a layout waits for it and it waits for its turn to draw (see
+    /// [`Ri3::let_waited_draw`]), it has it at once, as what it draws next is its answer.
+    pub fn waited_acked(&mut self, surface: &WlSurface) {
+        if self.layouts.waited_drew.values().all(|drew| drew.due.is_none()) {
+            return;
+        }
+        let Some(id) = self.windows.find_by_surface(surface).as_ref().and_then(Windows::id_of) else { return };
+        if let Some(drew) = self.layouts.waited_drew.get_mut(&id)
+            && drew.due.take().is_some()
+        {
+            drew.let_at = Instant::now();
             self.let_draw(std::iter::once(id));
         }
     }
@@ -1127,6 +1276,13 @@ fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<(Seri
         Some(toplevel.send_configure())
     };
     serial.map(|serial| (serial, focus))
+}
+
+/// How long a refresh of the monitor that shows `window` takes.
+fn refresh_interval(space: &smithay::desktop::Space<Window>, window: &Window) -> Duration {
+    let output = space.outputs_for_element(window).into_iter().next();
+    let refresh = output.and_then(|o| o.current_mode()).map(|mode| mode.refresh).filter(|mhz| *mhz > 0);
+    refresh.map_or(crate::frames::FRAME_INTERVAL, |mhz| Duration::from_nanos(1_000_000_000_000 / mhz as u64))
 }
 
 /// The name of the monitor that shows `window` in `layout`.

@@ -30,7 +30,8 @@ use smithay::wayland::selection::primary_selection::{
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, ShellClient, ToplevelSurface, XDG_TOPLEVEL_ROLE, XdgShellHandler, XdgShellState,
+    Configure, PopupSurface, PositionerState, ShellClient, ToplevelSurface, XDG_TOPLEVEL_ROLE, XdgShellHandler,
+    XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::xwayland::XWaylandClientData;
@@ -252,6 +253,10 @@ impl FractionalScaleHandler for Ri3 {
 impl XdgShellHandler for Ri3 {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
+    }
+
+    fn ack_configure(&mut self, surface: WlSurface, _configure: Configure) {
+        self.waited_acked(&surface);
     }
 
     fn client_pong(&mut self, client: ShellClient) {

@@ -57,6 +57,8 @@ restarts ri3), `app-shortcuts-chromium.sh` and `app-shortcuts-electron.sh` (the 
 the frames of each change that resizes xterm: one, with what xterm drew, as its commits are held back while it draws.
 `x11-sync.sh` resizes an X11 window (`x11_sync.py`) that supports `_NET_WM_SYNC_REQUEST` and answers when told: one
 that missed an answer is not waited for until it answers again.
+`waited-frames.sh` resizes a window that draws without pause (`drawing_client.py`) and answers late, at once or with its
+next picture: while a layout waits for it, it draws at its monitor's pace and answers as soon as before.
 
 `fullscreen.sh` is fullscreen as people use it (tabs, splits, two monitors, by the binding and by the window),
 `fullscreen-video.sh` a video in Chromium (`video-page.sh` makes the page, whose title says what it sees) and
