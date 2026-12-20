@@ -429,6 +429,33 @@ def hotplug(run):
     vm.monitors[1].plug(0, 0)
 
 
+def monitors_restart(run):
+    """Monitors as the user set them, over a restart (found by tests/fuzz/outputs.py): a workspace assigned to the second
+    monitor is made there at the start, in its shape, and what wlr-randr set stays after a restart."""
+    vm = run.vm
+    vm.monitors[1].plug(768, 1024)
+    run.start("workspace 1 output Virtual-2 Virtual-1\n", program="ri3-session")
+    shape = lambda: {ws["name"]: (ws["output"], ws["layout"]) for ws in walk_workspaces(run.get("tree"))}
+    run.eventually("workspace 1 is made on the portrait monitor it is assigned to", shape,
+                   {"2": ("Virtual-1", "splith"), "1": ("Virtual-2", "splitv")})
+    run.msg("exec wlr-randr --output Virtual-1 --scale 2")
+    run.eventually("wlr-randr sets a scale", lambda: run.outputs()["Virtual-1"][2:4], (640, 400))
+    run.color_window("red", "aa0000")
+    before = run.outputs()
+    wait_restart(run, lambda: run.msg("restart"))
+    run.eventually("after a restart the scale stays", run.outputs, before)
+    run.eventually("and the window is shown", lambda: run.shows("aa0000"))
+    run.stop()
+    vm.monitors[1].plug(0, 0)
+
+
+def walk_workspaces(node):
+    if node["type"] == "workspace" and not node["name"].startswith("__"):
+        yield node
+    for child in node["nodes"]:
+        yield from walk_workspaces(child)
+
+
 def power(run):
     """Monitors turned off and on (DPMS)."""
     vm = run.vm
@@ -1700,7 +1727,8 @@ def accessibility_bus(run):
     run.sh("systemctl --user unset-environment WAYLAND_DISPLAY")
 
 
-SCENARIOS = [xwayland_stuck, hung, hung_x11, desktop, monitors, drag, input_method, shortcuts, hotplug, power, asleep,
+SCENARIOS = [xwayland_stuck, hung, hung_x11, desktop, monitors, drag, input_method, shortcuts, hotplug, monitors_restart,
+             power, asleep,
              vt_switch, lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, cursor_motion, gestures,
              tablet, crash, restart, restart_apps, restart_apps_old, restart_input, restart_plain, restart_away,
              restart_never, app_shortcuts, screenshots, accessibility_bus, display_manager, start_errors]
