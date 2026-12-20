@@ -362,6 +362,7 @@ impl Ri3 {
         self.space.unmap_elem(window);
         self.forget_in_layouts(id);
         if let Some(con) = self.tree.find_window(id) {
+            self.agent_window_unmanaged(con);
             self.tree.close(con);
         }
         self.apply_layout();

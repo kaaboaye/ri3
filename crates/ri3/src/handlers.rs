@@ -263,7 +263,7 @@ impl XdgShellHandler for Ri3 {
 
     fn client_destroyed(&mut self, client: ShellClient) {
         if self.agent_name.is_some() {
-            self.agent_client_pong(&client);
+            self.agent_client_gone(&client);
         }
     }
 

@@ -15,7 +15,9 @@
 //! agent hears that instead of success, at the latest with its next input. One that ends within [`RECENT`] of the
 //! agent's input without closing a window of its own since (GTK can answer before it handles the key it crashes on)
 //! fails only what waits at the end of the batch: it may as well have been ended from outside. An app that quits
-//! because of a key closes its windows first.
+//! because of a key closes its windows first, and leaves no note, also where it never read the question. The note is
+//! there in the turn of the event loop that takes the app's windows away, so an input action read in the same turn
+//! hears of it (smithay tells of the app's `xdg_wm_base` going before it counts it as dead).
 //!
 //! X11: Xwayland reads ri3's Wayland events and the window manager's requests on two connections, so a `_NET_WM_PING`
 //! may overtake the keys before it. An answer only confirms what came before the question before it, so X11 windows
@@ -230,7 +232,7 @@ pub enum Device {
     Pointer,
 }
 
-fn describe(title: Option<&str>, app_id: Option<&str>) -> String {
+pub(super) fn describe(title: Option<&str>, app_id: Option<&str>) -> String {
     match (title.filter(|t| !t.is_empty()), app_id.filter(|a| !a.is_empty())) {
         (Some(title), Some(app_id)) => format!("{title:?} ({app_id})"),
         (Some(title), None) => format!("{title:?}"),
@@ -451,9 +453,12 @@ impl Ri3 {
         let Some(i) = self.agent.acks.recipients.iter().position(|r| r.peer == *peer) else { return };
         let acks = &mut self.agent.acks;
         let recipient = acks.recipients.remove(i);
+        // It closed a window of its own after its last input, while it was still there: it quit, as apps that quit
+        // because of a key do, also where it never read the question about that key.
+        let quit = recipient.closed_at.is_some_and(|closed| closed >= recipient.touched_at);
         // It ended right after input without closing a window since: it crashed (GTK may answer before it handles the
         // key it crashes on), or quit without closing its windows.
-        let crashed = recipient.recent() && recipient.closed_at.is_none_or(|closed| closed < recipient.touched_at);
+        let crashed = recipient.recent() && !quit;
         // X11 windows close without their app ending; only a Wayland app that ends is a loss.
         let note = || {
             format!(
@@ -462,7 +467,7 @@ impl Ri3 {
                 recipient.name
             )
         };
-        if matches!(peer, Peer::Wayland(_)) && recipient.unconfirmed() > 0 {
+        if matches!(peer, Peer::Wayland(_)) && recipient.unconfirmed() > 0 && !quit {
             acks.gone = Some(note());
         } else if matches!(peer, Peer::Wayland(_)) && crashed {
             acks.crash = Some(note());

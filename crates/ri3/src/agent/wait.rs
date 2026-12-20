@@ -737,13 +737,18 @@ impl Ri3 {
         reply
     }
 
-    /// Called when a Wayland shell client answered a ping, or went away.
+    /// Called when a Wayland shell client answered a ping.
     pub fn agent_client_pong(&mut self, client: &ShellClient) {
-        if client.alive() {
-            self.agent_pong(client);
-        } else {
-            self.agent_shell_gone(client);
-        }
+        self.agent_pong(client);
+        self.after_agent_answer();
+    }
+
+    /// Called when a Wayland shell client's `xdg_wm_base` went away: the app ended or lost its connection. smithay
+    /// calls this before it counts the object as dead (`client.alive()` is still true here), and in the same turn of
+    /// the event loop as it takes the app's windows away: the next input action finds what became of it at once, also
+    /// one read in that turn.
+    pub fn agent_client_gone(&mut self, client: &ShellClient) {
+        self.agent_shell_gone(client);
         self.after_agent_answer();
     }
 

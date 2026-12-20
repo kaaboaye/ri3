@@ -2,7 +2,9 @@
 """The agent's input goes at the pace of the apps (agent-input.sh).
 
 - A batch of 1000 keys leaves a GTK editor alive, and it gets every key.
-- A window that goes away in a batch (its app crashes) stops it with window_gone, with and without a picture.
+- A window that goes away in a batch (its app crashes) stops it with window_gone, with and without a picture, and
+  names the window: also where the app ends in the same turn of ri3 as the next key is read, and where the app
+  closes its window and goes on.
 - Return right after typing a name into GTK's file dialog saves the file.
 - Text beyond U+FFFF typed right after a click arrives intact, in Chromium (whose renderer enables the field a moment
   later) and in GTK.
@@ -13,6 +15,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -83,7 +86,8 @@ def keys(n):
     return [{"action": "key", "text": "Right" if i % 2 == 0 else "Left"} for i in range(n)]
 
 
-# An editor that counts the keys it gets and says how many on F5. With a number, it crashes on that key.
+# An editor that counts the keys it gets and says how many on F5, and closes its window on F2 (the app goes on). With a
+# number, it crashes on that key.
 EDITOR = gtk_app("editor", r"""
 title = sys.argv[1]
 crash = int(sys.argv[2]) if len(sys.argv) > 2 else 0
@@ -99,6 +103,9 @@ def pressed(_, event):
     global count
     if event.keyval == Gdk.KEY_F5:
         win.set_title(f"{title}: {count} keys")
+        return True
+    if event.keyval == Gdk.KEY_F2:
+        win.hide()
         return True
     count += 1
     if count == crash:
@@ -139,6 +146,57 @@ launch(f"python3 {EDITOR} fragile 30", "fragile")
 reply = batch(keys(300))
 check("without a picture too", (reply.get("success"), reply.get("code")), (False, "window_gone"))
 check("  after the key that crashed it", 30 <= (reply.get("failed_at") or 0) < 300, True)
+
+
+def ri3_pid():
+    """The ri3 this scenario runs in: the first ri3 among the parents of this script."""
+    pid = os.getpid()
+    while pid > 1:
+        with open(f"/proc/{pid}/stat") as f:
+            stat = f.read()
+        if stat[stat.index("(") + 1:stat.rindex(")")] == "ri3":
+            return pid
+        pid = int(stat[stat.rindex(")") + 2:].split()[1])
+    sys.exit("no ri3 among the parents")
+
+
+# In full runs the app's end and the agent's next key now and then came in the same turn of ri3's event loop, the end
+# first: the key found the window gone before ri3 had noted how it went, and the batch failed without naming it. Here
+# that order is forced: ri3 is stopped while the app is killed and the agent sends its next key.
+print("== an app that ends right before the next key, in the same turn of ri3")
+launch(f"python3 {EDITOR} doomed", "doomed")
+app = next(w["pid"] for w in agent("windows")["windows"] if w["title"] == "doomed")
+ri3 = ri3_pid()
+pending = subprocess.Popen([*AGENT, "batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+pending.stdin.write(json.dumps({"actions": [{"action": "key", "text": "Right"}, {"action": "wait", "duration": 0.6},
+                                            {"action": "key", "text": "Left"}]}))
+pending.stdin.close()
+time.sleep(0.3)  # the first key is long done: the batch waits
+os.kill(ri3, signal.SIGSTOP)
+try:
+    os.kill(app, signal.SIGKILL)
+    time.sleep(0.7)  # the second key is in ri3's socket
+finally:
+    os.kill(ri3, signal.SIGCONT)
+reply = json.loads(pending.stdout.read())
+pending.wait()
+check("the batch stops at the next key", (reply.get("success"), reply.get("code"), reply.get("failed_at")),
+      (False, "window_gone", 2))
+check("  and says which window, and that its app went away",
+      ("doomed" in (reply.get("error") or ""), "with its app" in (reply.get("error") or "")), (True, True))
+if "with its app" not in (reply.get("error") or ""):
+    print(f"     error: {reply.get('error')!r}")
+
+# A window its app closes, while the app goes on: the batch stops at the next key, and names the window.
+launch(f"python3 {EDITOR} closing", "closing")
+app = next(w["pid"] for w in agent("windows")["windows"] if w["title"] == "closing")
+reply = batch([{"action": "key", "text": "Right"}, {"action": "key", "text": "F2"}, {"action": "wait", "duration": 1},
+               {"action": "key", "text": "Left"}])
+check("a window its app closed stops the batch", (reply.get("success"), reply.get("code")), (False, "window_gone"))
+check("  and says which window", "closing" in (reply.get("error") or ""), True)
+if "closing" not in (reply.get("error") or ""):
+    print(f"     error: {reply.get('error')!r}")
+os.kill(app, signal.SIGTERM)
 
 print("== submitting in a file dialog")
 docs = os.path.join(WORK, "docs")

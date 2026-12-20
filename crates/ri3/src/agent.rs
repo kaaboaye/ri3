@@ -17,7 +17,7 @@ mod typing;
 mod wait;
 pub use typing::KeyTable;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -226,7 +226,13 @@ pub struct AgentState {
     verifying_until: Option<Instant>,
     /// The own titles of windows whose title is hidden (see [`Ri3::title_for_tree`]).
     hidden_titles: HashMap<WindowId, Option<String>>,
+    /// The names of the windows that closed last, for a `window_gone` that names a window after it went (see
+    /// [`Ri3::gone_failure`]).
+    closed: VecDeque<(ConId, String)>,
 }
+
+/// How many names of closed windows [`AgentState::closed`] keeps.
+const CLOSED_NAMES: usize = 16;
 
 impl AgentState {
     pub fn new(supervisor: Option<i32>) -> AgentState {
@@ -257,6 +263,7 @@ impl Default for AgentState {
             retired_guards: Vec::new(),
             verifying_until: None,
             hidden_titles: HashMap::new(),
+            closed: VecDeque::new(),
         }
     }
 }
@@ -1476,18 +1483,41 @@ impl Ri3 {
                 return Ok(());
             }
         }
-        let note = self
-            .agent
-            .acks
-            .take_gone_or_crash()
-            .unwrap_or_else(|| "the target window went away; nothing more was sent".into());
-        Err(Failure::new("window_gone", note))
+        Err(self.gone_failure(target))
+    }
+
+    /// A window leaves the tree: its name as the tree has it (a placeholder where its title is hidden), for
+    /// [`Ri3::gone_failure`].
+    pub fn agent_window_unmanaged(&mut self, con: ConId) {
+        if self.agent_name.is_none() {
+            return;
+        }
+        let Some(window) = self.tree.try_get(con).and_then(|c| c.window.as_ref()) else { return };
+        let name = ack::describe(window.title.as_deref(), window.class.as_deref());
+        let closed = &mut self.agent.closed;
+        if closed.len() == CLOSED_NAMES {
+            closed.pop_front();
+        }
+        closed.push_back((con, name));
+    }
+
+    /// `window_gone` for the window `target` that input was meant for and that is no more: what became of its app if
+    /// that ended (see [`ack`]), else which window it was.
+    fn gone_failure(&mut self, target: ConId) -> Failure {
+        if let Some(note) = self.agent.acks.take_gone_or_crash() {
+            return Failure::new("window_gone", note);
+        }
+        let message = match self.agent.closed.iter().rev().find(|(con, _)| *con == target) {
+            Some((_, name)) => format!("the target window {name} went away; nothing more was sent"),
+            None => "the target window went away; nothing more was sent".into(),
+        };
+        Failure::new("window_gone", message)
     }
 
     /// Checks that a pointer action pinned to `target_id` targets coordinates within `target_id` (or a same-process
     /// dialog/popup when `allow_dialogs_pid` is set).
     fn check_target_pointer_action(
-        &self,
+        &mut self,
         action: &str,
         r: &Value,
         target_id: u64,
@@ -1547,7 +1577,7 @@ impl Ri3 {
             }
             if !allowed {
                 if !self.tree.all_windows().contains(&target) {
-                    return Err(Failure::new("window_gone", "the target window went away; nothing more was sent"));
+                    return Err(self.gone_failure(target));
                 }
                 return Err(Failure::new(
                     "focus_changed",
@@ -1559,7 +1589,7 @@ impl Ri3 {
     }
 
     /// Checks that keyboard focus is still on `target_id` (or on a same-process dialog when `allow_dialogs_pid` is set).
-    pub(super) fn check_target_window(&self, target_id: u64, allow_dialogs_pid: Option<u32>) -> Result<(), Failure> {
+    pub(super) fn check_target_window(&mut self, target_id: u64, allow_dialogs_pid: Option<u32>) -> Result<(), Failure> {
         let target = ConId(target_id);
         let focused = self.tree.focused(&Owner::User);
         if focused == Some(target) {
@@ -1572,7 +1602,7 @@ impl Ri3 {
             return Ok(());
         }
         if !self.tree.all_windows().contains(&target) {
-            Err(Failure::new("window_gone", "the target window went away; nothing more was sent"))
+            Err(self.gone_failure(target))
         } else {
             Err(Failure::new("focus_changed", "keyboard focus moved to another window; nothing more was sent"))
         }
