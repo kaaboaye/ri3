@@ -267,7 +267,7 @@ impl WebScale {
     }
 
     fn map(self, (x, y, w, h): (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
-        let along = |v: i32, raw: i32, at: i32| (f64::from(at) + f64::from(v - raw) / self.scale).round() as i32;
+        let along = |v: i32, raw: i32, at: i32| (f64::from(at) + (f64::from(v) - f64::from(raw)) / self.scale).round() as i32;
         let size = |v: i32| (f64::from(v) / self.scale).round() as i32;
         (along(x, self.raw.0, self.at.0), along(y, self.raw.1, self.at.1), size(w), size(h))
     }
@@ -755,8 +755,9 @@ impl SessionA11y {
         if ew <= 0 || eh <= 0 {
             return None;
         }
-        let sx = (window.surface_origin.0 + f64::from(ex - frame_origin.0) * self.scale).round() as i32;
-        let sy = (window.surface_origin.1 + f64::from(ey - frame_origin.1) * self.scale).round() as i32;
+        // In floating point: GTK on X11 places what it has not laid out at i32::MIN.
+        let sx = (window.surface_origin.0 + (f64::from(ex) - f64::from(frame_origin.0)) * self.scale).round() as i32;
+        let sy = (window.surface_origin.1 + (f64::from(ey) - f64::from(frame_origin.1)) * self.scale).round() as i32;
         let sw = (f64::from(ew) * self.scale).round() as i32;
         let sh = (f64::from(eh) * self.scale).round() as i32;
         Some([sx, sy, sw, sh])
@@ -878,7 +879,7 @@ impl SessionA11y {
                 if let Some(ext) = self.get_extents(&cbus, &cpath).await
                     && let Some([_, y, _, h]) = self.map_rect(window, place, ext)
                 {
-                    return Some(y + h <= 0);
+                    return Some(y.saturating_add(h) <= 0);
                 }
             }
             None
@@ -2172,8 +2173,8 @@ fn center_on_screen(rect: Option<[i32; 4]>, screen: (i32, i32)) -> Option<[i32; 
     if w <= 0 || h <= 0 {
         return None;
     }
-    let cx = x + w / 2;
-    let cy = y + h / 2;
+    let cx = x.saturating_add(w / 2);
+    let cy = y.saturating_add(h / 2);
     ((0..screen.0).contains(&cx) && (0..screen.1).contains(&cy)).then_some([cx, cy])
 }
 
