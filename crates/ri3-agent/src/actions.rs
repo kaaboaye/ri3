@@ -609,8 +609,9 @@ pub fn run(session: &str, name: &str, params: &Value) -> Reply {
             None => text.clear(),
         });
         EXPECTED.set(if plain { TYPING_EXPECTED.take() } else { None });
-        if plain {
-            VERIFY.set(Verify::from_param(&params["verify"]).unwrap_or_default());
+        if name == "type" {
+            // A secret's field is not checked (a password field), whatever an earlier text asked for.
+            VERIFY.set(if plain { Verify::from_param(&params["verify"]).unwrap_or_default() } else { Verify::Exact });
         }
         TYPED.set(typed);
         SHORTCUT.set(name == "key" && ok && is_shortcut(params["text"].as_str().unwrap_or("")));
