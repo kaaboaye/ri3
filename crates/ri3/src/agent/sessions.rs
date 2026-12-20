@@ -52,6 +52,13 @@ impl Session {
         }
     }
 
+    /// Whether its first process is on its way out: its main thread ended (it was killed, or crashed), and with it all
+    /// that the session started, while its other threads have not yet. Until they have, it cannot be waited for and
+    /// counts as running, but it is no session anymore: a new one has to wait for it.
+    fn is_ending(&self) -> bool {
+        std::fs::read_to_string(format!("/proc/{}/stat", self.pid)).is_ok_and(|stat| has_ended(&stat))
+    }
+
     /// Asks the session to end. It is gone once [`Session::is_running`] says so.
     fn stop(&mut self) {
         if std::mem::replace(&mut self.stopping, true) {
@@ -114,10 +121,20 @@ impl Sessions {
         self.sessions.values_mut().for_each(Session::stop);
     }
 
-    /// Forgets sessions that ended.
+    /// Forgets sessions that ended; those that are ending count as stopping.
     fn reap(&mut self) {
         self.sessions.retain(|_, s| s.is_running());
+        for session in self.sessions.values_mut().filter(|s| !s.stopping && s.is_ending()) {
+            session.stopping = true;
+        }
     }
+}
+
+/// Whether the main thread of a process ended, from its `/proc/PID/stat`: a zombie, also while other threads of it still
+/// run. Its name is in parentheses and may have any of them.
+fn has_ended(stat: &str) -> bool {
+    let state = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().next());
+    matches!(state, Some("Z" | "X"))
 }
 
 fn valid_name(name: &str) -> bool {
@@ -225,6 +242,42 @@ fn which(program: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_whose_main_thread_ended_has_ended() {
+        assert!(has_ended("4242 (ri3-supervisor) Z 74 4242 4242 0 -1 4227276"));
+        assert!(has_ended("4242 (a) b) X 74"));
+        assert!(!has_ended("4242 (ri3 (Z) x) S 74 4242"));
+        assert!(!has_ended("4242 (ri3-supervisor) S 74 4242 4242 0 -1 4227276"));
+        assert!(!has_ended(""));
+    }
+
+    /// A session whose first process was killed: its main thread is gone, and with it what it started, but another thread
+    /// lives on for a moment, during which the process cannot be waited for. A new session of that name has to wait.
+    #[test]
+    fn a_session_whose_first_process_is_ending_is_stopping() {
+        let script = "import ctypes, threading, time\n\
+                      threading.Thread(target=time.sleep, args=(1.5,)).start()\n\
+                      ctypes.CDLL(None).pthread_exit(None)";
+        let child = Command::new("python3").args(["-c", script]).spawn().unwrap();
+        let pid = child.id();
+        let session = Session { socket: PathBuf::new(), pid, child: Some(child), supervised: true, stopping: false };
+        let mut sessions = Sessions::default();
+        sessions.sessions.insert("ending".into(), session);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| has_ended(&stat)) {
+            assert!(std::time::Instant::now() < deadline, "the main thread does not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        sessions.reap();
+        assert!(sessions.sessions["ending"].stopping, "an ending session is stopping, not running");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !sessions.sessions.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the session is not forgotten once it ended");
+            std::thread::sleep(Duration::from_millis(50));
+            sessions.reap();
+        }
+    }
 
     #[test]
     fn understands_what_older_versions_saved() {
