@@ -38,6 +38,14 @@ shot
 check "and appears once it finished" "$(split)" 321
 check "with the window at its new size" "$(tail -n1 "$work/out" | cut -dx -f1)" "drew 956"
 
+# How long the GPU held the window above is how long this script took to look, on a busy machine longer than the
+# timeout: then the window counts as slow, rightly, and the next layout would not wait for it. Answering quickly makes
+# it a window that is waited for again, whatever the machine.
+$M 'resize set width 60 ppt' >/dev/null
+$M 'resize set width 75 ppt' >/dev/null
+shot
+check "quick again" "$(split)" 321
+
 # A GPU that takes too long does not block the layout forever.
 echo hold >&3
 $M 'resize set width 50 ppt' >/dev/null
