@@ -119,6 +119,10 @@ pub struct Layouts {
     pub layout_outputs: Vec<String>,
     /// The layout last shown.
     shown: Rc<Snapshot>,
+    /// Windows nobody sees are told the shown layout once the visible ones drew their new size (see
+    /// [`Ri3::configure_hidden_soon`]), at the latest when this fires.
+    hidden_timer: Option<Alarm>,
+    hidden_pending: bool,
 }
 
 /// A window a change told something (a new size, the focus, another state) or brought into view, so that what it draws
@@ -203,6 +207,8 @@ impl Layouts {
             answer_outputs: Vec::new(),
             layout_outputs: Vec::new(),
             shown: Rc::default(),
+            hidden_timer: Alarm::new(loop_handle, Ri3::configure_hidden_now),
+            hidden_pending: false,
         }
     }
 
@@ -585,6 +591,9 @@ impl Ri3 {
             } else {
                 self.layouts.slow.remove(&window);
             }
+            if self.layouts.hidden_pending && !self.visible_still_drawing() {
+                self.configure_hidden_now();
+            }
         }
     }
 
@@ -607,6 +616,9 @@ impl Ri3 {
         self.timings.forget(window);
         self.layouts.answers.forget(window);
         self.layouts.asked.remove(&window);
+        if self.layouts.hidden_pending && !self.visible_still_drawing() {
+            self.configure_hidden_now();
+        }
         self.layouts.slow.remove(&window);
         self.layouts.focus_told.remove(&window);
         self.layouts.slow_answers.retain(|(id, _), _| *id != window);
@@ -724,10 +736,41 @@ impl Ri3 {
         if layout.outputs.iter().any(|o| o.items.iter().any(wants_icons)) {
             self.icons.start(&self.loop_handle);
         }
-        self.configure_hidden(&layout);
+        self.configure_hidden_soon();
         self.layouts.changes += 1;
         self.needs_redraw = true;
         self.layout_changed = true;
+    }
+
+    /// Tells the windows nobody sees the layout on screen, once the visible ones have drawn the size it gives them. A
+    /// layout that waited for its windows is shown when they have; one shown before (`immediate_resize`, a window that
+    /// is not waited for) would otherwise have a background tab or a window sent to another workspace draw its new size
+    /// at the same time as those on the screen, on the same processors and often in the same client.
+    fn configure_hidden_soon(&mut self) {
+        if !self.visible_still_drawing() {
+            self.configure_hidden_now();
+            return;
+        }
+        self.layouts.hidden_pending = true;
+        let due = Instant::now() + self.layouts.timeout;
+        if !self.layouts.hidden_timer.as_ref().is_some_and(|t| t.set_earlier(&self.loop_handle, due)) {
+            self.configure_hidden_now();
+        }
+    }
+
+    fn configure_hidden_now(&mut self) {
+        self.layouts.hidden_pending = false;
+        if let Some(timer) = &self.layouts.hidden_timer {
+            timer.cancel(&self.loop_handle);
+        }
+        let layout = self.layouts.current();
+        self.configure_hidden(&layout);
+    }
+
+    /// Whether a window the layout on screen shows has not drawn the size it was asked for.
+    fn visible_still_drawing(&self) -> bool {
+        let layout = self.layouts.transactions.current();
+        self.layouts.asked.keys().any(|&id| layout.placement(id).is_some_and(|p| layout.is_seen(p)))
     }
 
     /// Tells Wayland windows that nobody sees right now (background tabs, other workspaces) their new size and state
