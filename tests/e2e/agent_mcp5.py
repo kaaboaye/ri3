@@ -135,6 +135,62 @@ def choices(mcp, chromium):
           True)
 
 
+def article_page():
+    """Like a long Wikipedia article: a header, a table of contents beside it, 700 paragraphs with links straight in one
+    container, the heading External links near its end, and navigation boxes after it. Opens scrolled to the end."""
+    toc = "".join(f'<li><a href="#s{i}">Section {i}</a></li>' for i in range(80))
+    body = []
+    for i in range(700):
+        if i % 25 == 0:
+            body.append(f'<h2 id="s{i // 25}">Section {i // 25}</h2>')
+        links = " ".join(f'<a href="#p{i}-{k}">link {i}.{k}</a>' for k in range(4))
+        body.append(f"<p>Paragraph {i} of the article, with {links} in it.</p>")
+    body.append('<h2 id="external">External links</h2><ul>'
+                + "".join(f'<li><a href="#e{k}">External site {k}</a></li>' for k in range(5)) + "</ul>")
+    navbox = "".join(f'<a href="#n{k}">Navbox entry {k}</a> ' for k in range(60))
+    return f"""<!doctype html><meta charset=utf-8><title>article-test</title>
+<body style="margin:0;font:14px sans-serif">
+<header><a href="#">Main page</a> <a href="#">Contents</a> <a href="#">Random</a> <input aria-label="Search"></header>
+<div style="display:flex">
+<nav style="position:sticky;top:0;align-self:flex-start;width:200px;height:100vh;overflow:auto"><ul>{toc}</ul></nav>
+<main id="content" style="flex:1">{"".join(body)}<div style="font-size:11px">{navbox}</div></main>
+</div>
+<script>addEventListener('load', () => scrollTo(0, document.body.scrollHeight));</script>
+</body>"""
+
+
+def big_tree(mcp, _chromium):
+    """A heading on the screen at the end of a long page is found, by every tool, also where the whole tree is too large
+    to be read (round 4: truncated, not there)."""
+    print("== big_tree: the end of a long article")
+    win = open_page(mcp, article_page(), "article-test", "Main page")
+    time.sleep(0.5)
+    t0 = time.monotonic()
+    r = mcp.call("elements", role="heading", name="External links")
+    took = (time.monotonic() - t0) * 1000
+    found = [e for e in r.get("elements", []) if e.get("name") == "External links"]
+    print(f"     elements: {took:.0f} ms truncated={r.get('truncated')} found={found}")
+    check("elements finds the heading on the screen", len(found), 1)
+    rect = (found or [{}])[0].get("rect") or [0, -1, 0, 0]
+    check("where the picture shows it", 0 <= rect[1] < 800, True)
+    r = mcp.call("elements", name="External site 3")
+    check("and a link below it by name alone",
+          "link" in [e.get("role") for e in r.get("elements", []) if e.get("name") == "External site 3"], True)
+    for action in ("wait_for_element", "scroll_into_view", "click_element"):
+        t0 = time.monotonic()
+        r = mcp.call(action, role="heading", name="External links", **({"timeout": 5} if action == "wait_for_element" else {}))
+        print(f"     {action}: {(time.monotonic() - t0) * 1000:.0f} ms {r.get('success')} {r.get('code')} {r.get('error', '')[:100]}")
+        check(f"{action} finds it", r.get("success"), True)
+    r = mcp.call("elements", document=True, interactive=True, max_elements=300)
+    names = [e.get("name") for e in r.get("elements", [])]
+    print(f"     elements interactive (300): truncated={r.get('truncated')} {names[:8]} … {names[-8:]}")
+    check("a listing that is cut short has what is on the screen, the table of contents beside the article too",
+          (r.get("truncated"), "External site 0" in names, "Navbox entry 59" in names, "Section 3" in names),
+          (True, True, True, True))
+    check("what is on the screen comes first", names.index("External site 0") < names.index("link 0.0"), True)
+    mcp.call("i3_command", command=f"[con_id={win}] kill")
+
+
 def arrows(n):
     return [{"action": "key", "text": "Right" if i % 2 else "Left"} for i in range(n)]
 
@@ -200,7 +256,7 @@ def bursts(mcp, chromium):
 
 
 def chromium_sections(mcp):
-    sections = [("choices", choices), ("bursts", bursts)]
+    sections = [("choices", choices), ("bursts", bursts), ("big_tree", big_tree)]
     if not any(wanted(name) for name, _ in sections):
         return
     chromium = open_page(mcp, R5_PAGE, "round5", "Go")

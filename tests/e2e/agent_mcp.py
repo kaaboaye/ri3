@@ -857,6 +857,7 @@ area.addEventListener('keydown', (e) => {
                 allow_http_localhost=True,
                 expect_password=True,
             )
+            print(f"     secret: {r_sec}", file=sys.stderr)
             check("secret typed into localhost password field", r_sec.get("success"), True)
             r_we_sec = mcp.call("wait_for_element", role="button", name="Appeared Button", timeout=1)
             r_wv_sec = mcp.call("wait_for_value", role="entry", name="editor", non_empty=True, timeout=1)

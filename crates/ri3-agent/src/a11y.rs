@@ -839,6 +839,57 @@ impl SessionA11y {
         Ok((win, place))
     }
 
+    /// Of a node with `count` children, more than `limit`: `limit` of them from just before the first that is not above
+    /// `window`'s part of the screen, with the index of the first. Found by halving, as children are laid out in their
+    /// order (a page's paragraphs); `None` where their places do not tell (no extents, or the first is not above it).
+    async fn children_on_screen(
+        &self,
+        window: &WindowInfo,
+        place: Placement,
+        bus: &str,
+        path: &str,
+        count: i32,
+        limit: usize,
+    ) -> Option<(usize, Vec<(String, String)>)> {
+        let node = AtspiNode { a11y: self, bus, path };
+        // Whether the child at `index`, or one of the few after it that has a place, is above the screen.
+        let above = async |index: i32| -> Option<bool> {
+            for i in index..(index + 4).min(count) {
+                let Ok(Some((cbus, cpath))) = node.child_at(i).await else { return None };
+                let cbus = if cbus.is_empty() { bus.to_string() } else { cbus };
+                if let Some(ext) = self.get_extents(&cbus, &cpath).await
+                    && let Some([_, y, _, h]) = self.map_rect(window, place, ext)
+                {
+                    return Some(y + h <= 0);
+                }
+            }
+            None
+        };
+        let (mut lo, mut hi) = (0, count);
+        for _ in 0..32 {
+            if lo >= hi || self.is_expired() {
+                break;
+            }
+            let mid = lo + (hi - lo) / 2;
+            match above(mid).await? {
+                true => lo = mid + 1,
+                false => hi = mid,
+            }
+        }
+        let first = (lo as usize).saturating_sub(4);
+        if first == 0 {
+            return None;
+        }
+        let mut list = Vec::new();
+        for index in first..(first + limit).min(count as usize) {
+            match node.child_at(index as i32).await {
+                Ok(Some((cbus, cpath))) => list.push((if cbus.is_empty() { bus.to_string() } else { cbus }, cpath)),
+                _ => break,
+            }
+        }
+        Some((first, list))
+    }
+
     // ----- low-level AT-SPI helpers -----
     //
     // Every reply is taken apart only if it is small (`small`): an app, or a page through the size of its document, can
@@ -1506,13 +1557,181 @@ async fn read_node(
     })
 }
 
+/// A node a walk of the tree looks at (see [`ScreenFirst`]).
+#[derive(Clone)]
+struct Visit {
+    bus: String,
+    path: String,
+    depth: usize,
+    /// How its coordinates map to the screen: its parent's, until it is a document whose own is read.
+    place: Placement,
+    /// Its place in document order: the child indices from where the walk began.
+    order: Vec<u32>,
+    /// The name of its nearest named ancestor (`elements` leaves out text that only repeats it).
+    parent_name: Option<String>,
+    /// Its states where they were read already: it waited for the second pass.
+    states: Option<StateSet>,
+    /// Only the children of a large node that were not read before (those on the screen were).
+    rest: bool,
+}
+
+impl Visit {
+    fn root(bus: &str, path: &str, place: Placement) -> Visit {
+        Visit {
+            bus: bus.to_string(),
+            path: path.to_string(),
+            depth: 0,
+            place,
+            order: Vec::new(),
+            parent_name: None,
+            states: None,
+            rest: false,
+        }
+    }
+
+    /// Whether it is on the screen, as far as its app says (`showing`).
+    fn shown(states: StateSet) -> bool {
+        states.has(STATE_SHOWING)
+    }
+}
+
+/// Walks an accessibility tree what is on the screen first, depth first in document order. Nodes that are not shown
+/// (Chromium takes `showing` from what is scrolled out of its page or out of a box in it) wait until everything shown
+/// was seen, and come then in document order; of a node with more children than are read of one
+/// ([`MAX_CHILDREN_PER_NODE`]) those on the screen are found by where they are (in the order of the page's layout) and
+/// read first, the others in the second pass. So a heading on the screen at the end of a long article is found within
+/// the bounds of a walk, which the article's start, its table of contents and the first 256 paragraphs of one
+/// container used up before (round 4: `truncated`, not found). Apps that show all they have (GTK) are walked as before.
+struct ScreenFirst {
+    stack: Vec<Visit>,
+    later: std::collections::VecDeque<Visit>,
+    second: bool,
+    seen: HashSet<(String, String)>,
+    /// Nodes looked at (each costs a call at least).
+    visited: usize,
+    /// Parts of the tree were not read: a node with more children than are read, or one that did not answer in full.
+    cut: bool,
+    /// A node at the greatest depth had children, which were not read.
+    deep: bool,
+    include_hidden: bool,
+    max_depth: usize,
+}
+
+impl ScreenFirst {
+    fn new(root: Visit, include_hidden: bool, max_depth: usize) -> ScreenFirst {
+        ScreenFirst {
+            stack: vec![root],
+            later: std::collections::VecDeque::new(),
+            second: false,
+            seen: HashSet::new(),
+            visited: 0,
+            cut: false,
+            deep: false,
+            include_hidden,
+            max_depth,
+        }
+    }
+
+    /// Whether nodes are left that were not looked at.
+    fn unfinished(&self) -> bool {
+        !self.stack.is_empty() || !self.later.is_empty()
+    }
+
+    /// The next node to look at, with its states; `None` once the walk is through.
+    async fn next(&mut self, a11y: &SessionA11y) -> Option<(Visit, StateSet)> {
+        loop {
+            let visit = match self.stack.pop() {
+                Some(visit) => visit,
+                None => {
+                    // What was not shown, in document order.
+                    self.second = true;
+                    self.later.pop_front()?
+                }
+            };
+            if visit.rest {
+                self.push_children(a11y, &visit, None).await;
+                continue;
+            }
+            let states = match visit.states {
+                Some(states) => states,
+                None => {
+                    if !self.seen.insert((visit.bus.clone(), visit.path.clone())) {
+                        continue;
+                    }
+                    self.visited += 1;
+                    a11y.get_states(&visit.bus, &visit.path).await
+                }
+            };
+            if states.is_defunct() || (!self.include_hidden && visit.depth > 0 && !states.is_visible()) {
+                continue;
+            }
+            if !self.second && visit.depth > 0 && !Visit::shown(states) {
+                self.later.push_back(Visit { states: Some(states), ..visit });
+                continue;
+            }
+            return Some((visit, states));
+        }
+    }
+
+    /// Goes on below `visit`, a node whose own coordinates map by `place` and whose name is `name`; of a large node,
+    /// first those children of it that are on the screen of `window`.
+    async fn descend(&mut self, a11y: &SessionA11y, window: &WindowInfo, visit: &Visit, place: Placement, name: &str) {
+        if visit.depth >= self.max_depth {
+            let count = (AtspiNode { a11y, bus: &visit.bus, path: &visit.path }).child_count().await;
+            self.deep |= !matches!(count, Ok(Some(0)));
+            return;
+        }
+        let parent_name = Some(name).filter(|n| !n.is_empty()).map(String::from).or_else(|| visit.parent_name.clone());
+        let visit = Visit { place, parent_name, ..visit.clone() };
+        self.push_children(a11y, &visit, (!self.second).then_some(window)).await;
+    }
+
+    /// Puts the children of `visit` on the stack, in document order: with `window`, those of a large node that are on
+    /// its screen (and the rest of them for later), else the first that are read of any node.
+    async fn push_children(&mut self, a11y: &SessionA11y, visit: &Visit, window: Option<&WindowInfo>) {
+        let limit = MAX_CHILDREN_PER_NODE;
+        let mut on_screen = None;
+        if let Some(window) = window
+            && let Ok(Some(count)) = (AtspiNode { a11y, bus: &visit.bus, path: &visit.path }).child_count().await
+            && count as usize > limit
+        {
+            on_screen = a11y.children_on_screen(window, visit.place, &visit.bus, &visit.path, count, limit).await;
+        }
+        let (first, list) = match on_screen {
+            Some((first, list)) => {
+                self.cut = true;
+                self.later.push_back(Visit { rest: true, ..visit.clone() });
+                (first, list)
+            }
+            None => {
+                let children = a11y.get_children_capped(&visit.bus, &visit.path, limit).await;
+                self.cut |= children.more || children.unclear;
+                (0, children.list)
+            }
+        };
+        for (index, (bus, path)) in list.into_iter().enumerate().rev() {
+            let mut order = visit.order.clone();
+            order.push((first + index) as u32);
+            self.stack.push(Visit {
+                bus,
+                path,
+                depth: visit.depth + 1,
+                place: visit.place,
+                order,
+                parent_name: visit.parent_name.clone(),
+                states: None,
+                rest: false,
+            });
+        }
+    }
+}
+
 struct WalkState {
     visited: usize,
     emitted: usize,
     response_bytes: usize,
     truncated: bool,
     doc_url: Option<String>,
-    seen: HashSet<(String, String)>,
 }
 
 impl WalkState {
@@ -1562,14 +1781,11 @@ pub fn elements(session: &str, params: &Value) -> Reply {
             response_bytes: 0,
             truncated: false,
             doc_url: None,
-            seen: HashSet::new(),
         };
         let items = if opts.tree {
-            walk_tree(&a11y, &window, frame_origin, &fbus, &fpath, 0, &opts, &mut walk).await
+            walk_tree(&a11y, &window, frame_origin, &fbus, &fpath, &opts, &mut walk).await
         } else {
-            let mut flat = Vec::new();
-            walk_flat(&a11y, &window, frame_origin, &fbus, &fpath, 0, None, &opts, &mut walk, &mut flat).await;
-            flat
+            walk_flat(&a11y, &window, frame_origin, &fbus, &fpath, &opts, &mut walk).await
         };
         let mut reply = json!({
             "success": true,
@@ -1593,123 +1809,108 @@ pub fn elements(session: &str, params: &Value) -> Reply {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_flat<'a>(
-    a11y: &'a SessionA11y,
-    window: &'a WindowInfo,
+/// Whether a node of a search for `role` is worth reading in full (about ten calls): one of another role is not, unless
+/// it is a document, whose place counts for what is in it; only its role is read for that. `None`: it is gone.
+async fn worth_reading(a11y: &SessionA11y, visit: &Visit, role: Option<&str>) -> Option<bool> {
+    let Some(wanted) = role else { return Some(true) };
+    let role = a11y.get_role_name(&visit.bus, &visit.path).await?;
+    Some(role.to_ascii_lowercase().contains(wanted) || is_document_role(&role))
+}
+
+/// The elements of a window as a flat list: what is on the screen first, then the rest, each in document order (see
+/// [`ScreenFirst`]), as far as the bounds of `opts` and `walk` go.
+async fn walk_flat(
+    a11y: &SessionA11y,
+    window: &WindowInfo,
     place: Placement,
-    bus: &'a str,
-    path: &'a str,
-    depth: usize,
-    parent_name: Option<&'a str>,
-    opts: &'a ElementsOpts,
-    walk: &'a mut WalkState,
-    out: &'a mut Vec<Value>,
-) -> BoxFuture<'a, ()> {
-    Box::pin(async move {
+    bus: &str,
+    path: &str,
+    opts: &ElementsOpts,
+    walk: &mut WalkState,
+) -> Vec<Value> {
+    let mut walker = ScreenFirst::new(Visit::root(bus, path, place), opts.include_hidden, opts.max_depth);
+    let mut out: Vec<(bool, Vec<u32>, Value)> = Vec::new();
+    loop {
         if walk.over_budget(a11y, opts.max_elements) {
-            walk.truncated = true;
-            return;
+            walk.truncated |= walker.unfinished();
+            break;
         }
-        if depth > opts.max_depth {
-            return;
+        let Some((visit, states)) = walker.next(a11y).await else { break };
+        walk.visited = walker.visited;
+        match worth_reading(a11y, &visit, opts.role.as_deref()).await {
+            None => continue,
+            Some(false) => {
+                walker.descend(a11y, window, &visit, visit.place, "").await;
+                continue;
+            }
+            Some(true) => {}
         }
-        if !walk.seen.insert((bus.to_string(), path.to_string())) {
-            return;
-        }
-        walk.visited += 1;
-
-        let states = a11y.get_states(bus, path).await;
-        if states.is_defunct() {
-            return;
-        }
-        // Prune invisible subtrees (such as Chromium's hidden toolbar/notification chrome) unless requested.
-        if !opts.include_hidden && depth > 0 && !states.is_visible() {
-            return;
-        }
-
-        let Some(node) = read_node(a11y, window, place, bus, path, opts.max_text).await else { return };
+        let Some(node) = read_node(a11y, window, visit.place, &visit.bus, &visit.path, opts.max_text).await else {
+            continue;
+        };
         if walk.doc_url.is_none()
             && is_document_role(&node.role)
             && let Some(url) = &node.url
         {
             walk.doc_url = Some(url.clone());
         }
-
         let redundant_static = !opts.has_filter()
             && node.role == "static"
-            && parent_name.is_some_and(|p| !p.is_empty() && p == node.name)
+            && visit.parent_name.as_deref().is_some_and(|p| !p.is_empty() && p == node.name)
             && !node.states.is_focused();
-
         let should_emit = if opts.has_filter() {
             node.matches(opts.role.as_deref(), opts.name.as_deref(), opts.interactive)
         } else {
             !node.is_empty_structural() && !redundant_static
         };
-
         if should_emit {
-            let item = node.to_json(Some(depth));
+            let item = node.to_json(Some(visit.depth));
             let item_bytes = serde_json::to_string(&item).map_or(0, |s| s.len() + 1);
             if walk.emitted > 0 && walk.response_bytes + item_bytes > MAX_RESPONSE_BYTES {
                 walk.truncated = true;
-                return;
+                break;
             }
             walk.response_bytes += item_bytes;
-            out.push(item);
+            out.push((!Visit::shown(states), visit.order.clone(), item));
             walk.emitted += 1;
-            if walk.over_budget(a11y, opts.max_elements) {
-                walk.truncated = true;
-                return;
-            }
         }
-
-        if depth < opts.max_depth {
-            let Children { list: children, more, unclear } = a11y.get_children_capped(bus, path, MAX_CHILDREN_PER_NODE).await;
-            if more || unclear {
-                walk.truncated = true;
-            }
-            let next_parent = if node.name.is_empty() { parent_name } else { Some(node.name.as_str()) };
-            for (cbus, cpath) in children {
-                if walk.over_budget(a11y, opts.max_elements) {
-                    walk.truncated = true;
-                    break;
-                }
-                walk_flat(a11y, window, node.place, &cbus, &cpath, depth + 1, next_parent, opts, walk, out).await;
-            }
-        }
-    })
+        walker.descend(a11y, window, &visit, node.place, &node.name).await;
+    }
+    walk.truncated |= walker.cut;
+    out.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    out.into_iter().map(|(_, _, item)| item).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_tree<'a>(
-    a11y: &'a SessionA11y,
-    window: &'a WindowInfo,
+/// The elements of a window as a tree: each under the nearest of them it is in, unnamed wrappers left out; what is on
+/// the screen is read first (see [`ScreenFirst`]), and the tree is in document order.
+async fn walk_tree(
+    a11y: &SessionA11y,
+    window: &WindowInfo,
     place: Placement,
-    bus: &'a str,
-    path: &'a str,
-    depth: usize,
-    opts: &'a ElementsOpts,
-    walk: &'a mut WalkState,
-) -> BoxFuture<'a, Vec<Value>> {
-    Box::pin(async move {
+    bus: &str,
+    path: &str,
+    opts: &ElementsOpts,
+    walk: &mut WalkState,
+) -> Vec<Value> {
+    let mut walker = ScreenFirst::new(Visit::root(bus, path, place), opts.include_hidden, opts.max_depth);
+    let mut found: Vec<(Vec<u32>, Value)> = Vec::new();
+    loop {
         if walk.over_budget(a11y, opts.max_elements) {
-            walk.truncated = true;
-            return Vec::new();
+            walk.truncated |= walker.unfinished();
+            break;
         }
-        if depth > opts.max_depth {
-            return Vec::new();
+        let Some((visit, _)) = walker.next(a11y).await else { break };
+        walk.visited = walker.visited;
+        match worth_reading(a11y, &visit, opts.role.as_deref()).await {
+            None => continue,
+            Some(false) => {
+                walker.descend(a11y, window, &visit, visit.place, "").await;
+                continue;
+            }
+            Some(true) => {}
         }
-        if !walk.seen.insert((bus.to_string(), path.to_string())) {
-            return Vec::new();
-        }
-        walk.visited += 1;
-
-        let states = a11y.get_states(bus, path).await;
-        if states.is_defunct() || (!opts.include_hidden && depth > 0 && !states.is_visible()) {
-            return Vec::new();
-        }
-        let Some(node) = read_node(a11y, window, place, bus, path, opts.max_text).await else {
-            return Vec::new();
+        let Some(node) = read_node(a11y, window, visit.place, &visit.bus, &visit.path, opts.max_text).await else {
+            continue;
         };
         if walk.doc_url.is_none()
             && is_document_role(&node.role)
@@ -1717,50 +1918,54 @@ fn walk_tree<'a>(
         {
             walk.doc_url = Some(url.clone());
         }
-
         let self_matches = if opts.has_filter() {
             node.matches(opts.role.as_deref(), opts.name.as_deref(), opts.interactive)
         } else {
             !node.is_empty_structural()
         };
-
-        let mut child_nodes = Vec::new();
-        if depth < opts.max_depth {
-            let Children { list: children, more, unclear } = a11y.get_children_capped(bus, path, MAX_CHILDREN_PER_NODE).await;
-            if more || unclear {
-                walk.truncated = true;
-            }
-            for (cbus, cpath) in children {
-                if walk.over_budget(a11y, opts.max_elements) {
-                    walk.truncated = true;
-                    break;
-                }
-                child_nodes.extend(walk_tree(a11y, window, node.place, &cbus, &cpath, depth + 1, opts, walk).await);
-            }
-        }
-
         if self_matches {
-            if walk.over_budget(a11y, opts.max_elements) {
+            let item = node.to_json(None);
+            let item_bytes = serde_json::to_string(&item).map_or(0, |s| s.len() + 1);
+            if walk.emitted > 0 && walk.response_bytes + item_bytes > MAX_RESPONSE_BYTES {
                 walk.truncated = true;
-                return Vec::new();
+                break;
             }
-            let mut obj = node.to_json(None);
-            let self_bytes = serde_json::to_string(&obj).map_or(0, |s| s.len() + 1);
-            if walk.emitted > 0 && walk.response_bytes + self_bytes > MAX_RESPONSE_BYTES {
-                walk.truncated = true;
-                return Vec::new();
-            }
-            walk.response_bytes += self_bytes;
+            walk.response_bytes += item_bytes;
             walk.emitted += 1;
-            if !child_nodes.is_empty() {
-                obj["children"] = json!(child_nodes);
-            }
-            vec![obj]
-        } else {
-            // Collapse anonymous/unmatched wrapper nodes so their matching descendants bubble up cleanly.
-            child_nodes
+            found.push((visit.order.clone(), item));
         }
-    })
+        walker.descend(a11y, window, &visit, node.place, &node.name).await;
+    }
+    walk.truncated |= walker.cut;
+    nest(found)
+}
+
+/// Puts elements under the nearest of them they are in, by their place in document order (that of an ancestor begins
+/// theirs), in document order.
+fn nest(mut items: Vec<(Vec<u32>, Value)>) -> Vec<Value> {
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut roots = Vec::new();
+    let mut open: Vec<(Vec<u32>, Value)> = Vec::new();
+    let close = |open: &mut Vec<(Vec<u32>, Value)>, roots: &mut Vec<Value>| {
+        let Some((_, item)) = open.pop() else { return };
+        match open.last_mut() {
+            Some((_, parent)) => match parent["children"].as_array_mut() {
+                Some(children) => children.push(item),
+                None => parent["children"] = json!([item]),
+            },
+            None => roots.push(item),
+        }
+    };
+    for (order, item) in items {
+        while open.last().is_some_and(|(above, _)| !order.starts_with(above)) {
+            close(&mut open, &mut roots);
+        }
+        open.push((order, item));
+    }
+    while !open.is_empty() {
+        close(&mut open, &mut roots);
+    }
+    roots
 }
 
 #[derive(Clone, Copy)]
@@ -1803,16 +2008,10 @@ async fn resolve_element(
         return Err(Failure::new("not_found", "target window exposes no accessibility tree"));
     };
 
-    let mut matches: Vec<((u8, u8), NodeData)> = Vec::new();
-    let mut visited = 0usize;
-    let mut seen = HashSet::new();
     let search = Search { role: role.as_deref(), name: name.as_deref(), prefer, include_hidden: params["include_hidden"] == true };
-    find_matching(a11y, &window, frame_origin, &fbus, &fpath, 0, &search, &mut visited, &mut seen, &mut matches).await;
-
-    // Prefer elements suited to the action (editable for set_text, interactive for click/focus) and exact name matches,
-    // keeping tree order within each tier.
-    matches.sort_by_key(|(tier, _)| *tier);
-    if let Some((_, node)) = matches.into_iter().nth(index) {
+    // Elements suited to the action (editable for set_text, interactive for click/focus) and exact name matches first.
+    let matches = find_matching(a11y, &window, frame_origin, &fbus, &fpath, &search).await;
+    if let Some(node) = matches.into_iter().nth(index) {
         Ok((window, node))
     } else {
         Err(Failure::new(
@@ -1835,56 +2034,54 @@ struct Search<'a> {
     include_hidden: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn find_matching<'a>(
-    a11y: &'a SessionA11y,
-    window: &'a WindowInfo,
+/// The elements that match `search`, at most 100, best first: suited to the action, then by name (exact before
+/// contains), then on the screen before not, then in document order. What is on the screen is looked at first (see
+/// [`ScreenFirst`]), so it is found also where the tree is too large to be read in full.
+async fn find_matching(
+    a11y: &SessionA11y,
+    window: &WindowInfo,
     place: Placement,
-    bus: &'a str,
-    path: &'a str,
-    depth: usize,
-    search: &'a Search<'a>,
-    visited: &'a mut usize,
-    seen: &'a mut HashSet<(String, String)>,
-    matches: &'a mut Vec<((u8, u8), NodeData)>,
-) -> BoxFuture<'a, ()> {
-    Box::pin(async move {
-        if depth > MAX_DEPTH_LIMIT || *visited >= MAX_VISITED || matches.len() >= 100 || a11y.is_expired() {
-            return;
+    bus: &str,
+    path: &str,
+    search: &Search<'_>,
+) -> Vec<NodeData> {
+    let mut walker = ScreenFirst::new(Visit::root(bus, path, place), search.include_hidden, MAX_DEPTH_LIMIT);
+    // (Suited to the action, by name, not on the screen), place in document order.
+    type Rank = ((u8, u8, bool), Vec<u32>);
+    let mut matches: Vec<(Rank, NodeData)> = Vec::new();
+    while walker.visited < MAX_VISITED && matches.len() < 100 && !a11y.is_expired() {
+        let Some((visit, states)) = walker.next(a11y).await else { break };
+        match worth_reading(a11y, &visit, search.role).await {
+            None => continue,
+            Some(false) => {
+                walker.descend(a11y, window, &visit, visit.place, "").await;
+                continue;
+            }
+            Some(true) => {}
         }
-        if !seen.insert((bus.to_string(), path.to_string())) {
-            return;
-        }
-        *visited += 1;
-
-        let states = a11y.get_states(bus, path).await;
-        if states.is_defunct() || (!search.include_hidden && depth > 0 && !states.is_visible()) {
-            return;
-        }
-        let Some(node) = read_node(a11y, window, place, bus, path, DEFAULT_MAX_TEXT).await else { return };
-        let below = node.place;
-        let name = search.name;
-        if node.matches(search.role, name, false) {
+        let Some(node) = read_node(a11y, window, visit.place, &visit.bus, &visit.path, DEFAULT_MAX_TEXT).await else {
+            continue;
+        };
+        if node.matches(search.role, search.name, false) {
             let kind_rank = match search.prefer {
                 Prefer::Editable => u8::from(!(node.states.is_editable() || node.interfaces.iter().any(|i| i == IFACE_EDITABLE_TEXT))),
                 Prefer::Interactive => u8::from(!node.is_interactive()),
                 Prefer::Value => u8::from(!node.has_value()),
                 Prefer::Choice => u8::from(!is_choice_role(&node.role)),
             };
-            let name_rank = match name {
+            let name_rank = match search.name {
                 Some(nf) if node.name.to_ascii_lowercase() == nf => 0,
                 Some(nf) if node.name.to_ascii_lowercase().contains(nf) => 1,
                 _ => 2,
             };
-            matches.push(((kind_rank, name_rank), node));
+            walker.descend(a11y, window, &visit, node.place, &node.name).await;
+            matches.push((((kind_rank, name_rank, !Visit::shown(states)), visit.order), node));
+            continue;
         }
-        for (cbus, cpath) in a11y.get_children(bus, path).await {
-            if *visited >= MAX_VISITED || matches.len() >= 100 || a11y.is_expired() {
-                break;
-            }
-            find_matching(a11y, window, below, &cbus, &cpath, depth + 1, search, visited, seen, matches).await;
-        }
-    })
+        walker.descend(a11y, window, &visit, node.place, &node.name).await;
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    matches.into_iter().map(|(_, node)| node).collect()
 }
 
 /// Input an AT-SPI action falls back to (a click at the element): in a pinned batch only into the element's window,
@@ -2292,72 +2489,49 @@ async fn chosen_option(a11y: &SessionA11y, bus: &str, path: &str) -> Option<Stri
     None
 }
 
+/// The first element that matches, what is on the screen first (see [`ScreenFirst`]), and whether the search saw the
+/// whole tree (only then does finding none mean there is none).
 #[allow(clippy::too_many_arguments)]
-fn find_first_matching<'a>(
-    a11y: &'a SessionA11y,
-    window: &'a WindowInfo,
+async fn find_first_matching(
+    a11y: &SessionA11y,
+    window: &WindowInfo,
     place: Placement,
-    bus: &'a str,
-    path: &'a str,
-    depth: usize,
-    role: Option<&'a str>,
-    name: Option<&'a str>,
+    bus: &str,
+    path: &str,
+    role: Option<&str>,
+    name: Option<&str>,
     interactive: bool,
     include_hidden: bool,
-    visited: &'a mut usize,
-    seen: &'a mut HashSet<(String, String)>,
-    cut: &'a mut bool,
-) -> BoxFuture<'a, Option<NodeData>> {
-    Box::pin(async move {
-        if depth > MAX_DEPTH_LIMIT || *visited >= MAX_VISITED || a11y.is_expired() {
-            *cut = true;
-            return None;
+) -> (Option<NodeData>, bool) {
+    let mut walker = ScreenFirst::new(Visit::root(bus, path, place), include_hidden, MAX_DEPTH_LIMIT);
+    let mut cut = false;
+    loop {
+        if walker.visited >= MAX_VISITED || a11y.is_expired() {
+            cut |= walker.unfinished();
+            break;
         }
-        if !seen.insert((bus.to_string(), path.to_string())) {
-            return None;
+        let Some((visit, states)) = walker.next(a11y).await else { break };
+        match worth_reading(a11y, &visit, role).await {
+            None => {
+                cut |= !states.is_defunct();
+                continue;
+            }
+            Some(false) => {
+                walker.descend(a11y, window, &visit, visit.place, "").await;
+                continue;
+            }
+            Some(true) => {}
         }
-        *visited += 1;
-
-        let states = a11y.get_states(bus, path).await;
-        if states.is_defunct() || (!include_hidden && depth > 0 && !states.is_visible()) {
-            return None;
-        }
-        let Some(node) = read_node(a11y, window, place, bus, path, DEFAULT_MAX_TEXT).await else {
-            *cut |= !states.is_defunct();
-            return None;
+        let Some(node) = read_node(a11y, window, visit.place, &visit.bus, &visit.path, DEFAULT_MAX_TEXT).await else {
+            cut |= !states.is_defunct();
+            continue;
         };
         if node.matches(role, name, interactive) {
-            return Some(node);
+            return (Some(node), true);
         }
-        let children = a11y.get_children_capped(bus, path, MAX_CHILDREN_PER_NODE).await;
-        *cut |= children.more || children.unclear;
-        for (cbus, cpath) in children.list {
-            if *visited >= MAX_VISITED || a11y.is_expired() {
-                *cut = true;
-                break;
-            }
-            if let Some(found) = find_first_matching(
-                a11y,
-                window,
-                node.place,
-                &cbus,
-                &cpath,
-                depth + 1,
-                role,
-                name,
-                interactive,
-                include_hidden,
-                visited,
-                seen,
-                cut,
-            )
-            .await
-            {
-                return Some(found);
-            }
-        }
-        None
-    })
+        walker.descend(a11y, window, &visit, node.place, &node.name).await;
+    }
+    (None, !(cut || walker.cut || walker.deep))
 }
 
 /// Snapshot of a browser's focused editable non-password field captured before a `type` run, so that post-type
@@ -2795,26 +2969,19 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
             } else {
                 match a11y.frame_of(&window, params).await {
                     Ok(Some((fbus, fpath, place))) => {
-                        let mut visited = 0usize;
-                        let mut seen = HashSet::new();
-                        let mut cut = false;
-                        let found = find_first_matching(
+                        let (found, whole) = find_first_matching(
                             &a11y,
                             &window,
                             place,
                             &fbus,
                             &fpath,
-                            0,
                             role.as_deref(),
                             name.as_deref(),
                             interactive,
                             include_hidden,
-                            &mut visited,
-                            &mut seen,
-                            &mut cut,
                         )
                         .await;
-                        complete = !cut;
+                        complete = whole;
                         found.map(|n| (window.clone(), n))
                     }
                     Ok(None) => {
@@ -4383,6 +4550,35 @@ mod tests {
         // A titled window still binds only by its title.
         let doc = vec![frame("/doc", "Doc"), frame("/q", "Question")];
         assert_eq!(bind_frame(&windows, &windows[1], doc, true).unwrap(), Some((":1.5".into(), "/doc".into())));
+    }
+
+    #[test]
+    fn a_tree_read_screen_first_comes_out_in_document_order() {
+        let item = |name: &str| json!({ "name": name });
+        // Read the screen first: the end of the article (0.1.700) before its start and the header.
+        let read = vec![
+            (vec![0, 1], item("main")),
+            (vec![0, 1, 700], item("External links")),
+            (vec![0, 1, 700, 2], item("External site 2")),
+            (vec![0, 0], item("header")),
+            (vec![0, 1, 3], item("Paragraph 3")),
+            // An unnamed wrapper (0.1.700.1) was left out: what is in it goes to the heading's parent.
+            (vec![0, 1, 700, 1, 0], item("External site 1")),
+        ];
+        let tree = nest(read);
+        assert_eq!(
+            tree,
+            json!([
+                { "name": "header" },
+                { "name": "main", "children": [
+                    { "name": "Paragraph 3" },
+                    { "name": "External links", "children": [{ "name": "External site 1" }, { "name": "External site 2" }] },
+                ] },
+            ])
+            .as_array()
+            .unwrap()
+            .clone()
+        );
     }
 
     #[test]

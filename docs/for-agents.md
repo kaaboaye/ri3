@@ -126,7 +126,10 @@ step in. It looks the same to you whatever they do with that window, also while 
   Qt, Firefox—and returns short stable IDs, roles, names, descriptions, text/values, states and bounding rects in
   screenshot pixels, also of a web page in a session drawn at a scale (filter with `--role`, `--name`, `--interactive`,
   `--tree`, `--max-elements`, `--max-depth`; `--document` lists only the web page, without the browser's tabs, toolbar
-  and menus). `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions
+  and menus). What is on the screen is read first: a heading you see at the end of a long article is found by
+  `elements`, `click_element`, `wait_for_element` and the others also where the page is too large to be read in full
+  (`truncated: true`), and a flat list that is cut short has what is on the screen first, then the rest, each in the
+  page's order; with several matches, actions take one on the screen first. `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions
   where available and falling back to coordinate clicks) and also work inside `batch`. `select_option` chooses an
   option of a dropdown (`<select>`, a GTK combo box) or list by `option` (its name) or `option_index`, without opening
   it, and checks that the list shows it; a disabled option (`<option disabled>`) is refused at once with `disabled`,

@@ -230,7 +230,9 @@ pub const ACTIONS: &[Action] = &[
         name: "elements",
         description: "List UI elements of the focused (or specified) window from its AT-SPI accessibility tree: short id, \
                       role, name, description, text/value, states, and bounding rect in screenshot pixels. Supports role \
-                      and name filters, interactive-only mode, flat list (default) or nested tree.",
+                      and name filters, interactive-only mode, flat list (default) or nested tree. What is on the \
+                      screen is read first, so it is found also on a page too large to read in full (truncated: true), \
+                      and a flat list has it first, then the rest, each in page order.",
         params: || json!({
             "window": { "type": "integer", "description": "window id from windows; defaults to the focused window" },
             "role": { "type": "string", "description": "filter by role (case-insensitive substring), e.g. \"button\", \"entry\", \"link\"" },
