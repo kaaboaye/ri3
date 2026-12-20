@@ -1,0 +1,72 @@
+{
+ "seed": 20020,
+ "x11": false,
+ "monitors": [
+  [
+   1920,
+   1080,
+   0,
+   0
+  ],
+  [
+   2560,
+   1440,
+   1920,
+   0
+  ],
+  [
+   1024,
+   768,
+   640,
+   1440
+  ],
+  [
+   800,
+   600,
+   0,
+   2208
+  ]
+ ],
+ "outputs": [
+  [
+   1920,
+   1080,
+   0,
+   0
+  ],
+  [
+   2560,
+   1440,
+   1920,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "workspace 1 output {out2} {out3}",
+  "workspace 4 output {out2} {out1}"
+ ],
+ "steps": [
+  [
+   "plug",
+   3
+  ],
+  [
+   "open",
+   {
+    "name": "w2",
+    "class": "red",
+    "size": [
+     90,
+     60
+    ]
+   }
+  ],
+  [
+   "plug",
+   2
+  ]
+ ]
+}

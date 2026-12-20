@@ -578,7 +578,9 @@ impl Tree {
             self.set_output_rect(existing, rect);
             return existing;
         }
+        let old = self.scratchpad_rect();
         let output = self.new_output_con(name, rect, owner.clone());
+        self.adjust_scratchpad(old);
         self.init_output(output, &owner);
         output
     }
@@ -590,18 +592,20 @@ impl Tree {
     /// the start, as with a dock that brings several monitors at once. Without any output, the tree keeps the last one
     /// until another one comes.
     pub fn set_outputs(&mut self, outputs: &[(String, Rect)], owner: &Owner) {
+        let old = self.scratchpad_rect();
         let mut new = Vec::new();
         for (name, rect) in outputs {
             match self.output_by_name(name) {
-                Some(existing) => self.set_output_rect(existing, *rect),
+                Some(existing) => self.resize_output(existing, *rect),
                 None => new.push(self.new_output_con(name, *rect, owner.clone())),
             }
         }
         for con in self.outputs_of(owner) {
             if !outputs.iter().any(|(name, _)| name == self.get(con).name()) {
-                self.remove_output(con);
+                self.detach_output(con);
             }
         }
+        self.adjust_scratchpad(old);
         for output in new {
             self.init_output(output, owner);
         }
@@ -615,7 +619,11 @@ impl Tree {
         let name = name.as_str();
         let focused_ws = self.focused(&owner).and_then(|f| self.workspace_of(f));
         let mut shown = None;
-        for ws in self.workspaces() {
+        // init_ws_for_output walks all_cons in creation order (i3/src/randr.c:466).
+        // Each move can allocate the next free number on its old output.
+        let mut workspaces = self.workspaces();
+        workspaces.sort_unstable();
+        for ws in workspaces {
             let old_output = self.output_of(ws).unwrap();
             if old_output == output || self.get(old_output).owner != owner {
                 continue;
@@ -706,11 +714,33 @@ impl Tree {
         }
     }
 
+    fn scratchpad_rect(&self) -> Rect {
+        if self.get(self.scratch_workspace).floating_nodes.is_empty() {
+            return Rect::default();
+        }
+        self.output_rect(self.output_of(self.scratch_workspace).unwrap())
+    }
+
+    // Like i3's scratchpad_fix_resolution, scale once after the whole monitor
+    // change. Rounding at every intermediate resolution would lose position.
+    fn adjust_scratchpad(&mut self, old: Rect) {
+        let new = self.scratchpad_rect();
+        if old != new {
+            self.fix_floating_coordinates(self.scratch_workspace, old, new);
+        }
+    }
+
     /// Moves or resizes an output; floating windows keep their relative position (i3's `output_change_mode`). With an
     /// automatic `default_orientation`, a workspace with at most one tiling child takes the orientation of the new shape,
     /// and so does that child if it is a split container (a monitor turned to portrait splits its empty workspaces
     /// vertically, i3/src/randr.c:562-579).
     pub fn set_output_rect(&mut self, output: ConId, rect: Rect) {
+        let old = self.scratchpad_rect();
+        self.resize_output(output, rect);
+        self.adjust_scratchpad(old);
+    }
+
+    fn resize_output(&mut self, output: ConId, rect: Rect) {
         let old = self.get(output).rect;
         if old == rect {
             return;
@@ -743,6 +773,12 @@ impl Tree {
     /// it is gone at once, also when a DisplayPort monitor merely goes to sleep, so (unlike in i3) the
     /// workspaces return when the output does.
     pub fn remove_output(&mut self, output: ConId) {
+        let old = self.scratchpad_rect();
+        self.detach_output(output);
+        self.adjust_scratchpad(old);
+    }
+
+    fn detach_output(&mut self, output: ConId) {
         let owner = self.get(output).owner.clone();
         let Some(target) = self.outputs_of(&owner).into_iter().find(|&o| o != output) else {
             // Last output: keep everything until a new output appears.
