@@ -114,6 +114,7 @@ settle_work=$(mktemp -d /tmp/ri3-settle.XXXXXX)
 cat >"$settle_work/delayed.py" <<'PY'
 import gi
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
 from gi.repository import Gtk, Gdk, GLib
 
 css = Gtk.CssProvider()
