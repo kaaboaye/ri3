@@ -458,6 +458,9 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None, at=None, i3_before=No
             return "a dialog opens on the workspace of its window, in i3 on the one the user is on"
         if fields <= set(LAYOUT) and centered_over_parent(i3_tree, ri3_tree, name, parent, found):
             return "a dialog without a position is centered over its window, in i3 over the workspace (i3/src/floating.c:372-381 centers only over WM_CLIENT_LEADER)"
+    if step[0] == "open" and i3_tree and ri3_tree and fields <= set(LAYOUT) and fitted_onto_output(i3_tree, ri3_tree, found):
+        return ("ri3 fits a new floating window that sticks out of its workspace onto it, i3 keeps it where it asked to "
+                "be while its middle is on the output (i3/src/floating.c:368-405)")
     if (i3_before and i3_tree and ri3_tree and fields == {"rect"}
             and re.search(r"\b(floating (toggle|enable)|scratchpad show)(?:$|;)", command)):
         # When a tiled dialog floats again the parent still has its old size
@@ -704,6 +707,22 @@ def path_of(tree, target, where=""):
         if found:
             return found
     return None
+
+
+def fitted_onto_output(i3_tree, ri3_tree, found):
+    """Whether the differences are those of new floating windows that stick out of their workspace in i3 and that ri3
+    fit onto it (`floating_fit_output`): only where those floating containers are differs, and in ri3 they are inside
+    their workspace."""
+    homes = []
+    for d in found:
+        node, parents = node_at(i3_tree, d.where)
+        if d.field != "rect" or not node or node["type"] != "floating_con":
+            continue
+        ws = workspace_in(parents)
+        other = ws and counterpart(i3_tree, ri3_tree, ws)
+        if other and not rect_inside(d.i3, ws["rect"]) and rect_inside(d.ri3, other["rect"]):
+            homes.append(d.where)
+    return bool(homes) and all(any(d.where == h or d.where.startswith(h + "/") for h in homes) for d in found)
 
 
 def centered_over_parent(i3_tree, ri3_tree, name, parent, found, before=None):
