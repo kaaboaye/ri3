@@ -95,5 +95,25 @@ kill -CONT $HUNG
 sleep 0.5
 check "then it is shown" "$(split)" 854
 
+# A new window that takes longer with its first picture than the layout waits: its place shows client.background
+# (transactions.config), not nothing, until the picture comes; the next window of the same app what that one showed.
+slow_window() { # waits until the window is managed, and until the layout stopped waiting for its first picture
+    python3 /src/tests/perf/slow_client.py 3000 &
+    SLOW=$!
+    for _ in $(seq 100); do $M -t get_tree | grep -q '"name":"slow"' && break; sleep 0.1; done
+    sleep 2.5
+    split >/dev/null
+}
+slow_window
+check "a new window that has not drawn yet shows client.background" "$(pixel 1100 400)" 123456
+sleep 2
+split >/dev/null
+check "until it has drawn" "$([ "$(pixel 1100 400)" != 123456 ] && echo drawn)" drawn
+kill $SLOW
+sleep 0.5
+slow_window
+check "the next window of that app shows what the last one did" "$(pixel 1100 400)" 223860
+kill $SLOW
+
 echo "== $fails failures"
 $M exit >/dev/null

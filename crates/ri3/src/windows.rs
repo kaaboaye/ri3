@@ -50,6 +50,9 @@ pub struct Windows {
     pub unmanaged: Vec<Window>,
     /// What has keyboard focus, to avoid re-sending focus.
     pub keyboard_focus: Option<KeyboardFocusTarget>,
+    /// The background color of each app's last picture (by app id or X11 class), for a new window of it that has not
+    /// drawn yet (see `crate::render`).
+    app_backgrounds: HashMap<String, [f32; 4]>,
 }
 
 impl Windows {
@@ -101,6 +104,22 @@ impl Windows {
     /// Whether a Wayland window has drawn something.
     pub fn has_content(&self, id: WindowId) -> bool {
         self.with_content.contains(&id)
+    }
+
+    /// Remembers the background color of what `window` just drew for its app.
+    pub fn note_app_background(&mut self, window: &Window, color: [f32; 4]) {
+        let backgrounds = &mut self.app_backgrounds;
+        with_app(window, |app| match backgrounds.get_mut(app) {
+            Some(known) => *known = color,
+            None => {
+                backgrounds.insert(app.to_owned(), color);
+            }
+        });
+    }
+
+    /// The background color of the last picture of `window`'s app, see [`Windows::note_app_background`].
+    pub fn app_background(&self, window: &Window) -> Option<[f32; 4]> {
+        with_app(window, |app| self.app_backgrounds.get(app).copied()).flatten()
     }
 
     /// Whether a window chooses its own size and has not done so yet. It is not shown before that.
@@ -464,4 +483,16 @@ impl Ri3 {
                 })
         })
     }
+}
+
+/// Calls `f` with the app of `window`: its Wayland app id or its X11 class.
+fn with_app<T>(window: &Window, f: impl FnOnce(&str) -> T) -> Option<T> {
+    if let Some(toplevel) = window.toplevel() {
+        return with_states(toplevel.wl_surface(), |states| {
+            let data = states.data_map.get::<XdgToplevelSurfaceData>()?.lock().unwrap();
+            data.app_id.as_deref().filter(|app| !app.is_empty()).map(f)
+        });
+    }
+    let class = window.x11_surface()?.class();
+    (!class.is_empty()).then(|| f(&class))
 }

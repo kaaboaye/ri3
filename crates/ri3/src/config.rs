@@ -132,6 +132,7 @@ fn color_class(c: &CfgColorClass) -> ColorClass {
 pub fn colors(config: &Config) -> Colors {
     let c = &config.colors;
     Colors {
+        background: color(c.background),
         focused: color_class(&c.focused),
         focused_tab_title: color_class(c.focused_tab_title.as_ref().unwrap_or(&c.focused_inactive)),
         focused_inactive: color_class(&c.focused_inactive),

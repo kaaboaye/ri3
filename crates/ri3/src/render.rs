@@ -86,6 +86,8 @@ pub struct ColorClass {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Colors {
+    /// `client.background`: fills a window's place while the window has nothing to show yet.
+    pub background: [f32; 4],
     pub focused: ColorClass,
     pub focused_tab_title: ColorClass,
     pub focused_inactive: ColorClass,
@@ -133,6 +135,8 @@ enum Part {
     TitleLeft,
     TitleRight,
     TitleBackground,
+    /// The place of a window that has not drawn anything yet.
+    Empty,
     /// The n-th drag indicator.
     Overlay(usize),
 }
@@ -326,8 +330,15 @@ impl Scene<'_> {
                         let at = origin.point(rect.x - closed.offset.x, rect.y - closed.offset.y);
                         let contents = closed.elements::<R>(at, origin.scale);
                         elements.extend(contents.into_iter().map(OutputElements::Closing));
-                    } else if let Some(window) = self.windows.get(*window) {
-                        push_window(renderer, window, *rect, origin, shown.fullscreen, self.release_shm, &mut elements);
+                    } else if let Some(window_) = self.windows.get(*window) {
+                        push_window(renderer, window_, *rect, origin, shown.fullscreen, self.release_shm, &mut elements);
+                        // A new window that took longer than a layout waits for its first picture: what its app showed
+                        // last time it drew, or i3's `client.background`, instead of nothing (black) until it comes.
+                        if !self.windows.has_content(*window) {
+                            let color = self.windows.app_background(window_).unwrap_or(self.colors.background);
+                            let key = DecoKey { output: shown.output, con: item.con(), part: Part::Empty };
+                            self.decorations.rect(key, *rect, color, origin, &mut decos);
+                        }
                     }
                 }
                 Item::Border { con, side, rect, role } => {
@@ -487,8 +498,8 @@ struct SampledBackground(Mutex<Option<[f32; 4]>>);
 
 /// Samples the background color of the `wl_shm` buffer `surface` just committed, while ri3 still holds it (it goes back
 /// to the client at once, see [`crate::backend::release_shm`]): the fill of a window that has not drawn a larger size
-/// yet takes it (see [`push_window`]). 81 pixels a commit.
-pub fn note_background(surface: &WlSurface) {
+/// yet takes it (see [`push_window`]). 81 pixels a commit. Returns the color.
+pub fn note_background(surface: &WlSurface) -> Option<[f32; 4]> {
     let color = sample_shm_background(surface);
     with_states(surface, |states| {
         if color.is_some() {
@@ -498,6 +509,7 @@ pub fn note_background(surface: &WlSurface) {
             *sampled.0.lock().unwrap() = color;
         }
     });
+    color
 }
 
 fn sampled_background(surface: &WlSurface) -> Option<[f32; 4]> {
