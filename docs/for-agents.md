@@ -85,7 +85,8 @@ step in. It looks the same to you whatever they do with that window, also while 
   "Cookies"}, "timeout": 2}}`. Where the accessibility tree is too large to be searched in full (a long article), an
   element that was not found may still be in what was not read, and one that was not found does not prove it gone: such
   a step is skipped with `"if": "unknown", "reason": "tree_incomplete"`, not taken as false (look with `elements`, or
-  give the element a `role` and `name` that are on the screen). A condition that cannot be checked otherwise
+  give the element a `role` and `name` that are on the screen). In a browser a `role` avoids that: all elements of the
+  role (up to 500) are asked of it at once, so then it is known whether there is one, also on a long article. A condition that cannot be checked otherwise
   (`secret_protected`, the focus outside a pinned window) stops the batch.
 - **Batches stop if the window receiving input disappears.** By default, if the window that received previous input in
   a `batch` closes or crashes before a later input action, the batch stops immediately with `window_gone` and captures
@@ -169,7 +170,8 @@ step in. It looks the same to you whatever they do with that window, also while 
   `elements`, `click_element`, `wait_for_element` and the others also where the page is too large to be read in full
   (`truncated: true`), and a flat list that is cut short has what is on the screen first, then the rest, each in the
   page's order; with several matches, actions take one on the screen first (also where the page's content overflows a
-  box that is off the screen, as on Wikipedia). `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions
+  box that is off the screen, as on Wikipedia). Give a `role` where you know it: in a browser that finds an element in
+  a few tens of milliseconds also at the end of a long article, where a name alone may take some hundreds. `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions
   where available and falling back to coordinate clicks) and also work inside `batch`. `focus_element`, and `set_text`
   where it has to type, go on only once the accessibility tree shows the focus on that element: a disabled one is
   refused with `disabled` (also by `click_element` and `select_option`), one that takes no focus with `not_focusable`,

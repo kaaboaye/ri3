@@ -12,6 +12,7 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agent_mcp4 as base  # noqa: E402
 import agent_mcp5 as r5  # noqa: E402
+import agent_mcp6 as r6  # noqa: E402
 from agent_mcp4 import Mcp, check, find_win, wait_for, wanted  # noqa: E402
 
 SESSION = "agent-mcp8"
@@ -294,6 +295,74 @@ def timings(mcp):
     wait_for(lambda: find_win(mcp, contains="verify-test") is None, 10)
 
 
+def toc_page():
+    """Like Wikipedia's article "Wrocław" (round 6's page of a long article): its table of contents beside the article
+    has a link for each section, External links last, all on the screen."""
+    page = r6.wiki_page()
+    toc_start, toc_end = page.index("<ul><li><a href=\"#s0\">"), page.index("</ul></nav>")
+    toc = "".join(f'<li><a href="#s{i}">Section {i}</a></li>' for i in range(14))
+    return page[:toc_start] + "<ul>" + toc + '<li><a href="#external">External links</a></li>' + page[toc_end:]
+
+
+def median_ms(mcp, action, args, times=3):
+    """The median of elapsed_ms of `times` calls, and the last reply."""
+    took, r = [], {}
+    for _ in range(times):
+        r = mcp.call(action, **args)
+        took.append(r.get("elapsed_ms", 1e9))
+    return sorted(took)[len(took) // 2], r
+
+
+def speed(mcp):
+    """Finding and clicking an element at the end of a long article (round 7 on Wikipedia's "Wrocław": click_element on
+    External links 1621 ms, finding the heading 300 ms). The search went on through the whole tree up to the bounds of
+    a walk (2000 nodes) after it had found the best there is; a search with a role now asks a browser for all elements
+    of the role at once, so that it also knows that there is none (round 6: tree_incomplete)."""
+    print("== speed: elements at the end of a long article")
+    heading = dict(role="heading", name="External links")
+    win = r5.open_page(mcp, r6.wiki_page(), "wiki-test", "Main page")
+    time.sleep(0.5)
+    for action, args in (("wait_for_element", dict(heading, timeout=5)), ("scroll_into_view", heading),
+                         ("click_element", heading)):
+        ms, r = median_ms(mcp, action, args)
+        rect = (r.get("element") or {}).get("rect") or [0, -1, 0, 0]
+        print(f"     {action} {args}: {ms} ms {r.get('success')} {r.get('code')} {rect}")
+        check(f"{action} by role finds the heading on the screen", (r.get("success"), r.get("element", {}).get("role"),
+                                                                   0 <= rect[1] < 800), (True, "heading", True))
+        check(f"{action} by role: under 300 ms", ms < 300, True)
+    r = mcp.call("click_element", role="link", name="External site 3")
+    check("a role with more elements than are asked for at once (links): walked, found", (r.get("success"),
+          (r.get("element") or {}).get("name")), (True, "External site 3"))
+    # That there is none is known.
+    t0 = time.monotonic()
+    r = mcp.call("wait_for_element", role="heading", name="No such heading", absent=True, timeout=3)
+    check("absent by role: at once, the whole page searched", (r.get("success"), r.get("absent"),
+                                                               time.monotonic() - t0 < 1.5), (True, True, True))
+    r = mcp.call("batch", compact=False, screenshot=False, actions=[
+        {"action": "key", "text": "shift", "if": {"element": {"role": "heading", "name": "No such heading"}}},
+        {"action": "key", "text": "shift", "if": {"absent": {"role": "heading", "name": "No such heading"}}},
+        {"action": "key", "text": "shift", "if": {"absent": {"role": "heading", "name": "External links"}}}])
+    check("if element and if absent by role: false and true, not tree_incomplete",
+          [(x.get("skipped"), x.get("if"), x.get("reason")) for x in r.get("results", [])],
+          [(True, False, "condition_false"), (None, None, None), (True, False, "condition_false")])
+    r = mcp.call("wait_for_element", role="heading", name="No such heading", timeout=0.5)
+    check("wait_for_element by role: a timeout that knows", (r.get("code"), r.get("tree_incomplete")), ("timeout", None))
+    mcp.call("i3_command", command=f"[con_id={win}] kill")
+    wait_for(lambda: find_win(mcp, contains="wiki-test") is None, 10)
+
+    # As on Wikipedia, a link of the table of contents beside the article is named so too: the best there is.
+    win = r5.open_page(mcp, toc_page(), "wiki-test", "Main page")
+    time.sleep(0.5)
+    ms, r = median_ms(mcp, "click_element", dict(name="External links"))
+    print(f"     click_element by name: {ms} ms {r.get('element')}")
+    check("click_element by name alone takes the link on the screen", ((r.get("element") or {}).get("role"),
+                                                                       (r.get("element") or {}).get("name")),
+          ("link", "External links"))
+    check("and ends its search there: under 600 ms", ms < 600, True)
+    mcp.call("i3_command", command=f"[con_id={win}] kill")
+    wait_for(lambda: find_win(mcp, contains="wiki-test") is None, 10)
+
+
 def main():
     mcp = Mcp()
     try:
@@ -301,7 +370,8 @@ def main():
         check("session starts", started.get("success"), True)
         if not started.get("success"):
             return
-        for name, section in [("verify", verify), ("address", address), ("settled", settled), ("timings", timings)]:
+        for name, section in [("verify", verify), ("address", address), ("settled", settled), ("timings", timings),
+                              ("speed", speed)]:
             if wanted(name):
                 try:
                     t0 = time.monotonic()

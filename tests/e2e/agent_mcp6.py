@@ -162,8 +162,9 @@ def wiki(mcp):
     r = mcp.call("batch", compact=False, screenshot=False, actions=[
         {"action": "key", "text": "shift", "if": {"element": {"role": "heading", "name": "External links"}}},
         {"action": "key", "text": "shift", "if": {"absent": {"role": "heading", "name": "External links"}}},
-        {"action": "key", "text": "shift", "if": {"element": {"role": "heading", "name": "No such heading"}}},
-        {"action": "key", "text": "shift", "if": {"absent": {"role": "heading", "name": "No such heading"}}},
+        # By name alone the tree is walked (with a role a browser gives all of that role at once, agent-mcp8).
+        {"action": "key", "text": "shift", "if": {"element": {"name": "No such heading"}}},
+        {"action": "key", "text": "shift", "if": {"absent": {"name": "No such heading"}}},
         {"action": "key", "text": "shift", "if": {"window": {"title": "No such window"}}},
     ])
     results = r.get("results", [])
@@ -175,7 +176,7 @@ def wiki(mcp):
           [(x.get("skipped"), x.get("if"), x.get("reason")) for x in results[2:4]],
           [(True, "unknown", "tree_incomplete")] * 2)
     check("if window: condition_false", [(x.get("if"), x.get("reason")) for x in results[4:5]], [(False, "condition_false")])
-    r = mcp.call("wait_for_element", role="heading", name="No such heading", timeout=0.5)
+    r = mcp.call("wait_for_element", name="No such heading", timeout=0.5)
     check("wait_for_element says tree_incomplete as well", (r.get("code"), r.get("tree_incomplete")), ("timeout", True))
     mcp.call("i3_command", command=f"[con_id={win}] kill")
     wait_for(lambda: find_win(mcp, contains="wiki-test") is None, 10)

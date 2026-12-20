@@ -49,6 +49,7 @@ const IFACE_EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 const IFACE_VALUE: &str = "org.a11y.atspi.Value";
 const IFACE_DOCUMENT: &str = "org.a11y.atspi.Document";
 const IFACE_SELECTION: &str = "org.a11y.atspi.Selection";
+const IFACE_COLLECTION: &str = "org.a11y.atspi.Collection";
 const IFACE_PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 // AtspiStateType bit positions (from <at-spi-2.0/atspi/atspi-constants.h>).
@@ -2069,7 +2070,13 @@ async fn resolve_element(
     };
     let (fbus, fpath) = a11y.search_root(params, (fbus, fpath)).await?;
 
-    let search = Search { role: role.as_deref(), name: name.as_deref(), prefer, include_hidden: params["include_hidden"] == true };
+    let search = Search {
+        role: role.as_deref(),
+        name: name.as_deref(),
+        prefer,
+        include_hidden: params["include_hidden"] == true,
+        wanted: index + 1,
+    };
     // Elements suited to the action (editable for set_text, interactive for click/focus) and exact name matches first.
     let matches = find_matching(a11y, &window, frame_origin, &fbus, &fpath, &search).await;
     if let Some(node) = matches.into_iter().nth(index) {
@@ -2093,11 +2100,218 @@ struct Search<'a> {
     prefer: Prefer,
     /// Also elements that are not shown (the options of a closed list).
     include_hidden: bool,
+    /// How many of the best matches are asked for (`index` + 1).
+    wanted: usize,
+}
+
+impl Search<'_> {
+    /// How well a node that matches suits: (to the action, by name), 0 best.
+    fn rank(&self, node: &NodeData) -> (u8, u8) {
+        let kind = match self.prefer {
+            Prefer::Editable => !(node.states.is_editable() || node.interfaces.iter().any(|i| i == IFACE_EDITABLE_TEXT)),
+            Prefer::Interactive => !node.is_interactive(),
+            Prefer::Value => !node.has_value(),
+            Prefer::Choice => !is_choice_role(&node.role),
+        };
+        let name = match self.name {
+            Some(nf) if node.name.to_ascii_lowercase() == nf => 0,
+            Some(nf) if node.name.to_ascii_lowercase().contains(nf) => 1,
+            _ => 2,
+        };
+        (u8::from(kind), name)
+    }
+}
+
+/// AT-SPI's roles by their numbers (`AtspiRole` of at-spi2-core 2.62, in its order), with the names apps give them
+/// (`GetRoleName`): at-spi's, and ATK's where they differ, which at-spi2-atk gives (GTK 3, Chromium, Firefox).
+const ROLE_NAMES: [&[&str]; 131] = [
+    &["invalid"], &["accelerator label"], &["alert"], &["animation"], &["arrow"], &["calendar"], &["canvas"],
+    &["check box"], &["check menu item"], &["color chooser"], &["column header"], &["combo box"],
+    &["date editor", "dateeditor"], &["desktop icon"], &["desktop frame"], &["dial"], &["dialog"],
+    &["directory pane"], &["drawing area"], &["file chooser"], &["filler"], &["focus traversable"],
+    &["font chooser", "fontchooser"], &["frame"], &["glass pane"], &["html container"], &["icon"], &["image"],
+    &["internal frame"], &["label"], &["layered pane"], &["list"], &["list item"], &["menu"], &["menu bar"],
+    &["menu item"], &["option pane"], &["page tab"], &["page tab list"], &["panel"], &["password text"],
+    &["popup menu"], &["progress bar"], &["button", "push button"], &["radio button"], &["radio menu item"],
+    &["root pane"], &["row header"], &["scroll bar"], &["scroll pane"], &["separator"], &["slider"], &["spin button"],
+    &["split pane"], &["status bar", "statusbar"], &["table"], &["table cell"], &["table column header"],
+    &["table row header"], &["tearoff menu item", "tear off menu item"], &["terminal"], &["text"], &["toggle button"],
+    &["tool bar"], &["tool tip"], &["tree"], &["tree table"], &["unknown"], &["viewport"], &["window"], &["extended"],
+    &["header"], &["footer"], &["paragraph"], &["ruler"], &["application"], &["autocomplete"],
+    &["editbar", "edit bar"], &["embedded", "embedded component"], &["entry"], &["chart"], &["caption"],
+    &["document frame"], &["heading"], &["page"], &["section"], &["redundant object"], &["form"], &["link"],
+    &["input method window"], &["table row"], &["tree item"], &["document spreadsheet"], &["document presentation"],
+    &["document text"], &["document web"], &["document email"], &["comment"], &["list box"], &["grouping"],
+    &["image map"], &["notification"], &["info bar"], &["level bar"], &["title bar"], &["block quote"], &["audio"],
+    &["video"], &["definition"], &["article"], &["landmark"], &["log"], &["marquee"], &["math"], &["rating"],
+    &["timer"], &["static"], &["math fraction"], &["math root"], &["subscript"], &["superscript"],
+    &["description list"], &["description term"], &["description value"], &["footnote"], &["content deletion"],
+    &["content insertion"], &["mark"], &["suggestion"], &["push button menu"], &["switch"],
+];
+
+/// 32-bit words of a set of roles.
+const ROLE_WORDS: usize = ROLE_NAMES.len().div_ceil(32);
+
+/// The roles whose names contain `filter` (in lower case, as [`NodeData::matches`] compares them), as the bit set of a
+/// `Collection` match rule; `None` where no name does.
+fn role_bits(filter: &str) -> Option<[i32; ROLE_WORDS]> {
+    let mut bits = [0i32; ROLE_WORDS];
+    let mut any = false;
+    for (number, names) in ROLE_NAMES.iter().enumerate() {
+        if names.iter().any(|name| name.contains(filter)) {
+            bits[number / 32] |= 1 << (number % 32);
+            any = true;
+        }
+    }
+    any.then_some(bits)
+}
+
+/// At most so many nodes of a role are asked of an app at once: its reply is a bus name and a path for each.
+const ROLE_NODES: i32 = 500;
+
+/// The nodes below `root` with a role whose name contains `filter`, in document order, asked of the app in one call
+/// (`Collection.GetMatches`) instead of walking its tree: the 29 headings of a long article in ~15 ms, where a walk
+/// looked at its 2000 nodes for 0.5 s. `None` where that does not tell all of them: an app without `Collection` (Qt),
+/// no answer in time, as many as [`ROLE_NODES`] or more, or a root with such a role itself (a walk counts it).
+async fn nodes_of_role(a11y: &SessionA11y, root: (&str, &str), filter: &str) -> Option<Vec<(String, String)>> {
+    let roles = role_bits(filter)?;
+    let (bus, path) = root;
+    if a11y.get_role_name(bus, path).await?.to_ascii_lowercase().contains(filter) {
+        return None;
+    }
+    // States, attributes and interfaces: all of none (anything); roles: any of them; not inverted; in document order.
+    const ALL: i32 = 1;
+    const ANY: i32 = 2;
+    const CANONICAL: u32 = 1;
+    type Rule = (Vec<i32>, i32, HashMap<String, String>, i32, Vec<i32>, i32, Vec<String>, i32, bool);
+    let rule: Rule = (vec![0, 0], ALL, HashMap::new(), ALL, roles.to_vec(), ANY, Vec::new(), ALL, false);
+    let found: Vec<(String, OwnedObjectPath)> =
+        a11y.call(bus, path, IFACE_COLLECTION, "GetMatches", &(rule, CANONICAL, ROLE_NODES, true)).await?;
+    if found.len() >= ROLE_NODES as usize {
+        return None;
+    }
+    let found = found.into_iter().filter(|(_, path)| path.as_str() != ATSPI_NULL_PATH);
+    Some(found.map(|(b, p)| (if b.is_empty() { bus.to_string() } else { b }, p.to_string())).collect())
+}
+
+/// Whether a node of `role` may match a search for `name`: its name, description or text (as [`read_node`] reads them)
+/// contains it. Read one after the other, so that a node of another name costs a few calls instead of a full read
+/// (about ten); never the text of a password field.
+async fn may_be_named(a11y: &SessionA11y, bus: &str, path: &str, role: &str, name: &str) -> bool {
+    let contains = |s: &str| s.to_ascii_lowercase().contains(name);
+    a11y.get_name(bus, path).await.is_some_and(|n| contains(&n))
+        || a11y.get_description(bus, path).await.is_some_and(|d| contains(d.trim()))
+        || (role != "password text"
+            && a11y.get_interfaces(bus, path).await.iter().any(|i| i == IFACE_TEXT)
+            && a11y.get_text(bus, path, DEFAULT_MAX_TEXT).await.is_some_and(|t| contains(&t)))
+}
+
+/// Whether a node a search by `name` alone (no role) visits is worth reading in full: it may have the name (see
+/// [`may_be_named`]), or it is a document, whose place counts for what is in it. `None`: it is gone.
+async fn worth_reading_named(a11y: &SessionA11y, visit: &Visit, name: &str) -> Option<bool> {
+    let role = a11y.get_role_name(&visit.bus, &visit.path).await?;
+    Some(is_document_role(&role) || may_be_named(a11y, &visit.bus, &visit.path, &role, name).await)
+}
+
+/// Where a node found without a walk is placed (see [`Placement`]): by the outermost document between it and `root`, the
+/// root included, as a walk from the root places it.
+async fn placement_below(a11y: &SessionA11y, root: (&str, &str), place: Placement, bus: &str, path: &str) -> Placement {
+    let mut at = (bus.to_string(), path.to_string());
+    let mut outermost = None;
+    for _ in 0..MAX_DEPTH_LIMIT {
+        if a11y.get_role_name(&at.0, &at.1).await.is_some_and(|role| is_document_role(&role)) {
+            outermost = Some(at.clone());
+        }
+        if (at.0.as_str(), at.1.as_str()) == root {
+            break;
+        }
+        match a11y.get_parent(&at.0, &at.1).await {
+            Some(parent) => at = parent,
+            None => break,
+        }
+    }
+    match outermost {
+        Some((dbus, dpath)) => a11y.document_placement(place, &dbus, &dpath).await,
+        None => place,
+    }
+}
+
+/// The nodes a search with a role finds in a browser's window, each as `(not shown, document order, node)`, without
+/// walking its tree (see [`nodes_of_role`]); `None` where it has to walk. Only in browsers: there a part of a page that
+/// is not shown is not in the tree at all, while a GTK widget inside a hidden one may still say it is visible, which
+/// only a walk (that does not go into what is not visible) gets right. Their places are those of the root, see
+/// [`placed`].
+async fn role_matches(
+    a11y: &SessionA11y,
+    window: &WindowInfo,
+    place: Placement,
+    root: (&str, &str),
+    role: &str,
+    name: Option<&str>,
+    include_hidden: bool,
+) -> Option<Vec<(bool, u32, NodeData)>> {
+    if !crate::domain::is_browser_app_id(window.app_id.as_deref()) {
+        return None;
+    }
+    let nodes = nodes_of_role(a11y, root, role).await?;
+    let mut found = Vec::new();
+    for (order, (bus, path)) in nodes.into_iter().enumerate() {
+        if a11y.is_expired() {
+            return None;
+        }
+        if let Some(name) = name {
+            let Some(actual) = a11y.get_role_name(&bus, &path).await else { continue };
+            if !may_be_named(a11y, &bus, &path, &actual, name).await {
+                continue;
+            }
+        }
+        let states = a11y.get_states(&bus, &path).await;
+        if states.is_defunct() || (!include_hidden && !states.is_visible()) {
+            continue;
+        }
+        let Some(node) = read_node(a11y, window, place, &bus, &path, DEFAULT_MAX_TEXT).await else { continue };
+        if node.matches(Some(role), name, false) {
+            found.push((!Visit::shown(states), order as u32, node));
+        }
+    }
+    Some(found)
+}
+
+/// A node of [`role_matches`] read again with its place.
+async fn placed(a11y: &SessionA11y, window: &WindowInfo, place: Placement, root: (&str, &str), node: NodeData) -> NodeData {
+    let place = placement_below(a11y, root, place, &node.bus, &node.path).await;
+    read_node(a11y, window, place, &node.bus, &node.path, DEFAULT_MAX_TEXT).await.unwrap_or(node)
+}
+
+/// [`find_matching`] with a role, in a browser: of all nodes of the role, without walking the tree (see
+/// [`role_matches`]); `None` where the tree has to be walked.
+async fn matching_of_role(
+    a11y: &SessionA11y,
+    window: &WindowInfo,
+    place: Placement,
+    root: (&str, &str),
+    search: &Search<'_>,
+) -> Option<Vec<NodeData>> {
+    let role = search.role?;
+    let found = role_matches(a11y, window, place, root, role, search.name, search.include_hidden).await?;
+    let mut ranked: Vec<_> = found
+        .into_iter()
+        .map(|(hidden, order, node)| ((search.rank(&node), hidden, order), node))
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (i, (_, node)) in ranked.into_iter().enumerate() {
+        out.push(if i < search.wanted { placed(a11y, window, place, root, node).await } else { node });
+    }
+    Some(out)
 }
 
 /// The elements that match `search`, at most 100, best first: suited to the action, then by name (exact before
 /// contains), then on the screen before not, then in document order. What is on the screen is looked at first (see
-/// [`ScreenFirst`]), so it is found also where the tree is too large to be read in full.
+/// [`ScreenFirst`]), so it is found also where the tree is too large to be read in full. Once as many as are asked for
+/// (`search.wanted`) have the best rank there is (suited, exactly named, on the screen), nothing left can come before
+/// them, and the walk ends: round 7's click on Wikipedia's "External links" went on through the 1380 nodes off the
+/// screen up to the walk's bounds after it had found the link on the screen (1.4–1.6 s instead of 0.2).
 async fn find_matching(
     a11y: &SessionA11y,
     window: &WindowInfo,
@@ -2106,13 +2320,24 @@ async fn find_matching(
     path: &str,
     search: &Search<'_>,
 ) -> Vec<NodeData> {
+    if let Some(found) = matching_of_role(a11y, window, place, (bus, path), search).await {
+        return found;
+    }
     let mut walker = ScreenFirst::new(Visit::root(bus, path, place), search.include_hidden, MAX_DEPTH_LIMIT);
     // (Suited to the action, by name, not on the screen), place in document order.
     type Rank = ((u8, u8, bool), Vec<u32>);
     let mut matches: Vec<(Rank, NodeData)> = Vec::new();
+    const BEST: (u8, u8, bool) = (0, 0, false);
     while walker.visited < MAX_VISITED && matches.len() < 100 && !a11y.is_expired() {
+        if matches.iter().filter(|((rank, _), _)| *rank == BEST).count() >= search.wanted {
+            break;
+        }
         let Some((visit, states)) = walker.next(a11y, window).await else { break };
-        match worth_reading(a11y, &visit, search.role).await {
+        let worth = match (search.role, search.name) {
+            (None, Some(name)) => worth_reading_named(a11y, &visit, name).await,
+            _ => worth_reading(a11y, &visit, search.role).await,
+        };
+        match worth {
             None => continue,
             Some(false) => {
                 walker.descend(a11y, window, &visit, visit.place, "").await;
@@ -2124,17 +2349,7 @@ async fn find_matching(
             continue;
         };
         if node.matches(search.role, search.name, false) {
-            let kind_rank = match search.prefer {
-                Prefer::Editable => u8::from(!(node.states.is_editable() || node.interfaces.iter().any(|i| i == IFACE_EDITABLE_TEXT))),
-                Prefer::Interactive => u8::from(!node.is_interactive()),
-                Prefer::Value => u8::from(!node.has_value()),
-                Prefer::Choice => u8::from(!is_choice_role(&node.role)),
-            };
-            let name_rank = match search.name {
-                Some(nf) if node.name.to_ascii_lowercase() == nf => 0,
-                Some(nf) if node.name.to_ascii_lowercase().contains(nf) => 1,
-                _ => 2,
-            };
+            let (kind_rank, name_rank) = search.rank(&node);
             walker.descend(a11y, window, &visit, node.place, &node.name).await;
             matches.push((((kind_rank, name_rank, !Visit::shown(states)), visit.order), node));
             continue;
@@ -2754,6 +2969,16 @@ async fn find_first_matching(
     interactive: bool,
     include_hidden: bool,
 ) -> (Option<NodeData>, bool) {
+    // In a browser all nodes of a role are known at once: the first that is shown, else the first; and none means none.
+    if let Some(role) = role
+        && let Some(found) = role_matches(a11y, window, place, (bus, path), role, name, include_hidden).await
+    {
+        let first = found.into_iter().filter(|(_, _, node)| !interactive || node.is_interactive()).min_by_key(|m| (m.0, m.1));
+        return match first {
+            Some((_, _, node)) => (Some(placed(a11y, window, place, (bus, path), node).await), true),
+            None => (None, true),
+        };
+    }
     let mut walker = ScreenFirst::new(Visit::root(bus, path, place), include_hidden, MAX_DEPTH_LIMIT);
     let mut cut = false;
     loop {
@@ -2762,7 +2987,11 @@ async fn find_first_matching(
             break;
         }
         let Some((visit, states)) = walker.next(a11y, window).await else { break };
-        match worth_reading(a11y, &visit, role).await {
+        let worth = match (role, name) {
+            (None, Some(name)) => worth_reading_named(a11y, &visit, name).await,
+            _ => worth_reading(a11y, &visit, role).await,
+        };
+        match worth {
             None => {
                 cut |= !states.is_defunct();
                 continue;
@@ -5102,6 +5331,25 @@ mod tests {
         assert_eq!(shows_expected("kept", None, &set, false), None);
         assert_eq!(shows_expected("ABC", None, &set, false), None);
         assert_eq!(shows_expected("ABC", None, &FieldExpectation { verify: Verify::Formatted, ..set }, false), FORMATTED);
+    }
+
+    #[test]
+    fn roles_by_name() {
+        let numbers = |filter: &str| {
+            let bits = role_bits(filter).unwrap_or_default();
+            (0..ROLE_NAMES.len()).filter(|n| bits[n / 32] & (1 << (n % 32)) != 0).collect::<Vec<_>>()
+        };
+        // As at-spi2-core's AtspiRole numbers them; ATK's names too.
+        assert_eq!(numbers("heading"), [83]);
+        assert_eq!(numbers("link"), [88]);
+        assert_eq!(numbers("push button"), [43, 129]);
+        assert_eq!(numbers("button"), [43, 44, 52, 62, 129]);
+        assert_eq!(numbers("switch"), [130]);
+        assert_eq!(numbers("statusbar"), [54]);
+        assert_eq!(numbers("document web"), [95]);
+        assert_eq!(numbers("entry"), [79]);
+        assert_eq!(role_bits("no such role"), None);
+        assert_eq!(ROLE_WORDS, 5);
     }
 
     #[test]

@@ -159,7 +159,8 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                      its results are compact (no plain successes of input actions) unless compact: false, and a \
                      step with optional: true that fails with not_found or timeout is skipped, and one with if: \
                      {{element|absent|window: {{…}}, timeout}} runs only when that holds (else skipped with reason \
-                     condition_false, or tree_incomplete where the accessibility tree was too large to tell). All batch options and \
+                     condition_false, or tree_incomplete where the accessibility tree was too large to tell; give a role: in a \
+                     browser all elements of a role are searched at once, quickly and in full). All batch options and \
                      actions are validated upfront before anything runs. By default, if the window that received previous input in a batch \
                      disappears (closes or crashes), the batch stops with window_gone (plus a screenshot) so nothing \
                      leaks into another window, while clean closure of a dialog or same-process child window and normal \

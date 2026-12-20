@@ -138,7 +138,7 @@ fn confirm_renderer_param() -> Value {
 fn element_selector() -> Value {
     json!({
         "id": { "type": "string", "description": "short element id from elements, e.g. \"1.2/157\"" },
-        "role": { "type": "string", "description": "role filter (case-insensitive substring), e.g. \"button\", \"entry\", \"password text\"" },
+        "role": { "type": "string", "description": "role filter (case-insensitive substring), e.g. \"button\", \"entry\", \"password text\", \"heading\", \"link\"; in a browser it makes the search quick and complete on long pages" },
         "name": { "type": "string", "description": "name/label filter (case-insensitive; exact match preferred)" },
         "index": { "type": "integer", "description": "0-based index when several elements match role/name (default 0)" },
         "window": { "type": "integer", "description": "window id from windows; defaults to the focused window" },
