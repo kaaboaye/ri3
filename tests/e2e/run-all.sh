@@ -19,7 +19,7 @@ wanted() { [ "$only" = "  " ] || case "$only" in *" $1 "*) true ;; *) false ;; e
 # windows: the others do without Xwayland, as there are just 33 displays for all ri3s in here, agent sessions included.
 # `$wrapper` is put in front of ri3.
 wrapper=""
-x11="xwayland xwayland-stuck x11-paste hung drag fullscreen move restart restart-input shortcuts window-list ewmh moveresize x11-frames focus x11-redraw"
+x11="xwayland xwayland-stuck x11-paste hung drag fullscreen move restart restart-input restart-apps shortcuts window-list ewmh moveresize x11-frames focus x11-redraw"
 run() { # name outputs config [ri3 options…]
     wanted "$1" || return 0
     name=$1 outputs=$2 config=$3
@@ -133,6 +133,7 @@ RI3_E2E_PROGRAM=ri3-session run bar-crash 1280x720 bar.config
 RI3_E2E_PROGRAM=ri3-session run restart-input 1280x720 input-method.config
 RI3_E2E_PROGRAM=ri3-session run restart-windows 1280x720 test.config
 RI3_E2E_PROGRAM=ri3-session RI3_HEADLESS_MONITORS=/tmp/ri3-e2e/restart-outputs/monitors run restart-outputs 1280x720,1024x768 test.config
+RI3_E2E_PROGRAM=ri3-session run restart-apps 1280x720,1280x720 test.config $(agent restart-apps)
 # The same under an older ri3-session, if there is one: the developer's is from their last login, and ri3 has to cope.
 [ -x target/e2e/old-ri3-session ] &&
     RI3_PROGRAM=/src/target/debug/ri3 RI3_E2E_PROGRAM=../e2e/old-ri3-session run restart-windows-old 1280x720 test.config

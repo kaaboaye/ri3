@@ -81,4 +81,5 @@ def main():
     print("%dx%d %s" % (width, height, top))
 
 
-main()
+if __name__ == "__main__":
+    main()
