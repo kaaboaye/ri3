@@ -79,7 +79,8 @@ impl Ri3 {
         if self.layouts.holds_frames() {
             return; // Drawn when the layout is shown.
         }
-        let layout = std::mem::take(&mut self.layout_changed);
+        // A layout put off until the picture (`Ri3::apply_layout_before_drawing`) names its monitor already.
+        let layout = std::mem::take(&mut self.layout_changed) | !self.layouts.layout_outputs.is_empty();
         self.frame_clock.layout_pending |= layout;
         let answer = self.frame_clock.layout_pending || !self.layouts.answer_outputs.is_empty();
         let answers = self.answers_action(answer).is_some();

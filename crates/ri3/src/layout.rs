@@ -432,6 +432,15 @@ impl Ri3 {
     pub fn apply_layout_before_drawing(&mut self) {
         self.layouts.put_off = true;
         self.needs_redraw = true;
+        // Its picture is drawn as soon as that of a new layout would be, not when the monitor would draw anyway (up to a
+        // frame later, as the first step of a drag was): the monitor under the pointer has a new layout coming.
+        let pointer = self.seat.get_pointer().unwrap().current_location();
+        if let Some(output) = self.space.output_under(pointer).next() {
+            let name = crate::outputs::output_name(output);
+            if !self.layouts.layout_outputs.iter().any(|o| o == name) {
+                self.layouts.layout_outputs.push(name.to_owned());
+            }
+        }
     }
 
     /// Lays out the tree if [`Ri3::apply_layout_before_drawing`] put it off.
