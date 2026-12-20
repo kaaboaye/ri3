@@ -32,7 +32,6 @@ use std::time::{Duration, Instant};
 use ri3_tree::{ConId, Owner};
 use smithay::input::keyboard::{Keysym, xkb};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-
 use smithay::xwayland::X11Surface;
 
 use super::Failure;
