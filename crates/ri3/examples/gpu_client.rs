@@ -4,8 +4,11 @@
 //!     gpu_client TITLE
 //!
 //! Reads commands on stdin: `color RRGGBB` draws the whole window in a color; after `hold`, buffers are handed
-//! over unfinished; `go` finishes them and all later ones. Prints `drew WxH` for every buffer and, for
-//! `released`, how many of them the compositor gave back.
+//! over unfinished; `go` finishes them and all later ones. Prints `drew WxH` for every buffer, `did COMMAND` once it
+//! carried out a command and, for `released`, how many of them the compositor gave back.
+//!
+//! `GPU_CLIENT_COMMAND_DELAY_MS` delays each command, as a busy machine can: a resize sent right after `hold` may come
+//! first.
 
 use std::io::BufRead;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -116,6 +119,7 @@ impl App {
             }
             _ => eprintln!("unknown command {line:?}"),
         }
+        println!("did {line}");
     }
 }
 
@@ -151,7 +155,14 @@ fn main() {
     let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("event loop");
     WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).expect("wayland source");
     let (tx, commands) = channel::channel();
-    std::thread::spawn(move || std::io::stdin().lock().lines().map_while(Result::ok).try_for_each(|line| tx.send(line)));
+    let delay = std::env::var("GPU_CLIENT_COMMAND_DELAY_MS").ok().and_then(|ms| ms.parse().ok());
+    let delay = std::time::Duration::from_millis(delay.unwrap_or(0));
+    std::thread::spawn(move || {
+        std::io::stdin().lock().lines().map_while(Result::ok).try_for_each(|line| {
+            std::thread::sleep(delay);
+            tx.send(line)
+        })
+    });
     let on_command = |event: calloop::channel::Event<String>, _: &mut (), app: &mut App| {
         if let channel::Event::Msg(line) = event {
             app.command(&line);
