@@ -192,7 +192,7 @@ impl App {
 
         let surface = layer.wl_surface();
         surface.set_buffer_scale(self.scale);
-        attach_image(&mut self.pool, surface, &mut image)?;
+        attach_image(&mut self.pool, surface, &mut image, &mut None)?;
         layer.commit();
         self.layout = Some(layout);
         Ok(())

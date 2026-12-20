@@ -293,6 +293,7 @@ impl App {
             colors: &self.colors,
             font: &self.font,
         });
+        let level = &mut menu.levels[i];
         let surface = level.popup.wl_surface();
         let shown = image.map_err(Into::into).and_then(|mut image| {
             level.resolution.attach(&mut menu.pool, surface, (width, height), &mut image)

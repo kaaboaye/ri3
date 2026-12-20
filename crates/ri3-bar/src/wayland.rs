@@ -16,7 +16,7 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
 };
-use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::GlobalList;
@@ -60,18 +60,20 @@ pub struct Resolution {
     pub scale: f64,
     viewport: Option<WpViewport>,
     fractional: Option<WpFractionalScaleV1>,
+    /// The buffer last attached, drawn into again once the compositor gave it back (see [`attach_image`]).
+    buffer: Option<Buffer>,
 }
 
 impl Resolution {
     /// Puts `image`, drawn at this scale, on a surface of `size` logical pixels. The caller commits.
     pub fn attach(
-        &self,
+        &mut self,
         pool: &mut SlotPool,
         surface: &wl_surface::WlSurface,
         size: (i32, i32),
         image: &mut ImageSurface,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        attach_image(pool, surface, image)?;
+        attach_image(pool, surface, image, &mut self.buffer)?;
         match &self.viewport {
             Some(viewport) => viewport.set_destination(size.0, size.1),
             None => surface.set_buffer_scale(self.scale as i32),
@@ -143,7 +145,7 @@ impl Wl {
         let viewport = self.viewporter.as_ref().map(|v| v.get_viewport(surface, &self.qh, NoEvents));
         let manager = self.fractional_scales.as_ref().filter(|_| viewport.is_some());
         let fractional = manager.map(|m| m.get_fractional_scale(surface, &self.qh, ScaleOf(surface.clone())));
-        Resolution { scale, viewport, fractional }
+        Resolution { scale, viewport, fractional, buffer: None }
     }
 
     /// The `wl_output` of an i3 output: by name, or by position if the compositor sends no names.
