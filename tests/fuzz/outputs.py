@@ -58,6 +58,7 @@ class Ri3Monitors(Ri3):
     """ri3 on the headless backend with outputs that tests plug in and unplug."""
 
     def __init__(self, directory, case, **kwargs):
+        self.gtk4 = {}
         self.monitors = case["monitors"]
         # The next ri3 of a restart starts with the monitors that are plugged in then, not those of the case's start.
         env = {"RI3_HEADLESS_MONITORS": f"{directory}/monitors"}
@@ -69,6 +70,25 @@ class Ri3Monitors(Ri3):
     def own_config(self):
         # Every monitor has its place, as RandR monitors in i3 do.
         return [f"output HEADLESS-{i + 1} position {x} {y}" for i, (_, _, x, y) in enumerate(self.monitors)]
+
+    def open(self, spec):
+        # A real Wayland entry for monitor/restart replays. i3 gets the
+        # equivalent tiled X11 window. Only the synthetic clients can be
+        # driven by the generator's protocol-specific window operations.
+        if not spec.get("gtk4"):
+            return super().open(spec)
+        name = spec["name"]
+        env = dict(self.environment, GDK_BACKEND="wayland", GSK_RENDERER="cairo")
+        self.gtk4[name] = subprocess.Popen(["/src/tests/e2e/entry_gtk.py", name, "gtk4"], env=env)
+        if not self.wait(lambda: name in self.names(), timeout=5):
+            raise Died("GTK 4 window did not appear")
+        self.settle()
+
+    def stop(self):
+        for app in self.gtk4.values():
+            app.kill()
+            app.wait()
+        super().stop()
 
     def make_window(self, client, spec, parent):
         window = super().make_window(client, spec, parent)
@@ -116,6 +136,11 @@ class I3Monitors(I3):
         super().__init__(directory, case["config"], case["outputs"], like_wayland=not case.get("x11"), monitors=names,
                          screen=names_and_room.values())
         self.shown = {name: tuple(o) for name, o in zip(names, [(x, y, w, h) for w, h, x, y in case["outputs"]])}
+
+    def make_window(self, client, spec, parent):
+        if spec.get("gtk4"):
+            return self.x_window(client, spec, parent)
+        return super().make_window(client, spec, parent)
 
     def follow(self, rects):
         """Sets the monitors to `rects` ({name: (x, y, width, height)}) at once: i3 asks for the monitors only after."""
@@ -405,6 +430,7 @@ def check(ri3, monitors, before, output_step, log_start):
     before.clear()
     before.update(seen)
     expected = {w.spec["name"] for w in ri3.windows.values() if not w.gone and not getattr(w, "unmapped", False)}
+    expected.update(ri3.gtk4)
     lost, twice = expected - set(titles), [t for t, n in titles.items() if n > 1]
     if lost:
         problems.append(Problem("lost", f"windows not in the tree: {sorted(lost)}"))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""A GTK 3 window with a text entry, for the input method and restart scenarios.
+"""A GTK 3 or GTK 4 window with a text entry, for the input method and restart scenarios.
 
-    entry_gtk.py TITLE [dialog]   prints the entry's text whenever it changes; with `dialog`, when the entry says
+    entry_gtk.py TITLE [dialog|gtk4]   prints the entry's text whenever it changes; with `dialog`, when the entry says
                                   `dialog`, opens a modal dialog `TITLE dialog` with an entry of its own, whose text it
                                   prints as `dialog '…'`
 """
@@ -9,14 +9,12 @@ import sys
 
 import gi
 
-gi.require_version("Gtk", "3.0")
+gtk4 = "gtk4" in sys.argv[2:]
+gi.require_version("Gtk", "4.0" if gtk4 else "3.0")
 from gi.repository import Gtk  # noqa: E402
 
 window = Gtk.Window(title=sys.argv[1])
-box = Gtk.Box()
 entry = Gtk.Entry(valign=Gtk.Align.START)
-box.add(entry)
-window.add(box)
 
 
 def say(text):
@@ -34,6 +32,18 @@ def changed(_):
 
 
 entry.connect("changed", changed)
-window.connect("destroy", Gtk.main_quit)
-window.show_all()
-Gtk.main()
+if gtk4:
+    from gi.repository import GLib
+
+    loop = GLib.MainLoop()
+    window.set_child(entry)
+    window.connect("close-request", lambda _: loop.quit())
+    window.present()
+    loop.run()
+else:
+    box = Gtk.Box()
+    box.add(entry)
+    window.add(box)
+    window.connect("destroy", Gtk.main_quit)
+    window.show_all()
+    Gtk.main()

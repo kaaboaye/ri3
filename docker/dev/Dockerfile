@@ -40,6 +40,9 @@ RUN pacman -S --noconfirm --needed ffmpeg python-pillow && pacman -Scc --noconfi
 # For tests/perf: perf counts and profiles (RI3_PERF=1 ./dev), heaptrack finds where allocations come from.
 RUN pacman -S --noconfirm --needed perf heaptrack && pacman -Scc --noconfirm
 
+# A Wayland GTK 4 client for restart and output tests.
+RUN pacman -S --noconfirm --needed gtk4 && pacman -Scc --noconfirm
+
 ARG UID=1000
 ARG GID=1000
 RUN groupadd -g ${GID} dev && useradd -m -u ${UID} -g ${GID} dev \

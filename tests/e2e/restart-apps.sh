@@ -1,5 +1,5 @@
 #!/bin/sh
-# Real apps over restarts under ri3-session, on two monitors: foot, xterm (X11), xfce4-terminal, GTK 3 on Wayland and on
+# Real apps over restarts under ri3-session, on two monitors: foot, xterm (X11), xfce4-terminal, GTK 4, GTK 3 on Wayland and on
 # X11, and Chromium keep their places, the focus, their marks and where they float, still take what is typed and show a
 # picture, also when ri3 restarts while a GTK context menu or dialog is open, a window opens, one is fullscreen or being
 # dragged. Runs as an agent session, whose ri3-agent types and clicks.
@@ -26,12 +26,18 @@ ri3_pid() { pgrep -x ri3 -P "$SESSION"; }
 restart() {
     old=$(ri3_pid)
     $M restart >/dev/null
+    # The successor starts while the old ri3 still answers IPC. During a
+    # drag the latter waits up to two seconds for the button to come up.
     for _ in $(seq 100); do
-        new=$(ri3_pid)
-        [ -n "$new" ] && [ "$new" != "$old" ] && $M -t get_version >/dev/null 2>&1 && break
+        if ! kill -0 "$old" 2>/dev/null && $M -t get_version >/dev/null 2>&1; then
+            break
+        fi
         sleep 0.1
     done
-    [ -n "$new" ] && [ "$new" != "$old" ] || { echo "FAIL no other ri3 after the restart"; fails=$((fails + 1)); }
+    if kill -0 "$old" 2>/dev/null || ! $M -t get_version >/dev/null 2>&1; then
+        echo "FAIL no other ri3 after the restart"
+        fails=$((fails + 1))
+    fi
     # The keeper gives windows a second to come back.
     sleep 1.5
 }
@@ -51,7 +57,7 @@ title() { $M -t get_tree | jq -r ".. | objects | select(.marks? // [] | index(\"
 typed() { # MARK WORD
     $M "[con_mark=\"^$1\$\"] focus" >/dev/null
     $A type "$2" >/dev/null
-    case $1 in gtk|gtkx11|chromium) ;; *) $A key Return >/dev/null ;; esac
+    case $1 in gtk|gtk4|gtkx11|chromium) ;; *) $A key Return >/dev/null ;; esac
 }
 # Whether the last thing the app of the window marked MARK got has WORD in it.
 got() { # MARK WORD
@@ -61,7 +67,7 @@ got() { # MARK WORD
     esac
 }
 everyone_types() { # WORD: into every window, which all get it
-    for mark in foot xterm float gtk gtkx11 xfce chromium; do
+    for mark in foot xterm float gtk gtk4 gtkx11 xfce chromium; do
         typed $mark "$1$mark"
         check "$mark takes the keyboard" 1 got $mark "$1$mark"
     done
@@ -79,6 +85,7 @@ mark_new foot foot
 xterm -T xterm -e sh -c "cat >$W/xterm" &
 mark_new xterm xterm
 foot -T float sh -c "cat >$W/float" &
+float_pid=$!
 mark_new float float
 $M '[con_mark="^float$"] floating enable, resize set 400 300, move position 1500 200' >/dev/null
 $M 'workspace 3' >/dev/null
@@ -91,6 +98,8 @@ $M 'workspace 2; move workspace to output HEADLESS-1' >/dev/null
 /src/tests/e2e/entry_gtk.py gtk dialog >"$W/gtk" 2>/dev/null &
 mark_new gtk gtk
 $M 'layout tabbed' >/dev/null
+GSK_RENDERER=cairo /src/tests/e2e/entry_gtk.py gtk4 gtk4 >"$W/gtk4" 2>"$W/gtk4.log" &
+mark_new gtk4 gtk4
 GDK_BACKEND=x11 /src/tests/e2e/entry_gtk.py gtkx11 dialog >"$W/gtkx11" 2>/dev/null &
 mark_new gtkx11 gtkx11
 check "two monitors" 1 shows "HEADLESS-1 shows 2"
@@ -204,12 +213,16 @@ $M '[con_mark="^float$"] focus, move position 200 200' >/dev/null
 sleep 0.3
 $A left_mouse_down 300 210 >/dev/null
 $A mouse_move 350 255 >/dev/null
+# Keep foot from processing the old leave or the new enter until after the
+# first line is sent. The session can restore its surface without its help.
+kill -STOP "$float_pid"
 restart
 $A mouse_move 400 305 >/dev/null
 $A left_mouse_up >/dev/null
 check "the dragged window stays floating on a monitor" 1 shows "float on 1 (HEADLESS-1) floating"
 typed float dragged
-check "and takes the keyboard" 1 got float dragged
+kill -CONT "$float_pid"
+check "and takes the keyboard even if it reads the enter late" 1 got float dragged
 everyone_types c
 
 check "no app lost its connection" 0 grep -c "protocol error\|did not come back" "$LOG"
