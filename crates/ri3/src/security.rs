@@ -117,9 +117,8 @@ impl Origin {
 /// Where the process `pid` comes from, given the first processes of the agent sessions.
 pub fn origin_of(pid: Option<u32>, sessions: &[u32]) -> Origin {
     let mut pid = pid;
-    // Far more than any real chain of parents, in case /proc changes under our feet.
-    for _ in 0..64 {
-        let Some(current) = pid.filter(|&p| p > 1) else { break };
+    let mut seen = std::collections::HashSet::new();
+    while let Some(current) = pid.filter(|&p| p > 1 && seen.insert(p)) {
         if sessions.contains(&current) {
             return Origin::AgentSession;
         }

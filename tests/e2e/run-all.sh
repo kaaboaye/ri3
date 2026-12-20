@@ -55,6 +55,7 @@ RI3_X11_HOLD_MS=300 RI3_FOCUS_WAIT_MS=3000 RI3_LAYOUT_TIMEOUT_MS=4000 RI3_HEADLE
 run ewmh 1280x720,1024x768 ewmh.config
 run moveresize 1280x720 test.config $(agent moveresize)
 run protocols 1280x720 test.config
+run agent-origin 1280x720 test.config
 : >target/e2e/pacing-extra.config # included by pacing.config
 run pacing 1280x720 pacing.config
 RI3_E2E_PROGRAM=ri3-session run workspaces 1280x720,1024x768 test.config
@@ -152,6 +153,7 @@ portal screencast
 portal screenshot screenshot.config 1920x1080,1280x720
 portal remote-desktop
 portal input-capture
+portal portal-direct portal-direct.config
 export RI3_E2E_PROGRAM=ri3-session
 portal app-shortcuts app-shortcuts.config
 portal app-shortcuts-chromium
