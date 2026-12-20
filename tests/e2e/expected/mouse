@@ -14,4 +14,5 @@ drag the bottom right corner of B's border by 50,50: H[H[A(0,0 1280x720)]] F[B*(
 tiled again: H[H[A B C*]]
 drag A's titlebar to the right screen edge: H[H[B C] A*]
 super+shift drag A onto C (swap): H[H[B A*] C]
+super+drag a window that says where the pointer is: leave enter
 ri3 exited with 0

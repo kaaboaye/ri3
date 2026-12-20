@@ -7,6 +7,7 @@
 //!     test_client power on|off|get   set (or show) every output's power mode, print `power <output> on|off`
 //!     test_client keys TITLE         a window that prints what its keyboard does: `focus` with the keys held then,
 //!                                    `key <keysym>`, `up <keysym>` and `leave`
+//!     test_client pointer TITLE      a window that prints when the pointer enters it (`enter`) and leaves (`leave`)
 //!     test_client inhibit TITLE      a window with an idle inhibitor, until killed
 //!     test_client fixed TITLE        a window of one size only, which it names with its first picture (GTK 4 does)
 //!     test_client shortcuts TITLE    a window that wants all keys (keyboard-shortcuts-inhibit), prints `active`,
@@ -32,6 +33,7 @@ use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::session_lock::{
     SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface, SessionLockSurfaceConfigure,
@@ -44,7 +46,7 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::{GlobalList, registry_queue_init};
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_seat, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
@@ -87,6 +89,9 @@ struct App {
     shm: Shm,
     pool: Option<SlotPool>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// Bound only by `pointer`, which prints its crossings.
+    pointer: Option<wl_pointer::WlPointer>,
+    says_pointer: bool,
     loop_handle: LoopHandle<'static, App>,
     exit: bool,
     // lock
@@ -136,6 +141,8 @@ fn main() {
         shm: Shm::bind(&globals, &qh).expect("wl_shm"),
         pool: None,
         keyboard: None,
+        pointer: None,
+        says_pointer: false,
         loop_handle: event_loop.handle(),
         exit: false,
         lock_state: None,
@@ -179,6 +186,13 @@ fn main() {
         }
         (Some("keys"), Some(title)) => {
             app.says_keys = true;
+            app.start_window(&globals, &qh, title);
+        }
+        (Some("pointer"), Some(title)) => {
+            app.says_pointer = true;
+            if let Some(seat) = app.seats.seats().next() {
+                app.pointer = app.seats.get_pointer(&qh, &seat).ok();
+            }
             app.start_window(&globals, &qh, title);
         }
         (Some("fixed"), Some(title)) => {
@@ -550,6 +564,18 @@ impl KeyboardHandler for App {
     }
 }
 
+impl PointerHandler for App {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for event in events {
+            match event.kind {
+                PointerEventKind::Enter { .. } => say("enter"),
+                PointerEventKind::Leave { .. } => say("leave"),
+                _ => {}
+            }
+        }
+    }
+}
+
 impl SeatHandler for App {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seats
@@ -558,6 +584,9 @@ impl SeatHandler for App {
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
+        }
+        if capability == Capability::Pointer && self.says_pointer && self.pointer.is_none() {
+            self.pointer = self.seats.get_pointer(qh, &seat).ok();
         }
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, _: Capability) {}

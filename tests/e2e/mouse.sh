@@ -41,4 +41,17 @@ step "tiled again"
 $A left_click_drag 100 8 1270 360 >/dev/null; step "drag A's titlebar to the right screen edge"
 $A left_mouse_down 1100 400 --mod super+shift >/dev/null; $A mouse_move 700 380 >/dev/null; $A mouse_move 480 360 >/dev/null
 $A left_mouse_up >/dev/null; step "super+shift drag A onto C (swap)"
+
+# While ri3 drags a window, the window does not see the pointer (i3 grabs it): no enter and leave at each step of the
+# drag, as each layout of the drag had given it back to the window under it.
+crossings=$(mktemp /dev/shm/ri3-mouse.XXXXXX)
+/src/target/debug/examples/test_client pointer P >"$crossings" & sleep 0.7
+$M '[title="P"] floating enable, resize set 300 200, move position 100 100' >/dev/null; sleep 0.3
+$A mouse_move 200 200 >/dev/null; sleep 0.2
+before=$(wc -l <"$crossings")
+$A left_mouse_down 200 200 --mod super >/dev/null
+for x in 220 240 260 280 300; do $A mouse_move $x 220 >/dev/null; sleep 0.05; done
+$A left_mouse_up >/dev/null; sleep 0.3
+echo "super+drag a window that says where the pointer is: $(tail -n +$((before + 1)) "$crossings" | grep -xE 'enter|leave' | paste -sd' ')"
+rm -f "$crossings"
 $M exit >/dev/null

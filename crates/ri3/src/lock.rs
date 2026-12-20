@@ -252,6 +252,11 @@ impl Ri3 {
 
     /// Sends the pointer focus again for the current position (after what is under it changed).
     pub fn refresh_pointer_focus(&mut self) {
+        // While ri3 itself moves or resizes a window with the mouse, no client sees the pointer, as under i3's grab: each
+        // layout of the drag gave it back to the window under it, which got an enter and a leave at every mouse event.
+        if self.mouse_dragging() {
+            return;
+        }
         let pointer = self.seat.get_pointer().unwrap();
         let location = pointer.current_location();
         let under = self.pointer_target_under(location);
