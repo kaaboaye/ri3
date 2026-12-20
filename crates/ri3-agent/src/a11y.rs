@@ -1957,8 +1957,8 @@ async fn flat_of_role(
     walk: &mut WalkState,
 ) -> Option<Vec<Value>> {
     let role = opts.role.as_deref()?;
-    let found =
-        role_matches(a11y, window, place, root, role, opts.name.as_deref(), opts.include_hidden, opts.max_text).await?;
+    let query = RoleQuery { role, name: opts.name.as_deref(), include_hidden: opts.include_hidden, max_text: opts.max_text };
+    let found = role_matches(a11y, window, place, root, query).await?;
     let mut found: Vec<_> = found.into_iter().filter(|(_, _, node)| !opts.interactive || node.is_interactive()).collect();
     found.sort_by_key(|(hidden, order, _)| (*hidden, *order));
     let mut items = Vec::new();
@@ -2310,11 +2310,9 @@ async fn role_matches(
     window: &WindowInfo,
     place: Placement,
     root: (&str, &str),
-    role: &str,
-    name: Option<&str>,
-    include_hidden: bool,
-    max_text: usize,
+    query: RoleQuery<'_>,
 ) -> Option<Vec<(bool, u32, NodeData)>> {
+    let RoleQuery { role, name, include_hidden, max_text } = query;
     if !crate::domain::is_browser_app_id(window.app_id.as_deref()) {
         return None;
     }
@@ -2342,6 +2340,16 @@ async fn role_matches(
     Some(found)
 }
 
+/// What [`role_matches`] looks for: a role, maybe a name, also what is not visible, and text read up to so many
+/// characters.
+#[derive(Clone, Copy)]
+struct RoleQuery<'a> {
+    role: &'a str,
+    name: Option<&'a str>,
+    include_hidden: bool,
+    max_text: usize,
+}
+
 /// A node of [`role_matches`] read again with its place.
 async fn placed(a11y: &SessionA11y, window: &WindowInfo, place: Placement, root: (&str, &str), node: NodeData) -> NodeData {
     let (place, _, _) = placement_below(a11y, root, place, &node.bus, &node.path).await;
@@ -2358,12 +2366,13 @@ async fn matching_of_role(
     search: &Search<'_>,
 ) -> Option<Vec<NodeData>> {
     let role = search.role?;
-    let found = role_matches(a11y, window, place, root, role, search.name, search.include_hidden, DEFAULT_MAX_TEXT).await?;
+    let query = RoleQuery { role, name: search.name, include_hidden: search.include_hidden, max_text: DEFAULT_MAX_TEXT };
+    let found = role_matches(a11y, window, place, root, query).await?;
     let mut ranked: Vec<_> = found
         .into_iter()
         .map(|(hidden, order, node)| ((search.rank(&node), hidden, order), node))
         .collect();
-    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    ranked.sort_by_key(|(rank, _)| *rank);
     let mut out = Vec::new();
     for (i, (_, node)) in ranked.into_iter().enumerate() {
         out.push(if i < search.wanted { placed(a11y, window, place, root, node).await } else { node });
@@ -2374,9 +2383,9 @@ async fn matching_of_role(
 /// The elements that match `search`, at most 100, best first: suited to the action, then by name (exact before
 /// contains), then on the screen before not, then in document order. What is on the screen is looked at first (see
 /// [`ScreenFirst`]), so it is found also where the tree is too large to be read in full. Once as many as are asked for
-/// (`search.wanted`) have the best rank there is (suited, exactly named, on the screen), nothing left can come before
-/// them, and the walk ends: round 7's click on Wikipedia's "External links" went on through the 1380 nodes off the
-/// screen up to the walk's bounds after it had found the link on the screen (1.4–1.6 s instead of 0.2).
+/// (`search.wanted`) have the best rank there is (suited, exactly named if a name is asked for, on the screen), nothing
+/// left can come before them, and the walk ends: round 7's click on Wikipedia's "External links" went on through the
+/// 1380 nodes off the screen up to the walk's bounds after it had found the link on the screen (1.4–1.6 s, now 0.1–0.3).
 async fn find_matching(
     a11y: &SessionA11y,
     window: &WindowInfo,
@@ -2392,9 +2401,10 @@ async fn find_matching(
     // (Suited to the action, by name, not on the screen), place in document order.
     type Rank = ((u8, u8, bool), Vec<u32>);
     let mut matches: Vec<(Rank, NodeData)> = Vec::new();
-    const BEST: (u8, u8, bool) = (0, 0, false);
+    // Without a name to match, every match ranks the same by name.
+    let best = (0u8, if search.name.is_some() { 0u8 } else { 2 }, false);
     while walker.visited < MAX_VISITED && matches.len() < 100 && !a11y.is_expired() {
-        if matches.iter().filter(|((rank, _), _)| *rank == BEST).count() >= search.wanted {
+        if matches.iter().filter(|((rank, _), _)| *rank == best).count() >= search.wanted {
             break;
         }
         let Some((visit, states)) = walker.next(a11y, window).await else { break };
@@ -3036,7 +3046,9 @@ async fn find_first_matching(
 ) -> (Option<NodeData>, bool) {
     // In a browser all nodes of a role are known at once: the first that is shown, else the first; and none means none.
     if let Some(role) = role
-        && let Some(found) = role_matches(a11y, window, place, (bus, path), role, name, include_hidden, DEFAULT_MAX_TEXT).await
+        && let Some(found) =
+            role_matches(a11y, window, place, (bus, path), RoleQuery { role, name, include_hidden, max_text: DEFAULT_MAX_TEXT })
+                .await
     {
         let first = found.into_iter().filter(|(_, _, node)| !interactive || node.is_interactive()).min_by_key(|m| (m.0, m.1));
         return match first {
