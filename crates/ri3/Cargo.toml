@@ -41,13 +41,13 @@ zbus = { version = "6", default-features = false, features = ["default-rt", "ser
 # DRM connector scanning and EDID (make, model, serial) for the udev backend; same revision as smithay.
 [dependencies.smithay-drm-extras]
 git = "https://github.com/kaaboaye/smithay"
-rev = "02983466990edfe5ac5e009c513f45026bde1cab"
+rev = "eb895b71225e7c5825d0ee7625234b879e0c8e3b"
 
 [dependencies.smithay]
 # smithay's master with fixes ri3 needs that are not upstream yet, on the branch `ri3` of this fork. What they are and how
 # to move to a newer smithay: docs/smithay.md.
 git = "https://github.com/kaaboaye/smithay"
-rev = "02983466990edfe5ac5e009c513f45026bde1cab"
+rev = "eb895b71225e7c5825d0ee7625234b879e0c8e3b"
 default-features = false
 features = [
     "backend_drm",
