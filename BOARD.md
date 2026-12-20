@@ -14,7 +14,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| MCP: the agent that gave the feedback (GPT Astra, 9/10 after round 4) tested round 4; round 5 fixes what it found: `allow_dialogs` let a batch pinned to one window act in the dialog of another window of the same process (the check is the PID only), `wait_for_idle` forgets a long key burst so the picture after it says `settled` too early, `select_option` reports a failure on a disabled option but changes it anyway; then a visible element that a large page's tree cuts off, emoji in a replaced selection reported unconfirmed, a jump at 400 keys (398 wait 2 s, 402 wait 0.26 s), a confirmed value still reported `renderer_unconfirmed`, real conditions in a batch, `document: true` in all selectors, `zoom` 3 → 6 ms to check. Then Astra tests again, round after round, until the MCP is the best there is | subagent "MCP runda 5" (Opus), then Astra | asked by the developer 2026-12-18 |
+| MCP: the agent that gave the feedback (GPT Astra, 9/10 after round 4) tests round 5; what it finds goes here and is fixed, round after round, until the MCP is the best there is. Left: a burst of more than about 400 keys to a browser always waits 2 s for its picture (`renderer_unconfirmed`) unless the agent waits for the result; 5 ms a key is still an assumption; a pointer move that redraws nothing after a real backlog of acks may hold a picture up to 6 s (as before round 4) | Astra's feedback thread | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | proofs in tests/security, to become regression tests |
 | Finding bugs before the developer does: ri3 against the real i3 is done for random commands and windows (`tests/fuzz/i3diff.py`, seeds 1–3600, two cases left: 2722 the focus order of two floating windows after an urgent dialog, 3031 i3 keeps the container of a killed client on a hidden workspace); next monitors that come and go, and restarts under ri3-session with real GTK and Chromium apps | subagent "łowca błędów 4" (Opus) | next to it the hourly `./health` |
 
@@ -139,6 +139,14 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 MCP round 5: a batch pinned to a window with `allow_dialogs` acts only in dialogs of that window (transient
+  for it, also through another dialog), not in those of another window of the same app (it renamed the file in the Save
+  As of a second Mousepad window); keys into a browser are waited for 5 ms each as a queue, kept across `wait_for_idle`
+  and confirmed by a wait for their result (no jump at 400 keys: 398 keys 1925 ms, 402 keys 1943 ms; an ordinary batch
+  of a dozen keys into Chromium 6 s → 0.27 s, a regression of round 4); `select_option` refuses a disabled option at
+  once; the accessibility tree is read what is on the screen first, so a visible element of a large page is found;
+  typing over a selection with emoji is confirmed (Chromium's selection ends are wrong after a character outside the
+  BMP); batch steps with real conditions (`if`); `document: true` in every selector. `zoom` was not slower.
 - 2026-12-20 ri3 against the real i3 on random commands and windows (`tests/fuzz/i3diff.py`, seeds 1–3600: 2396 the
   same to the end, 1202 up to an allowed difference, each with the line of i3 that explains it): over 30 differences fixed,
   among them a panic when a tab closed while its layout waited, a dialog of a window in the scratchpad that opened in
