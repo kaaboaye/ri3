@@ -424,9 +424,11 @@ impl Ri3 {
     }
 
     /// As [`Ri3::apply_layout`], but at the latest right before the next picture is drawn or anything else looks at the
-    /// layout (IPC, a screen cast), for a change that only moves windows: a floating window dragged with a mouse of
-    /// 1000 Hz moved at every event, laying out the tree, building and showing a layout each time, though a monitor
-    /// shows it 60 times a second. The window is where the pointer is when the picture is drawn, as it was.
+    /// layout (IPC, a screen cast), or when the layout in flight is shown, for a change that only moves windows or
+    /// resizes one that still draws the size before: a floating window dragged with a mouse of 1000 Hz was laid out at
+    /// every event, the tree, a new layout and showing it, though a monitor shows it 60 times a second and a window
+    /// draws a new size only once it has drawn the one before. The window is where the pointer is when the picture is
+    /// drawn, and is asked for the size the pointer gives when it has drawn the last one, as it was.
     pub fn apply_layout_before_drawing(&mut self) {
         self.layouts.put_off = true;
         self.needs_redraw = true;
@@ -837,7 +839,12 @@ impl Ri3 {
         }
         self.show_layout();
         self.layouts.chained = true;
-        self.start_layouts();
+        // What was put off while the windows drew (a floating window resized with the mouse) comes next.
+        if self.layouts.put_off {
+            self.apply_layout();
+        } else {
+            self.start_layouts();
+        }
         self.layouts.chained = false;
     }
 

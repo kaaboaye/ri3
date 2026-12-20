@@ -718,7 +718,13 @@ impl Ri3 {
             DragKind::FloatingResize { con, rect, corner, proportional } => {
                 if self.tree.exists(*con) {
                     self.tree.floating_resize_drag(*con, *rect, *corner, dx, dy, *proportional);
-                    relayout = true;
+                    // While the window draws the size before, a new one would only wait behind it: it is laid out when
+                    // the window has drawn, with where the pointer is then (or before a picture, whichever comes first).
+                    if self.layouts.is_settled() {
+                        relayout = true;
+                    } else {
+                        moved = true;
+                    }
                 }
             }
             DragKind::TilingResize { first, second, orientation, position, .. } => {
