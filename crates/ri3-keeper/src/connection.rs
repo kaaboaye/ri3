@@ -253,6 +253,14 @@ impl Connection {
     /// A request to an object that makes no other.
     fn change(&mut self, desc: &'static MessageDesc, request: Request) {
         let Request { target, opcode, mut args } = request;
+        if desc.is_destructor && target.is("wl_buffer") && self.holds(&target) {
+            // The compositor has not seen it yet, and is to show it once the size comes (see `late_size`). The client
+            // may destroy it before it was given back, as long as it leaves its memory as it is.
+            target.ended.set(true);
+            self.confirm_end(&target);
+            self.leftovers.push(target);
+            return;
+        }
         let forward = match (target.interface.name, desc.name) {
             ("wl_surface", "attach") => {
                 if let Some(Value::Object(buffer)) = args.first() {
@@ -443,12 +451,19 @@ impl Connection {
         if let Some(buffer) = &buffer {
             *buffer.detail.borrow_mut() = Detail::Buffer { busy: true };
         }
-        if let Some(sync) = sync
+        // What waits for a late size never reaches the compositor, nor does the picture from before the restart: what
+        // it replaces is given back here, or the client would wait for that in vain (with explicit sync, for its
+        // release point).
+        let late = waits_for_size(surface).is_some();
+        if let Some(sync) = &sync
             && let Detail::Sync(points) = &mut *sync.detail.borrow_mut()
         {
             if buffer.is_some() {
-                points.committed = std::mem::take(&mut points.pending);
                 let release = sync.request("set_release_point");
+                if late && let Some(point) = points.committed.iter().find(|(o, _)| *o == release).and_then(|(_, args)| timeline_fd(args)) {
+                    self.signals.push(point);
+                }
+                points.committed = std::mem::take(&mut points.pending);
                 if let Some((timeline, point)) = points.committed.iter().find(|(o, _)| *o == release).and_then(|(_, args)| timeline_point(args)) {
                     *timeline.detail.borrow_mut() = Detail::Timeline(point);
                 }
@@ -472,8 +487,20 @@ impl Connection {
             // Taken off the screen, it asks for a size anew, which the client knows.
             shell.shell(|s| s.late = false);
         }
-        drop(old);
+        let busy = |b: &Object| matches!(*b.detail.borrow(), Detail::Buffer { busy: true });
+        if let Some(old) = old.filter(|old| late && sync.is_none() && busy(old) && !self.is_shown(old)) {
+            *old.detail.borrow_mut() = Detail::Buffer { busy: false };
+            self.event(&old, "release", &[]);
+        }
         self.drop_leftovers();
+    }
+
+    /// Whether a buffer is what the client shows, or is about to, where that waits for a late size.
+    fn holds(&self, buffer: &Rc<Object>) -> bool {
+        let is_it = |b: Option<&Rc<Object>>| b.is_some_and(|b| Rc::ptr_eq(b, buffer));
+        self.client.iter().filter(|o| waits_for_size(o).is_some()).any(|surface| {
+            surface.surface(|s| is_it(s.buffer.as_ref()) || is_it(s.pending.as_ref().and_then(Option::as_ref))) == Some(true)
+        })
     }
 
     // ---- Events ----
@@ -1173,6 +1200,14 @@ fn same(a: Option<&Rc<Object>>, b: Option<&Rc<Object>>) -> bool {
 fn timeline_point(args: &[Value]) -> Option<(Rc<Object>, u64)> {
     let [Value::Object(Some(timeline)), high, low] = args else { return None };
     Some((timeline.clone(), u64::from(number(high)?) << 32 | u64::from(number(low)?)))
+}
+
+/// The same with the timeline's file descriptor, to signal the point.
+fn timeline_fd(args: &[Value]) -> Option<(Rc<OwnedFd>, u64)> {
+    let (timeline, point) = timeline_point(args)?;
+    let creation = timeline.creation.borrow();
+    let fd = creation.iter().flat_map(|c| &c.args).find_map(|v| if let Value::Plain(Arg::Fd(fd)) = v { Some(fd.clone()) } else { None })?;
+    Some((fd, point))
 }
 
 #[cfg(test)]

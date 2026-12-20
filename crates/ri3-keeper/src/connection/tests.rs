@@ -944,6 +944,7 @@ fn a_window_draws_only_once_it_has_a_size_that_came_late() {
     // Contents on a window without an answered size end the client (`must ack the initial configure before attaching
     // buffer`).
     assert!(!sent.iter().any(|l| l.contains(".attach(")), "{sent:#?}");
+    assert_eq!(w.client(), ["wl_buffer@13.release()"], "ri3 has never seen the picture from before the restart");
     w.configure(1);
     assert_eq!(w.server(), shown_late(&w, 10, 1, 9, 14));
     assert_eq!(w.client(), ["xdg_toplevel@11.configure(640, 480, array)", "xdg_surface@10.configure(1)"]);
@@ -981,6 +982,7 @@ fn a_panel_that_gets_its_size_late_may_go_on_drawing() {
     draw(&mut w, 10, 12, 15);
     let sent = w.server();
     assert!(!sent.iter().any(|l| l.contains(".attach(")), "{sent:#?}");
+    assert_eq!(w.client(), ["wl_buffer@13.release()", "wl_buffer@14.release()"]);
     w.event(w.on_server(11), "configure", &[n(1), n(1280), n(23)]);
     assert_eq!(w.server(), shown_late(&w, 11, 1, 10, 15));
     assert_eq!(w.client(), ["zwlr_layer_surface_v1@11.configure(1, 1280, 23)"]);
@@ -1032,15 +1034,58 @@ fn sync_points_wait_with_the_contents_for_a_late_size() {
     w.synchronized(3);
     w.server();
     w.connection.stop_waiting();
-    w.request(15, "set_acquire_point", &[o(16), n(0), n(1)]);
-    w.request(15, "set_release_point", &[o(16), n(0), n(2)]);
-    draw(&mut w, 9, 12, 17);
+    for (point, buffer) in [(1, 17), (3, 18)] {
+        w.request(15, "set_acquire_point", &[o(16), n(0), n(point)]);
+        w.request(15, "set_release_point", &[o(16), n(0), n(point + 1)]);
+        draw(&mut w, 9, 12, buffer);
+    }
     let sent = w.server();
     // Points without contents are an error too.
     assert!(!sent.iter().any(|l| l.contains("_point") || l.contains(".attach(")), "{sent:#?}");
+    // The first picture is given back without ever reaching the compositor.
+    assert_eq!(w.connection.signals.iter().map(|(_, point)| *point).collect::<Vec<_>>(), [2]);
     w.configure(1);
     let shown = w.server();
     let position = |what: &str| shown.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("{what}: {shown:#?}"));
     assert!(position("ack_configure") < position("attach"), "{shown:#?}");
     assert!(position("attach") < position("set_acquire_point") && position("set_release_point") < position(".commit("), "{shown:#?}");
+}
+
+#[test]
+fn a_picture_destroyed_while_its_size_is_late_is_still_shown() {
+    let mut w = World::new();
+    w.window();
+    w.restart();
+    w.connection.stop_waiting();
+    draw(&mut w, 9, 12, 14);
+    let buffer = w.on_server(14);
+    // Allowed while the compositor has not given it back, as long as its memory stays as it is.
+    w.request(14, "destroy", &[]);
+    let sent = w.server();
+    assert!(!sent.iter().any(|l| l.starts_with("wl_buffer")), "ri3 has not seen it yet: {sent:#?}");
+    w.request(12, "create_buffer", &[new(14), n(0), n(5), n(5), n(20), n(0)]);
+    w.server();
+    w.configure(1);
+    let shown = w.server();
+    assert!(shown.contains(&format!("wl_surface@{}.attach(@{buffer}, 0, 0)", w.on_server(9))), "{shown:#?}");
+    // Until the client shows something else.
+    w.request(9, "attach", &[o(14), n(0), n(0)]);
+    w.request(9, "commit", &[]);
+    assert!(w.server().contains(&format!("wl_buffer@{buffer}.destroy()")));
+}
+
+#[test]
+fn pictures_replaced_while_the_size_is_late_are_given_back() {
+    let mut w = World::new();
+    w.window();
+    w.restart();
+    w.client();
+    w.connection.stop_waiting();
+    draw(&mut w, 9, 12, 14);
+    assert_eq!(w.client(), ["wl_buffer@13.release()"], "the one shown before the restart");
+    draw(&mut w, 9, 12, 15);
+    assert_eq!(w.client(), ["wl_buffer@14.release()"]);
+    w.server();
+    w.configure(1);
+    assert_eq!(w.server(), shown_late(&w, 10, 1, 9, 15));
 }
