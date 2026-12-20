@@ -1,0 +1,74 @@
+{
+ "seed": 27161,
+ "x11": false,
+ "monitors": [
+  [
+   1920,
+   1080,
+   0,
+   0
+  ],
+  [
+   1920,
+   1080,
+   1920,
+   0
+  ],
+  [
+   1920,
+   1080,
+   0,
+   1080
+  ]
+ ],
+ "outputs": [
+  [
+   1920,
+   1080,
+   0,
+   0
+  ],
+  [
+   1920,
+   1080,
+   1920,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no"
+ ],
+ "steps": [
+  [
+   "randr",
+   0,
+   {
+    "pos": [
+     1280,
+     0
+    ]
+   }
+  ],
+  [
+   "open",
+   {
+    "name": "w3",
+    "class": "green",
+    "size": [
+     300,
+     200
+    ]
+   }
+  ],
+  [
+   "command",
+   "move scratchpad"
+  ],
+  [
+   "command",
+   "[floating] move left"
+  ]
+ ]
+}

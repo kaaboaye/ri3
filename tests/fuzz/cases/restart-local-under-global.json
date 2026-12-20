@@ -1,0 +1,54 @@
+{
+ "seed": 4494,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w3",
+    "class": "red",
+    "size": [
+     2000,
+     300
+    ],
+    "fullscreen": true,
+    "urgent": true
+   }
+  ],
+  [
+   "open",
+   {
+    "name": "w6",
+    "class": "Grey Box",
+    "size": [
+     640,
+     480
+    ]
+   }
+  ],
+  [
+   "command",
+   "move container to workspace Web"
+  ],
+  [
+   "command",
+   "fullscreen enable global"
+  ],
+  [
+   "restart"
+  ]
+ ]
+}

@@ -1,0 +1,63 @@
+{
+ "seed": 5823,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ],
+  [
+   1280,
+   600,
+   0,
+   720
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "mouse_warping none"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w5",
+    "class": "green",
+    "size": [
+     1500,
+     900
+    ]
+   }
+  ],
+  [
+   "open",
+   {
+    "name": "w6",
+    "class": "Grey Box",
+    "size": [
+     300,
+     200
+    ]
+   }
+  ],
+  [
+   "command",
+   "workspace 3"
+  ],
+  [
+   "command",
+   "[all] floating toggle"
+  ],
+  [
+   "command",
+   "move workspace to output {out1} {out1}"
+  ],
+  [
+   "restart"
+  ]
+ ]
+}

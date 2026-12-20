@@ -1,0 +1,47 @@
+{
+ "seed": 5321,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "assign [class=\"green\"] 3",
+  "for_window [all] resize set 400 300"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w3",
+    "class": "green",
+    "size": [
+     1500,
+     900
+    ]
+   }
+  ],
+  [
+   "command",
+   "gaps horizontal all toggle 5"
+  ],
+  [
+   "open",
+   {
+    "name": "w4",
+    "class": "green",
+    "size": [
+     300,
+     200
+    ]
+   }
+  ]
+ ]
+}

@@ -1,0 +1,54 @@
+{
+ "seed": 5517,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "no_focus [all]"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w3",
+    "class": "Grey Box",
+    "size": [
+     2000,
+     300
+    ]
+   }
+  ],
+  [
+   "open",
+   {
+    "name": "w4",
+    "class": "green",
+    "size": [
+     90,
+     60
+    ],
+    "type": "utility"
+   }
+  ],
+  [
+   "command",
+   "fullscreen"
+  ],
+  [
+   "command",
+   "layout splitv"
+  ],
+  [
+   "restart"
+  ]
+ ]
+}

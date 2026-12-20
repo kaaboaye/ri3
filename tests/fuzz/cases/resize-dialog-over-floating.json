@@ -1,0 +1,48 @@
+{
+ "seed": 5013,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "for_window [floating] resize set 400 300"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w1",
+    "class": "blue",
+    "size": [
+     300,
+     200
+    ],
+    "fixed": true,
+    "pos": [
+     50,
+     40
+    ]
+   }
+  ],
+  [
+   "open",
+   {
+    "name": "w2",
+    "class": "Grey Box",
+    "size": [
+     1500,
+     900
+    ],
+    "transient": "w1"
+   }
+  ]
+ ]
+}

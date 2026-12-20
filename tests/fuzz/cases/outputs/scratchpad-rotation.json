@@ -1,0 +1,78 @@
+{
+ "seed": 29910,
+ "x11": true,
+ "monitors": [
+  [
+   1920,
+   1080,
+   0,
+   0
+  ],
+  [
+   1920,
+   1080,
+   640,
+   1080
+  ],
+  [
+   1280,
+   720,
+   1920,
+   0
+  ]
+ ],
+ "outputs": [
+  [
+   1920,
+   1080,
+   0,
+   0
+  ],
+  [
+   1920,
+   1080,
+   640,
+   1080
+  ],
+  [
+   1280,
+   720,
+   1920,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w1",
+    "class": "Grey Box",
+    "size": [
+     300,
+     200
+    ],
+    "color": 4243520
+   }
+  ],
+  [
+   "randr",
+   0,
+   {
+    "transform": "270"
+   }
+  ],
+  [
+   "command",
+   "move scratchpad"
+  ],
+  [
+   "command",
+   "[floating] move up"
+  ]
+ ]
+}

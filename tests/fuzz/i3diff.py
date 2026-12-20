@@ -122,8 +122,12 @@ def run(case, verbose=False, steps_done=None):
             restarts = any(s[0] == "restart" for s in case["steps"])
             ri3 = Ri3(f"{directory}/ri3", case["config"], case["outputs"], x11=case.get("x11", False), keeper=restarts)
             states = [None, None]
+            withdrawn = {}
             for step, what in enumerate([None, *case["steps"]], -1):
                 before = states[0]
+                if what and what[0] == "unmap" and case.get("x11"):
+                    name = compare.title_of(case, step, what[1])
+                    withdrawn[what[1]] = compare.hidden_fullscreen_rects(name, *(s["tree"] for s in states))
                 compare.POPUP = compare.config_value(case, step, "popup_during_fullscreen", "smart")
                 replies = [perform(wm, what) if what else None for wm in (i3, ri3)]
                 if what is None and len(case["outputs"]) > 1:
@@ -139,6 +143,9 @@ def run(case, verbose=False, steps_done=None):
                 found = compare.replies(*replies) if replies[0] is not None or replies[1] is not None else []
                 states = [look(wm, case.get("x11", False)) for wm in (i3, ri3)]
                 found += differences(*states)
+                if what and what[0] == "remap" and (rects := withdrawn.pop(what[1], None)):
+                    if len(found) == 1 and found[0].field == "geometry" and (found[0].i3, found[0].ri3) == rects:
+                        return Result(step, [], None, excuse=compare.HIDDEN_REMAP)
                 if found and {d.field for d in found} <= {"rect", "deco_rect", "window_rect", "workspaces", "events"}:
                     again = laid_out_again((i3, ri3), states, case.get("x11", False))
                     if again:
@@ -150,7 +157,7 @@ def run(case, verbose=False, steps_done=None):
                         print(f"      ri3 {compare.picture(states[1]['tree'])}")
                 if steps_done is not None:
                     steps_done.value += 1
-                hidden = not found and compare.latent(states[0]["tree"], states[1]["tree"])
+                hidden = not found and compare.latent(states[0]["tree"], states[1]["tree"], what, before and before["tree"])
                 if hidden:
                     return Result(step, [], None, excuse=hidden)
                 if found:

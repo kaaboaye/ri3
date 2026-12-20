@@ -1,0 +1,51 @@
+{
+ "seed": 5668,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "assign [all] number 3"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w1",
+    "class": "Grey Box",
+    "size": [
+     2000,
+     300
+    ]
+   }
+  ],
+  [
+   "command",
+   "[title=\"w1\"] gaps left all plus 60"
+  ],
+  [
+   "open",
+   {
+    "name": "w3",
+    "class": "Grey Box",
+    "size": [
+     2000,
+     300
+    ],
+    "fixed": true
+   }
+  ],
+  [
+   "command",
+   "workspace 3"
+  ]
+ ]
+}

@@ -1,0 +1,57 @@
+{
+ "seed": 5722,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w2",
+    "class": "red",
+    "size": [
+     300,
+     200
+    ]
+   }
+  ],
+  [
+   "command",
+   "floating toggle"
+  ],
+  [
+   "open",
+   {
+    "name": "w4",
+    "class": "Grey Box",
+    "size": [
+     640,
+     480
+    ]
+   }
+  ],
+  [
+   "command",
+   "[tiling] move scratchpad"
+  ],
+  [
+   "command",
+   "[all floating] resize set 50 ppt 600"
+  ],
+  [
+   "command",
+   "scratchpad show"
+  ]
+ ]
+}
