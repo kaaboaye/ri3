@@ -346,10 +346,10 @@ fn record(recording: &mut Option<Recording>, image: &pixman::Image<'static, 'sta
 /// A monitor: its name, its size and its serial number.
 type Monitor = (String, (i32, i32), String);
 
-/// The monitors [`MONITORS_ENV`] names, if it does and the file has any.
+/// The monitors in the file [`MONITORS_ENV`] names, if it does and the file is there: none if all were unplugged.
 fn saved_monitors() -> Option<Vec<Monitor>> {
     let text = std::fs::read_to_string(std::env::var_os(MONITORS_ENV)?).ok()?;
-    let monitors: Vec<_> = text
+    let monitors = text
         .lines()
         .filter_map(|line| {
             let mut parts = line.splitn(3, ' ');
@@ -358,7 +358,7 @@ fn saved_monitors() -> Option<Vec<Monitor>> {
             Some((name, (w.parse().ok()?, h.parse().ok()?), parts.next().unwrap_or("").to_string()))
         })
         .collect();
-    (!monitors.is_empty()).then_some(monitors)
+    Some(monitors)
 }
 
 /// A headless monitor that can show `size`, and shows it.
