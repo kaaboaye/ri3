@@ -691,13 +691,13 @@ def run(case, verbose=False, steps_done=None, with_i3=True, checks=True):
                 for kind in ("workspace empty", "workspace move"):
                     if not any(e.startswith(kind) for e in states[0]["events"]):
                         states[1]["events"] = [e for e in states[1]["events"] if not e.startswith(kind)]
-                # i3 takes the workspaces that move in the order it made them, ri3 in the order of the tree.
+                # Event order may differ when several workspaces move at once.
                 if sorted(states[0]["events"]) == sorted(states[1]["events"]):
                     states[1]["events"] = states[0]["events"]
             found = compare.replies(*replies) if replies[0] is not None or replies[1] is not None else []
             found += differences(*states)
             if found and {d.field for d in found} <= {"rect", "deco_rect", "window_rect", "workspaces", "events"}:
-                again = i3diff.laid_out_again((i3, ri3), states, x11)
+                again = i3diff.laid_out_again((i3, ri3), states, x11, look, differences)
                 if again:
                     found, states = [], again
             if verbose and compare.picture(states[0]["tree"]) != compare.picture(states[1]["tree"]):

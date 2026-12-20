@@ -79,7 +79,7 @@ def differences(i3, ri3):
 LAY_OUT = '[con_mark="^i3diff layout$"] border none'
 
 
-def laid_out_again(wms, states, x11):
+def laid_out_again(wms, states, x11, observe=look, compare_states=differences):
     """Some commands of i3 forget to lay out the tree: `workspace` and `workspace number` for the one it is on end global
     fullscreen and return (i3/src/commands.c:863, 879-881, 916-921), `resize` returns when a later window cannot be
     resized after it resized the ones before (commands.c:552-580). What i3 shows changes only with the next command that
@@ -89,10 +89,10 @@ def laid_out_again(wms, states, x11):
     for wm, state in zip(wms, states):
         wm.command(LAY_OUT)
         wm.settle()
-        new = look(wm, x11)
+        new = observe(wm, x11)
         new["events"] = state["events"] + new["events"]
         again.append(new)
-    return None if differences(*again) else again
+    return None if compare_states(*again) else again
 
 class Result:
     """Where a case went apart: after which step, and how."""
