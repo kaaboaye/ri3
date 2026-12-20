@@ -1,0 +1,39 @@
+{
+ "seed": 2231,
+ "x11": false,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no"
+ ],
+ "steps": [
+  [
+   "command",
+   "open"
+  ],
+  [
+   "command",
+   "fullscreen toggle global"
+  ],
+  [
+   "open",
+   {
+    "name": "w3",
+    "class": "red",
+    "size": [
+     90,
+     60
+    ],
+    "fullscreen": true
+   }
+  ]
+ ]
+}

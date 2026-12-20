@@ -1,0 +1,52 @@
+{
+ "seed": 745,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "mode \"resize\" {",
+  "}"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w2",
+    "class": "Grey Box",
+    "size": [
+     1500,
+     900
+    ]
+   }
+  ],
+  [
+   "command",
+   "open"
+  ],
+  [
+   "command",
+   "[workspace=\"__focused__\"] move up 40 px"
+  ],
+  [
+   "open",
+   {
+    "name": "w3",
+    "class": "green",
+    "size": [
+     640,
+     480
+    ],
+    "type": "toolbar"
+   }
+  ]
+ ]
+}

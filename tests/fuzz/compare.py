@@ -397,6 +397,8 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None, at=None, i3_before=No
         return None
     if i3_tree is not None and has_value(i3_tree, "percent", NOT_A_NUMBER):
         return "i3's share of a container is not a number, so get_tree has no value for it (yajl refuses it, i3/src/ipc.c:413-418)"
+    if i3_tree is not None and workspace_on_internal_output(i3_tree):
+        return "i3 made a workspace on its internal output: the focus was in the scratchpad, and workspace_get takes the focused container's output (i3/src/workspace.c:143-146)"
     if i3_tree is not None and broken_focus(i3_tree):
         return "i3's tree lost a container: a focus list names one that is not a child (move container to the mark of a workspace, con_move_to_target, i3/src/con.c:1520-1533)"
     at = len(case["steps"]) if at is None else at
@@ -444,6 +446,14 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None, at=None, i3_before=No
         and i3_content_focus_hidden(i3_tree, ri3_tree)
     ):
         return "i3 leaves a hidden workspace first in its output's focus: con_activate on another output (i3/src/con.c:1281-1285), or a renamed one attached again (commands.c:2155-2157)"
+    if (
+        re.search(r"\bfloating (disable|toggle)\b", command)
+        and i3_tree is not None
+        and ri3_tree is not None
+        and all(d.field == "focus" and sorted(d.i3) == sorted(d.ri3) for d in found)
+        and all(node_at(i3_tree, d.where)[0] and holds_focus(node_at(i3_tree, d.where)[0], d.i3[0]) for d in found)
+    ):
+        return "X11 gave the window that stopped floating the input focus again and i3 put it first in the focus order (handle_focus_in, i3/src/handlers.c:1062); otherwise it stays last, where _con_attach puts it (i3/src/con.c)"
     if (
         re.search(r"\brename workspace\b", command)
         and all(d.field == "focus" and d.where.endswith("/content") and sorted(d.i3) == sorted(d.ri3) for d in found)
@@ -506,6 +516,19 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None, at=None, i3_before=No
 
 def has_value(tree, field, value):
     return tree.get(field) == value or any(has_value(c, field, value) for c in tree["nodes"] + tree["floating_nodes"])
+
+
+def holds_focus(node, index):
+    """Whether the child at `index` of `node` has the focused container in it."""
+    children = node["nodes"] + node["floating_nodes"]
+    def focused(n):
+        return n["focused"] or any(focused(c) for c in n["nodes"] + n["floating_nodes"])
+    return isinstance(index, int) and index < len(children) and focused(children[index])
+
+
+def workspace_on_internal_output(tree):
+    internal = next((o for o in tree["nodes"] if o["name"] == "__i3"), None)
+    return bool(internal) and any(ws["name"] != "__i3_scratch" for content in internal["nodes"] for ws in content["nodes"])
 
 
 def broken_focus(tree):

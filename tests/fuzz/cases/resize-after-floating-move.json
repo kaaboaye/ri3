@@ -1,0 +1,57 @@
+{
+ "seed": 807,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w2",
+    "class": "green",
+    "size": [
+     90,
+     60
+    ]
+   }
+  ],
+  [
+   "open",
+   {
+    "name": "w4",
+    "class": "Grey Box",
+    "size": [
+     2000,
+     300
+    ],
+    "type": "dialog"
+   }
+  ],
+  [
+   "open",
+   {
+    "name": "w5",
+    "class": "green",
+    "size": [
+     2000,
+     300
+    ]
+   }
+  ],
+  [
+   "command",
+   "[title=\"[0-4]$\"] move up, resize set 300 200"
+  ]
+ ]
+}

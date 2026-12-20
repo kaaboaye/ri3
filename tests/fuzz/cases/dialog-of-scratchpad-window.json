@@ -1,0 +1,43 @@
+{
+ "seed": 397,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "for_window [all] move scratchpad"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w1",
+    "class": "blue",
+    "size": [
+     1500,
+     900
+    ]
+   }
+  ],
+  [
+   "open",
+   {
+    "name": "w3",
+    "class": "green",
+    "size": [
+     90,
+     60
+    ],
+    "transient": "w1"
+   }
+  ]
+ ]
+}

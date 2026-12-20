@@ -147,14 +147,19 @@ class WlWindow:
         self.top = Toplevel(connection, spec["class"], spec["name"], spec.get("color", 0x808080), size, spec.get("margin", 0),
                             size if fixed else spec.get("min"), size if fixed else spec.get("max"),
                             parent.top if parent else None, spec.get("fullscreen", False))
+        connection.windows = [*getattr(connection, "windows", []), self]
 
     def pump(self):
+        """Like an X11 app: everything its connection got, for all its windows (a dialog closes with its window's turn,
+        so several closes come in the same order as from X11 apps)."""
         before = self.top.configures
         self.connection.roundtrip()
-        if self.top.closed and not self.gone:
-            self.destroy()
-            return True
-        return self.top.configures != before
+        closed = False
+        for window in self.connection.windows:
+            if window.top.closed and not window.gone:
+                window.destroy()
+                closed = True
+        return closed or self.top.configures != before
 
     def destroy(self):
         self.gone = True

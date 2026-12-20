@@ -1,0 +1,42 @@
+{
+ "seed": 3420,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "mode \"resize\" {",
+  "}",
+  "workspace_layout stacking",
+  "floating_minimum_size 200 x 150"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w1",
+    "class": "green",
+    "size": [
+     90,
+     60
+    ]
+   }
+  ],
+  [
+   "command",
+   "focus parent; fullscreen"
+  ],
+  [
+   "command",
+   "floating enable"
+  ]
+ ]
+}

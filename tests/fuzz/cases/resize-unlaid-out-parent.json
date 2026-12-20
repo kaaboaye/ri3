@@ -1,0 +1,54 @@
+{
+ "seed": 1506,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w1",
+    "class": "red",
+    "size": [
+     2000,
+     300
+    ]
+   }
+  ],
+  [
+   "open",
+   {
+    "name": "w2",
+    "class": "green",
+    "size": [
+     1500,
+     900
+    ]
+   }
+  ],
+  [
+   "fullscreen",
+   "w1",
+   true
+  ],
+  [
+   "command",
+   "layout toggle tabbed splith splitv"
+  ],
+  [
+   "command",
+   "resize grow down 5 px or 5 ppt"
+  ]
+ ]
+}

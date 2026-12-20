@@ -2,7 +2,8 @@
 """Runs random sequences of commands and windows in the real i3 and in ri3, and shows the shortest one that ends differently.
 
     i3diff.py --seconds 60 [--seed 1] [--jobs 4] [--steps 40] [--x11 0.3] [--restarts 0.2]    look for differences
-    i3diff.py --replay case.json                                                          one case, step by step
+    i3diff.py --replay case.json …                                                        cases step by step
+    i3diff.py --replay tests/fuzz/cases/*.json                                              what was found and fixed
     i3diff.py --show 133 [--x11 …]                                                       the case of one seed, step by step
 """
 import argparse
@@ -158,6 +159,10 @@ def run(case, verbose=False, steps_done=None):
                     raise Died("panic")
         except Died as err:
             culprit = err.wm or ("i3" if i3.process.poll() is not None else "ri3")
+            # i3's handler for a failed assertion keeps the process (it waits to offer a restart), so only its log
+            # tells.
+            if "Assertion `" in open(f"{directory}/i3/log", errors="replace").read():
+                culprit = "i3"
             log = open(f"{directory}/{culprit}/log", errors="replace").read()
             if culprit == "i3":
                 assertion = next((line.strip() for line in log.splitlines() if "Assertion `" in line), None)
@@ -208,6 +213,9 @@ def shrink(case, wanted, seconds=60):
         1 for line in case["config"][:3]
         if line.startswith(("font ", "force_display_urgency_hint ", "focus_follows_mouse "))
     )
+    # The mode block stays whole: a `}` alone is an error, and i3 shows i3-nagbar in a dock for it.
+    if case["config"][keep : keep + 1] == ['mode "resize" {']:
+        keep = case["config"].index("}", keep) + 1
     header, config = case["config"][:keep], case["config"][keep:]
     case["config"] = header + without(config, lambda config: {**case, "config": header + config})
     if len(case["outputs"]) > 1 and fails({**case, "outputs": case["outputs"][:1]}):
@@ -274,22 +282,27 @@ def main():
     parser.add_argument("--shrink", type=float, default=15, help="seconds to spend on making each kind of difference short")
     parser.add_argument("--kinds", type=int, default=12, help="how many kinds of differences to show")
     parser.add_argument("--out", default="/src/target/fuzz")
-    parser.add_argument("--replay")
+    parser.add_argument("--replay", nargs="+")
     parser.add_argument("--show", type=int, help="run the case of this seed step by step")
     options = parser.parse_args()
     if options.replay or options.show is not None:
-        case = json.load(open(options.replay)) if options.replay else case_for(options.show, options)
-        if options.show is not None:
-            os.makedirs(options.out, exist_ok=True)
-            json.dump(case, open(f"{options.out}/seed-{options.show}.json", "w"), indent=1, ensure_ascii=False)
-            describe(case, None)
-        result = run(case, verbose=True)
-        for difference in result.found:
-            print(f"  ! {difference}")
-        if result.excuse:
-            print(f"excused: {result.excuse}")
-        print(result.log or ("they agree" if result.signature is None else ""))
-        return 0 if result.signature is None else 1
+        failed = 0
+        for path in options.replay or [None]:
+            case = json.load(open(path)) if path else case_for(options.show, options)
+            if path and len(options.replay) > 1:
+                print(f"=== {path}")
+            if options.show is not None:
+                os.makedirs(options.out, exist_ok=True)
+                json.dump(case, open(f"{options.out}/seed-{options.show}.json", "w"), indent=1, ensure_ascii=False)
+                describe(case, None)
+            result = run(case, verbose=True)
+            for difference in result.found:
+                print(f"  ! {difference}")
+            if result.excuse:
+                print(f"excused: {result.excuse}")
+            print(result.log or ("they agree" if result.signature is None else ""))
+            failed += result.signature is not None
+        return 1 if failed else 0
 
     os.makedirs(options.out, exist_ok=True)
     context = multiprocessing.get_context("fork")

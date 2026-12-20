@@ -1,0 +1,50 @@
+{
+ "seed": 2923,
+ "x11": false,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "mode \"resize\" {",
+  "}",
+  "assign [all] output right",
+  "assign [all] number 2",
+  "workspace_layout tabbed"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w1",
+    "class": "red",
+    "size": [
+     90,
+     60
+    ]
+   }
+  ],
+  [
+   "open",
+   {
+    "name": "w2",
+    "class": "blue",
+    "size": [
+     90,
+     60
+    ]
+   }
+  ],
+  [
+   "command",
+   "kill; gaps horizontal current set 5"
+  ]
+ ]
+}
