@@ -258,7 +258,7 @@ impl Ri3 {
 
     /// Puts a new window (Wayland or X11) into the tree and lays it out.
     pub fn manage_window(&mut self, window: Window, mut info: WindowInfo) {
-        if let Some(id) = self.returning_window(&window, info.class.as_deref())
+        if let Some(id) = self.returning_window(&window, info.class.as_deref(), info.title.as_deref())
             && let Some(con) = self.tree.find_window(id)
         {
             return self.take_back_window(window, info, id, con);

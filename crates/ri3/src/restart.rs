@@ -414,13 +414,38 @@ impl Ri3 {
     }
 
     /// The window's id from before the restart, if it is one that comes back.
-    pub fn returning_window(&mut self, window: &Window, app_id: Option<&str>) -> Option<WindowId> {
+    pub fn returning_window(&mut self, window: &Window, app_id: Option<&str>, title: Option<&str>) -> Option<WindowId> {
         if self.keeper.as_ref()?.expected.is_empty() {
             return None;
         }
         let place = self.place_of(window)?;
+        let expected = &self.keeper.as_ref()?.expected;
+        let by_place = expected.iter().position(|w| place.is(&w.place) && w.app_id.as_deref() == app_id);
+        // A window the app hid while ri3 restarted is announced to the next ri3 only when it shows again, after the
+        // others, and the restart after that brings it back in its place among them: the windows of an app trade places
+        // (two dialogs, found by tests/fuzz/outputs.py). Where titles tell the app's windows apart, the title decides.
+        let title_of = |w: &SavedWindow| {
+            let con = self.tree.find_window(WindowId(w.id))?;
+            self.tree.get(con).window.as_ref()?.title.clone()
+        };
+        let titled: Vec<usize> = match (&place, title) {
+            (Place::Wayland { client, .. }, Some(title)) => (0..expected.len())
+                .filter(|&i| {
+                    let w = &expected[i];
+                    matches!(w.place, Place::Wayland { client: c, .. } if c == *client)
+                        && w.app_id.as_deref() == app_id
+                        && title_of(w).as_deref() == Some(title)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let saved = match by_place {
+            Some(i) if titled.is_empty() || titled.contains(&i) => Some(i),
+            _ if titled.len() == 1 => Some(titled[0]),
+            other => other,
+        };
         let expected = &mut self.keeper.as_mut()?.expected;
-        let Some(saved) = expected.iter().position(|w| place.is(&w.place) && w.app_id.as_deref() == app_id) else {
+        let Some(saved) = saved else {
             // Either a new window, or one that is not recognized: the log tells which, should a place stay empty.
             let waiting: Vec<_> = expected.iter().map(|w| (w.app_id.clone().unwrap_or_default(), w.place.clone())).collect();
             tracing::info!(?app_id, ?place, ?waiting, "a window that is not expected");
