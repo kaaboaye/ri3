@@ -1464,3 +1464,78 @@ fn a_window_assigned_to_the_workspace_opens_next_to_its_focused_parent() {
     let w5 = tree.manage(window(5));
     assert_eq!(tree.get(ws).nodes, vec![w1, split, w5, w4]);
 }
+
+#[test]
+fn a_monitor_turned_to_portrait_splits_its_workspaces_with_one_child_vertically() {
+    // Found by tests/fuzz/outputs.py: i3's output_change_mode gives a workspace with at most one tiling child the
+    // orientation of the output's new shape, and its child too if that is a split container (i3/src/randr.c:562-579).
+    let mut tree = Tree::new(Settings::default());
+    let out = tree.add_output("OUT-1", Rect::new(0, 0, 1920, 1080), Owner::User);
+    let one = tree.visible_workspace(out).unwrap();
+    let w1 = tree.manage(window(1));
+    tree.manage(window(5));
+    // The workspace's children go into one split container (workspace_encapsulate), its only child.
+    tree.run_command_str("focus parent; split v", &Owner::User);
+    let split = tree.get(w1).parent.unwrap();
+    assert_eq!(tree.get(one).nodes, vec![split]);
+    assert_eq!((tree.get(one).layout, tree.get(split).layout), (Layout::SplitV, Layout::SplitH));
+    tree.run_command_str("workspace 2", &Owner::User);
+    let two = tree.visible_workspace(out).unwrap();
+    tree.manage(window(2));
+    tree.manage(window(3));
+
+    tree.add_output("OUT-1", Rect::new(0, 0, 1080, 1920), Owner::User);
+    assert_eq!((tree.get(one).layout, tree.get(split).layout), (Layout::SplitV, Layout::SplitV));
+    // Two children: the layout the user has stays.
+    assert_eq!(tree.get(two).layout, Layout::SplitH);
+
+    tree.add_output("OUT-1", Rect::new(0, 0, 800, 600), Owner::User);
+    assert_eq!((tree.get(one).layout, tree.get(split).layout), (Layout::SplitH, Layout::SplitH));
+}
+
+#[test]
+fn monitors_that_come_together_are_all_there_before_their_workspaces_are_made() {
+    // Found by tests/fuzz/outputs.py: i3 makes a con for every output before any gets a workspace (randr_query_outputs,
+    // i3/src/randr.c:1004-1061), so a workspace assigned to the second one is made there, portrait, and the first one
+    // takes the next free number; not made on the first, landscape, and moved.
+    let cfg = ri3_config::Config::from_str("workspace 1 output OUT-2 OUT-1\nworkspace 3 output OUT-3\n", "<test>").config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    let outputs = [("OUT-1", Rect::new(0, 0, 1024, 768)), ("OUT-2", Rect::new(1024, 0, 1080, 1920))];
+    tree.set_outputs(&outputs.map(|(n, r)| (n.to_string(), r)), &Owner::User);
+    let shown = |tree: &Tree, name: &str| {
+        let ws = tree.visible_workspace(tree.output_by_name(name).unwrap()).unwrap();
+        (tree.get(ws).name().to_string(), tree.get(ws).layout)
+    };
+    assert_eq!(shown(&tree, "OUT-1"), ("2".to_string(), Layout::SplitH));
+    assert_eq!(shown(&tree, "OUT-2"), ("1".to_string(), Layout::SplitV));
+    assert_eq!(tree.workspaces().len(), 2);
+
+    // A dock with two more: OUT-1 goes, OUT-3 comes with the workspace assigned to it.
+    let outputs = [("OUT-2", Rect::new(1024, 0, 1080, 1920)), ("OUT-3", Rect::new(2104, 0, 800, 600))];
+    tree.set_outputs(&outputs.map(|(n, r)| (n.to_string(), r)), &Owner::User);
+    assert_eq!(shown(&tree, "OUT-3"), ("3".to_string(), Layout::SplitH));
+    assert!(tree.output_by_name("OUT-1").is_none());
+}
+
+#[test]
+fn the_output_that_gets_the_focused_workspace_is_first_in_the_roots_focus() {
+    // Found by tests/fuzz/outputs.py: a monitor that comes takes the focused workspace assigned to it; i3 shows it there
+    // (init_ws_for_output, i3/src/randr.c:533-535), so that output is the focused one in the root's focus stack too.
+    let cfg = ri3_config::Config::from_str("workspace 1 output OUT-3 OUT-2\n", "<test>").config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    let outputs = [("OUT-1", Rect::new(0, 0, 1280, 720)), ("OUT-2", Rect::new(1280, 0, 1024, 768))];
+    tree.set_outputs(&outputs.map(|(n, r)| (n.to_string(), r)), &Owner::User);
+    tree.run_command_str("focus output OUT-2", &Owner::User);
+    let one = tree.workspace_named(&Owner::User, "1").unwrap();
+    assert_eq!(tree.focused(&Owner::User), Some(one));
+    let three = tree.add_output("OUT-3", Rect::new(2304, 0, 800, 600), Owner::User);
+    assert_eq!(tree.output_of(one), Some(three));
+    assert_eq!(tree.get(tree.root).focus.first(), Some(&three));
+
+    // And the one that takes it from a monitor that goes.
+    tree.run_command_str("focus output OUT-2; focus output OUT-3", &Owner::User);
+    let first = tree.output_by_name("OUT-1").unwrap();
+    tree.remove_output(three);
+    assert_eq!(tree.output_of(one), Some(first));
+    assert_eq!(tree.get(tree.root).focus.first(), Some(&first));
+}

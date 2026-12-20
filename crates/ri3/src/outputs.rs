@@ -103,21 +103,15 @@ impl Ri3 {
         }
 
         let placements: Vec<Placement> = enabled.iter().map(|(_, p)| *p).collect();
+        let mut rects = Vec::new();
         for ((output, placement), (x, y)) in enabled.iter().zip(arrange_outputs(&placements)) {
             output.change_current_state(None, None, None, Some((x, y).into()));
             self.space.map_output(output, (x, y));
-            let rect = Rect::new(x, y, placement.size.0, placement.size.1);
-            self.tree.add_output(&output.name(), rect, Owner::User);
+            rects.push((output.name(), Rect::new(x, y, placement.size.0, placement.size.1)));
         }
-
         // Monitors that are gone or disabled leave the tree; their workspaces move to the remaining ones. The
         // tree keeps its last output until another one appears, so this also retries earlier removals.
-        let names: Vec<String> = enabled.iter().map(|(o, _)| o.name()).collect();
-        for con in self.tree.outputs_of(&Owner::User) {
-            if !names.iter().any(|n| n == self.tree.get(con).name()) {
-                self.tree.remove_output(con);
-            }
-        }
+        self.tree.set_outputs(&rects, &Owner::User);
         self.apply_layout();
         self.keep_pointer_on_screen();
         // Setting up one monitor can blank the others for a moment.

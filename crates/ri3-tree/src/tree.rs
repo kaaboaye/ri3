@@ -571,15 +571,48 @@ impl Tree {
         self.workspaces().into_iter().find(|&w| self.get(w).num == num)
     }
 
-    /// Adds an output and gives it a workspace (i3's `init_ws_for_output`): the ones assigned to it, the ones it
-    /// had when it was last removed, else a new one.
+    /// Adds an output and gives it a workspace, or gives the output of that name its new rectangle; see
+    /// [`Tree::set_outputs`].
     pub fn add_output(&mut self, name: &str, rect: Rect, owner: Owner) -> ConId {
         if let Some(existing) = self.output_by_name(name) {
             self.set_output_rect(existing, rect);
             return existing;
         }
         let output = self.new_output_con(name, rect, owner.clone());
+        self.init_output(output, &owner);
+        output
+    }
 
+    /// Makes `owner`'s outputs these (in the order the backend has them), like i3's `randr_query_outputs`
+    /// (i3/src/randr.c:1004-1061): outputs there already get their new rectangle, every new one is in the tree before
+    /// the ones that went away give their workspaces to another (see [`Tree::remove_output`]) and before any new one gets
+    /// workspaces. So a workspace assigned to a later output is made there, not on an earlier one first and moved; at
+    /// the start, as with a dock that brings several monitors at once. Without any output, the tree keeps the last one
+    /// until another one comes.
+    pub fn set_outputs(&mut self, outputs: &[(String, Rect)], owner: &Owner) {
+        let mut new = Vec::new();
+        for (name, rect) in outputs {
+            match self.output_by_name(name) {
+                Some(existing) => self.set_output_rect(existing, *rect),
+                None => new.push(self.new_output_con(name, *rect, owner.clone())),
+            }
+        }
+        for con in self.outputs_of(owner) {
+            if !outputs.iter().any(|(name, _)| name == self.get(con).name()) {
+                self.remove_output(con);
+            }
+        }
+        for output in new {
+            self.init_output(output, owner);
+        }
+    }
+
+    /// Gives a new output its workspaces (i3's `init_ws_for_output`): the ones assigned to it, the ones it had when it
+    /// was last removed, else a new one.
+    fn init_output(&mut self, output: ConId, owner: &Owner) {
+        let owner = owner.clone();
+        let name = self.get(output).name().to_string();
+        let name = name.as_str();
         let focused_ws = self.focused(&owner).and_then(|f| self.workspace_of(f));
         let mut shown = None;
         for ws in self.workspaces() {
@@ -637,8 +670,16 @@ impl Tree {
             let target = self.descend_focused(ws);
             self.focus(target, &owner);
         }
+        self.focus_again_on(output, &owner);
         self.push_event(Event::output_change());
-        output
+    }
+
+    /// When the focused workspace moved to `output` with the monitors, the output is first in the root's focus stack
+    /// too, as after i3's `workspace_show` of it (i3/src/randr.c:533-535, 894).
+    fn focus_again_on(&mut self, output: ConId, owner: &Owner) {
+        if let Some(focused) = self.focused(owner).filter(|&f| self.output_of(f) == Some(output)) {
+            self.focus(focused, owner);
+        }
     }
 
     /// Where the focus is at the start: on the output with the pointer, else on the first one, like in i3. It need not be
@@ -653,7 +694,10 @@ impl Tree {
         }
     }
 
-    /// Moves or resizes an output; floating windows keep their relative position (i3's `output_change_mode`).
+    /// Moves or resizes an output; floating windows keep their relative position (i3's `output_change_mode`). With an
+    /// automatic `default_orientation`, a workspace with at most one tiling child takes the orientation of the new shape,
+    /// and so does that child if it is a split container (a monitor turned to portrait splits its empty workspaces
+    /// vertically, i3/src/randr.c:562-579).
     pub fn set_output_rect(&mut self, output: ConId, rect: Rect) {
         let old = self.get(output).rect;
         if old == rect {
@@ -662,6 +706,21 @@ impl Tree {
         self.get_mut(output).rect = rect;
         for ws in self.get(self.output_content(output)).nodes.clone() {
             self.fix_floating_coordinates(ws, old, rect);
+        }
+        if self.settings.default_orientation != Orientation::None {
+            return;
+        }
+        let layout = if rect.height > rect.width { Layout::SplitV } else { Layout::SplitH };
+        for ws in self.get(self.output_content(output)).nodes.clone() {
+            if self.get(ws).nodes.len() > 1 {
+                continue;
+            }
+            self.get_mut(ws).layout = layout;
+            if let Some(&child) = self.get(ws).nodes.first()
+                && matches!(self.get(child).layout, Layout::SplitH | Layout::SplitV)
+            {
+                self.get_mut(child).layout = layout;
+            }
         }
     }
 
@@ -716,6 +775,7 @@ impl Tree {
                 self.on_remove_child(previous);
             }
         }
+        self.focus_again_on(target, &owner);
         self.push_event(Event::output_change());
     }
 

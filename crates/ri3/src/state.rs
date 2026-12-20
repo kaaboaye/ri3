@@ -293,10 +293,15 @@ impl Ri3 {
         // The tree mirrors the backend's outputs.
         let mut tree = Tree::new(settings);
         tree.set_event_mask(0);
-        for output in backend.outputs() {
-            let Some(geo) = space.output_geometry(&output) else { continue };
-            tree.add_output(&output.name(), Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h), Owner::User);
-        }
+        let outputs: Vec<(String, Rect)> = backend
+            .outputs()
+            .into_iter()
+            .filter_map(|output| {
+                let geo = space.output_geometry(&output)?;
+                Some((output.name(), Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h)))
+            })
+            .collect();
+        tree.set_outputs(&outputs, &Owner::User);
         if let Some(pos) = seat.get_pointer().map(|p| p.current_location()) {
             tree.set_pointer_position(&Owner::User, pos.x.round() as i32, pos.y.round() as i32);
         }
