@@ -1029,11 +1029,16 @@ fn picture(session: &str, mut request: Value) -> Reply {
         }
     };
     let mut reply = released_picture(session, request)?;
-    if let Some(settled) = settled.filter(|_| reply["success"] == true) {
+    // The picture itself was taken at once (`settle_reason: "settle_none"`): what counts is how the screen settled
+    // before it, also where a field is not there (round 7: `settled: true` with the picture's `settle_none`).
+    if let Some(settled) = settled.filter(|_| reply["success"] == true)
+        && let Some(reply) = reply.as_object_mut()
+    {
         for key in ["input_acked", "settled", "settle_reason", "waited_ms", "window_gone"] {
-            if let Some(val) = settled.get(key) {
-                reply[key] = val.clone();
-            }
+            match settled.get(key) {
+                Some(val) => reply.insert(key.into(), val.clone()),
+                None => reply.remove(key),
+            };
         }
     }
     Ok(reply)
@@ -2146,6 +2151,12 @@ fn batch(session: &str, params: &Value) -> Reply {
         } else {
             reply["picture_error"] = shot["error"].clone();
             reply["picture_code"] = shot["code"].clone();
+        }
+        // A reason is only for a picture that did not settle.
+        if reply["settled"] == true
+            && let Some(reply) = reply.as_object_mut()
+        {
+            reply.remove("settle_reason");
         }
     } else if gave_input && reply["success"] == true {
         // Without a picture: the apps took everything, or the batch says why not.

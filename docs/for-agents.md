@@ -127,7 +127,7 @@ step in. It looks the same to you whatever they do with that window, also while 
   loses keys or its connection. If the window goes away before it took your input (its app crashed or exited while more
   input remained), the batch stops with `window_gone` and the picture shows what is left.
 - Screenshots wait for the screen to settle after the last action and report separate status fields: `input_acked`
-  (whether the app confirmed the input), `settled` (whether the picture stabilized), `settle_reason` (present when
+  (whether the app confirmed the input), `settled` (whether the picture stabilized), `settle_reason` (only when
   `settled` is `false`, e.g. `still_drawing`, `renderer_busy`, `renderer_unconfirmed`, `text_unconfirmed`,
   `input_unacked`, `settle_none`), and `waited_ms` (how long it waited). For small actions, `"reaction"` (default)
   waits ~260 ms after the app took the input plus ~80 ms of stillness, while `"input"` waits ~50 ms plus ~40 ms

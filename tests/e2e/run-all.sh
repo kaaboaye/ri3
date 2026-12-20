@@ -106,6 +106,7 @@ run agent-mcp4 1280x720 test.config
 run agent-mcp5 1280x720 test.config
 run agent-mcp6 1280x720 test.config
 run agent-mcp7 1280x720 test.config
+run agent-mcp8 1280x720 test.config
 run agent-mcp4-scaled 2560x1600 test.config
 wrapper=""
 # Services a session must not start, on a bus like the user's.
