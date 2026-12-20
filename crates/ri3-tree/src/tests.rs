@@ -1237,6 +1237,7 @@ fn only_an_automatic_orientation_gives_a_new_workspace_a_rect() {
         let cfg = ri3_config::Config::from_str(config, "<test>").config;
         let mut tree = Tree::new(Settings::from_config(&cfg, 18));
         let out = tree.add_output("OUT-1", Rect::new(0, 0, 1000, 600), Owner::User);
+        tree.manage(window(2)); // Workspace 1 stays: closing it would lay out the tree (i3/src/workspace.c:535).
         let ws = tree.create_workspace("5", out);
         assert_eq!(tree.get(ws).rect, expected, "{config:?}");
         tree.run_command_str("workspace 5", &Owner::User);
@@ -1305,4 +1306,119 @@ fn floating_window_on_a_workspace_moved_under_fullscreen_is_centered_like_i3() {
     let fixed_x = 1280 + (x + r.width / 2) * 1920 / 1280 - r.width / 2;
     let fixed_y = (((y + r.height / 2) * 1080) as f64 / 720.0 - (r.height / 2) as f64) as i32;
     assert_eq!((r.x, r.y), (fixed_x, fixed_y));
+}
+
+#[test]
+fn a_container_that_was_never_laid_out_is_not_resized() {
+    // Fuzzing seed 1506: the split container `layout toggle` makes around a fullscreen window was never laid out, so
+    // its size is 0; i3's percent_for_1px divides by it (i3/src/resize.c:131-136) and refuses to resize.
+    let (mut tree, _) = tree_with_output();
+    let a = tree.manage(window(1));
+    let b = tree.manage(window(2));
+    tree.run_command_str("focus left", &Owner::User);
+    tree.render(&[]);
+    tree.run_command_str("fullscreen enable", &Owner::User);
+    tree.render(&[]);
+    tree.run_command_str("layout toggle tabbed splith splitv", &Owner::User);
+    tree.render(&[]);
+    let outcome = tree.run_command_str("resize grow down 5 px or 5 ppt", &Owner::User);
+    assert!(!outcome.results.iter().all(|r| r.success), "{outcome:?}");
+    assert_eq!((tree.get(a).percent, tree.get(b).percent), (0.5, 0.5));
+}
+
+fn focus_events(tree: &mut Tree) -> Vec<String> {
+    tree.take_events()
+        .into_iter()
+        .filter(|e| e.event_type == ri3_ipc::EventType::Window && e.change == "focus")
+        .map(|e| String::from_utf8_lossy(&e.payload).split("\"name\":\"").nth(1).unwrap_or("").split('"').next().unwrap_or("").to_string())
+        .collect()
+}
+
+#[test]
+fn a_window_that_gets_the_focus_back_is_announced_again() {
+    // Fuzzing seed 1131: the focus goes to the empty workspace 1 when the stacked container w2 was in closes, which i3
+    // lays out (tree_close_internal, i3/src/tree.c:294) and pushes to X11 without a window to announce; back on w2 at
+    // the end, i3 announces it again (x_push_changes, i3/src/x.c:1440).
+    let cfg = ri3_config::Config::from_str("workspace_layout stacking\n", "<test>").config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    tree.add_output("OUT-1", Rect::new(0, 0, 1000, 600), Owner::User);
+    tree.render(&[]);
+    tree.manage(window(2));
+    tree.take_events();
+    tree.run_command_str("move container to workspace Web, workspace Web", &Owner::User);
+    assert_eq!(focus_events(&mut tree), ["w2"]);
+}
+
+#[test]
+fn a_window_floating_enable_moves_is_not_announced() {
+    // Fuzzing seed 1432: floating_enable detaches w8 and closes its old parent, which lays out the tree; i3 gives w8
+    // the X11 focus then but sends no event, as it is not attached (i3/src/x.c:1440), and none later either.
+    let (mut tree, _) = tree_with_output();
+    tree.render(&[]);
+    tree.manage(window(7));
+    tree.manage(window(8));
+    tree.run_command_str("split v", &Owner::User);
+    tree.manage(window(9));
+    tree.render(&[]);
+    tree.take_events();
+    // H[w7 V[w8 w9]]: w9 goes, the focus to w8, which leaves V empty when it floats.
+    tree.run_command_str("move scratchpad; floating enable", &Owner::User);
+    assert_eq!(focus_events(&mut tree), Vec::<String>::new());
+}
+
+#[test]
+fn a_window_asking_for_fullscreen_in_a_fullscreen_container_keeps_its_mode() {
+    // Fuzzing seed 2231: an empty container made fullscreen globally takes the new window, which asks for fullscreen
+    // too; i3 leaves the container as it is (`if (fs != nc)`, i3/src/manage.c:409).
+    let (mut tree, _) = tree_with_output();
+    tree.run_command_str("open", &Owner::User);
+    tree.run_command_str("fullscreen toggle global", &Owner::User);
+    let w = tree.manage(WindowInfo { fullscreen: true, ..window(3) });
+    assert_eq!(tree.get(w).fullscreen, FullscreenMode::Global);
+}
+
+#[test]
+fn a_window_transient_for_an_unknown_one_floats() {
+    // Fuzzing seed 2469: its WM_TRANSIENT_FOR names a window that was withdrawn; i3 floats it all the same
+    // (i3/src/manage.c:492).
+    let (mut tree, _) = tree_with_output();
+    let w = tree.manage(WindowInfo { transient: true, requested_size: Some((300, 200)), ..window(4) });
+    assert!(tree.is_floating(w));
+}
+
+#[test]
+fn a_dialog_of_a_window_on_no_output_is_centered_on_its_workspace() {
+    // Fuzzing seed 2405: `move absolute position center` put w2 where no output is (between a wide and a tall one);
+    // its dialog goes in the middle of the workspace, as in i3, not after it.
+    let mut tree = Tree::new(Settings::default());
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    tree.add_output("OUT-2", Rect::new(1280, 0, 1080, 1920), Owner::User);
+    tree.render(&[]);
+    let w2 = tree.manage(WindowInfo { min_size: Some((90, 60)), max_size: Some((90, 60)), requested_size: Some((90, 60)), ..window(2) });
+    tree.run_command_str("move absolute position center", &Owner::User);
+    tree.render(&[]);
+    assert!(tree.is_window_visible(w2));
+    let fc = tree.floating_con_of(w2).unwrap();
+    let (x, y) = tree.get(fc).rect.center();
+    assert!(tree.output_containing(x, y, &Owner::User).is_none());
+    let d = tree.manage(WindowInfo { transient_for: Some(WindowId(2)), requested_size: Some((300, 200)), ..window(9) });
+    let ws = tree.workspace_of(d).unwrap();
+    let r = tree.get(tree.floating_con_of(d).unwrap()).rect;
+    assert_eq!(r.center(), tree.workspace_area(ws).center());
+}
+
+#[test]
+fn a_window_that_takes_an_empty_container_and_floats_is_announced() {
+    // Fuzzing seed 745: w3 takes the empty container `open` left in V[] and floats, which closes V in the middle of
+    // manage; i3 had that container unmapped, as it had no window (x_push_node, i3/src/x.c:965-970), so it gives no
+    // focus then (x.c:1405-1408) and announces w3 with the next layout.
+    let mut tree = Tree::new(Settings::default());
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    tree.manage(window(2));
+    tree.run_command_str("open", &Owner::User);
+    tree.run_command_str(r#"[workspace="__focused__"] move up 40 px"#, &Owner::User);
+    tree.render(&[]);
+    tree.take_events();
+    tree.manage(WindowInfo { window_type: Some("toolbar".into()), requested_size: Some((640, 480)), ..window(3) });
+    assert_eq!(focus_events(&mut tree), ["w3"]);
 }

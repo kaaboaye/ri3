@@ -119,6 +119,24 @@ sleep 0.5
 $A user-screenshot -o "$OUT/xwayland-icon-2.png" >/dev/null
 box2=$(python3 /src/tests/e2e/png.py "$OUT/xwayland-icon-2.png" box 00ff00)
 check "_NET_WM_ICON updates dynamically (green box)" "$(echo "$box2" | grep -c '^[0-9]*,[0-9]* [1-9][0-9]*x[1-9][0-9]*$')" 1
+# A withdrawn X11 window goes back where its frame was, as in i3 (i3/src/tree.c:231): mapped again (GTK shows a
+# hidden dialog again), it asks for that place, not one moved by the border and titlebar.
+icon_place() { # rect|geometry
+    $M -t get_tree | python3 -c '
+import json, sys
+def find(n):
+    if n["name"] == "icon-test":
+        return n
+    return next(filter(None, map(find, n["nodes"] + n["floating_nodes"])), None)
+r = find(json.load(sys.stdin))[sys.argv[1]]
+print(r["x"], r["y"])' "$1"
+}
+frame=$(icon_place rect)
+python3 /src/tests/e2e/x11_window.py --withdraw "$icon_xid"
+wait_for '! $M -t get_tree | grep -q icon-test'
+python3 /src/tests/e2e/x11_window.py --map "$icon_xid"
+wait_for '$M -t get_tree | grep -q icon-test'
+check "a withdrawn X11 window asks for its frame's place when mapped again" "$(icon_place geometry)" "$frame"
 kill "$icon_pid" 2>/dev/null
 wait "$icon_pid" 2>/dev/null
 rm -f "$OUT/.x11-icon.id"

@@ -157,7 +157,13 @@ impl Tree {
     fn floating_home(&self, con: ConId, ws: ConId, area: Rect) -> Rect {
         let parent = self.get(con).window.as_ref().and_then(|w| w.transient_for).and_then(|w| self.find_window(w));
         let parent = parent.filter(|&p| self.workspace_of(p) == Some(ws) && self.is_window_visible(p));
-        parent.map_or(area, |p| self.get(p).rect)
+        // Not a window that is off the workspace's output (moved where no output is): the dialog would go with it.
+        let owner = &self.get(ws).owner;
+        let on_output = |p: &ConId| {
+            let (x, y) = self.get(*p).rect.center();
+            self.output_containing(x, y, owner).is_some_and(|o| Some(o) == self.output_of(ws))
+        };
+        parent.filter(on_output).map_or(area, |p| self.get(p).rect)
     }
 
     /// A window drew itself `width`×`height` large (without its border). A floating container follows its

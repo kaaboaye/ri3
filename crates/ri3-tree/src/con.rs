@@ -250,6 +250,11 @@ pub struct WindowInfo {
     pub window_type: Option<String>,
     pub machine: Option<String>,
     pub transient_for: Option<WindowId>,
+    /// It says it belongs to another window (X11 `WM_TRANSIENT_FOR`), also one that is not managed, so
+    /// `transient_for` has none: it floats all the same, as in i3. Only matters for [`Tree::manage`].
+    ///
+    /// [`Tree::manage`]: crate::tree::Tree::manage
+    pub transient: bool,
     pub urgent: bool,
     /// Fixed-size windows (min == max) float by default, like dialogs.
     pub min_size: Option<(i32, i32)>,
@@ -374,6 +379,11 @@ pub struct Con {
     pub natural_size: bool,
     /// Whether layout placed this container on screen.
     pub mapped: bool,
+    /// Whether the last layout that reached it showed it with a window (i3's `con->mapped` as x_push_node leaves it:
+    /// containers without a window are not mapped). Kept while it is detached in the middle of a command; see
+    /// [`crate::Tree::announce_focus`].
+    #[serde(skip)]
+    pub(crate) shown_with_window: bool,
 }
 
 impl Default for Con {
@@ -422,6 +432,7 @@ impl Con {
             drawn: false,
             natural_size: false,
             mapped: false,
+            shown_with_window: false,
         }
     }
 

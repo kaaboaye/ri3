@@ -391,8 +391,13 @@ impl Tree {
         if self.last_usable != usable {
             self.last_usable = usable.to_vec();
         }
-        for con in self.cons.values_mut() {
-            con.mapped = false;
+        // Like i3's mark_unmapped(croot): a container being moved (not in the tree in the middle of a command) keeps
+        // what it had, see `announce_focus`.
+        let mut stack = vec![self.root];
+        while let Some(id) = stack.pop() {
+            let c = self.get_mut(id);
+            c.mapped = false;
+            stack.extend(c.nodes.iter().chain(&c.floating_nodes));
         }
         let outputs = self.outputs();
         let mut root_rect = Rect::default();
@@ -436,6 +441,13 @@ impl Tree {
         if let Some(f) = global {
             self.get_mut(f).rect = root_rect;
             self.render_con(f);
+        }
+
+        let mut stack = vec![self.root];
+        while let Some(id) = stack.pop() {
+            let c = self.get_mut(id);
+            c.shown_with_window = c.mapped && c.window.is_some();
+            stack.extend(c.nodes.iter().chain(&c.floating_nodes));
         }
     }
 
@@ -587,10 +599,12 @@ impl Tree {
     }
 
     /// Lays out the tree again with the usable areas of the last [`Tree::render`], in the middle of a change where i3
-    /// does (`tree_render` in `tree_close_internal`).
+    /// does (`tree_render` in `tree_close_internal`), and announces the focus as i3 pushes it to X11 then: a window
+    /// that keeps the focus after it went elsewhere for a moment (an empty workspace) is announced again.
     pub(crate) fn relayout(&mut self) {
         let usable = std::mem::take(&mut self.last_usable);
         self.render(&usable);
+        self.announce_focus();
     }
 
     /// Lays out a workspace in `area` (its output's usable area); a fullscreen container in it covers the whole

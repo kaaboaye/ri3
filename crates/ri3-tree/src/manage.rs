@@ -92,11 +92,15 @@ impl Tree {
         let ws = self.workspace_of(nc).expect("new window outside a workspace");
         let mut fullscreen = self.fullscreen_covering(ws);
         if wants_fullscreen {
-            let output = fullscreen_output.and_then(|name| self.output_named(&name, &owner));
-            if let Some(output) = output.filter(|&o| self.output_of(nc) != Some(o)) {
-                self.move_con_to_output(nc, output, false, &owner);
+            // Not when it took the place of the fullscreen container itself (an empty one made fullscreen, also
+            // globally): i3 keeps that as it is (`if (fs != nc)`, i3/src/manage.c:409).
+            if fullscreen != Some(nc) {
+                let output = fullscreen_output.and_then(|name| self.output_named(&name, &owner));
+                if let Some(output) = output.filter(|&o| self.output_of(nc) != Some(o)) {
+                    self.move_con_to_output(nc, output, false, &owner);
+                }
+                self.enable_fullscreen(nc, FullscreenMode::Output, &owner);
             }
-            self.enable_fullscreen(nc, FullscreenMode::Output, &owner);
             self.set_app_fullscreen(nc, AppFullscreen::Asked);
             fullscreen = None;
         }
@@ -131,7 +135,8 @@ impl Tree {
             self.get_mut(nc).sticky = true;
             want_floating = true;
         }
-        if info.transient_for.is_some() {
+        // i3 floats every window with WM_TRANSIENT_FOR, whether it knows the other one or not (i3/src/manage.c:492).
+        if info.transient_for.is_some() || info.transient {
             want_floating = true;
             match (self.settings.popup_during_fullscreen, fullscreen) {
                 (PopupDuringFullscreen::LeaveFullscreen, Some(fs)) => self.disable_fullscreen(fs),

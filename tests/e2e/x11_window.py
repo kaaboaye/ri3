@@ -9,6 +9,8 @@ exactly that on request). Prints its id and stays until killed:
     x11_window.py --set-strut WINDOW L,R,T,B updates _NET_WM_STRUT_PARTIAL on WINDOW
     x11_window.py --set-icon WINDOW RRGGBB   updates _NET_WM_ICON on WINDOW
     x11_window.py --configure WINDOW WxH+X+Y calls XMoveResizeWindow on WINDOW
+    x11_window.py --withdraw WINDOW          withdraws WINDOW like a toolkit hiding it (XWithdrawWindow)
+    x11_window.py --map WINDOW               maps WINDOW again
     x11_window.py --sync              waits until the window manager handled what came before (i3's I3_SYNC)
 
 --state takes _NET_WM_STATE atoms without their prefix (FULLSCREEN, STICKY, MODAL).
@@ -33,6 +35,8 @@ x.XChangeProperty.argtypes = [ctypes.c_void_p, ulong, ulong, ulong, ctypes.c_int
                               ctypes.c_int]
 x.XStoreName.argtypes = [ctypes.c_void_p, ulong, ctypes.c_char_p]
 x.XMapWindow.argtypes = [ctypes.c_void_p, ulong]
+x.XDefaultScreen.argtypes = [ctypes.c_void_p]
+x.XWithdrawWindow.argtypes = [ctypes.c_void_p, ulong, ctypes.c_int]
 x.XMoveResizeWindow.argtypes = [ctypes.c_void_p, ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
 x.XFlush.argtypes = [ctypes.c_void_p]
 x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -110,6 +114,8 @@ def main():
     parser.add_argument("--set-strut", nargs=2, metavar=("WINDOW", "L,R,T,B"))
     parser.add_argument("--set-icon", nargs=2, metavar=("WINDOW", "RRGGBB"))
     parser.add_argument("--configure", nargs=2, metavar=("WINDOW", "WxH+X+Y"))
+    parser.add_argument("--withdraw", metavar="WINDOW")
+    parser.add_argument("--map", metavar="WINDOW")
     parser.add_argument("--sync", action="store_true")
     options = parser.parse_args()
     display = x.XOpenDisplay(None)
@@ -140,6 +146,14 @@ def main():
         return
     if options.set_icon:
         set_icon(display, int(options.set_icon[0], 0), options.set_icon[1])
+        x.XSync(display, 0)
+        return
+    if options.withdraw:
+        x.XWithdrawWindow(display, int(options.withdraw, 0), x.XDefaultScreen(display))
+        x.XSync(display, 0)
+        return
+    if options.map:
+        x.XMapWindow(display, int(options.map, 0))
         x.XSync(display, 0)
         return
     if options.configure:

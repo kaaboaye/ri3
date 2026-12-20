@@ -927,6 +927,8 @@ impl Tree {
         }
         self.push_event(Event::workspace("empty", Some(ws), None));
         self.close_recursive(ws);
+        // tree_close_internal lays out the tree when it closes a workspace too (i3/src/workspace.c:535).
+        self.relayout();
     }
 
     /// Moves a workspace to another output when outputs come and go, keeping the target output's visible
@@ -1078,6 +1080,18 @@ impl Tree {
         self.events.push(event);
     }
 
+    /// Whether `con` hangs in the tree, up to the root.
+    fn is_attached(&self, con: ConId) -> bool {
+        let mut current = con;
+        while let Some(parent) = self.get(current).parent {
+            if !self.get(parent).nodes.contains(&current) && !self.get(parent).floating_nodes.contains(&current) {
+                return false;
+            }
+            current = parent;
+        }
+        current == self.root
+    }
+
     /// Whether `con` is hidden behind a fullscreen container (so i3 does not map or give X11 input focus to it).
     fn is_covered_by_fullscreen(&self, con: ConId) -> bool {
         let Some(ws) = self.workspace_of(con) else { return false };
@@ -1105,6 +1119,15 @@ impl Tree {
             return;
         }
         self.announced_focus = announced;
+        // A container that is being moved (floating_enable lays out the tree while it is detached): if it was shown,
+        // i3 gives it the X11 focus without an event (i3/src/x.c:1440, is_con_attached), and so none comes when it is
+        // back; a new window that was not shown yet gets none, and its event later (x.c:1405-1408).
+        if let Some(f) = focused.filter(|&f| !self.is_attached(f)) {
+            if !self.get(f).shown_with_window {
+                self.announced_focus = None;
+            }
+            return;
+        }
         if let Some(f) = focused.filter(|&f| self.get(f).window.is_some()) {
             self.push_event(Event::window("focus", f));
         }

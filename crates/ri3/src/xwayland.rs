@@ -590,6 +590,7 @@ impl Ri3 {
             window_type: Some(window_type_name(surface.window_type()).into()),
             machine,
             transient_for: self.x11_transient_for(surface),
+            transient: surface.is_transient_for().is_some(),
             urgent: is_urgent(surface),
             min_size: size(surface.min_size()),
             max_size: size(surface.max_size()),
@@ -946,6 +947,14 @@ impl XwmHandler for Ri3 {
 
     /// Smithay has already withdrawn the window on the X11 side (unparented it, `WM_STATE` withdrawn).
     fn unmapped_window(&mut self, _xwm: XwmId, surface: X11Surface) {
+        // Like i3, which puts a withdrawn window back where its frame was (i3/src/tree.c:231): when the app maps it
+        // again (GTK shows a hidden dialog again), it asks for that place, not one moved by the border and titlebar.
+        if let Some(con) = self.x11_con(&surface).filter(|_| !surface.is_override_redirect()) {
+            let frame = self.tree.get(con).rect;
+            let mut geometry = surface.last_configure();
+            geometry.loc = (frame.x, frame.y).into();
+            let _ = surface.configure(geometry);
+        }
         self.forget_x11(&surface);
     }
 

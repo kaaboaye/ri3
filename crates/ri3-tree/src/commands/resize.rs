@@ -245,7 +245,9 @@ impl Tree {
         let parent = self.get(con).parent.unwrap();
         let size = self.size_in_orientation(parent);
         if size <= 0 {
-            return 0.0;
+            // A parent that was never laid out (behind a fullscreen window): i3 divides by zero and refuses
+            // (i3/src/resize.c:131-136).
+            return f64::INFINITY;
         }
         let vertical = self.get(parent).layout.navigation_orientation() == Orientation::Vertical;
         let min = if vertical { 1 + self.get(con).deco_rect.height } else { 1 };
