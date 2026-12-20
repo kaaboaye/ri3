@@ -71,7 +71,14 @@ step in. It looks the same to you whatever they do with that window, also while 
   `wait_for_state` inside the batch instead of splitting into extra turns. A step with `"optional": true` that fails
   with `not_found` or `timeout` is skipped (`"skipped": true` in its result, `skipped` counts them) and the batch goes
   on, for what may or may not be there: `[{"action": "click_element", "role": "button", "name": "Accept cookies",
-  "optional": true}, …]`. Any other failure still stops it.
+  "optional": true}, …]`. Any other failure still stops it. A step with `"if"` runs only when its condition holds, now
+  or within `"timeout"` seconds (default 0), and is skipped otherwise (`"skipped": true, "if": false`): `{"element":
+  {…}}` (an element like that is there: `role`, `name`, `id`, `window`, `document`, `interactive`, `include_hidden`),
+  `{"absent": {…}}` (none is left: the whole tree searched) or `{"window": {…}}` (a window like that is open:
+  `window_id`, `title`, `app_id`, `regex`, `focused`). Unlike `optional`, a step whose condition holds and that fails
+  stops the batch: `{"action": "click_element", "name": "Accept all", "if": {"element": {"role": "dialog", "name":
+  "Cookies"}, "timeout": 2}}`. A condition that cannot be checked (`secret_protected`, the focus outside a pinned
+  window) stops it too.
 - **Batches stop if the window receiving input disappears.** By default, if the window that received previous input in
   a `batch` closes or crashes before a later input action, the batch stops immediately with `window_gone` and captures
   a screenshot (unless `"screenshot": false` was given) so nothing leaks into another window. Clean closure of a dialog
@@ -126,7 +133,8 @@ step in. It looks the same to you whatever they do with that window, also while 
   Qt, Firefox—and returns short stable IDs, roles, names, descriptions, text/values, states and bounding rects in
   screenshot pixels, also of a web page in a session drawn at a scale (filter with `--role`, `--name`, `--interactive`,
   `--tree`, `--max-elements`, `--max-depth`; `--document` lists only the web page, without the browser's tabs, toolbar
-  and menus). What is on the screen is read first: a heading you see at the end of a long article is found by
+  and menus, and keeps every other tool that takes an element to the page as well: `click_element`, `set_text`, the
+  waits, `if` in a batch). What is on the screen is read first: a heading you see at the end of a long article is found by
   `elements`, `click_element`, `wait_for_element` and the others also where the page is too large to be read in full
   (`truncated: true`), and a flat list that is cut short has what is on the screen first, then the rest, each in the
   page's order; with several matches, actions take one on the screen first. `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions

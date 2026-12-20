@@ -135,6 +135,74 @@ def choices(mcp, chromium):
           True)
 
 
+def conditions(mcp, chromium):
+    """A batch step with `if` runs only if an element is there, is not, or a window is open; else it is skipped. It is
+    no optional step: one whose condition holds and that fails stops the batch. `document: true` keeps every selector
+    to the web page."""
+    print("== conditions: if element / absent / window, and document in every selector")
+    r = mcp.call("batch", compact=False, actions=[
+        {"action": "click_element", "role": "button", "name": "Accept cookies",
+         "if": {"element": {"role": "button", "name": "Accept cookies"}}},
+        {"action": "click_element", "role": "button", "name": "Go", "if": {"element": {"role": "button", "name": "Go"}}},
+        {"action": "key", "text": "Escape", "if": {"absent": {"role": "progress bar", "name": "Loading"}}},
+        {"action": "key", "text": "Escape", "if": {"window": {"title": "Save As"}}},
+    ])
+    print(f"     {r}")
+    check("steps whose condition does not hold are skipped, the batch goes on",
+          (r.get("success"), r.get("done"), r.get("skipped"), [x.get("skipped") for x in r.get("results", [])]),
+          (True, 1, 3, [True, None, True, True]))
+    check("the one whose condition holds ran", wait_for(lambda: base.title_of(mcp, chromium) == "clicked - Chromium", 5),
+          True)
+    # A condition that comes within its timeout: x takes the spinner away after 0.3 s.
+    t0 = time.monotonic()
+    r = mcp.call("batch", actions=[
+        {"action": "left_click", "coordinate": [1100, 700]},
+        {"action": "key", "text": "x"},
+        {"action": "click_element", "role": "check box", "name": "Agree",
+         "if": {"absent": {"role": "progress bar", "name": "Loading"}, "timeout": 3}},
+    ])
+    took = (time.monotonic() - t0) * 1000
+    check("a condition waited for runs its step", (r.get("success"), r.get("skipped"), r.get("done")), (True, None, 3))
+    check("after the spinner went", took > 250, True)
+    r = mcp.call("wait_for_state", role="check box", name="Agree", state="checked", value=False, timeout=3)
+    check("the check box x checked was clicked again", r.get("success"), True)
+    # No optional in disguise: a step that runs and fails stops the batch.
+    r = mcp.call("batch", actions=[
+        {"action": "set_text", "role": "button", "name": "Go", "text": "no", "if": {"element": {"role": "button", "name": "Go"}}},
+        {"action": "key", "text": "r"},
+    ])
+    check("a step whose condition holds and fails stops the batch", (r.get("success"), r.get("failed_at"), r.get("done")),
+          (False, 0, 0))
+
+    # document: true in the selectors of every tool: the page, not the browser's own controls.
+    r = mcp.call("wait_for_element", role="button", name="Reload", timeout=2)
+    check("the browser's Reload button is found without document", r.get("success"), True)
+    for action, extra in [("wait_for_element", {"timeout": 0.3}), ("click_element", {}), ("focus_element", {}),
+                          ("scroll_into_view", {}), ("wait_for_state", {"state": "enabled", "timeout": 0.3})]:
+        r = mcp.call(action, role="button", name="Reload", document=True, **extra)
+        check(f"{action} with document: true does not find it", (r.get("success"), r.get("code")),
+              (False, "timeout" if "timeout" in extra else "not_found"))
+    r = mcp.call("wait_for_value", name="price", equals="Team price", document=True, timeout=3)
+    check("wait_for_value with document: true reads the page", r.get("success"), True)
+    r = mcp.call("set_text", role="entry", name="price", text="Set in the page", document=True)
+    check("set_text with document: true", r.get("success"), True)
+    r = mcp.call("batch", actions=[
+        {"action": "select_option", "name": "Plan", "option": "Free", "document": True},
+        {"action": "wait_for_value", "name": "price", "equals": "Free price", "document": True, "timeout": 3},
+        {"action": "key", "text": "Escape", "if": {"element": {"role": "button", "name": "Reload", "document": True}}},
+    ])
+    check("select_option and a condition with document: true",
+          (r.get("success"), r.get("skipped")), (True, 1))
+    els = mcp.call("elements", role="button", name="Go", document=True)
+    go = next((e for e in els.get("elements", []) if e.get("name") == "Go"), None)
+    reload_el = next((e for e in mcp.call("elements", role="button", name="Reload").get("elements", [])), None)
+    if go and reload_el:
+        r = mcp.call("click_element", id=go["id"], document=True)
+        check("an element of the page by id with document: true", r.get("success"), True)
+        r = mcp.call("wait_for_element", id=reload_el["id"], document=True, timeout=0.3)
+        check("one of the browser's by id is not in the page", (r.get("success"), r.get("code")), (False, "timeout"))
+
+
 def emoji(mcp, _chromium):
     """Typing over a selection with characters beyond U+FFFF in the field is confirmed (round 4: text_unconfirmed with
     the right value). Chromium gives the ends of such a selection wrongly through AT-SPI."""
@@ -282,7 +350,7 @@ def bursts(mcp, chromium):
 
 
 def chromium_sections(mcp):
-    sections = [("choices", choices), ("emoji", emoji), ("bursts", bursts), ("big_tree", big_tree)]
+    sections = [("choices", choices), ("conditions", conditions), ("emoji", emoji), ("bursts", bursts), ("big_tree", big_tree)]
     if not any(wanted(name) for name, _ in sections):
         return
     chromium = open_page(mcp, R5_PAGE, "round5", "Go")

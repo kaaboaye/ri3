@@ -94,6 +94,7 @@ fn element_selector() -> Value {
         "name": { "type": "string", "description": "name/label filter (case-insensitive; exact match preferred)" },
         "index": { "type": "integer", "description": "0-based index when several elements match role/name (default 0)" },
         "window": { "type": "integer", "description": "window id from windows; defaults to the focused window" },
+        "document": { "type": "boolean", "description": "only in the web page shown (its document), not the browser's own tabs, toolbar and menus" },
     })
 }
 
@@ -361,6 +362,7 @@ pub const ACTIONS: &[Action] = &[
             "interactive": { "type": "boolean", "description": "only match interactive/focusable/editable elements" },
             "include_hidden": { "type": "boolean", "description": "also match elements that are not currently visible/showing" },
             "window": { "type": "integer", "description": "window id from windows; defaults to the focused window" },
+            "document": { "type": "boolean", "description": "only in the web page shown (its document), not the browser's own tabs, toolbar and menus" },
             "timeout": { "type": "number", "description": "seconds to wait, default 5" },
         }),
         required: &[],
@@ -436,14 +438,21 @@ pub const ACTIONS: &[Action] = &[
                       of the app). Results are compact by default: counts, inspection/wait results, \
                       errors and skipped steps, without plain successes of input actions (compact: false lists every \
                       step). Give a step \"optional\": true to go on when it fails with not_found or timeout (an element \
-                      or dialog that may not be there): it is marked skipped.",
+                      or dialog that may not be there): it is marked skipped. Give it \"if\" to run it only when an \
+                      element is there ({\"element\": {…}}), is not ({\"absent\": {…}}) or a window is open \
+                      ({\"window\": {…}}), now or within \"timeout\" seconds; else it is skipped, and when it runs and \
+                      fails, the batch stops.",
         params: || json!({
             "actions": {
                 "type": "array",
                 "description": "actions as for their own tools, with the name in \"action\": e.g. [{\"action\": \"key\", \"text\": \"ctrl+s\"}, \
                                 {\"action\": \"wait_for_window\", \"title\": \"Save As\", \"timeout\": 3}, \
                                 {\"action\": \"expect_focus\", \"title\": \"Save As\"}, {\"action\": \"type\", \"text\": \"out.txt\\n\"}]",
-                "items": { "type": "object", "properties": { "action": { "type": "string" }, "optional": { "type": "boolean", "description": "go on if this step fails with not_found or timeout" } }, "required": ["action"] },
+                "items": { "type": "object", "properties": {
+                    "action": { "type": "string" },
+                    "optional": { "type": "boolean", "description": "go on if this step fails with not_found or timeout" },
+                    "if": { "type": "object", "description": "run this step only if the condition holds, now or within timeout seconds (default 0), else skip it: {\"element\": {role, name, id, window, document, interactive, include_hidden}} (such an element is there), {\"absent\": {…the same…}} (none is left: the whole tree searched), or {\"window\": {window_id, title, app_id, regex, focused}} (such a window is open); e.g. {\"action\": \"click_element\", \"name\": \"Accept cookies\", \"if\": {\"element\": {\"role\": \"button\", \"name\": \"Accept cookies\"}, \"timeout\": 2}}" },
+                }, "required": ["action"] },
             },
             "screenshot": { "type": "boolean", "description": "end with a screenshot once the picture settles after the last action" },
             "screenshot_scale": { "type": "number", "description": "optional scale factor 0.25-1.0 for the final screenshot (default 1.0)" },
@@ -1026,6 +1035,36 @@ fn check_secret_anchor(session: &str, anchor: AnchorWindow, pinned: bool, allow_
     }
 }
 
+/// Whether a batch step's condition (see [`validate_condition`]) holds; `Err` with the reply of what could not tell.
+fn check_condition(session: &str, condition: &Value, pinned: Option<u64>, allow_dialogs: bool) -> Result<bool, Value> {
+    let timeout = condition["timeout"].as_f64().unwrap_or(0.0);
+    let reply = if let Some(window) = condition.get("window") {
+        let mut request = window.clone();
+        request["action"] = json!("wait_for_window");
+        request["timeout"] = json!(timeout);
+        to_session(session, request).unwrap_or_else(|failure| failure.reply())
+    } else {
+        let (selector, absent) = match condition.get("element") {
+            Some(element) => (element, false),
+            None => (&condition["absent"], true),
+        };
+        let mut params = selector.clone();
+        params["absent"] = json!(absent);
+        params["timeout"] = json!(timeout);
+        // In a pinned batch only the window and its dialogs (see `A11Y_PINNED`).
+        if let Some(id) = pinned {
+            params["pinned_window"] = json!(id);
+            params["allow_dialogs"] = json!(allow_dialogs);
+        }
+        crate::a11y::wait_for_element(session, &params).unwrap_or_else(|failure| failure.reply())
+    };
+    match (reply["success"] == true, reply["code"].as_str()) {
+        (true, _) => Ok(true),
+        (false, Some("timeout" | "not_found")) => Ok(false),
+        _ => Err(reply),
+    }
+}
+
 fn batch_invalid(message: impl Into<String>, failed_at: Option<usize>) -> Value {
     let mut reply = json!({
         "success": false,
@@ -1082,7 +1121,45 @@ fn check_selector(name: &str, action: &Value) -> Result<(), String> {
             return Err(format!("{key} must be a non-negative integer"));
         }
     }
+    check_booleans(action, &["document", "include_hidden"])
+}
+
+fn check_booleans(action: &Value, keys: &[&str]) -> Result<(), String> {
+    for key in keys {
+        if !action[key].is_null() && !action[key].is_boolean() {
+            return Err(format!("{key} must be a boolean"));
+        }
+    }
     Ok(())
+}
+
+/// What a batch step's `if` says: run it only if an element is there (`element`), is not there (`absent`), or a window
+/// is open (`window`), now or within `timeout` seconds; else it is skipped.
+fn validate_condition(condition: &Value) -> Result<(), String> {
+    let Some(fields) = condition.as_object() else {
+        return Err("if must be an object: {\"element\": {…}}, {\"absent\": {…}} or {\"window\": {…}}, with timeout".into());
+    };
+    let kinds: Vec<&str> = ["element", "absent", "window"].into_iter().filter(|k| fields.contains_key(*k)).collect();
+    if kinds.len() != 1 || fields.keys().any(|k| !matches!(k.as_str(), "element" | "absent" | "window" | "timeout")) {
+        return Err("if needs exactly one of element, absent or window (and timeout)".into());
+    }
+    check_timeout(&condition["timeout"], 300.0).map_err(|e| format!("if: {e}"))?;
+    let what = &condition[kinds[0]];
+    if !what.is_object() {
+        return Err(format!("if: {} must be an object", kinds[0]));
+    }
+    let as_wait = |action: &str| {
+        let mut wait = what.clone();
+        wait["timeout"] = json!(0);
+        validate_batch_action(action, &wait).map_err(|e| format!("if: {e}"))
+    };
+    match kinds[0] {
+        "window" => as_wait("wait_for_window"),
+        _ if what.get("absent").is_some() || what.get("timeout").is_some() => {
+            Err("if: the element goes without absent and timeout (those are the condition's)".into())
+        }
+        _ => as_wait("wait_for_element"),
+    }
 }
 
 fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
@@ -1261,6 +1338,7 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
                     return Err(format!("{key} must be a non-negative integer"));
                 }
             }
+            check_booleans(action, &["document"])?;
         }
         "wait_for_state" | "select_option" | "scroll_into_view" => {
             check_selector(name, action)?;
@@ -1297,11 +1375,7 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
             if !action["window"].is_null() && action["window"].as_u64().is_none() {
                 return Err("window must be a non-negative integer".into());
             }
-            for key in ["interactive", "include_hidden"] {
-                if !action[key].is_null() && !action[key].is_boolean() {
-                    return Err(format!("{key} must be a boolean"));
-                }
-            }
+            check_booleans(action, &["interactive", "include_hidden", "document"])?;
             check_timeout(&action["timeout"], 300.0)?;
         }
         "wait_for_value" => {
@@ -1321,9 +1395,7 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
                     return Err(format!("{key} must be a string"));
                 }
             }
-            if !action["non_empty"].is_null() && !action["non_empty"].is_boolean() {
-                return Err("non_empty must be a boolean".into());
-            }
+            check_booleans(action, &["non_empty", "document"])?;
             let has_cond = !action["equals"].is_null()
                 || !action["not_equals"].is_null()
                 || !action["contains"].is_null()
@@ -1407,6 +1479,11 @@ fn validate_batch(params: &Value) -> Result<BatchConfig, Value> {
         if !action["optional"].is_null() && !action["optional"].is_boolean() {
             return Err(batch_invalid(format!("action {index} ({name}): optional must be a boolean"), Some(index)));
         }
+        if let Some(condition) = action.get("if")
+            && let Err(err) = validate_condition(condition)
+        {
+            return Err(batch_invalid(format!("action {index} ({name}): {err}"), Some(index)));
+        }
         if let Err(err) = validate_batch_action(name, action) {
             return Err(batch_invalid(format!("action {index} ({name}): {err}"), Some(index)));
         }
@@ -1482,6 +1559,23 @@ fn batch(session: &str, params: &Value) -> Reply {
         let name = action_params.as_object_mut().and_then(|o| o.remove("action")).unwrap_or_default();
         let name = name.as_str().unwrap_or("");
         let optional = action_params.as_object_mut().and_then(|o| o.remove("optional")) == Some(Value::Bool(true));
+        let condition = action_params.as_object_mut().and_then(|o| o.remove("if"));
+        // A step whose condition does not hold is skipped; one that cannot be told (a secret-protected window, the
+        // focus outside a pinned batch's window) stops the batch like a failing step.
+        let condition_error = match condition.as_ref().map(|c| check_condition(session, c, config.pinned_id, allow_dialogs)) {
+            Some(Ok(false)) => {
+                skipped_count += 1;
+                let mut result = json!({ "success": true, "skipped": true, "if": false });
+                if compact {
+                    result["index"] = json!(index);
+                    result["action"] = json!(name);
+                }
+                results.push(result);
+                continue;
+            }
+            Some(Err(reply)) => Some(reply),
+            Some(Ok(true)) | None => None,
+        };
         let is_secret = name == "type" && action_params.get("from_command").is_some();
         let is_input = INPUT.contains(&name);
 
@@ -1533,7 +1627,10 @@ fn batch(session: &str, params: &Value) -> Reply {
             action_params["allow_dialogs"] = json!(allow_dialogs);
         }
 
-        let mut result = run(session, name, &action_params).unwrap_or_else(|failure| failure.reply());
+        let mut result = match condition_error {
+            Some(reply) => reply,
+            None => run(session, name, &action_params).unwrap_or_else(|failure| failure.reply()),
+        };
         let reported_focus = result.as_object_mut().and_then(|o| o.remove("_focused"));
         let ok = result["success"] == true;
         // An optional step that found nothing, or nothing in time: the batch goes on.
@@ -1942,6 +2039,31 @@ mod tests {
             { "action": "select_option", "role": "combo box", "option_index": 2 },
             { "action": "scroll_into_view", "id": "1.2/3" },
             { "action": "wait_for_element", "role": "dialog", "absent": true, "optional": true },
+        ] })).is_ok());
+    }
+
+    #[test]
+    fn conditions_and_document_are_checked_before_running() {
+        let bad = |actions: Value| validate_batch(&json!({ "actions": actions })).err().map(|r| r["code"].clone());
+        let invalid = Some(json!("invalid_params"));
+        let click = |condition: Value| json!([{ "action": "click_element", "name": "Accept", "if": condition }]);
+        assert_eq!(bad(click(json!("cookies"))), invalid);
+        assert_eq!(bad(click(json!({}))), invalid);
+        assert_eq!(bad(click(json!({ "element": { "role": "button" }, "absent": { "role": "dialog" } }))), invalid);
+        assert_eq!(bad(click(json!({ "element": {} }))), invalid);
+        assert_eq!(bad(click(json!({ "element": { "role": "button" }, "timeout": -1 }))), invalid);
+        assert_eq!(bad(click(json!({ "element": { "role": "button", "absent": true } }))), invalid);
+        assert_eq!(bad(click(json!({ "element": { "role": "button", "document": "yes" } }))), invalid);
+        assert_eq!(bad(click(json!({ "window": {} }))), invalid);
+        assert_eq!(bad(click(json!({ "element": { "role": "button" }, "unless": true }))), invalid);
+        assert_eq!(bad(json!([{ "action": "set_text", "role": "entry", "text": "a", "document": 1 }])), invalid);
+        assert_eq!(bad(json!([{ "action": "wait_for_value", "role": "entry", "equals": "a", "document": "no" }])), invalid);
+        assert!(validate_batch(&json!({ "actions": [
+            { "action": "click_element", "name": "Accept", "if": { "element": { "role": "button", "name": "Accept", "document": true }, "timeout": 2 } },
+            { "action": "key", "text": "Escape", "if": { "absent": { "role": "dialog" } } },
+            { "action": "type", "text": "x", "if": { "window": { "title": "Save As", "focused": true } } },
+            { "action": "wait_for_value", "role": "entry", "equals": "a", "document": true },
+            { "action": "scroll_into_view", "name": "Far", "document": true },
         ] })).is_ok());
     }
 

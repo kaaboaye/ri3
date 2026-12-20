@@ -132,14 +132,16 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                 "instructions": format!(
                     "Computer use in a ri3 agent session, a desktop of your own (1280x800) that the user sees as a window. \
                      Start with session_start, then take a screenshot, or use elements (AT-SPI accessibility tree; \
-                     document: true for only the web page); click_element, focus_element, set_text, select_option \
-                     (dropdowns) and scroll_into_view act on UI elements by id, role or name, and wait_for_element \
+                     document: true for only the web page, in every tool that takes an element); click_element, \
+                     focus_element, set_text, select_option (dropdowns) and scroll_into_view act on UI elements by id, \
+                     role or name, and wait_for_element \
                      (absent: true for gone), wait_for_value and wait_for_state (checked, enabled, expanded …) wait for \
                      them deterministically. Action coordinates are always in full 1280x800 pixels (even if screenshot \
                      scale < 1). For speed, group multi-step sequences into one batch call with screenshot: true (or \
                      zoom) at the end instead of making separate calls (each separate MCP call pays a full harness round \
                      trip); its results are compact (no plain successes of input actions) unless compact: false, and a \
-                     step with optional: true that fails with not_found or timeout is skipped. All batch options and \
+                     step with optional: true that fails with not_found or timeout is skipped, and one with if: \
+                     {{element|absent|window: {{…}}, timeout}} runs only when that holds. All batch options and \
                      actions are validated upfront before anything runs. By default, if the window that received previous input in a batch \
                      disappears (closes or crashes), the batch stops with window_gone (plus a screenshot) so nothing \
                      leaks into another window, while clean closure of a dialog or same-process child window and normal \

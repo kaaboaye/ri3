@@ -712,6 +712,21 @@ impl SessionA11y {
         Ok(Some((fbus, fpath, Placement { frame_origin: origin, web: None })))
     }
 
+    /// Where a search for elements starts in a window's frame: with `document: true` the web page it shows (its
+    /// document), without the browser's own tabs, toolbar and menus.
+    async fn search_root(&self, params: &Value, frame: (String, String)) -> Result<(String, String), Failure> {
+        if params["document"] != true {
+            return Ok(frame);
+        }
+        let mut visited = 0usize;
+        let mut seen = HashSet::new();
+        match find_top_document(self, &frame.0, &frame.1, 0, &mut visited, &mut seen).await {
+            Scan::Found(document) => Ok(document),
+            Scan::Absent => Err(Failure::new("not_found", "this window shows no web page (document: true)")),
+            Scan::Unknown => Err(Failure::new("a11y_unavailable", "could not find the web page in the accessibility tree in time")),
+        }
+    }
+
     /// The live frame of `window`'s process bound to it (see [`bind_frame`]); `untitled`: also where it has no title.
     async fn bound_frame(&mut self, window: &WindowInfo, untitled: bool) -> Result<Option<(String, String)>, Failure> {
         let mut frames = Vec::new();
@@ -815,6 +830,9 @@ impl SessionA11y {
         let Some((fb, fp)) = frame else {
             return Err(Failure::new("not_found", "element is not anchored to a confirmed window frame"));
         };
+        if params["document"] == true && outermost_document.is_none() {
+            return Err(Failure::new("not_found", "the element is not part of a web page (document: true)"));
+        }
         let frame_title = self.get_name(&fb, &fp).await.unwrap_or_default();
         let Some(win) = match_window_for_frame(&self.windows, pid, &frame_title, false)? else {
             return Err(Failure::new("not_found", "no matching window in this session owns this element"));
@@ -2007,6 +2025,7 @@ async fn resolve_element(
     let Some((fbus, fpath, frame_origin)) = a11y.frame_of(&window, params).await? else {
         return Err(Failure::new("not_found", "target window exposes no accessibility tree"));
     };
+    let (fbus, fpath) = a11y.search_root(params, (fbus, fpath)).await?;
 
     let search = Search { role: role.as_deref(), name: name.as_deref(), prefer, include_hidden: params["include_hidden"] == true };
     // Elements suited to the action (editable for set_text, interactive for click/focus) and exact name matches first.
@@ -3022,7 +3041,15 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
                     }
                 }
             } else {
-                match a11y.frame_of(&window, params).await {
+                let root = match a11y.frame_of(&window, params).await {
+                    Ok(Some((fbus, fpath, place))) => match a11y.search_root(params, (fbus, fpath)).await {
+                        Ok((rbus, rpath)) => Ok(Some((rbus, rpath, place))),
+                        Err(err) if matches!(err.code, "not_found" | "a11y_unavailable") => Ok(None),
+                        Err(err) => Err(err),
+                    },
+                    other => other,
+                };
+                match root {
                     Ok(Some((fbus, fpath, place))) => {
                         let (found, whole) = find_first_matching(
                             &a11y,

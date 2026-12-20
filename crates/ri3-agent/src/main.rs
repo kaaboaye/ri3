@@ -56,11 +56,11 @@ actions (coordinates are pixels of the session's screenshots):
   elements [--window ID] [--role R] [--name N] [--interactive] [--tree] [--document] [--include-hidden] [--max-elements N] [--max-depth N] [--max-text N]
                                        list AT-SPI accessibility elements of the focused (or specified) window; --document:
                                        only the web page, without the browser's own controls
-  click_element [ID] [--id ID] [--role R] [--name N] [--index N] [--window ID]
+  click_element [ID] [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document]
                                        activate or click an element from the accessibility tree
-  focus_element [ID] [--id ID] [--role R] [--name N] [--index N] [--window ID]
+  focus_element [ID] [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document]
                                        focus an element from the accessibility tree
-  set_text [ID TEXT] [--id ID] [--role R] [--name N] [--index N] [--window ID] --text TEXT
+  set_text [ID TEXT] [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document] --text TEXT
                                        set text in a non-password editable field
   session_status                       who is in control, the screen size, the focused window, how still the picture is
   wait_for_control [SECONDS]           wait until the user is no longer in control (default 60 s)
@@ -72,16 +72,16 @@ actions (coordinates are pixels of the session's screenshots):
                                        wait until pixels in the region change (without one: anything on the screen,
                                        even a blinking text cursor)
   wait_for_idle [--timeout S]          wait until the focused window took all input and drew nothing for 0.25 s
-  wait_for_element [--id ID] [--role R] [--name N] [--interactive] [--include-hidden] [--absent] [--window ID] [--timeout S]
+  wait_for_element [--id ID] [--role R] [--name N] [--interactive] [--include-hidden] [--absent] [--window ID] [--document] [--timeout S]
                                        wait until an AT-SPI element appears in the focused (or specified) window, or with
                                        --absent until none is left
-  wait_for_value [--id ID] [--role R] [--name N] [--index N] [--window ID] [--equals S] [--not-equals S] [--contains S] [--length N] [--min-length N] [--non-empty] [--timeout S]
+  wait_for_value [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document] [--equals S] [--not-equals S] [--contains S] [--length N] [--min-length N] [--non-empty] [--timeout S]
                                        wait until an AT-SPI element's text or value matches a condition
-  wait_for_state [--id ID] [--role R] [--name N] [--index N] [--window ID] --state S [--value false] [--timeout S]
+  wait_for_state [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document] --state S [--value false] [--timeout S]
                                        wait until an element is checked, selected, enabled, focused, expanded, … (or not)
-  select_option [--id ID] [--role R] [--name N] [--index N] [--window ID] (--option NAME | --option-index N)
+  select_option [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document] (--option NAME | --option-index N)
                                        choose an option of a dropdown or list
-  scroll_into_view [--id ID] [--role R] [--name N] [--index N] [--window ID]
+  scroll_into_view [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document]
                                        scroll until an element is on the screen; prints its rect
   batch [-o FILE]                      run the actions in the JSON on stdin, in one go; stops at the first that fails:
                                        {\"actions\": [{\"action\": \"key\", \"text\": \"ctrl+l\"}, …], \"screenshot\": true}
@@ -215,6 +215,10 @@ fn parse_selector_args(args: &[String], needs_text: bool) -> Option<Value> {
             "--text" if needs_text => {
                 p["text"] = json!(args.get(i + 1)?);
                 i += 2;
+            }
+            "--document" => {
+                p["document"] = json!(true);
+                i += 1;
             }
             flag if flag.starts_with("--") => return None,
             val => {
@@ -608,6 +612,10 @@ fn main() -> ExitCode {
                         p["absent"] = json!(true);
                         i += 1;
                     }
+                    "--document" => {
+                        p["document"] = json!(true);
+                        i += 1;
+                    }
                     _ => return usage(),
                 }
             }
@@ -615,7 +623,7 @@ fn main() -> ExitCode {
         }
         "wait_for_state" | "select_option" | "scroll_into_view" => {
             let numbers = ["index", "window", "timeout", "option_index"];
-            match parse_flags(&rest, &numbers, &["include_hidden"]) {
+            match parse_flags(&rest, &numbers, &["include_hidden", "document"]) {
                 Some(p) => p,
                 None => return usage(),
             }
@@ -677,6 +685,10 @@ fn main() -> ExitCode {
                     }
                     "--non-empty" => {
                         p["non_empty"] = json!(true);
+                        i += 1;
+                    }
+                    "--document" => {
+                        p["document"] = json!(true);
                         i += 1;
                     }
                     "--timeout" => {
