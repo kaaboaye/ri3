@@ -214,10 +214,15 @@ def settled(mcp):
     after = base.serve(AFTER_PAGE)
     win = r5.open_page(mcp, LOGIN_PAGE, "login-test", "user")
     r = mcp.call("batch", screenshot=False, actions=[
+        {"action": "focus_element", "name": "user", "document": True},
+        {"action": "type", "text": "alice", "verify": False},
         {"action": "focus_element", "role": "password text", "document": True},
         {"action": "type", "from_command": ["printf", "Sekret-8"], "expect_domain": "127.0.0.1",
          "allow_http_localhost": True, "expect_password": True}])
     check("a secret is typed", (r.get("success"), r.get("code")), (True, None))
+    r = mcp.call("key", text="Return")
+    check("Return after it: not skipped by the verify: false of the text before",
+          (r.get("success"), r.get("verified") != "skipped"), (True, True))
     seen = []
 
     def look(what, **args):
@@ -343,6 +348,11 @@ def speed(mcp):
           (len(names), names[:2], r.get("truncated")), (29, ["External links", "Section 0"], False))
     r = mcp.call("elements", role="heading", max_depth=3)
     check("max_depth as a walk", (r.get("count"), r.get("truncated")), (0, False))
+    ms, r = median_ms(mcp, "focus_element", dict(role="link"))
+    print(f"     focus_element role=link: {ms} ms {r.get('element')}")
+    check("by role alone, of thousands of links (walked): one on the screen, at once",
+          (r.get("success"), 0 <= ((r.get("element") or {}).get("rect") or [0, -1])[1] < 800, ms < 300),
+          (True, True, True))
     r = mcp.call("click_element", role="link", name="External site 3")
     check("a role with more elements than are asked for at once (links): walked, found", (r.get("success"),
           (r.get("element") or {}).get("name")), (True, "External site 3"))
