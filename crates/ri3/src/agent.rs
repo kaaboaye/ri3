@@ -1418,13 +1418,26 @@ impl Ri3 {
         self.tree.is_floating(con) || win.window_type.as_deref() == Some("dialog") || win.transient_for.is_some()
     }
 
-    /// Whether `focused` is a dialog belonging to the same process as `target` (or `target_pid`).
+    /// Whether `focused` is a dialog of `target`: transient for it (X11 `WM_TRANSIENT_FOR`, Wayland
+    /// `xdg_toplevel.set_parent`), also through other dialogs (a dialog of its Save As), and of the same process as
+    /// `target` (or `target_pid`). A process's other windows have dialogs of their own: Mousepad's second document
+    /// window opened with Ctrl+Shift+N is no dialog of the first, nor is its Save As. A window that names no parent (or
+    /// one ri3 does not manage, such as an X11 group leader) is a dialog of nothing.
     pub(super) fn is_dialog_of(&self, focused: ConId, target: ConId, target_pid: Option<u32>) -> bool {
-        if !self.is_dialog_window(focused) {
+        let Some(target_window) = self.tree.try_get(target).and_then(|c| c.window.as_ref()).and_then(|w| w.id) else {
+            return false;
+        };
+        if !self.tree.exists(focused) || !self.tree.is_transient_for(focused, target_window) {
             return false;
         }
         let expected_pid = self.window_pid(target).or(target_pid);
         expected_pid.is_some() && self.window_pid(focused) == expected_pid
+    }
+
+    /// The window `con` is transient for (its parent, see [`Ri3::is_dialog_of`]), as `windows` tells of it.
+    fn transient_parent(&self, con: ConId) -> Option<ConId> {
+        let parent = self.tree.get(con).window.as_ref()?.transient_for?;
+        self.tree.find_window(parent)
     }
 
     /// Checks that the window that received the previous input in an unpinned batch still exists, allowing clean
@@ -1496,7 +1509,17 @@ impl Ri3 {
                     allowed = con == target
                         || (allow_dialogs_pid.is_some() && self.is_dialog_of(con, target, allow_dialogs_pid));
                 } else if let Some(x11) = win.x11_surface() {
-                    allowed = expected_pid.is_some() && x11.pid() == expected_pid;
+                    // An X11 menu or tooltip (override-redirect, not in the tree) of the target's process, opened while
+                    // the target or its dialog has the focus (checked before); where it names the window it belongs
+                    // to, that has to be the target or its dialog, not another window of the process.
+                    let owner = x11.is_transient_for().map(|_| self.x11_transient_for(x11).and_then(|w| self.tree.find_window(w)));
+                    let owner_allowed = owner.is_none_or(|owner| {
+                        owner.is_some_and(|con| {
+                            con == target
+                                || (allow_dialogs_pid.is_some() && self.is_dialog_of(con, target, allow_dialogs_pid))
+                        })
+                    });
+                    allowed = expected_pid.is_some() && x11.pid() == expected_pid && owner_allowed;
                 }
             } else if let Some(con) = self.tree.window_at(loc.x as i32, loc.y as i32) {
                 allowed =
@@ -1535,8 +1558,10 @@ impl Ri3 {
         }
     }
 
+    /// The process of the window in `con`; none for a container that is no window or does not exist (any more: the
+    /// agent names windows by id, also ones that closed).
     fn window_pid(&self, con: ConId) -> Option<u32> {
-        self.pid_of_window(self.tree.get(con).window.as_ref()?.id?)
+        self.pid_of_window(self.tree.try_get(con)?.window.as_ref()?.id?)
     }
 
     fn pid_of_window(&self, id: WindowId) -> Option<u32> {
@@ -1590,6 +1615,7 @@ impl Ri3 {
             "visible": self.tree.is_window_visible(con),
             "floating": self.tree.is_floating(con),
             "dialog": self.is_dialog_window(con),
+            "transient_for": self.transient_parent(con).map(|parent| parent.0),
             "rect": [(r.x as f64 * s).round(), (r.y as f64 * s).round(), (r.width as f64 * s).round(), (r.height as f64 * s).round()],
             "surface_origin": [ox, oy],
         }))

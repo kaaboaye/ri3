@@ -609,7 +609,7 @@ impl Ri3 {
         }
     }
 
-    fn x11_transient_for(&self, surface: &X11Surface) -> Option<ri3_tree::WindowId> {
+    pub(crate) fn x11_transient_for(&self, surface: &X11Surface) -> Option<ri3_tree::WindowId> {
         let parent = surface.is_transient_for()?;
         self.windows.all().find(|w| w.x11_surface().is_some_and(|s| s.window_id() == parent)).and_then(Windows::id_of)
     }

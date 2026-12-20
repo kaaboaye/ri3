@@ -198,8 +198,8 @@ pub struct WindowInfo {
     pub title: Option<String>,
     pub pid: Option<u32>,
     pub focused: bool,
-    /// A dialog or another floating window (ri3's `dialog`).
-    pub dialog: bool,
+    /// The window it is a dialog of (X11 `WM_TRANSIENT_FOR`, Wayland `xdg_toplevel.set_parent`), see [`is_dialog_of`].
+    pub transient_for: Option<u64>,
     pub surface_origin: (f64, f64),
 }
 
@@ -217,9 +217,14 @@ impl WindowInfo {
             title: v["title"].as_str().map(String::from),
             pid: v["pid"].as_u64().map(|p| p as u32),
             focused: v["focused"] == true,
-            dialog: v["dialog"] == true,
+            transient_for: v["transient_for"].as_u64(),
             surface_origin,
         })
+    }
+
+    /// The windows of a `windows` reply.
+    pub fn list(reply: &Value) -> Vec<WindowInfo> {
+        reply["windows"].as_array().into_iter().flatten().filter_map(WindowInfo::from_value).collect()
     }
 
     fn summary(&self) -> Value {
@@ -276,9 +281,31 @@ enum Access {
     Write,
 }
 
+/// Whether `window` is a dialog of the window `parent`: transient for it, also through other dialogs (a question of its
+/// Save As), and of its process. Another window of the same process (Mousepad's second document, Ctrl+Shift+N) is not,
+/// nor are its dialogs; a window that names no parent is a dialog of nothing. As ri3 checks input (`is_dialog_of`).
+pub fn is_dialog_of(windows: &[WindowInfo], window: &WindowInfo, parent: u64) -> bool {
+    let Some(pid) = windows.iter().find(|w| w.id == parent).and_then(|w| w.pid) else { return false };
+    if window.pid != Some(pid) {
+        return false;
+    }
+    let mut current = window.transient_for;
+    for _ in 0..32 {
+        match current {
+            Some(id) if id == parent => return true,
+            Some(id) => current = windows.iter().find(|w| w.id == id).and_then(|w| w.transient_for),
+            None => return false,
+        }
+    }
+    false
+}
+
 /// A batch pinned to a window (`target_window_id`, passed on as `pinned_window`): its AT-SPI actions go to the window
-/// with the keyboard focus, which has to be that window, or with `allow_dialogs` a dialog of its process. What names
-/// another window, or acts on one without the focus, fails, so that nothing happens in a window the batch is not for.
+/// with the keyboard focus, which has to be that window, or with `allow_dialogs` a dialog of it ([`is_dialog_of`]).
+/// What names another window, or acts on one without the focus, fails, so that nothing happens in a window the batch is
+/// not for. AT-SPI knows nothing of the compositor's windows: a window's elements are those of the one frame of its
+/// process that has its title, and only where no other window of the process has the same title ([`bind_frame`]);
+/// anything less certain is refused with `ambiguous_window`.
 #[derive(Debug, Clone, Copy)]
 struct Pinned {
     window: u64,
@@ -291,11 +318,12 @@ impl Pinned {
     }
 
     fn refused(self) -> Failure {
-        let dialogs = if self.allow_dialogs { ", or a dialog of its app," } else { "" };
+        let dialogs = if self.allow_dialogs { " or a dialog of it" } else { "" };
         Failure::new(
             "focus_changed",
             format!(
-                "the batch is pinned to window {}: its accessibility actions go only to that window{dialogs} while it                  has the keyboard focus, and the element or the focus is elsewhere; nothing was done",
+                "the batch is pinned to window {}: its accessibility actions go only to that window{dialogs} while it \
+                 has the keyboard focus, and the element or the focus is elsewhere; nothing was done",
                 self.window
             ),
         )
@@ -555,11 +583,7 @@ impl SessionA11y {
 
     /// Whether a pinned batch may touch `window` (see [`Pinned`]).
     fn pin_allows(&self, pin: Pinned, window: &WindowInfo) -> bool {
-        if window.id == pin.window {
-            return true;
-        }
-        let pinned_pid = self.windows.iter().find(|w| w.id == pin.window).and_then(|w| w.pid);
-        pin.allow_dialogs && window.dialog && pinned_pid.is_some() && window.pid == pinned_pid
+        window.id == pin.window || (pin.allow_dialogs && is_dialog_of(&self.windows, window, pin.window))
     }
 
     /// Refuses an element's `window` that a pinned batch may not touch; one it acts on has to have the focus.
@@ -612,6 +636,12 @@ impl SessionA11y {
     async fn frame_for_window(&mut self, window: &WindowInfo) -> Result<Option<(String, String, Placement)>, Failure> {
         if let Some(pid) = window.pid {
             let same_pid: Vec<&WindowInfo> = self.windows.iter().filter(|w| w.pid == Some(pid)).collect();
+            // An untitled one (a GTK question) by what is left (see `bind_frame`).
+            if same_pid.len() > 1 && window.title.as_deref().unwrap_or("").is_empty() {
+                let Some((fbus, fpath)) = self.bound_frame(window, true).await? else { return Ok(None) };
+                let origin = self.get_extents(&fbus, &fpath).await.map(|(x, y, _, _)| (x, y)).unwrap_or((0, 0));
+                return Ok(Some((fbus, fpath, Placement { frame_origin: origin, web: None })));
+            }
             if same_pid.len() > 1 {
                 let target_title = window.title.as_deref().unwrap_or("");
                 let same_title = same_pid.iter().filter(|w| w.title.as_deref().unwrap_or("") == target_title).count();
@@ -664,8 +694,25 @@ impl SessionA11y {
     }
 
     /// The AT-SPI frame of a window a secret is typed into, only if it is bound to that window beyond doubt (see
-    /// [`bind_secret_frame`]). `None`: the window's process has no accessibility tree.
+    /// [`bind_frame`]). `None`: the window's process has no accessibility tree.
     async fn secret_frame(&mut self, window: &WindowInfo) -> Result<Option<(String, String)>, Failure> {
+        self.bound_frame(window, false).await
+    }
+
+    /// The frame a pinned batch looks for elements in (see [`Pinned`]): only the one bound to the window beyond doubt
+    /// ([`bind_frame`]), also for an untitled dialog that is the only untitled window of its process. Elsewhere the
+    /// best match ([`SessionA11y::frame_for_window`]).
+    async fn frame_of(&mut self, window: &WindowInfo, params: &Value) -> Result<Option<(String, String, Placement)>, Failure> {
+        if Pinned::from_params(params).is_none() {
+            return self.frame_for_window(window).await;
+        }
+        let Some((fbus, fpath)) = self.bound_frame(window, true).await? else { return Ok(None) };
+        let origin = self.get_extents(&fbus, &fpath).await.map(|(x, y, _, _)| (x, y)).unwrap_or((0, 0));
+        Ok(Some((fbus, fpath, Placement { frame_origin: origin, web: None })))
+    }
+
+    /// The live frame of `window`'s process bound to it (see [`bind_frame`]); `untitled`: also where it has no title.
+    async fn bound_frame(&mut self, window: &WindowInfo, untitled: bool) -> Result<Option<(String, String)>, Failure> {
         let mut frames = Vec::new();
         for (bus, app_path, app_pid) in self.session_apps().await? {
             if Some(app_pid) != window.pid {
@@ -682,7 +729,7 @@ impl SessionA11y {
         if self.is_expired() {
             return Err(Failure::new("timeout", "timed out looking for the window in the accessibility tree"));
         }
-        bind_secret_frame(&self.windows, window, frames)
+        bind_frame(&self.windows, window, frames, untitled)
     }
 
     /// Maps an AT-SPI element rect (in AT-SPI desktop coordinates) into screenshot pixels of the session.
@@ -712,12 +759,14 @@ impl SessionA11y {
 
     /// Finds the confirmed window and frame origin for an arbitrary `(bus_name, path)` by walking up its `Parent`
     /// chain. Requires a confirmed window frame and matching PID/title window with NO fallback to an unrelated focused
-    /// window, and checks `required_window` when specified.
+    /// window, and checks `required_window` when specified. In a pinned batch (`params`) the frame has to be the one
+    /// bound to the window beyond doubt ([`bind_frame`]).
     async fn window_for_node(
         &mut self,
         bus: &str,
         path: &str,
         required_window: Option<u64>,
+        params: &Value,
     ) -> Result<(WindowInfo, Placement), Failure> {
         let Some(pid) = self.session_pid_for_bus(bus).await else {
             return Err(Failure::new("not_found", "element does not belong to this session"));
@@ -773,6 +822,13 @@ impl SessionA11y {
             && win.id != expected_id
         {
             return Err(Failure::new("not_found", format!("element belongs to window {}, not window {expected_id}", win.id)));
+        }
+        // (A window the batch may not touch at all is refused by `check_pin` with `focus_changed`.)
+        if let Some(pin) = Pinned::from_params(params)
+            && self.pin_allows(pin, &win)
+            && self.bound_frame(&win, true).await? != Some((fb.clone(), fp.clone()))
+        {
+            return Err(Failure::new("ambiguous_window", "the element's window cannot be told apart from another one"));
         }
         let frame_origin = self.get_extents(&fb, &fp).await.map(|(x, y, _, _)| (x, y)).unwrap_or((0, 0));
         let mut place = Placement { frame_origin, web: None };
@@ -1727,7 +1783,7 @@ async fn resolve_element(
         let Some((bus, path)) = decode_id(id) else {
             return Err(Failure::new("invalid_params", format!("invalid element id {id:?}")));
         };
-        let (window, frame_origin) = a11y.window_for_node(&bus, &path, params["window"].as_u64()).await?;
+        let (window, frame_origin) = a11y.window_for_node(&bus, &path, params["window"].as_u64(), params).await?;
         a11y.check_pin(params, &window, access)?;
         let Some(node) = read_node(a11y, &window, frame_origin, &bus, &path, DEFAULT_MAX_TEXT).await else {
             return Err(Failure::new("not_found", format!("element {id:?} no longer exists")));
@@ -1742,7 +1798,7 @@ async fn resolve_element(
     }
     let index = params["index"].as_u64().unwrap_or(0) as usize;
     let window = a11y.action_window(params, access)?;
-    let Some((fbus, fpath, frame_origin)) = a11y.frame_for_window(&window).await? else {
+    let Some((fbus, fpath, frame_origin)) = a11y.frame_of(&window, params).await? else {
         return Err(Failure::new("not_found", "target window exposes no accessibility tree"));
     };
 
@@ -2692,7 +2748,7 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
                 let Some((bus, path)) = decode_id(id_str) else {
                     return Err(Failure::new("invalid_params", format!("invalid element id {id_str:?}")));
                 };
-                match a11y.window_for_node(&bus, &path, window_id).await {
+                match a11y.window_for_node(&bus, &path, window_id, params).await {
                     Ok((w, place)) => {
                         a11y.check_pin(params, &w, Access::Read)?;
                         check_pages_gone(&mut a11y, session, &w).await?;
@@ -2710,7 +2766,7 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
                     }
                 }
             } else {
-                match a11y.frame_for_window(&window).await {
+                match a11y.frame_of(&window, params).await {
                     Ok(Some((fbus, fpath, place))) => {
                         let mut visited = 0usize;
                         let mut seen = HashSet::new();
@@ -3236,26 +3292,40 @@ fn pick_unique_frame(candidates: &[FrameCandidate]) -> Result<Option<(String, St
     }
 }
 
-/// Binds a window a secret goes into to one of the live AT-SPI frames `(bus, path, name)` of its process: only if no
-/// other window of that process in the session has the same title, and exactly one frame has that title as its name.
-/// Two browser windows of one process with the same title, or a frame whose name could not be read, are refused rather
-/// than guessed. `None`: the process has no frames, so no accessibility tree to check.
-fn bind_secret_frame(
+/// Binds a window (a secret goes into, or a pinned batch acts in) to one of the live AT-SPI frames `(bus, path, name)`
+/// of its process: only if no other window of that process in the session has the same title, and exactly one frame
+/// has that title as its name. Two browser windows of one process with the same title, or a frame whose name could not
+/// be read, are refused rather than guessed. `None`: the process has no frames, so no accessibility tree to check.
+///
+/// A window without a title only with `untitled`, and only if it is the one untitled window of its process and exactly
+/// one frame is left once those named like its other windows are set aside: GTK's questions have no title, and the
+/// name of their kind ("Question") in AT-SPI. A frame of a window the compositor does not show leaves two, and refuses.
+fn bind_frame(
     windows: &[WindowInfo],
     window: &WindowInfo,
     frames: Vec<(String, String, Option<String>)>,
+    untitled: bool,
 ) -> Result<Option<(String, String)>, Failure> {
     if frames.is_empty() {
         return Ok(None);
     }
     let ambiguous = || Failure::new("ambiguous_window", "the window cannot be told apart from another one");
-    let title = window.title.as_deref().filter(|t| !t.is_empty()).ok_or_else(ambiguous)?;
-    let twins = windows.iter().filter(|w| w.pid == window.pid && w.title.as_deref() == Some(title)).count();
+    let title = window.title.as_deref().unwrap_or("");
+    if title.is_empty() && !untitled {
+        return Err(ambiguous());
+    }
+    let titles: Vec<&str> =
+        windows.iter().filter(|w| w.pid == window.pid).map(|w| w.title.as_deref().unwrap_or("")).collect();
+    let twins = titles.iter().filter(|t| **t == title).count();
     if twins != 1 || frames.iter().any(|(_, _, name)| name.is_none()) {
         return Err(ambiguous());
     }
-    let mut named: Vec<(String, String)> =
-        frames.into_iter().filter(|(_, _, name)| name.as_deref() == Some(title)).map(|(b, p, _)| (b, p)).collect();
+    let named = |name: &str| if title.is_empty() { name.is_empty() || !titles.contains(&name) } else { name == title };
+    let mut named: Vec<(String, String)> = frames
+        .into_iter()
+        .filter(|(_, _, name)| name.as_deref().is_some_and(named))
+        .map(|(b, p, _)| (b, p))
+        .collect();
     match named.len() {
         1 => Ok(named.pop()),
         _ => Err(ambiguous()),
@@ -3299,6 +3369,11 @@ fn match_window_for_frame(
         if partial.len() == 1 {
             return Ok(Some(partial[0].clone()));
         }
+    }
+    // A frame named like none of the windows, and the one window without a title (a GTK question, see `bind_frame`).
+    let untitled: Vec<&WindowInfo> = by_pid.iter().copied().filter(|w| w.title.as_deref().unwrap_or("").is_empty()).collect();
+    if !strict && untitled.len() == 1 && !by_pid.iter().any(|w| w.title.as_deref() == Some(frame_title)) {
+        return Ok(Some(untitled[0].clone()));
     }
     Err(Failure::new(
         "ambiguous_window",
@@ -4049,7 +4124,7 @@ mod tests {
                 title: Some("Login - Chromium".into()),
                 pid: Some(100),
                 focused: true,
-                dialog: false,
+                transient_for: None,
                 surface_origin: (0.0, 0.0),
             },
             WindowInfo {
@@ -4058,7 +4133,7 @@ mod tests {
                 title: Some("Notes".into()),
                 pid: Some(200),
                 focused: false,
-                dialog: false,
+                transient_for: None,
                 surface_origin: (0.0, 0.0),
             },
         ];
@@ -4075,7 +4150,7 @@ mod tests {
                 title: Some("Sign in - Chromium".into()),
                 pid: Some(300),
                 focused: true,
-                dialog: false,
+                transient_for: None,
                 surface_origin: (0.0, 0.0),
             },
             WindowInfo {
@@ -4084,7 +4159,7 @@ mod tests {
                 title: Some("Sign in - Chromium".into()),
                 pid: Some(300),
                 focused: false,
-                dialog: false,
+                transient_for: None,
                 surface_origin: (0.0, 0.0),
             },
         ];
@@ -4105,7 +4180,7 @@ mod tests {
                 title: Some("Bank - Chromium".into()),
                 pid: Some(400),
                 focused: true,
-                dialog: false,
+                transient_for: None,
                 surface_origin: (0.0, 0.0),
             },
             WindowInfo {
@@ -4114,7 +4189,7 @@ mod tests {
                 title: Some("Docs - Chromium".into()),
                 pid: Some(400),
                 focused: false,
-                dialog: false,
+                transient_for: None,
                 surface_origin: (0.0, 0.0),
             },
         ];
@@ -4148,11 +4223,11 @@ mod tests {
             title: Some(title.into()),
             pid: Some(pid),
             focused: id == 1,
-            dialog: false,
+            transient_for: None,
             surface_origin: (0.0, 0.0),
         };
         let frame = |path: &str, name: Option<&str>| (":1.5".to_string(), path.to_string(), name.map(String::from));
-        let bound = |windows: &[WindowInfo], frames| bind_secret_frame(windows, &windows[0], frames);
+        let bound = |windows: &[WindowInfo], frames| bind_frame(windows, &windows[0], frames, false);
 
         let one = [window(1, 100, "Login - Chromium")];
         assert_eq!(bound(&one, vec![frame("/f1", Some("Login - Chromium"))]).unwrap(), Some((":1.5".into(), "/f1".into())));
@@ -4178,6 +4253,72 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_belongs_to_the_window_it_is_transient_for_not_to_its_process() {
+        let window = |id: u64, pid: u32, parent: Option<u64>| WindowInfo {
+            id,
+            app_id: Some("mousepad".into()),
+            title: Some(format!("w{id}")),
+            pid: Some(pid),
+            focused: false,
+            transient_for: parent,
+            surface_origin: (0.0, 0.0),
+        };
+        // Astra's Mousepad: document 12, document 16 of the same process, 16's Save As 17 and its question 18.
+        let windows = [
+            window(12, 100, None),
+            window(16, 100, None),
+            window(17, 100, Some(16)),
+            window(18, 100, Some(17)),
+            window(30, 200, Some(12)),
+            window(40, 100, Some(99)),
+        ];
+        let of = |id: u64, parent: u64| is_dialog_of(&windows, windows.iter().find(|w| w.id == id).unwrap(), parent);
+        assert!(!of(17, 12), "the Save As of another window of the process");
+        assert!(!of(18, 12), "and what it asks");
+        assert!(!of(16, 12), "another window of the process is no dialog");
+        assert!(of(17, 16) && of(18, 16), "a dialog of a dialog counts");
+        assert!(!of(30, 12), "another process (a portal) does not");
+        assert!(!of(40, 12), "a parent that is not in the session");
+        assert!(!of(12, 12) && !of(17, 999), "no window is its own dialog, nor one of a window that is gone");
+        // A loop of parents ends.
+        let looped = [window(1, 100, Some(2)), window(2, 100, Some(1)), window(3, 100, None)];
+        assert!(!is_dialog_of(&looped, &looped[0], 3));
+    }
+
+    #[test]
+    fn untitled_windows_bind_only_where_they_are_the_only_ones() {
+        let window = |id: u64, title: Option<&str>| WindowInfo {
+            id,
+            app_id: None,
+            title: title.map(String::from),
+            pid: Some(100),
+            focused: false,
+            transient_for: None,
+            surface_origin: (0.0, 0.0),
+        };
+        let frame = |path: &str, name: &str| (":1.5".to_string(), path.to_string(), Some(name.to_string()));
+        let windows = [window(1, None), window(2, Some("Doc"))];
+        let frames = || vec![frame("/doc", "Doc"), frame("/question", "")];
+        // Never for a secret; for a pinned batch the one untitled window of its process and the one unnamed frame.
+        assert_eq!(bind_frame(&windows, &windows[0], frames(), false).unwrap_err().code, "ambiguous_window");
+        assert_eq!(bind_frame(&windows, &windows[0], frames(), true).unwrap(), Some((":1.5".into(), "/question".into())));
+        let two = [window(1, None), window(2, Some(""))];
+        assert_eq!(bind_frame(&two, &two[0], frames(), true).unwrap_err().code, "ambiguous_window");
+        let unnamed = vec![frame("/doc", "Doc"), frame("/a", ""), frame("/b", "")];
+        assert_eq!(bind_frame(&windows, &windows[0], unnamed, true).unwrap_err().code, "ambiguous_window");
+        // GTK's question: no title, named after its kind in AT-SPI; the one frame named like no window.
+        let question = vec![frame("/doc", "Doc"), frame("/q", "Question")];
+        assert_eq!(bind_frame(&windows, &windows[0], question, true).unwrap(), Some((":1.5".into(), "/q".into())));
+        assert_eq!(match_window_for_frame(&windows, 100, "Question", false).unwrap().unwrap().id, 1);
+        // A frame of a window that is not shown besides it: two such frames, refused.
+        let hidden = vec![frame("/doc", "Doc"), frame("/q", "Question"), frame("/h", "Preferences")];
+        assert_eq!(bind_frame(&windows, &windows[0], hidden, true).unwrap_err().code, "ambiguous_window");
+        // A titled window still binds only by its title.
+        let doc = vec![frame("/doc", "Doc"), frame("/q", "Question")];
+        assert_eq!(bind_frame(&windows, &windows[1], doc, true).unwrap(), Some((":1.5".into(), "/doc".into())));
+    }
+
+    #[test]
     fn guards_concern_their_window_and_its_process() {
         let window = |id: u64, pid: Option<u32>| WindowInfo {
             id,
@@ -4185,7 +4326,7 @@ mod tests {
             title: None,
             pid,
             focused: false,
-            dialog: false,
+            transient_for: None,
             surface_origin: (0.0, 0.0),
         };
         let windows = [window(1, Some(100)), window(2, Some(100)), window(3, Some(200)), window(4, None)];

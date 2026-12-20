@@ -978,7 +978,7 @@ struct AnchorWindow {
 }
 
 /// Checks `anchor` before running a secret command: when `pinned` (`target_window_id`), requires focus to stay on
-/// `anchor` (or a same-process dialog if `allow_dialogs`); otherwise only fails if a non-dialog window of another
+/// `anchor` (or a dialog of it if `allow_dialogs`); otherwise only fails if a non-dialog window of another
 /// process disappeared (`window_gone`), while `secret::type_output` enforces its own strict domain/window and
 /// `TypingGuard::Exact` checks. Uses fixed messages so nothing from a window leaks.
 fn check_secret_anchor(session: &str, anchor: AnchorWindow, pinned: bool, allow_dialogs: bool) -> Result<(), Value> {
@@ -1003,12 +1003,12 @@ fn check_secret_anchor(session: &str, anchor: AnchorWindow, pinned: bool, allow_
     if focused.and_then(|w| w["id"].as_u64()) == Some(anchor.id) {
         return Ok(());
     }
-    if allow_dialogs
-        && let Some(fw) = focused
-        && (fw["dialog"] == true || fw["floating"] == true)
-    {
-        let expected_pid = target.and_then(|w| w["pid"].as_u64()).or(anchor.pid.map(u64::from));
-        if expected_pid.is_some() && fw["pid"].as_u64() == expected_pid {
+    // A dialog of the pinned window: transient for it, also through other dialogs, of its process.
+    if allow_dialogs && let Some(fw) = focused {
+        let list = crate::a11y::WindowInfo::list(&reply);
+        if let Some(fw) = list.iter().find(|w| Some(w.id) == fw["id"].as_u64())
+            && crate::a11y::is_dialog_of(&list, fw, anchor.id)
+        {
             return Ok(());
         }
     }
