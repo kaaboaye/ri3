@@ -135,6 +135,13 @@ check "the source knows" "drag end" as_source gtk
 drag x11 640 gtk 200; up
 check "X11 to Wayland" "over leave got 'from x11-win'" as_target gtk
 check "the source knows" "drag end" as_source x11
+drag x11 640 gtk 200
+python3 /src/tests/e2e/xdnd_bad.py
+sleep 0.2
+move 220 335; sleep 0.2
+up
+check "a foreign XDND drop does not cancel the real drag" "over leave got 'from x11-win'" as_target gtk
+heard gtk; heard x11
 drag x11 640 x22 1060; up
 check "X11 to X11" "over leave got 'from x11-win'" as_target x22
 check "the source knows" "drag end" as_source x11

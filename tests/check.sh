@@ -21,6 +21,11 @@ if ! python3 tests/fuzz/x11_clients.py --replay tests/fuzz/cases/x11/*.json --re
     exit 1
 fi
 echo 'X11 client regressions passed'
+if ! python3 tests/fuzz/x11_transfers.py >target/e2e/x11-transfers.out 2>&1; then
+    cat target/e2e/x11-transfers.out
+    exit 1
+fi
+cat target/e2e/x11-transfers.out
 grep -E 'FAILED|panicked|^error' target/e2e/unit.out
 awk '/test result: ok/ { n += $4 } END { print "unit tests passed:", n }' target/e2e/unit.out
 grep -E '^FAIL|failure\(s\)|fails|exited with [^0]|^=====.*(failed|panics)|all scenarios' target/e2e/run-all.out

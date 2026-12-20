@@ -17,6 +17,10 @@ upstream. Cargo.toml names the commit.
 | `xwayland/xwm: Forget pending surface serials on unmap, destroy or replacement` | a window could disappear before its Wayland commit, logging a warning or matching a reused XID | not submitted |
 | `xwayland/xwm: Don't hold a surface's state while withdrawing it` | the compositor hung as soon as an X11 window was unmapped (from smithay af83268 on) | not reported yet |
 | `xwayland/xwm: Select PropertyChange on requestors of incremental transfers` | pasting 64 KiB or more from a Wayland app into an X11 GTK 3 app got nothing | not reported yet |
+| `xwayland/xwm: Acknowledge each incoming INCR chunk only once` | a second property deletion could erase the next X11 clipboard chunk before it was read; a correct multi-megabyte X11 → Wayland transfer ended early | not reported yet |
+| `xwayland/xwm: Close incoming transfers when their X11 owner changes` | an X11 owner that vanished mid-INCR left its Wayland receiver waiting forever | not reported yet |
+| `xwayland/xwm: Pause Wayland reads until the X11 requestor consumes an INCR chunk` | an X11 requestor that never deleted its property made ri3 buffer the whole Wayland clipboard in memory | not reported yet |
+| `xwayland/xwm: Check XDND source before ending an active drag` | a forged `XdndDrop` from another X11 client discarded the real drag's state | not reported yet |
 | `drm: Allow isolated frames to reach the display without waiting for vblank` | optional asynchronous primary plane flips with synchronized fallback | not submitted |
 | `xwayland/xwm: Hold back commits while a window is resized` | X11 windows showed black for a frame where they grew: Xwayland could commit the frame between its resize and the window's | not reported yet |
 | `xwayland/xwm: Keep a sync request when answering a ConfigureRequest` | X11 apps that size themselves to their contents (GTK 3 with wrapping text) showed black where they grew: the answer to their request ended the wait for them to draw | not reported yet |
