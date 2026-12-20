@@ -696,6 +696,10 @@ impl Ri3 {
         if geometry_changed {
             for &(id, rect) in &next_shown {
                 if let Some(window) = self.windows.get(id).cloned() {
+                    let old = self.layouts.last_shown_windows.iter().find(|(shown, _)| *shown == id);
+                    if let Some(&(_, old)) = old.filter(|(_, old)| *old != rect) {
+                        crate::render::content_moved(&window, old, rect);
+                    }
                     // Where the window itself starts. The space knows that a margin for its shadow is around it.
                     self.space.map_element(window, (rect.x, rect.y), false);
                 }

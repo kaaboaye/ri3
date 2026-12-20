@@ -1,9 +1,10 @@
 //! Draws what the current layout says each output shows: windows, i3-style borders and titlebars, and the layer
 //! surfaces around them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Mutex;
 
 use ri3_config::config::{Config, TitleAlign};
 use ri3_tree::snapshot::{Item, Role, Side, Snapshot, Title};
@@ -21,7 +22,7 @@ use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform};
-use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
+use smithay::wayland::compositor::{TraversalAction, with_states, with_surface_tree_downward};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::wlr_layer::Layer;
 use smithay::wayland::shm::with_buffer_contents;
@@ -392,7 +393,20 @@ pub fn push_window<R>(
 {
     let Some(surface) = window.wl_surface() else { return };
     let offset = window.geometry().loc;
-    let (location, scale) = (origin.point(rect.x - offset.x, rect.y - offset.y), origin.scale);
+    // It may be smaller than its place because that is how it wants to be. If it has just not drawn that size yet (X11
+    // windows always take what they are given), its contents stay where they were along an axis where an edge of its
+    // place stayed, and the rest is filled with its background color meanwhile instead of stretching its edge pixels
+    // (which turns text or scrollbars into stripes).
+    let asked = window.toplevel().map(|t| t.with_committed_state(|state| state.and_then(|s| s.size)));
+    let size = Size::from((rect.width, rect.height));
+    let drawn = drawn_size(window);
+    let pending = asked != Some(Some(size)) && drawn != size;
+    let shift = if pending { content_shift(window, rect, drawn) } else { (0, 0) };
+    if !pending && let Some(anchor) = window.user_data().get::<ContentAnchor>() {
+        anchor.0.set(None);
+    }
+    let at = (rect.x + shift.0, rect.y + shift.1);
+    let (location, scale) = (origin.point(at.0 - offset.x, at.1 - offset.y), origin.scale);
     let kind = if fullscreen { Kind::ScanoutCandidate } else { Kind::Unspecified };
     if window.toplevel().is_some() {
         for (popup, offset) in PopupManager::popups_for_surface(&surface) {
@@ -412,19 +426,81 @@ pub fn push_window<R>(
     } else {
         let surfaces: Vec<WaylandSurfaceRenderElement<R>> =
             render_elements_from_surface_tree(renderer, &surface, location, scale, 1.0, Kind::Unspecified);
-        let cut = surfaces.into_iter().filter_map(|s| CropRenderElement::from_element(s, scale, origin.rect(rect)));
+        // Only where its contents reach over the edge: on the other sides what a window draws around its geometry (GTK's
+        // outline) stays, as it does once it has drawn its place.
+        const FAR: i32 = 1 << 20;
+        let (left, top) = (if at.0 < rect.x { rect.x } else { -FAR }, if at.1 < rect.y { rect.y } else { -FAR });
+        let right = if at.0 + drawn.w > rect.x + rect.width { rect.x + rect.width } else { FAR };
+        let bottom = if at.1 + drawn.h > rect.y + rect.height { rect.y + rect.height } else { FAR };
+        let crop = Rectangle::from_extremities(origin.point(left, top), origin.point(right, bottom));
+        let cut = surfaces.into_iter().filter_map(|s| CropRenderElement::from_element(s, scale, crop));
         elements.extend(cut.map(OutputElements::Cut));
     }
-    // It may be smaller than its place because that is how it wants to be. If it has just not drawn that size yet (X11
-    // windows always take what they are given), fill the rest with its background color meanwhile instead of stretching
-    // its edge pixels (which turns text or scrollbars into stripes).
-    let asked = window.toplevel().map(|t| t.with_committed_state(|state| state.and_then(|s| s.size)));
-    if asked != Some(Some((rect.width, rect.height).into())) {
-        let drawn = drawn_size(window);
-        let contents = origin.rect(Rect::new(rect.x, rect.y, drawn.w.min(rect.width), drawn.h.min(rect.height)));
+    if asked != Some(Some(size)) {
+        // The part of its place its contents cover.
+        let (x0, y0) = (at.0.max(rect.x), at.1.max(rect.y));
+        let (x1, y1) = ((at.0 + drawn.w).min(rect.x + rect.width), (at.1 + drawn.h).min(rect.y + rect.height));
+        let contents = origin.rect(Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0)));
         let place = origin.rect(rect);
         push_background_fill(renderer, window, &surface, (origin.x, origin.y), location, scale, drawn, contents, place, elements);
     }
+}
+
+/// Where a window's contents were last shown at the size they have, while the window has not drawn the size of its
+/// place yet, see [`content_moved`].
+#[derive(Default)]
+struct ContentAnchor(Cell<Option<Rect>>);
+
+/// The layout shown moves `window` from `old` to `new`. If the window drew `old` and `new` has another size, its contents
+/// stay where they are along an axis where an edge of its place stays, until it has drawn the new size: as an X11
+/// window's pixels stay on the screen until it redraws them. A window that grows to the left or gets a tab bar above it
+/// would otherwise show its contents moved over, and then back where they were once it has redrawn.
+pub fn content_moved(window: &Window, old: Rect, new: Rect) {
+    window.user_data().insert_if_missing(ContentAnchor::default);
+    let Some(anchor) = window.user_data().get::<ContentAnchor>() else { return };
+    let drawn = drawn_size(window);
+    if (old.width, old.height) == (new.width, new.height) || drawn == Size::from((new.width, new.height)) {
+        // Moved as a whole, its contents with it, or it has drawn its new place already.
+        anchor.0.set(None);
+    } else if drawn == Size::from((old.width, old.height)) {
+        anchor.0.set(Some(old));
+    }
+    // Otherwise it has not drawn its old place either: its contents are still where the anchor has them.
+}
+
+/// How far from the top left corner of `rect` a window that has not drawn that size shows its contents, see
+/// [`content_moved`].
+fn content_shift(window: &Window, rect: Rect, drawn: Size<i32, Logical>) -> (i32, i32) {
+    let anchor = window.user_data().get::<ContentAnchor>().and_then(|a| a.0.get());
+    let Some(old) = anchor.filter(|old| Size::from((old.width, old.height)) == drawn) else { return (0, 0) };
+    let axis = |old_start: i32, old_len: i32, start: i32, len: i32| {
+        if old_start != start && old_start + old_len == start + len { len - old_len } else { 0 }
+    };
+    (axis(old.x, old.width, rect.x, rect.width), axis(old.y, old.height, rect.y, rect.height))
+}
+
+/// The background color of a `wl_shm` buffer a surface committed, sampled before ri3 gave the buffer back
+/// ([`note_background`]).
+#[derive(Default)]
+struct SampledBackground(Mutex<Option<[f32; 4]>>);
+
+/// Samples the background color of the `wl_shm` buffer `surface` just committed, while ri3 still holds it (it goes back
+/// to the client at once, see [`crate::backend::release_shm`]): the fill of a window that has not drawn a larger size
+/// yet takes it (see [`push_window`]). 81 pixels a commit.
+pub fn note_background(surface: &WlSurface) {
+    let color = sample_shm_background(surface);
+    with_states(surface, |states| {
+        if color.is_some() {
+            states.data_map.insert_if_missing_threadsafe(SampledBackground::default);
+        }
+        if let Some(sampled) = states.data_map.get::<SampledBackground>() {
+            *sampled.0.lock().unwrap() = color;
+        }
+    });
+}
+
+fn sampled_background(surface: &WlSurface) -> Option<[f32; 4]> {
+    with_states(surface, |states| *states.data_map.get::<SampledBackground>()?.0.lock().unwrap())
 }
 
 /// Reusable solid-color buffers for filling uncovered space of a `wl_shm` window while it has not drawn a larger size
@@ -433,15 +509,11 @@ pub fn push_window<R>(
 struct WindowFill(HashMap<(i32, i32), FillBuffers>);
 
 #[derive(Default)]
-struct FillBuffers {
-    right: SolidColorBuffer,
-    bottom: SolidColorBuffer,
-}
+struct FillBuffers([SolidColorBuffer; 4]);
 
-/// Fills what `contents` (the part of a window that is drawn) leaves free on the right and at the bottom of `place`.
-/// For `wl_shm` buffers ri3 still holds this samples a 9×9 interior grid in CPU memory; otherwise (GPU/dmabuf textures,
-/// and `wl_shm` buffers given back to the client) it stretches a single interior pixel of the renderer's copy, without
-/// any CPU↔GPU readback.
+/// Fills what `contents` (the part of a window that is drawn) leaves free of `place`, on any side. With the
+/// background color sampled from its last `wl_shm` buffer (in CPU memory, while ri3 still held it); otherwise (GPU/dmabuf
+/// textures) it stretches a single interior pixel of the renderer's copy, without any CPU↔GPU readback.
 #[allow(clippy::too_many_arguments)]
 fn push_background_fill<R>(
     renderer: &mut R,
@@ -458,36 +530,29 @@ fn push_background_fill<R>(
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + Texture + 'static,
 {
-    let free = place.size - contents.size;
-    if contents.is_empty() || (free.w <= 0 && free.h <= 0) {
+    if contents.size.w <= 0 || contents.size.h <= 0 || contents.size == place.size {
         return;
     }
+    let (c, p) = (contents, place);
+    let (c_right, c_bottom, p_right, p_bottom) = (c.loc.x + c.size.w, c.loc.y + c.size.h, p.loc.x + p.size.w, p.loc.y + p.size.h);
+    let strips: [Rectangle<i32, Physical>; 4] = [
+        Rectangle::new(p.loc, (c.loc.x - p.loc.x, p.size.h).into()),
+        Rectangle::new((c_right, p.loc.y).into(), (p_right - c_right, p.size.h).into()),
+        Rectangle::new((c.loc.x, p.loc.y).into(), (c.size.w, c.loc.y - p.loc.y).into()),
+        Rectangle::new((c.loc.x, c_bottom).into(), (c.size.w, p_bottom - c_bottom).into()),
+    ];
     let content = content_surface(surface, window.geometry().loc, drawn);
-    if let Some(color) = sample_shm_background(&content) {
+    if let Some(color) = sample_shm_background(&content).or_else(|| sampled_background(&content)) {
         window.user_data().insert_if_missing(|| RefCell::new(WindowFill::default()));
         let mut fills = window.user_data().get::<RefCell<WindowFill>>().expect("just inserted").borrow_mut();
         let fill = fills.0.entry(output).or_default();
-        if free.w > 0 {
-            let loc = Point::from((contents.loc.x + contents.size.w, place.loc.y));
-            fill.right.update((free.w, place.size.h), color);
-            elements.push(OutputElements::Solid(SolidColorRenderElement::from_buffer(
-                &fill.right,
-                loc,
-                Scale::from(1.0),
-                1.0,
-                Kind::Unspecified,
-            )));
-        }
-        if free.h > 0 {
-            let loc = Point::from((place.loc.x, contents.loc.y + contents.size.h));
-            fill.bottom.update((contents.size.w, free.h), color);
-            elements.push(OutputElements::Solid(SolidColorRenderElement::from_buffer(
-                &fill.bottom,
-                loc,
-                Scale::from(1.0),
-                1.0,
-                Kind::Unspecified,
-            )));
+        for (strip, buffer) in strips.iter().zip(&mut fill.0) {
+            if strip.size.w <= 0 || strip.size.h <= 0 {
+                continue;
+            }
+            buffer.update((strip.size.w, strip.size.h), color);
+            let element = SolidColorRenderElement::from_buffer(buffer, strip.loc, Scale::from(1.0), 1.0, Kind::Unspecified);
+            elements.push(OutputElements::Solid(element));
         }
         return;
     }
@@ -497,25 +562,16 @@ fn push_background_fill<R>(
     // the right and toolbars at the top, below the text of a terminal's last row, which a pixel in the middle of a
     // window would hit (and change color as the text changes).
     let inset = 2 + scale.ceil() as i32;
-    let sample_at = Point::from((
-        contents.loc.x + inset.min(contents.size.w - 1),
-        contents.loc.y + (contents.size.h - 1 - inset).max(0),
-    ));
+    let sample_at = Point::from((c.loc.x + inset.min(c.size.w - 1), c.loc.y + (c.size.h - 1 - inset).max(0)));
     let pixel = Rectangle::new(sample_at, (1, 1).into());
-    let strips = [
-        (free.w > 0, Point::from((contents.loc.x + contents.size.w, place.loc.y)), (f64::from(free.w), f64::from(place.size.h))),
-        (free.h > 0, Point::from((place.loc.x, contents.loc.y + contents.size.h)), (f64::from(contents.size.w), f64::from(free.h))),
-    ];
-    for (needed, dst, stretch) in strips {
-        if !needed {
-            continue;
-        }
+    for strip in strips.iter().filter(|strip| strip.size.w > 0 && strip.size.h > 0) {
         let surfaces: Vec<WaylandSurfaceRenderElement<R>> =
             render_elements_from_surface_tree(renderer, surface, location, scale, 1.0, Kind::Unspecified);
         let on_top = surfaces.into_iter().find(|s| s.geometry(scale.into()).contains(sample_at));
         let Some(dot) = on_top.and_then(|s| CropRenderElement::from_element(s, scale, pixel)) else { return };
-        let relocated = RelocateRenderElement::from_element(dot, dst - sample_at, Relocate::Relative);
-        elements.push(OutputElements::Stretched(RescaleRenderElement::from_element(relocated, dst, stretch)));
+        let relocated = RelocateRenderElement::from_element(dot, strip.loc - sample_at, Relocate::Relative);
+        let stretch = (f64::from(strip.size.w), f64::from(strip.size.h));
+        elements.push(OutputElements::Stretched(RescaleRenderElement::from_element(relocated, strip.loc, stretch)));
     }
 }
 

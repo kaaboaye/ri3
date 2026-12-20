@@ -98,6 +98,10 @@ impl CompositorHandler for Ri3 {
             root = parent;
         }
         let window = self.windows.find_by_surface(&root);
+        if window.is_some() {
+            // What fills a window that has not drawn a larger size yet, from the buffer before it goes back.
+            crate::render::note_background(surface);
+        }
         // Also where nobody sees the window: kept until a frame draws it, a buffer the window drew into while hidden
         // would make it take another one for its next picture (GTK a new pool, foot a stale buffer it draws anew).
         self.backend.release_shm_buffers(surface);
