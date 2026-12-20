@@ -1673,6 +1673,83 @@ def display_manager(run):
         vm.type("cd /src\n")
 
 
+def display_manager_after_x11(run):
+    """LightDM: i3 on X with a GTK app, logging out, then ri3: its apps reach an accessibility bus of their own."""
+    vm, log = run.vm, "/home/dev/.xsession-errors"
+    greeter = lambda: vm.shot().share("ffffff") > 3  # Its white box on black.
+    address = lambda: run.sh("gdbus call --session -d org.a11y.Bus -o /org/a11y/bus -m org.a11y.Bus.GetAddress"
+                             " 2>/dev/null").strip("(',)")
+    launcher = lambda: run.sh("systemctl --user show -p MainPID --value at-spi-dbus-bus.service")
+    knows = lambda: run.sh(f"tr '\\0' '\\n' </proc/{launcher()}/environ | grep -E '^(WAYLAND_DISPLAY|DISPLAY)='"
+                           " | sort | tr '\\n' ' '").strip()
+    # What GTK's accessibility bridge (at-spi2-core's atspi-misc.c) says when it cannot use the bus.
+    complaints = "grep -ihE 'accessibility bus|AT-SPI' /tmp/gtk-*.err"
+
+    def log_in(session):
+        """The login screen as LightDM starts it, with `session` chosen, and the password typed into it."""
+        run.sh(f"printf '[Seat:*]\\nuser-session={session}\\n' >/etc/lightdm/lightdm.conf.d/60-session.conf;"
+               " rm -f /var/lib/lightdm/.cache/lightdm-gtk-greeter/state; systemctl start lightdm", root=True)
+        run.check(f"the login screen shows up for {session}", run.wait(greeter, 20))
+        time.sleep(1.5)  # It takes the keyboard a moment after it is drawn.
+        vm.type("secret\n")
+
+    run.sh("echo dev:secret | chpasswd", root=True)
+    run.sh("sed 's|^Exec=.*|Exec=/src/target/debug/ri3-session --backend udev|' contrib/ri3.desktop"
+           " >/usr/share/wayland-sessions/ri3.desktop", root=True)
+    # The user's systemd and D-Bus stay from one session to the next, as when the next login comes within systemd's
+    # 10 s, or the user lingers: what X left there is what ri3 finds.
+    run.sh("loginctl enable-linger dev", root=True)
+    run.sh("systemctl --user stop at-spi-dbus-bus.service; systemctl --user unset-environment WAYLAND_DISPLAY")
+    run.sh("mkdir -p /home/dev/.config/i3 /home/dev/.config/ri3; rm -f /tmp/env /tmp/gtk-*.err")
+    run.write("/home/dev/.config/i3/config", "font pango:DejaVu Sans Mono 10\nexec gtk3-widget-factory 2>/tmp/gtk-x11.err")
+    run.write("/home/dev/.config/ri3/config", CONFIG + "exec env >/tmp/env.new && mv /tmp/env.new /tmp/env")
+    run.log_file = log
+    try:
+        log_in("i3")
+        run.check("i3 starts with a GTK app", run.wait(lambda: run.sh("pgrep -x gtk3-widget-fac"), 20),
+                  run.sh(f"tail -20 {log}"))
+        run.check("which starts an accessibility bus for X", run.wait(lambda: "bus_0" in address(), 10), address())
+        x11 = launcher()
+        run.check("that knows only X", knows() == "DISPLAY=:0", knows())
+        run.sh("i3-msg -s $(ls -t /run/user/1000/i3/ipc-socket.* | head -1) exit")
+        run.eventually("logging out ends i3", lambda: run.sh("pgrep -x i3"), "", timeout=10)
+        run.sh("systemctl stop lightdm", root=True)
+        run.check("X's accessibility bus is still there", launcher() == x11, launcher())
+
+        log_in("ri3")
+        run.check("ri3 starts", run.wait(lambda: run.sh("cat /tmp/env 2>/dev/null"), 15), run.sh(f"tail -20 {log}"))
+        env = dict(line.split("=", 1) for line in run.sh("cat /tmp/env").splitlines() if "=" in line)
+        run.msg("'exec gtk3-widget-factory 2>/tmp/gtk-wayland.err'")
+        run.msg("'exec env GDK_BACKEND=x11 gtk3-demo 2>/tmp/gtk-xwayland.err'")
+        run.eventually("its GTK apps open, on Wayland and on X11", lambda: len(run.windows()), 2, timeout=20)
+        time.sleep(1)  # GTK reaches for the accessibility bus as it starts.
+        run.check("they find another accessibility bus than X's", launcher() not in ("0", x11), launcher())
+        wanted = f"DISPLAY={env.get('DISPLAY')} WAYLAND_DISPLAY={env.get('WAYLAND_DISPLAY')}"
+        run.check("one that knows ri3's Wayland and Xwayland", knows() == wanted, f"{knows()}, want {wanted}")
+        ping = run.sh(f"gdbus call --address '{address()}' -d org.a11y.atspi.Registry"
+                      " -o /org/a11y/atspi/accessible/root -m org.freedesktop.DBus.Peer.Ping 2>&1")
+        run.check("its registry answers", ping == "()", ping)
+        run.check("no app complains", run.sh(complaints) == "", run.sh(complaints))
+        vm.key("ctrl-alt-backspace")
+        run.check("logging out leads back to the login screen",
+                  run.wait(lambda: not run.sh("pgrep -x ri3") and greeter(), 15))
+        run.check("and ends ri3's accessibility bus", launcher() == "0", launcher())
+    finally:
+        run.sh(f"cp {log} /tmp/ri3.log")
+        run.log_file = "/tmp/ri3.log"
+        run.sh("systemctl stop lightdm", root=True)
+        run.sh("systemctl --user stop at-spi-dbus-bus.service; systemctl --user unset-environment DISPLAY XAUTHORITY"
+               " WAYLAND_DISPLAY; rm -rf /home/dev/.config/i3 /home/dev/.config/ri3 /home/dev/.dmrc /tmp/env /tmp/gtk-*.err")
+        run.sh("loginctl disable-linger dev; passwd -d dev;"
+               " rm -f /usr/share/wayland-sessions/ri3.desktop /etc/lightdm/lightdm.conf.d/60-session.conf", root=True)
+        # It took the console's place.
+        run.sh("systemctl start getty@tty1", root=True)
+        vm.key("ctrl-alt-f1")
+        run.eventually("the console is back", run.active_vt, "tty1")
+        run.wait_shell("tty1")
+        vm.type("cd /src\n")
+
+
 def start_errors(run):
     """Starting where ri3 cannot run, or not yet."""
     vm = run.vm
@@ -1764,7 +1841,8 @@ SCENARIOS = [xwayland_stuck, hung, hung_x11, desktop, monitors, drag, input_meth
              vt_switch, lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, cursor_motion, gestures,
              tablet, crash, restart, restart_late_bar, restart_apps, restart_apps_old, restart_input, restart_plain,
              restart_away,
-             restart_never, app_shortcuts, screenshots, accessibility_bus, display_manager, start_errors]
+             restart_never, app_shortcuts, screenshots, accessibility_bus, display_manager, display_manager_after_x11,
+             start_errors]
 
 
 def main():
