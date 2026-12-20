@@ -129,7 +129,8 @@ step in. It looks the same to you whatever they do with that window, also while 
   and menus). `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions
   where available and falling back to coordinate clicks) and also work inside `batch`. `select_option` chooses an
   option of a dropdown (`<select>`, a GTK combo box) or list by `option` (its name) or `option_index`, without opening
-  it, and checks that the list shows it. `scroll_into_view` scrolls until an element is on the screen and gives its
+  it, and checks that the list shows it; a disabled option (`<option disabled>`) is refused at once with `disabled`,
+  and nothing changes. `scroll_into_view` scrolls until an element is on the screen and gives its
   rect. `wait_for_element` waits until a matching element exists, or with `absent` until none is left (the whole tree
   searched, the element gone, or its window closed); `wait_for_value` waits until an element's text or value matches
   `equals`, `not_equals`, `contains`, `length`, `min_length` or `non_empty` (the value of a dropdown is the option
@@ -214,7 +215,8 @@ step in. It looks the same to you whatever they do with that window, also while 
   `not_responding` (the app did not take its input for 10 s; nothing more was sent); `no_text_field`;
   `a11y_unavailable` (no accessibility tree to look at); `domain_mismatch` (the field is not in a page of the expected
   domain; nothing was typed); `domain_changed` (the page or field changed while typing; the rest of the batch was not
-  run); `ambiguous_window`; `x11_unsupported`; `not_editable`; `not_password_field`; `not_focused`; `secret_protected`
+  run); `ambiguous_window`; `x11_unsupported`; `not_editable`; `not_password_field`; `not_focused`; `disabled` (an option
+  `select_option` may not choose; nothing was done); `secret_protected`
   (`elements`, `wait_for_element`, or `wait_for_value` on a secret-protected window or password field); `timeout`; `session_stopping`; `no_ri3`; `failed` for
   anything else.
 

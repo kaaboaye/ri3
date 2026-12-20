@@ -68,6 +68,7 @@ const STATE_MULTI_LINE: u32 = 17;
 const STATE_PRESSED: u32 = 20;
 const STATE_SELECTABLE: u32 = 22;
 const STATE_SELECTED: u32 = 23;
+const STATE_SENSITIVE: u32 = 24;
 const STATE_SHOWING: u32 = 25;
 const STATE_VISIBLE: u32 = 30;
 const STATE_INDETERMINATE: u32 = 32;
@@ -3140,6 +3141,22 @@ async fn list_options(a11y: &SessionA11y, bus: &str, path: &str) -> Vec<ListOpti
     options
 }
 
+/// Whether `option` cannot be chosen: neither enabled nor sensitive (`<option disabled>`, an insensitive GTK item),
+/// where its toolkit says so of options at all (another option of the list is). Chromium chooses it anyway when asked
+/// through AT-SPI, and the page runs its `onchange`.
+async fn option_disabled(a11y: &SessionA11y, options: &[ListOption], option: &ListOption) -> bool {
+    let usable = |states: StateSet| states.has(STATE_ENABLED) || states.has(STATE_SENSITIVE);
+    if usable(a11y.get_states(&option.bus, &option.path).await) {
+        return false;
+    }
+    for other in options.iter().filter(|o| o.ordinal != option.ordinal).take(20) {
+        if usable(a11y.get_states(&other.bus, &other.path).await) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether `option` is the one chosen in `list`: it has the state, and the list says so where it says (a `<select>`).
 async fn option_chosen(a11y: &SessionA11y, list: &NodeData, option: &ListOption) -> bool {
     a11y.get_states(&option.bus, &option.path).await.has(STATE_SELECTED)
@@ -3188,6 +3205,10 @@ pub fn select_option(session: &str, params: &Value) -> Reply {
         if option_chosen(&a11y, &node, option).await {
             reply["method"] = json!("none");
             return Ok(reply);
+        }
+        if option_disabled(&a11y, &options, option).await {
+            let which = if tainted { "that option".to_string() } else { format!("the option {:?}", option.name) };
+            return Err(Failure::new("disabled", format!("{which} is disabled, so it cannot be chosen; nothing was done")));
         }
         let has = |ifaces: &[String], iface: &str| ifaces.iter().any(|i| i == iface);
         let option_ifaces = a11y.get_interfaces(&option.bus, &option.path).await;

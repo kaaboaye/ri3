@@ -87,6 +87,54 @@ def dialogs(mcp):
     mcp.call("i3_command", command=f"[con_id={first}] kill")
 
 
+# Round 4's form (a counter drawn at the top left, a <select>, a text area) and what round 5 needs besides.
+SPINNER = '<div id="spinner" role="progressbar" aria-label="Loading">loading</div>'
+R5_EXTRA = """
+<label>Plan<select id="plan" onchange="document.getElementById('price').value = this.value + ' price'">
+<option>Free</option><option disabled>Pro</option><option>Team</option></select></label>
+<input id="price" aria-label="price" value="Free price" style="width:200px">
+"""
+R5_PAGE = base.FORM_PAGE.replace("<title>form-test</title>", "<title>round5</title>").replace(SPINNER, SPINNER + R5_EXTRA)
+assert R5_EXTRA in R5_PAGE
+
+
+def open_page(mcp, page, title, ready):
+    """Opens `page` in Chromium (a new window of the one running, if any) and gives the window's id."""
+    url = base.serve(page)
+    mcp.call("launch", command=f"chromium --no-sandbox --test-type --no-first-run --force-renderer-accessibility {url}")
+    check(f"Chromium opens {title}", wait_for(lambda: find_win(mcp, contains=title) is not None, 30), True)
+    win = find_win(mcp, contains=title)
+    mcp.call("i3_command", command=f"[con_id={win['id']}] focus")
+    check(f"{title} is in the accessibility tree",
+          mcp.call("wait_for_element", name=ready, timeout=15).get("success"), True)
+    return win["id"]
+
+
+def choices(mcp, chromium):
+    """select_option never chooses a disabled option (<option disabled>): it refuses at once and changes nothing."""
+    print("== choices: a disabled option")
+    t0 = time.monotonic()
+    r = mcp.call("select_option", name="Plan", option="Pro")
+    took = (time.monotonic() - t0) * 1000
+    print(f"     disabled option: {took:.0f} ms {r}")
+    check("select_option of a disabled option: refused with the code disabled", (r.get("success"), r.get("code")),
+          (False, "disabled"))
+    check("at once", took < 500, True)
+    check("the list still shows Free", mcp.call("wait_for_value", name="Plan", equals="Free", timeout=2).get("success"),
+          True)
+    time.sleep(0.3)
+    check("onchange did not run", mcp.call("wait_for_value", name="price", equals="Free price", timeout=1).get("success"),
+          True)
+    r = mcp.call("batch", actions=[
+        {"action": "select_option", "name": "Plan", "option_index": 1},
+    ])
+    check("by index in a batch too", (r.get("success"), r.get("code")), (False, "disabled"))
+    r = mcp.call("select_option", name="Plan", option="Team")
+    check("an enabled option of the same list is chosen", (r.get("success"), r.get("option")), (True, "Team"))
+    check("and its onchange ran", mcp.call("wait_for_value", name="price", equals="Team price", timeout=5).get("success"),
+          True)
+
+
 def arrows(n):
     return [{"action": "key", "text": "Right" if i % 2 else "Left"} for i in range(n)]
 
@@ -152,10 +200,11 @@ def bursts(mcp, chromium):
 
 
 def chromium_sections(mcp):
-    if not any(wanted(s) for s in ("bursts",)):
+    sections = [("choices", choices), ("bursts", bursts)]
+    if not any(wanted(name) for name, _ in sections):
         return
-    chromium = base.open_form(mcp)
-    for name, section in [("bursts", bursts)]:
+    chromium = open_page(mcp, R5_PAGE, "round5", "Go")
+    for name, section in sections:
         if wanted(name):
             section(mcp, chromium)
     mcp.call("i3_command", command=f"[con_id={chromium}] kill")

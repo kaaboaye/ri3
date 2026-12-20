@@ -400,7 +400,8 @@ pub const ACTIONS: &[Action] = &[
     Action {
         name: "select_option",
         description: "Choose an option in a dropdown (<select>, GTK combo box) or list by its name or index, through \
-                      AT-SPI, without opening it; checks that the list then shows it. The list by id or role/name, e.g. \
+                      AT-SPI, without opening it; checks that the list then shows it. A disabled option is refused at \
+                      once with the code disabled, and nothing changes. The list by id or role/name, e.g. \
                       {\"role\": \"combo box\", \"name\": \"Country\", \"option\": \"Poland\"}.",
         params: || {
             let mut p = element_selector();
