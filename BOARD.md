@@ -16,7 +16,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | MCP: the agent that gave the feedback (GPT Astra, 9/10 after round 4) tests round 5; what it finds goes here and is fixed, round after round, until the MCP is the best there is. Left: a burst of more than about 400 keys to a browser always waits 2 s for its picture (`renderer_unconfirmed`) unless the agent waits for the result; 5 ms a key is still an assumption; a pointer move that redraws nothing after a real backlog of acks may hold a picture up to 6 s (as before round 4) | Astra's feedback thread | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
-| **The bar died at a restart** (2026-12-20 07:00, `./update` with the session locked and the monitors off): it drew its clock for the new minute while the new ri3 took over and got "must ack the initial configure before attaching buffer" for its layer surface; ri3 does not start a bar that died again, so the desktop was left without one (brought back by a restart). A race of the handover: whether other roles can lose their app the same way, a deterministic test, and whether a bar that died should be started again | subagent "pasek ginie przy restarcie" (Opus) | reported by `./health` |
 | Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`) and X11 clients (`tests/fuzz/x11_clients.py`) from a buggy or hostile app are done; not yet: a whole X11 → Wayland transfer through INCR and a whole XDND drag. Next: the tests that fail in full runs and pass alone (`a11y` waiting for its xterm in almost every full run, `session`, `fences`, `restart` losing a mark after a crash), so that each merge is not rerun by hand | subagent "niestabilne testy" (Opus) | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -84,6 +83,8 @@ tell the developer what to try, remove the worktree.
   windows after it one place off, so they came back as new ones. Watch whether it happens again.
 - A restart sometimes holds the old picture for a whole second instead of 50 ms (`the desktop is back on the monitors
   after=1.02s`): something did not have its contents in time.
+  Maybe the same cause as the bar that died (2026-12-20): ri3 said Ready before its input devices were open, so windows
+  often came back without a size within `ri3-session`'s second. Watch the log for `the input devices are open after=`.
 - `second_gpu` failed once in the VM: the new GPU could not be read yet when it was announced.
 - e2e `fences` ("a new layout waits again") fails now and then on a busy machine: after a long hold the window counts
   as slow and the next layout no longer waits for it. Passes alone.
@@ -145,6 +146,16 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 The bar died at a restart (07:00, session locked, monitors off): after a restart `ri3-session` gives
+  each window, panel and lock surface of an app that stays its size again and acks it for the app, but waited at most
+  1 s; a surface whose size came later was let go unacked, and the bar's next commit with a buffer was a protocol
+  error. Now such a surface is marked late and `ri3-session` holds back its buffers (and a lock surface's commits)
+  until its size comes; normal windows could have lost their app the same way, a locker would have left a black
+  locked screen. ri3 says Ready only once its input devices are open (that 1 s started too early). Works from the next
+  login: `ri3-session` is not replaced by a restart. And ri3 starts a bar that ended by itself again (at most every 5 s,
+  not after 3 ends in a minute, then a message), unlike i3; a bar taken over from the previous ri3 is started again
+  even when it was killed by hand, as ri3 cannot see how it ended. Tests: e2e `restart-bar`, `bar-ends`, VM
+  `restart_late_bar`.
 - 2026-12-20 X11 clients fuzzed through Xwayland (`tests/fuzz/x11_clients.py`: ICCCM and EWMH properties with
   garbage, map and destroy storms, reused XIDs, override-redirect, client messages, selections): a negative minimum
   size in `WM_NORMAL_HINTS` (smithay fork) and a minimum of `i32::MAX` on a floating window (ri3-tree) panicked ri3;
