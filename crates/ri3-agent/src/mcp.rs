@@ -154,10 +154,12 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                      Use wait_for_window, expect_focus (supports window_id, title, app_id), \
                      wait_for_change (always with a region), wait_for_idle, wait_for_element, wait_for_value and wait_for_state inside \
                      the batch. focus_element and set_text succeed only once the focus is on the element, and fail with \
-                     disabled, not_focusable or focus_unconfirmed without a key sent. Input goes at the pace of the app, \
+                     disabled, not_focusable or focus_unconfirmed without a key sent; set_text then checks the field \
+                     shows the text (else text_unconfirmed). Input goes at the pace of the app, \
                      typing right after a shortcut into a browser (Ctrl+L) waits until it acted on it, and Return right \
-                     after typing waits until a dialog is ready for it, and in a browser until its text field shows the \
-                     text (else text_unconfirmed, no Return). Screenshots report input_acked, settled, settle_reason (when unsettled) and waited_ms; \
+                     after typing waits until a dialog is ready for it, and in a browser until its text field shows \
+                     exactly what it had with the text in place of its selection, or what set_text set (else \
+                     text_unconfirmed, no Return: maxlength, a page that stops keys). Screenshots report input_acked, settled, settle_reason (when unsettled) and waited_ms; \
                      settled: true only with confidence: typed text is checked in the browser field, and other keys \
                      into a browser, whose renderer may still be busy with them, count as taken 5 ms a key later: the \
                      picture (and wait_for_idle) waits for that up to 2 s, else says renderer_unconfirmed. A wait for \

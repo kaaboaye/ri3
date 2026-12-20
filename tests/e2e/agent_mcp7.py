@@ -11,6 +11,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agent_mcp4 as base  # noqa: E402
+import agent_mcp5 as r5  # noqa: E402
 from agent_mcp4 import Mcp, check, find_win, read, wait_for, wanted  # noqa: E402
 
 SESSION = "agent-mcp7"
@@ -135,6 +136,122 @@ def wtype_x11(_mcp):
         app.wait(5)
 
 
+# Astra's form of round 6: fields whose Enter is counted, one with maxlength, one whose page stops every other key, one
+# that takes everything, and one that formats a phone number.
+ENTER_PAGE = """<!doctype html><meta charset=utf-8><title>enter-test 0</title>
+<body style="font:16px sans-serif">
+<p>Enters: <span id=count>0</span></p>
+<p><input aria-label="limited" maxlength="12" style="width:300px"></p>
+<p><input aria-label="blocked" value="kept" style="width:300px"
+   onkeydown="if (event.key !== 'Enter') event.preventDefault()"></p>
+<p><input aria-label="free" style="width:300px"></p>
+<p><input aria-label="phone" style="width:300px"
+   oninput="var d = this.value.replace(/\\D/g, '').slice(0, 10);
+            this.value = d.length > 6 ? '(' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6) : d"></p>
+<script>
+document.addEventListener('keydown', function (e) {
+  if (e.key !== 'Enter') return;
+  var c = document.getElementById('count');
+  c.textContent = String(+c.textContent + 1);
+  document.title = 'enter-test ' + c.textContent;
+});
+</script>"""
+
+
+def enter(mcp):
+    """Return after text checks that the field shows exactly what it has to (round 6: set_text past maxlength and into
+    a field whose page stops the keys let Enter through, and in a full field with maxlength=12 typing 123 or 012 let it
+    through, as the field still contained them). set_text checks the field shows its text."""
+    print("== enter: Return after type and set_text into fields that do not take all of it")
+    win = r5.open_page(mcp, ENTER_PAGE, "enter-test", "limited")
+    enters = {"n": 0}
+
+    def no_enter(what):
+        time.sleep(0.3)
+        check(f"{what}: no Enter", base.title_of(mcp, win), f"enter-test {enters['n']} - Chromium")
+
+    def one_enter(what):
+        enters["n"] += 1
+        want = f"enter-test {enters['n']} - Chromium"
+        check(f"{what}: Enter", wait_for(lambda: base.title_of(mcp, win) == want, 5) or base.title_of(mcp, win), True)
+
+    def focus_end(name):
+        r = mcp.call("batch", screenshot=False, actions=[
+            {"action": "focus_element", "name": name, "document": True}, {"action": "key", "text": "End"}])
+        check(f"focus {name}", r.get("success"), True)
+
+    # type: as in round 6.
+    focus_end("limited")
+    r = mcp.call("batch", screenshot=False, actions=[{"action": "type", "text": "1234567890123"},
+                                                     {"action": "key", "text": "Return"}])
+    check("type past maxlength, Return: text_unconfirmed", (r.get("code"), r.get("failed_at")), ("text_unconfirmed", 1))
+    no_enter("type past maxlength")
+    focus_end("blocked")
+    r = mcp.call("batch", screenshot=False, actions=[{"action": "type", "text": "abc"}, {"action": "key", "text": "Return"}])
+    check("type into a field that stops keys, Return: text_unconfirmed", r.get("code"), "text_unconfirmed")
+    no_enter("type into the blocked field")
+
+    # set_text past maxlength and into the blocked field: refused, and Return after it too.
+    for name, text in (("limited", "abcdefghijklmnop"), ("blocked", "xyz")):
+        r = mcp.call("set_text", name=name, text=text, document=True)
+        print(f"     set_text {name}: {r}")
+        check(f"set_text into {name}: text_unconfirmed", (r.get("success"), r.get("code")), (False, "text_unconfirmed"))
+        r = mcp.call("key", text="Return")
+        check(f"Return after set_text into {name}: text_unconfirmed", r.get("code"), "text_unconfirmed")
+        no_enter(f"set_text into {name}")
+        r = mcp.call("batch", screenshot=False, actions=[{"action": "set_text", "name": name, "text": text,
+                                                          "document": True}, {"action": "key", "text": "Return"}])
+        check(f"in a batch: stops at set_text into {name}", (r.get("code"), r.get("failed_at")), ("text_unconfirmed", 0))
+        no_enter(f"batch set_text into {name}")
+
+    # A full field: what is typed is dropped, whatever it is.
+    r = mcp.call("set_text", name="limited", text="123456789012", document=True)
+    check("set_text 12 characters into the limited field", r.get("success"), True)
+    for more in ("999", "123", "012"):
+        focus_end("limited")
+        r = mcp.call("batch", screenshot=False, actions=[{"action": "type", "text": more},
+                                                         {"action": "key", "text": "Return"}])
+        check(f"type {more} into the full field, Return: text_unconfirmed", (r.get("code"), r.get("failed_at")),
+              ("text_unconfirmed", 1))
+        no_enter(f"{more} into the full field")
+        r = mcp.call("type", text=more + "\n")
+        check(f"{more} with a line end: text_unconfirmed", r.get("code"), "text_unconfirmed")
+        r = mcp.call("key", text="Return")
+        check(f"and Return after that: text_unconfirmed", r.get("code"), "text_unconfirmed")
+        no_enter(f"{more} with a line end into the full field")
+
+    # What fields take goes on as before.
+    r = mcp.call("set_text", name="free", text="Zażółć 123", document=True)
+    check("set_text into the free field", (r.get("success"), r.get("verified")), (True, None))
+    r = mcp.call("key", text="Return")
+    check("Return after it", r.get("success"), True)
+    one_enter("set_text into the free field")
+    focus_end("free")
+    r = mcp.call("batch", screenshot=False, actions=[{"action": "type", "text": " ok"}, {"action": "type", "text": "!"},
+                                                     {"action": "key", "text": "Return"}])
+    check("type twice and Return into the free field", (r.get("success"), r.get("code")), (True, None))
+    one_enter("type into the free field")
+    check("which has it all", mcp.call("wait_for_value", name="free", equals="Zażółć 123 ok!", timeout=5).get("success"),
+          True)
+    r = mcp.call("batch", screenshot=False, actions=[
+        {"action": "focus_element", "name": "free", "document": True}, {"action": "key", "text": "ctrl+a"},
+        {"action": "type", "text": "new\n"}])
+    check("over a selection with a line end", (r.get("success"), r.get("code")), (True, None))
+    one_enter("over a selection")
+    r = mcp.call("set_text", name="phone", text="1234567890", document=True)
+    check("set_text into the phone field, which formats it", (r.get("success"), r.get("code")), (True, None))
+    focus_end("phone")
+    r = mcp.call("batch", screenshot=False, actions=[{"action": "key", "text": "ctrl+a"},
+                                                     {"action": "type", "text": "9876543210"},
+                                                     {"action": "key", "text": "Return"}])
+    check("type into the phone field and Return", (r.get("success"), r.get("code")), (True, None))
+    one_enter("the phone field")
+    r = mcp.call("set_text", name="limited", text="abcdefghijklmnop", document=True, verify=False)
+    check("set_text with verify: false", (r.get("success"), r.get("code")), (True, None))
+    mcp.call("i3_command", command=f"[con_id={win}] kill")
+    wait_for(lambda: find_win(mcp, contains="enter-test") is None, 10)
+
+
 def main():
     mcp = Mcp()
     try:
@@ -142,7 +259,7 @@ def main():
         check("session starts", started.get("success"), True)
         if not started.get("success"):
             return
-        for name, section in [("x11_unicode", x11_unicode), ("wtype_x11", wtype_x11)]:
+        for name, section in [("x11_unicode", x11_unicode), ("wtype_x11", wtype_x11), ("enter", enter)]:
             if wanted(name):
                 try:
                     t0 = time.monotonic()

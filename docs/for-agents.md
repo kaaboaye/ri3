@@ -109,8 +109,12 @@ step in. It looks the same to you whatever they do with that window, also while 
   window's frame and text-input cadence). Put it before a key that submits something an app checks in the background, or
   after opening a heavy dialog. Return right after `type` (a `key` Return or a line end at the end of the text) does
   that on its own in dialogs: GTK's file chooser ignores Return for ~0.2 s after a name was typed. In a browser it waits
-  until the text field with the focus shows what was typed (at most 2 s); if it does not, Return is not pressed and it
-  fails with `text_unconfirmed`, as the keys went elsewhere or the field changed them: look, and type it again. After
+  until the text field with the focus shows exactly what it should then (at most 2 s): what it had before with the text
+  in place of its selection or at its text cursor, or what `set_text` set (a field that formats what it takes, like a
+  phone number, counts by its letters and digits, and a suggestion the address bar completes after the text, selected,
+  is fine). If it does not, Return is not pressed and it fails with `text_unconfirmed`: the keys went elsewhere, or the
+  field did not take all of them (`maxlength`, a page that stops keys) or changed them. A full field that dropped
+  `123` does not count as showing it because it has `123` already. Look, and type it again. After
   many keys into a browser it also waits for its renderer as a picture does (below, at most 2 s); if that was not enough
   it says `"renderer_unconfirmed": true`, and the next picture does too.
 - A browser gives a key to its page first and acts on a shortcut of its own (Ctrl+L, Ctrl+T, Ctrl+F) only once the page
@@ -156,7 +160,11 @@ step in. It looks the same to you whatever they do with that window, also while 
   where it has to type, go on only once the accessibility tree shows the focus on that element: a disabled one is
   refused with `disabled` (also by `click_element` and `select_option`), one that takes no focus with `not_focusable`,
   and one whose focus does not show within a second with `focus_unconfirmed`. No key is sent then, so a `type` after
-  `focus_element` in a batch never goes into another field. `select_option` chooses an
+  `focus_element` in a batch never goes into another field. `set_text` then checks that the field shows the text (a few
+  milliseconds; formatted counts by letters and digits) and fails with `text_unconfirmed` where it does not, also past
+  `maxlength` or where the page stops the keys, and Return right after it is refused then as well; where the field's
+  text cannot be read it says `"verified": false`, and `"verify": false` skips the check (a field that shows what it
+  takes differently, like a date picker). `select_option` chooses an
   option of a dropdown (`<select>`, a GTK combo box) or list by `option` (its name) or `option_index`, without opening
   it, and checks that the list shows it; a disabled option (`<option disabled>`) is refused at once with `disabled`,
   and nothing changes. `scroll_into_view` scrolls until an element is on the screen and gives its
@@ -253,8 +261,8 @@ step in. It looks the same to you whatever they do with that window, also while 
   run); `ambiguous_window`; `x11_unsupported` (no secret into an X11 window, or characters the layout lacks into one
   that cannot confirm keys; nothing was typed); `not_editable`; `not_password_field`; `not_focused`; `disabled` (an
   element or an option that is disabled; nothing was done); `not_focusable` and `focus_unconfirmed` (the element did not
-  take the focus; no key was sent); `text_unconfirmed` (Return after typing was not pressed: the browser's field does not
-  show the text); `secret_protected`
+  take the focus; no key was sent); `text_unconfirmed` (the field does not show what was typed or set: `set_text`, or
+  Return after them, which was not pressed); `secret_protected`
   (`elements`, `wait_for_element`, or `wait_for_value` on a secret-protected window or password field); `timeout`; `session_stopping`; `no_ri3`; `failed` for
   anything else.
 

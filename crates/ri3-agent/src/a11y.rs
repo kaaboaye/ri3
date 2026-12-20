@@ -2352,9 +2352,67 @@ pub fn focus_element(session: &str, params: &Value) -> Reply {
     })
 }
 
+/// How long `set_text` waits for the field to show the text, at most (Chromium's renderer takes typed text a while
+/// after its browser process), and how long a field that shows something else may stay so before it counts as having
+/// taken what it is going to.
+const SET_PATIENCE: Duration = Duration::from_secs(2);
+const SET_STILL: Duration = Duration::from_millis(300);
+
+thread_local! {
+    /// What the field of the last `set_text` has to show, also where it did not: Return right after it checks it (see
+    /// `actions::submit_guard`). Taken by `actions::run`.
+    pub static SET_EXPECTATION: std::cell::RefCell<Option<FieldExpectation>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Waits until the field shows what `set_text` set (see [`shows_expected`]). `Ok(false)` where its text cannot be read;
+/// `text_unconfirmed` where it shows something else (round 6: past `maxlength` or into a page that stops the keys, it
+/// said it succeeded, and Return then submitted the field as it was).
+async fn verify_set(a11y: &mut SessionA11y, expected: &FieldExpectation) -> Result<bool, Failure> {
+    let (bus, path) = &expected.element;
+    let started = Instant::now();
+    a11y.deadline = a11y.deadline.max(started + SET_PATIENCE + Duration::from_millis(500));
+    let mut last: Option<(String, Instant)> = None;
+    loop {
+        let Some((text, selection)) = field_text(a11y, bus, path).await else { return Ok(false) };
+        if shows_expected(&text, selection, expected) {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        let since = match &last {
+            Some((before, since)) if *before == text => *since,
+            _ => now,
+        };
+        if now.duration_since(since) >= SET_STILL || now.duration_since(started) >= SET_PATIENCE {
+            return Err(Failure::new(
+                "text_unconfirmed",
+                format!(
+                    "the field did not take the text: it has {} characters where the text has {} (maxlength, a page that \
+                     stops or changes keys); look with elements, or pass verify: false for a field that shows what it \
+                     takes differently",
+                    text.chars().count(),
+                    expected.value.chars().count()
+                ),
+            ));
+        }
+        last = Some((text, since));
+        std::thread::sleep(CONFIRM_POLL);
+    }
+}
+
+/// `set_text`'s reply once the field shows the text (unless not to be checked: `expected` is `None`).
+async fn set_verified(a11y: &mut SessionA11y, expected: Option<&FieldExpectation>, mut reply: Value) -> Reply {
+    let Some(expected) = expected else { return Ok(reply) };
+    SET_EXPECTATION.set(Some(expected.clone()));
+    if !verify_set(a11y, expected).await? {
+        reply["verified"] = json!(false);
+    }
+    Ok(reply)
+}
+
 /// Sets text in an editable field via AT-SPI `EditableText.SetTextContents` (falling back to focus + select-all + type
-/// for toolkits like Chromium that do not implement `EditableText`). Refuses password fields so secrets always go
-/// through `type` with `from_command`.
+/// for toolkits like Chromium that do not implement `EditableText`), and checks the field shows it (unless `verify`
+/// is false; `"verified": false` where its text cannot be read). Refuses password fields so secrets always go through
+/// `type` with `from_command`.
 pub fn set_text(session: &str, params: &Value) -> Reply {
     let Some(text) = params["text"].as_str() else {
         return Err(Failure::from("set_text needs text"));
@@ -2387,8 +2445,18 @@ pub fn set_text(session: &str, params: &Value) -> Reply {
             json!({ "id": node.id, "role": node.role, "name": node.name, "rect": node.rect })
         };
 
+        let verify = params["verify"] != false;
+        let expected = FieldExpectation {
+            element: (node.bus.clone(), node.path.clone()),
+            value: text.to_string(),
+            before: None,
+            caret: text.chars().count(),
+        };
+        let expected = verify.then_some(&expected);
+
         if has_editable_iface && let Ok(true) = a11y.set_text_contents(&node.bus, &node.path, text).await {
-            return Ok(json!({ "success": true, "method": "editable_text", "element": summary }));
+            let reply = json!({ "success": true, "method": "editable_text", "element": summary });
+            return set_verified(&mut a11y, expected, reply).await;
         }
 
         // Fallback for toolkits without EditableText (such as Chromium web inputs): focus, and only once the tree shows
@@ -2417,7 +2485,7 @@ pub fn set_text(session: &str, params: &Value) -> Reply {
                 return Ok(typed);
             }
         }
-        Ok(json!({ "success": true, "method": "type", "element": summary }))
+        set_verified(&mut a11y, expected, json!({ "success": true, "method": "type", "element": summary })).await
     })
 }
 
@@ -4227,6 +4295,135 @@ fn shows_typed(text: &str, typed: &str) -> bool {
     !wanted.is_empty() && plain(text).contains(&wanted)
 }
 
+/// What a text field has to show before Return submits it (see `actions::submit_guard`): its whole text, as it was
+/// before the text was typed with that put in place of its selection, or as `set_text` set it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldExpectation {
+    /// The field, as AT-SPI bus name and object path: in another field nothing is known about the text before.
+    pub element: (String, String),
+    pub value: String,
+    /// What it had before, where known: a field that formats what it takes has to have changed at least.
+    pub before: Option<String>,
+    /// Where the text cursor is then, in characters.
+    pub caret: usize,
+}
+
+impl FieldExpectation {
+    /// The field once it took `typed` (without line ends or tabs) after this.
+    pub fn then(&self, typed: &str) -> FieldExpectation {
+        let mut value: Vec<char> = self.value.chars().collect();
+        let caret = self.caret.min(value.len());
+        value.splice(caret..caret, typed.chars());
+        FieldExpectation {
+            element: self.element.clone(),
+            value: value.into_iter().collect(),
+            before: self.before.clone(),
+            caret: caret + typed.chars().count(),
+        }
+    }
+}
+
+/// A browser's text field with the focus, before something is typed into it: with nothing typed yet, it is what it
+/// has, with the text cursor where the selection starts (typing replaces the selection).
+pub struct FieldSnapshot {
+    expectation: FieldExpectation,
+    selected: usize,
+}
+
+impl FieldSnapshot {
+    /// The field once it took `typed` (without line ends or tabs).
+    pub fn typed(&self, typed: &str) -> FieldExpectation {
+        let mut value: Vec<char> = self.expectation.value.chars().collect();
+        let start = self.expectation.caret.min(value.len());
+        let end = (start + self.selected).min(value.len());
+        value.splice(start..end, typed.chars());
+        FieldExpectation {
+            element: self.expectation.element.clone(),
+            value: value.into_iter().collect(),
+            before: Some(self.expectation.value.clone()),
+            caret: start + typed.chars().count(),
+        }
+    }
+}
+
+/// Whether a text field that has `text` (and maybe a selection in it) shows `expected`: exactly; or, where the field
+/// formats what it takes (a phone number `(123) 456-7890` from `1234567890`), with the same letters and digits, if it
+/// changed at all (a full field that dropped `!!!` did not); or with a suggestion completed after it, selected (the
+/// address bar).
+fn shows_expected(text: &str, selection: Option<(usize, usize)>, expected: &FieldExpectation) -> bool {
+    if text == expected.value {
+        return true;
+    }
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    if plain(text) == plain(&expected.value) && expected.before.as_deref() != Some(text) {
+        return true;
+    }
+    match selection {
+        Some((start, end)) if start < end && end == text.chars().count() => {
+            text.chars().take(start).collect::<String>() == expected.value
+        }
+        _ => false,
+    }
+}
+
+/// The text of a text field, and its selection: `None` if it has none or it cannot be told (see
+/// [`BrowserFieldBaseline::unsure_selection`]). `None` for a text too large to read.
+async fn field_text(a11y: &SessionA11y, bus: &str, path: &str) -> Option<(String, Option<(usize, usize)>)> {
+    let count = a11y.get_character_count(bus, path).await?;
+    if !(0..=MAX_REPLY as i32).contains(&count) {
+        return None;
+    }
+    let text: String = a11y.call(bus, path, IFACE_TEXT, "GetText", &(0i32, count)).await?;
+    let text = text.replace('\u{fffc}', "");
+    let selection = a11y.text_selection(bus, path).await.filter(|(start, end)| start < end);
+    let selection = selection.filter(|_| !text.chars().any(|c| u32::from(c) > 0xFFFF));
+    Some((text, selection))
+}
+
+/// The browser's text field with the focus, before typing into it (see [`FieldSnapshot`]). `None` where Return after
+/// typing is not checked (see [`browser_field_shows`]), or where what it has cannot be read for sure: a selection in a
+/// text with characters beyond U+FFFF, whose ends Chromium gives wrongly.
+pub fn browser_field_snapshot(session: &str) -> Option<FieldSnapshot> {
+    zbus::block_on(async {
+        let mut a11y = SessionA11y::connect_with_budget(session, false, VERIFY_DEADLINE, CALL_TIMEOUT).await.ok()?;
+        let (window, bus, path) = browser_text_field(&mut a11y).await?;
+        let _ = window;
+        let count = a11y.get_character_count(&bus, &path).await?;
+        if !(0..=MAX_REPLY as i32).contains(&count) {
+            return None;
+        }
+        let text: String = a11y.call(&bus, &path, IFACE_TEXT, "GetText", &(0i32, count)).await?;
+        let text = text.replace('\u{fffc}', "");
+        let (start, end) = a11y.text_selection(&bus, &path).await?;
+        if start < end && text.chars().any(|c| u32::from(c) > 0xFFFF) {
+            return None;
+        }
+        Some(FieldSnapshot {
+            expectation: FieldExpectation { element: (bus, path), value: text, before: None, caret: start },
+            selected: end.saturating_sub(start),
+        })
+    })
+}
+
+/// The window with the focus if it is a browser's (and no secret was typed into it), and its text field with the focus
+/// (not a password field).
+async fn browser_text_field(a11y: &mut SessionA11y) -> Option<(WindowInfo, String, String)> {
+    let window = a11y.windows.iter().find(|w| w.focused).cloned()?;
+    if !crate::domain::is_browser_app_id(window.app_id.as_deref())
+        || !a11y.guards_of(&window).is_empty()
+        || !guards_of(&a11y.retired, &a11y.windows, window.id).is_empty()
+    {
+        return None;
+    }
+    let Ok(Some((fbus, fpath, _))) = a11y.frame_for_window(&window).await else { return None };
+    let (bus, path) = browser_focus(a11y, &fbus, &fpath).await?;
+    let role = a11y.get_role_name(&bus, &path).await.unwrap_or_default();
+    let states = a11y.get_states(&bus, &path).await;
+    let ifaces = a11y.get_interfaces(&bus, &path).await;
+    let field = (states.is_editable() || is_editable_role(&role)) && ifaces.iter().any(|i| i == IFACE_TEXT);
+    (field && role != "password text").then_some((window, bus, path))
+}
+
 /// The element with the keyboard focus in a browser's window: one of its own controls (the address bar) before one in
 /// its page, as the page keeps the state `focused` on its field while the address bar has the focus.
 async fn browser_focus(a11y: &SessionA11y, bus: &str, path: &str) -> Option<(String, String)> {
@@ -4267,10 +4464,19 @@ async fn browser_focus(a11y: &SessionA11y, bus: &str, path: &str) -> Option<(Str
 }
 
 /// Before Return right after typing into a browser (see `actions::submit_guard`): waits until the text field with the
-/// focus shows `typed`, at most `patience`. Fails with `text_unconfirmed` if it does not: the keys went elsewhere, and
-/// Return would submit what the field has. Does not look (and does not fail) where the focus is not in a text field
-/// (keys a page takes itself), in a password field, in a window a secret was typed into, or without an accessibility tree.
-pub fn browser_field_shows(session: &str, typed: &str, patience: Duration) -> Result<(), Failure> {
+/// focus shows `typed`, at most `patience`. Where what the field has to show is known (`expected`: what it had before
+/// with `typed` in place of its selection, or what `set_text` set), it has to show exactly that (round 6: a full field
+/// with `maxlength` that dropped `123` still contained `123`, and Return submitted it), else what was typed has to be
+/// in it. Fails with `text_unconfirmed` if it does not: the keys went elsewhere, or the field did not take or changed
+/// them, and Return would submit what the field has. Does not look (and does not fail) where the focus is not in a text
+/// field (keys a page takes itself), in a password field, in a window a secret was typed into, or without an
+/// accessibility tree.
+pub fn browser_field_shows(
+    session: &str,
+    typed: &str,
+    expected: Option<&FieldExpectation>,
+    patience: Duration,
+) -> Result<(), Failure> {
     zbus::block_on(async {
         let Ok(mut a11y) = SessionA11y::connect_with_budget(session, false, patience + VERIFY_DEADLINE, CALL_TIMEOUT).await
         else {
@@ -4299,13 +4505,14 @@ pub fn browser_field_shows(session: &str, typed: &str, patience: Duration) -> Re
                 let field = (states.is_editable() || is_editable_role(&role)) && ifaces.iter().any(|i| i == IFACE_TEXT);
                 if field {
                     seen_field = true;
-                    let count = a11y.get_character_count(&bus, &path).await.unwrap_or(0).clamp(0, MAX_REPLY as i32);
                     // A text too large to read (or no answer) cannot be checked: Return goes as before.
-                    let Some(text) = a11y.call::<_, String>(&bus, &path, IFACE_TEXT, "GetText", &(0i32, count)).await
-                    else {
-                        return Ok(());
+                    let Some((text, selection)) = field_text(&a11y, &bus, &path).await else { return Ok(()) };
+                    // What was known before is of that field only.
+                    let shows = match expected.filter(|e| e.element == (bus.clone(), path.clone())) {
+                        Some(expected) => shows_expected(&text, selection, expected),
+                        None => shows_typed(&text, typed),
                     };
-                    if shows_typed(&text.replace('\u{fffc}', ""), typed) {
+                    if shows {
                         return Ok(());
                     }
                 }
@@ -4322,9 +4529,10 @@ pub fn browser_field_shows(session: &str, typed: &str, patience: Duration) -> Re
         Err(Failure::new(
             "text_unconfirmed",
             format!(
-                "Return was not pressed: the browser's text field with the focus did not show what was typed within {} s, \
-                 so the keys went elsewhere (after a shortcut like Ctrl+L, maybe into the page) or the field changed \
-                 them; look with elements or a screenshot, type it again, or wait for it with wait_for_value",
+                "Return was not pressed: the browser's text field with the focus did not show what was typed or set \
+                 within {} s, so the keys went elsewhere (after a shortcut like Ctrl+L, maybe into the page), or the field \
+                 did not take all of it (maxlength, a page that stops keys) or changed it; look with elements or a \
+                 screenshot, type it again, or wait for it with wait_for_value",
                 patience.as_secs_f64()
             ),
         ))
@@ -4655,6 +4863,44 @@ fn static_code(code: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot(text: &str, start: usize, selected: usize) -> FieldSnapshot {
+        let element = (":1.5".to_string(), "/a".to_string());
+        FieldSnapshot { expectation: FieldExpectation { element, value: text.into(), before: None, caret: start }, selected }
+    }
+
+    #[test]
+    fn what_a_field_has_to_show_after_typing() {
+        // Appended at the text cursor, in place of a selection, and after text typed before.
+        assert_eq!(snapshot("123456789012", 12, 0).typed("123").value, "123456789012123");
+        assert_eq!(snapshot("https://old.example/", 0, 20).typed("https://new.example/").value, "https://new.example/");
+        assert_eq!(snapshot("Zażółć", 2, 2).typed("XY").value, "ZaXYłć");
+        let typed = snapshot("ab", 1, 0).typed("ż");
+        assert_eq!((typed.value.as_str(), typed.caret, typed.before.as_deref()), ("ażb", 2, Some("ab")));
+        assert_eq!(typed.then("ó").value, "ażób");
+    }
+
+    #[test]
+    fn a_field_shows_what_it_has_to_exactly() {
+        // Round 6: a full field with maxlength=12 contains 123 and 012 after they were dropped.
+        let full = snapshot("123456789012", 12, 0);
+        for more in ["999", "123", "012", "!!!"] {
+            assert!(!shows_expected("123456789012", None, &full.typed(more)), "{more}");
+        }
+        assert!(shows_expected("123456789012", None, &snapshot("12345678901", 11, 0).typed("2")));
+        // A field that formats what it takes, once it changed.
+        assert!(shows_expected("(123) 456-7890", None, &snapshot("", 0, 0).typed("1234567890")));
+        // An address bar that completes what was typed, selected after it.
+        let typed = snapshot("https://old.example/", 0, 20).typed("exam");
+        assert!(shows_expected("example.com", Some((4, 11)), &typed));
+        assert!(!shows_expected("example.com", None, &typed));
+        assert!(!shows_expected("an example.com", Some((7, 14)), &typed));
+        // What set_text set: exactly, or formatted.
+        let set = FieldExpectation { element: (":1.5".into(), "/a".into()), value: "abc".into(), before: None, caret: 3 };
+        assert!(shows_expected("abc", None, &set));
+        assert!(!shows_expected("ab", None, &set));
+        assert!(!shows_expected("kept", None, &set));
+    }
 
     #[test]
     fn element_ids_round_trip() {
