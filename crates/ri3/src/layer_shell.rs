@@ -147,10 +147,8 @@ impl Ri3 {
 
     /// Whether a fullscreen window covers `output` (which hides top layer surfaces).
     fn fullscreen_on(&self, output: &Output) -> bool {
-        self.tree
-            .output_by_name(&output.name())
-            .and_then(|o| self.tree.visible_workspace(o))
-            .is_some_and(|ws| self.tree.fullscreen_covering(ws).is_some())
+        // As the layout on the screen has it, which hides the top layer (`render`), not the tree that may be ahead of it.
+        self.layouts.current().output(crate::outputs::output_name(output)).is_some_and(|o| o.fullscreen)
     }
 
     /// Each output's area outside the layer surfaces' exclusive zones, for the tree to tile into.

@@ -314,7 +314,7 @@ impl Tree {
             // Focus the moved container from the old workspace so the switch sends the right events.
             self.focus(con, owner);
             if let Some(old) = old_ws.filter(|&w| self.exists(w)) {
-                self.focused.insert(owner.clone(), old);
+                self.set_focused(owner, old);
             }
             self.show_workspace(ws, owner);
             self.focus(con, owner);

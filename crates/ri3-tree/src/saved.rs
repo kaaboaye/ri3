@@ -98,6 +98,7 @@ impl Tree {
         self.focused = saved.focused.into_iter().collect();
         self.previous_workspace = saved.previous_workspace.into_iter().collect();
         self.urgency_clock = saved.urgency_clock;
+        self.generation += 1;
         for window in self.all_windows() {
             self.skip_matching_rules(window);
         }

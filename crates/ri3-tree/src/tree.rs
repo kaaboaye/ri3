@@ -31,6 +31,10 @@ pub struct Tree {
     pub(crate) pending_effects: Vec<Effect>,
     /// The user's focused window as last announced with a `window::focus` event.
     announced_focus: Option<(ConId, Option<WindowId>)>,
+    /// Counts changes to the containers and the focus, so that [`Tree::announce_focus`], which runs at every turn of the
+    /// compositor's event loop, looks at the tree only when something changed since it last did.
+    pub(crate) generation: u64,
+    focus_announced_at: u64,
     /// Pointer position for the user (fast path without hashing) and per agent owner, for `move position mouse`.
     pub(crate) user_pointer: Option<(i32, i32)>,
     pub(crate) pointers: HashMap<Owner, (i32, i32)>,
@@ -54,6 +58,8 @@ impl Tree {
             event_mask: u32::MAX,
             pending_effects: Vec::new(),
             announced_focus: None,
+            generation: 0,
+            focus_announced_at: 0,
             user_pointer: None,
             pointers: HashMap::new(),
             urgency_clock: 0,
@@ -85,6 +91,7 @@ impl Tree {
     }
 
     pub fn get_mut(&mut self, id: ConId) -> &mut Con {
+        self.generation += 1;
         self.cons.get_mut(&id).unwrap_or_else(|| panic!("no container {id:?}"))
     }
 
@@ -103,11 +110,13 @@ impl Tree {
         self.next_id += 1;
         let mut con = Con::new(id, kind);
         con.border_style = self.settings.default_border;
+        self.generation += 1;
         self.cons.insert(id, con);
         id
     }
 
     pub(crate) fn free(&mut self, id: ConId) {
+        self.generation += 1;
         self.cons.remove(&id);
     }
 
@@ -392,6 +401,12 @@ impl Tree {
     /// `con_focus`) and clears its urgency. Which workspace an output shows is not a focus matter (i3 tracks
     /// it separately), so the workspace order of an output's content container is left alone; see
     /// [`Tree::show_workspace`].
+    /// Makes `con` what `owner` has focused, without touching the focus stacks (see [`Tree::focus`]).
+    pub(crate) fn set_focused(&mut self, owner: &Owner, con: ConId) {
+        self.generation += 1;
+        self.focused.insert(owner.clone(), con);
+    }
+
     pub fn focus(&mut self, con: ConId, owner: &Owner) {
         if self.get(con).kind == ConKind::Dockarea || self.is_dock(con) {
             return;
@@ -405,7 +420,7 @@ impl Tree {
             }
             child = parent;
         }
-        self.focused.insert(owner.clone(), con);
+        self.set_focused(owner, con);
         if self.get(con).urgent && self.get(con).is_leaf() {
             self.set_urgent(con, false);
         }
@@ -1226,6 +1241,11 @@ impl Tree {
     /// Sends a `window::focus` event when the user's focused window changed since the last one (i3 does this
     /// when it pushes focus to X11 after a change, skipping unmapped/fullscreen-covered containers).
     pub(crate) fn announce_focus(&mut self) {
+        // Its outcome depends on the containers and the focus alone: unchanged, it would announce nothing.
+        if self.focus_announced_at == self.generation {
+            return;
+        }
+        self.focus_announced_at = self.generation;
         let focused = self.focused(&Owner::User);
         if focused.is_some_and(|f| self.is_hidden_for_focus(f)) {
             self.announced_focus = None;
