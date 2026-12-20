@@ -140,7 +140,7 @@ tell the developer what to try, remove the worktree.
 ## Done lately
 
 - 2026-12-20 ri3 against the real i3 on random commands and windows (`tests/fuzz/i3diff.py`, seeds 1–3600: 2396 the
-  same to the end, 1202 up to an allowed difference, each with the line of i3 that explains it): 32 differences fixed,
+  same to the end, 1202 up to an allowed difference, each with the line of i3 that explains it): over 30 differences fixed,
   among them a panic when a tab closed while its layout waited, a dialog of a window in the scratchpad that opened in
   the hidden scratchpad, an X11 dialog shown again that crept down by its titlebar, `window::focus` and `mode` events
   in i3's order, `for_window` rules that match a title set after the window opened, gaps of a workspace named by number,
