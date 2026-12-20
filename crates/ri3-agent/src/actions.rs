@@ -535,7 +535,7 @@ pub const ACTIONS: &[Action] = &[
             "zoom": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "end with this region at full resolution instead" },
             "settle": settle_param(),
             "compact": { "type": "boolean", "description": "default true: results without plain successes of input actions and of expect_focus, wait_for_change, wait_for_idle and i3_command; counts, inspection/wait results, errors and skipped steps stay. false: every step" },
-            "timings": { "type": "boolean", "description": "default false: also timings, how long each step took ({index, action, ms}, skipped ones too) and the picture or the wait for the apps at the end ({action: \"screenshot\"|\"zoom\"|\"sync\", ms})" },
+            "timings": { "enum": [true, false, "summary"], "description": "default false: also timings; true: how long each step took ({index, action, ms}, skipped ones too) and the picture or the wait for the apps at the end ({action: \"screenshot\"|\"zoom\"|\"sync\", ms}); \"summary\" for many steps: {steps, by_action: {ACTION: {count, ms}}, slowest: the 5 slowest steps, end: the picture or wait at the end}" },
             "target_window_id": { "type": "integer", "description": "strictly pin the whole batch (keyboard focus and pointer coordinates) to this window id; fails with focus_changed or window_gone if focus or pointer targets move elsewhere" },
             "allow_dialogs": { "type": "boolean", "description": "with target_window_id: allow focus and pointer actions on a dialog of that window (of its process, transient for it, also through another dialog; not a dialog of another window of the app) without failing with focus_changed (default false); accessibility actions then go to whichever of the two has the focus, never the window behind the dialog" },
         }),
@@ -1661,7 +1661,52 @@ struct BatchConfig {
     pinned_id: Option<u64>,
     allow_dialogs: bool,
     compact: bool,
-    timings: bool,
+    timings: Timings,
+}
+
+/// What a batch says about how long its steps took (`timings`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Timings {
+    Off,
+    /// Each step (`true`).
+    Steps,
+    /// Sums by action and the slowest steps (`"summary"`): 5000 keys gave 5003 records, nearly 200 KB (round 7).
+    Summary,
+}
+
+/// How many of the slowest steps a summary names.
+const SLOWEST: usize = 5;
+
+/// `timings` of a batch: each step (`index`, `action`, `ms`) and what came at its end (`end`, an action and `ms`), as
+/// a list or summed up.
+fn timings_reply(mode: Timings, steps: &[(usize, &str, f64)], end: Option<(&str, f64)>) -> Value {
+    if mode == Timings::Steps {
+        let mut list: Vec<Value> =
+            steps.iter().map(|&(index, action, ms)| json!({ "index": index, "action": action, "ms": ms })).collect();
+        list.extend(end.map(|(action, ms)| json!({ "action": action, "ms": ms })));
+        return json!(list);
+    }
+    let mut by_action = serde_json::Map::new();
+    for &(_, action, ms) in steps {
+        let entry = by_action.entry(action).or_insert_with(|| json!({ "count": 0, "ms": 0.0 }));
+        entry["count"] = json!(entry["count"].as_u64().unwrap_or(0) + 1);
+        entry["ms"] = json!(entry["ms"].as_f64().unwrap_or(0.0) + ms);
+    }
+    for entry in by_action.values_mut() {
+        entry["ms"] = json!((entry["ms"].as_f64().unwrap_or(0.0) * 100.0).round() / 100.0);
+    }
+    let mut slowest: Vec<&(usize, &str, f64)> = steps.iter().collect();
+    slowest.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+    let slowest: Vec<Value> = slowest
+        .into_iter()
+        .take(SLOWEST)
+        .map(|&(index, action, ms)| json!({ "index": index, "action": action, "ms": ms }))
+        .collect();
+    let mut summary = json!({ "steps": steps.len(), "by_action": by_action, "slowest": slowest });
+    if let Some((action, ms)) = end {
+        summary["end"] = json!({ "action": action, "ms": ms });
+    }
+    summary
 }
 
 /// Validates every batch-level parameter and every action upfront before executing anything.
@@ -1713,9 +1758,10 @@ fn validate_batch(params: &Value) -> Result<BatchConfig, Value> {
         _ => return Err(batch_invalid("allow_dialogs must be a boolean", None)),
     };
     let timings = match &params["timings"] {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        _ => return Err(batch_invalid("timings must be a boolean", None)),
+        Value::Null | Value::Bool(false) => Timings::Off,
+        Value::Bool(true) => Timings::Steps,
+        Value::String(s) if s == "summary" => Timings::Summary,
+        _ => return Err(batch_invalid("timings must be true, false or \"summary\"", None)),
     };
 
     for (index, action) in actions.iter().enumerate() {
@@ -1806,7 +1852,7 @@ fn batch(session: &str, params: &Value) -> Reply {
     let mut focused_is_browser: Option<bool> = None;
     let mut reply = json!({ "success": true });
     // `timings`: each step, from when it began to when the next one began (or the batch's steps ended).
-    let mut timings: Vec<Value> = Vec::new();
+    let mut timings: Vec<(usize, &str, f64)> = Vec::new();
     let mut step: Option<(usize, &str, Instant)> = None;
     for (index, action) in actions.iter().enumerate() {
         let mut action_params = action.clone();
@@ -1814,9 +1860,9 @@ fn batch(session: &str, params: &Value) -> Reply {
             o.remove("action");
         }
         let name = action["action"].as_str().unwrap_or("");
-        if config.timings {
+        if config.timings != Timings::Off {
             if let Some((index, name, started)) = step.take() {
-                timings.push(json!({ "index": index, "action": name, "ms": millis(started.elapsed()) }));
+                timings.push((index, name, millis(started.elapsed())));
             }
             step = Some((index, name, Instant::now()));
         }
@@ -2020,7 +2066,7 @@ fn batch(session: &str, params: &Value) -> Reply {
         }
     }
     if let Some((index, name, started)) = step.take() {
-        timings.push(json!({ "index": index, "action": name, "ms": millis(started.elapsed()) }));
+        timings.push((index, name, millis(started.elapsed())));
     }
     let end_started = Instant::now();
     reply["done"] = json!(done_count);
@@ -2225,11 +2271,9 @@ fn batch(session: &str, params: &Value) -> Reply {
             }
         }
     }
-    if config.timings {
-        if let Some(action) = end_action {
-            timings.push(json!({ "action": action, "ms": millis(end_started.elapsed()) }));
-        }
-        reply["timings"] = json!(timings);
+    if config.timings != Timings::Off {
+        let end = end_action.map(|action| (action, millis(end_started.elapsed())));
+        reply["timings"] = timings_reply(config.timings, &timings, end);
     }
     Ok(reply)
 }

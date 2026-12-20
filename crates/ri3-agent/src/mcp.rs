@@ -154,7 +154,8 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                      them deterministically. Action coordinates are always in full 1280x800 pixels (even if screenshot \
                      scale < 1). For speed, group multi-step sequences into one batch call with screenshot: true (or \
                      zoom) at the end instead of making separate calls (each separate MCP call pays a full harness round \
-                     trip; every reply says how long it took in elapsed_ms, a batch with timings: true also each step); \
+                     trip; every reply says how long it took in elapsed_ms, a batch with timings: true also each step, \
+                     with timings: \"summary\" sums by action and the slowest steps); \
                      its results are compact (no plain successes of input actions) unless compact: false, and a \
                      step with optional: true that fails with not_found or timeout is skipped, and one with if: \
                      {{element|absent|window: {{…}}, timeout}} runs only when that holds (else skipped with reason \

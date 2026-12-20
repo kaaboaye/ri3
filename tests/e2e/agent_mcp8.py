@@ -2,6 +2,7 @@
 """End-to-end tests for ri3-agent MCP round 8 (agent-mcp8.sh), what GPT Astra found in round 7.
 RI3_SECTIONS=verify,… runs only those sections. Helpers come from agent_mcp4.py and agent_mcp5.py."""
 
+import json
 import os
 import shutil
 import sys
@@ -254,6 +255,45 @@ def settled(mcp):
     wait_for(lambda: find_win(mcp, contains="-test") is None, 10)
 
 
+def timings(mcp):
+    """timings: "summary" gives sums by action and the slowest steps instead of one record a step (round 7: 5000 keys
+    gave 5003 records, nearly 200 KB)."""
+    print("== timings: a summary")
+    win = r5.open_page(mcp, VERIFY_PAGE, "verify-test", "digits")
+    keys = [{"action": "key", "text": "Right" if i % 2 else "Left"} for i in range(400)]
+    actions = [{"action": "focus_element", "name": "free", "document": True}] + keys + [
+        {"action": "wait", "duration": 0.1}, {"action": "wait", "duration": 0.02, "if": {"window": {"title": "none"}}}]
+    raw = mcp.call_raw("batch", actions=actions, timings="summary")
+    r = raw["structuredContent"]
+    t = r.get("timings") or {}
+    size = len(raw["content"][-1]["text"])
+    print(f"     summary: {json.dumps(t)[:600]} ({size} bytes of text)")
+    check("the batch", (r.get("success"), r.get("done"), r.get("skipped")), (True, len(actions) - 1, 1))
+    check("a summary, not a list", isinstance(t, dict), True)
+    if not isinstance(t, dict):
+        t = {}
+    by = t.get("by_action") or {}
+    check("steps by action", sorted((k, v.get("count")) for k, v in by.items()),
+          [("focus_element", 1), ("key", 400), ("wait", 2)])
+    check("the wait took its 100 ms, the skipped one nothing", 95 <= (by.get("wait") or {}).get("ms", 0) < 1000, True)
+    slowest = t.get("slowest") or []
+    check("the five slowest steps, slowest first",
+          (len(slowest), [s.get("ms") for s in slowest] == sorted((s.get("ms") for s in slowest), reverse=True)),
+          (5, True))
+    check("the wait among them", any(s.get("index") == 401 and s.get("action") == "wait" for s in slowest), True)
+    check("all steps, and the wait for the apps at the end",
+          (t.get("steps"), (t.get("end") or {}).get("action")), (len(actions), "sync"))
+    check("they add up to no more than the call", sum(v.get("ms", 0) for v in by.values()) <= r.get("elapsed_ms", 0),
+          True)
+    check("small", size < 2000, True)
+    r = mcp.call("batch", actions=keys[:3], timings=True)
+    check("timings: true still gives each step", [x.get("index") for x in r.get("timings", [])], [0, 1, 2, None])
+    r = mcp.call("batch", actions=keys[:3], timings="all")
+    check("another string: invalid_params", (r.get("code"), r.get("done")), ("invalid_params", 0))
+    mcp.call("i3_command", command=f"[con_id={win}] kill")
+    wait_for(lambda: find_win(mcp, contains="verify-test") is None, 10)
+
+
 def main():
     mcp = Mcp()
     try:
@@ -261,7 +301,7 @@ def main():
         check("session starts", started.get("success"), True)
         if not started.get("success"):
             return
-        for name, section in [("verify", verify), ("address", address), ("settled", settled)]:
+        for name, section in [("verify", verify), ("address", address), ("settled", settled), ("timings", timings)]:
             if wanted(name):
                 try:
                     t0 = time.monotonic()
