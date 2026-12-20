@@ -165,6 +165,27 @@ impl OutputConfig {
         self.enabled = other.enabled.or(self.enabled);
     }
 
+    /// The config line that sets what this sets, for the next ri3 of a restart (`Config::from_str` reads it back).
+    pub fn to_line(&self) -> String {
+        let mut line = format!("output \"{}\"", self.name.replace('\\', "\\\\").replace('"', "\\\""));
+        if let Some(mode) = self.mode {
+            line += &format!(" mode {}{mode}", if mode.custom { "--custom " } else { "" });
+        }
+        if let Some((x, y)) = self.position {
+            line += &format!(" position {x} {y}");
+        }
+        if let Some(scale) = self.scale {
+            line += &format!(" scale {}", scale.as_f64());
+        }
+        if let Some(transform) = self.transform {
+            line += &format!(" transform {}", transform.name());
+        }
+        if let Some(enabled) = self.enabled {
+            line += if enabled { " enable" } else { " disable" };
+        }
+        line
+    }
+
     /// Whether the line names this monitor: by connector, by `make model serial`, or `*`.
     pub fn matches(&self, connector: &str, identifier: &str) -> bool {
         self.name == "*" || self.name == connector || (!identifier.is_empty() && self.name == identifier)
@@ -382,6 +403,32 @@ mod tests {
     fn i3_directives_still_parse_around_it() {
         // `workspace … output …` keeps its own meaning.
         assert_eq!(calls("workspace 1 output DP-1 HDMI-A-1\n"), ["cfg_workspace(1, DP-1)", "cfg_workspace((null), HDMI-A-1)"]);
+    }
+
+    #[test]
+    fn a_line_reads_back_as_the_same() {
+        let configs = [
+            OutputConfig {
+                name: "DP-1".into(),
+                mode: Some(OutputMode { width: 2560, height: 1440, refresh: Some(59_951), custom: false }),
+                position: Some((-1280, 40)),
+                scale: Some(OutputScale(150)),
+                transform: Some(OutputTransform::Flipped270),
+                enabled: Some(true),
+            },
+            OutputConfig {
+                name: "Dell Inc. DELL \"U2720Q\" 1234".into(),
+                mode: Some(OutputMode { width: 1280, height: 720, refresh: None, custom: true }),
+                enabled: Some(false),
+                ..OutputConfig::default()
+            },
+            OutputConfig { name: "HEADLESS-2".into(), scale: Some(OutputScale(161)), ..OutputConfig::default() },
+            OutputConfig::new("HDMI-A-1"),
+        ];
+        let text: String = configs.iter().map(|c| c.to_line() + "\n").collect();
+        let result = load(&text);
+        assert!(result.errors.is_empty(), "{text}{:?}", errors(&result));
+        assert_eq!(result.config.outputs, configs);
     }
 
     #[test]

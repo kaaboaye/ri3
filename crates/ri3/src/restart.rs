@@ -129,6 +129,10 @@ struct Saved {
     lost_output: bool,
     #[serde(default)]
     app_shortcuts: SavedShortcuts,
+    /// What clients changed about the monitors (wlr-output-management: kanshi, wlr-randr), as `output` lines: on real
+    /// hardware the monitors stay as they were set across a restart, as under i3 with xrandr.
+    #[serde(default)]
+    output_changes: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -149,6 +153,7 @@ struct SavedRef<'a> {
     key_locks: Option<(bool, bool)>,
     lost_output: bool,
     app_shortcuts: SavedShortcuts,
+    output_changes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -371,6 +376,12 @@ impl Ri3 {
         self.output_power.stay_off(saved.off);
         self.handover = Some(Handover::new(saved.areas, saved.key_locks));
         self.app_shortcuts.adopt(saved.app_shortcuts);
+        let lines: String = saved.output_changes.iter().map(|line| format!("{line}\n")).collect();
+        let loaded = ri3_config::Config::from_str(&lines, "<the previous ri3's output changes>");
+        if let Some(problem) = loaded.errors.first() {
+            tracing::warn!(%problem, "cannot read the previous ri3's output changes");
+        }
+        self.output_management.changes = loaded.config.outputs;
         true
     }
 
@@ -552,6 +563,7 @@ impl Ri3 {
             off: self.output_power.names_off(),
             key_locks: self.seat.get_keyboard().map(|k| k.modifier_state()).map(|m| (m.num_lock, m.caps_lock)),
             app_shortcuts: self.app_shortcuts.save(),
+            output_changes: self.output_management.changes.iter().map(|c| c.to_line()).collect(),
         };
         let mut buffer = std::mem::take(&mut self.keeper.as_mut().unwrap().save_buffer);
         buffer.clear();
