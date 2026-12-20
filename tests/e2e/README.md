@@ -71,7 +71,12 @@ the agent's input at the pace of the apps, big batches to GTK, windows that go a
 dialog, text beyond U+FFFF right after a click, settling and `wait_for_idle`. `agent-mcp4.sh` (`agent_mcp4.py`, with `editor_gtk.py` and `form_gtk.py`): the accessibility actions of a batch pinned to a
 window go into its dialog, never behind it (GTK's Save As); dropdowns, states, elements that go away, scrolling into
 view, only the page's elements; typed text that replaces a selection, and keys into a busy page that are never called
-settled too early. `agent-mcp4-scaled` runs its page coordinates in a session drawn at scale 2. `agent-timers.sh` (`agent_timers.py`)
+settled too early. `agent-mcp5.sh` (`agent_mcp5.py`, round 5, with `agent_mcp4.py`'s helpers): a pinned batch leaves
+the dialogs of another window of the same app alone (`editor_gtk.py`'s second window) and takes the question of its own
+Save As; a disabled option; conditions in a batch and `document: true`; emoji in a replaced selection; ten everyday
+steps into a browser (`tests/perf/agent.py`'s page); key bursts that `wait_for_idle` does not forget, waits without a
+step at 400 keys, and a wait for the result that confirms them; a heading at the end of a page too large to read in
+full. `agent-mcp4-scaled` runs its page coordinates in a session drawn at scale 2. `agent-timers.sh` (`agent_timers.py`)
 waits in every way, in its ri3 and in a session started from it, and fails if calloop complains about an event for a
 timer that is gone, or if the event loop keeps turning (`turns` of `ri3-msg -t frames`) while a wait has nothing left
 but an app's late answer. `session.sh` (what an agent session starts,
