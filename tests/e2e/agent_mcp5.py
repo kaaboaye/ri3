@@ -135,6 +135,32 @@ def choices(mcp, chromium):
           True)
 
 
+def emoji(mcp, _chromium):
+    """Typing over a selection with characters beyond U+FFFF in the field is confirmed (round 4: text_unconfirmed with
+    the right value). Chromium gives the ends of such a selection wrongly through AT-SPI."""
+    print("== emoji: a selection with characters beyond U+FFFF replaced")
+    field = {"role": "entry", "name": "editor"}
+    cases = [
+        # (what the field has, keys that select, what is typed, what it has then)
+        ("ab🚀cd", ["End", "shift+Left", "shift+Left", "shift+Left"], "XYZ0123456", "abXYZ0123456"),
+        ("ab🚀cd", ["End", "Left", "Left", "shift+Left"], "0123456789X", "ab0123456789Xcd"),
+        ("ab🚀cd", ["Home", "shift+Right", "shift+Right", "shift+Right"], "🛰 satellite 🌍 earth", "🛰 satellite 🌍 earthcd"),
+        ("🚀 rocket 🚀 launch 🚀!", ["End", "shift+Left", "shift+Left", "shift+Left"], "abcdefghijk", "🚀 rocket 🚀 launchabcdefghijk"),
+        ("𝔘𝔫𝔦𝔠𝔬𝔡𝔢 text", ["ctrl+a"], "plain text again", "plain text again"),
+        ("plain text", ["End", "shift+Left", "shift+Left"], "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀", "plain te🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀"),
+    ]
+    for before, keys, typed, after in cases:
+        r = mcp.call("set_text", **field, text=before)
+        check(f"the field has {before!r}", mcp.call("wait_for_value", **field, equals=before, timeout=5).get("success"),
+              True)
+        r = mcp.call("batch", actions=[{"action": "key", "text": k} for k in keys] + [{"action": "type", "text": typed}],
+                     screenshot=True, settle="input")
+        print(f"     {before!r} {keys} {typed!r}: settled={r.get('settled')} reason={r.get('settle_reason')} waited={r.get('waited_ms')}")
+        check(f"{typed!r} over a selection of {before!r}: settled", (r.get("success"), r.get("settled"), r.get("settle_reason")),
+              (True, True, None))
+        check(f"and the field has {after!r}", mcp.call("wait_for_value", **field, equals=after, timeout=5).get("success"), True)
+
+
 def article_page():
     """Like a long Wikipedia article: a header, a table of contents beside it, 700 paragraphs with links straight in one
     container, the heading External links near its end, and navigation boxes after it. Opens scrolled to the end."""
@@ -256,7 +282,7 @@ def bursts(mcp, chromium):
 
 
 def chromium_sections(mcp):
-    sections = [("choices", choices), ("bursts", bursts), ("big_tree", big_tree)]
+    sections = [("choices", choices), ("emoji", emoji), ("bursts", bursts), ("big_tree", big_tree)]
     if not any(wanted(name) for name, _ in sections):
         return
     chromium = open_page(mcp, R5_PAGE, "round5", "Go")

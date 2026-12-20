@@ -2548,6 +2548,25 @@ pub struct BrowserFieldBaseline {
     pub start: usize,
     /// How many characters the selection has, which the typed text replaces.
     pub selected: usize,
+    /// Where `start` and `selected` cannot be trusted, what the field had and where its text cursor was: Chromium gives
+    /// the ends of a selection wrongly after a character beyond U+FFFF (in "ab🚀cd" the selected "d" as 3..4, "cd"
+    /// as 0..0, all of it as 0..4), while its counts, its text and its cursor are right, in characters.
+    pub unsure_selection: Option<(Vec<char>, usize)>,
+}
+
+/// Whether `after` (with the text cursor at `caret_after`) is `before` (with the text cursor at `caret_before` and a
+/// selection of unknown ends that has it at one of them) with that selection replaced by `typed`: the text before it
+/// as it was, `typed` up to the cursor, and the text after it as it was.
+fn replaced_selection(before: &[char], caret_before: usize, after: &[char], caret_after: usize, typed: &[char]) -> bool {
+    let Some(start) = caret_after.checked_sub(typed.len()) else { return false };
+    let Some(selected) = (before.len() + typed.len()).checked_sub(after.len()) else { return false };
+    let end = start + selected;
+    end <= before.len()
+        && (caret_before == start || caret_before == end)
+        && after.len() >= caret_after
+        && before[..start] == after[..start]
+        && after[start..caret_after] == *typed
+        && before[end..] == after[caret_after..]
 }
 
 impl BrowserFieldBaseline {
@@ -2743,7 +2762,25 @@ pub fn capture_browser_field_baseline(session: &str) -> Option<BrowserFieldBasel
         }
         let (start, end) = a11y.text_selection(&bus, &path).await?;
         let selected = end.saturating_sub(start);
-        Some(BrowserFieldBaseline { dbus_address, window_id, bus, path, initial_count: count as usize, start, selected })
+        // A selection in a text with characters beyond U+FFFF (see `unsure_selection`).
+        let mut unsure_selection = None;
+        if selected > 0 || a11y.call::<_, i32>(&bus, &path, IFACE_TEXT, "GetNSelections", &()).await.is_some_and(|n| n > 0) {
+            let text = a11y.call::<_, String>(&bus, &path, IFACE_TEXT, "GetText", &(0i32, -1i32)).await;
+            if let Some(text) = text.filter(|t| t.chars().any(|c| u32::from(c) > 0xFFFF)) {
+                let caret: i32 = a11y.property(&bus, &path, IFACE_TEXT, "CaretOffset").await?;
+                unsure_selection = Some((text.chars().collect(), usize::try_from(caret).ok()?));
+            }
+        }
+        Some(BrowserFieldBaseline {
+            dbus_address,
+            window_id,
+            bus,
+            path,
+            initial_count: count as usize,
+            start,
+            selected,
+            unsure_selection,
+        })
     })
 }
 
@@ -2808,8 +2845,26 @@ pub fn confirm_browser_typed(
         // Taken: as many characters as it should have, and the text where it went. Before the browser took it, a field
         // whose selection the text replaces may have as many characters as after, or more.
         let a11y = &a11y;
+        let typed_text: Vec<char> = typed.chars().collect();
+        let typed_text = &typed_text;
         let took = |count: i32| async move {
             let Ok(count) = usize::try_from(count) else { return false };
+            if let Some((before, caret_before)) = &baseline.unsure_selection {
+                // As many characters as there may be (the selection had at least none), then the whole text.
+                if count > before.len() + typed_chars || count < typed_chars {
+                    return false;
+                }
+                let Some(after) = a11y.call::<_, String>(&baseline.bus, &baseline.path, IFACE_TEXT, "GetText", &(0i32, -1i32)).await
+                else {
+                    return false;
+                };
+                let Some(caret) = a11y.property::<i32>(&baseline.bus, &baseline.path, IFACE_TEXT, "CaretOffset").await else {
+                    return false;
+                };
+                let after: Vec<char> = after.chars().collect();
+                return usize::try_from(caret)
+                    .is_ok_and(|caret| replaced_selection(before, *caret_before, &after, caret, typed_text));
+            }
             if grows && count > expected {
                 return true;
             }
@@ -2883,9 +2938,6 @@ pub fn confirm_browser_typed(
     })
 }
 
-/// Waits until an AT-SPI element matching `id` or `role`/`name` exists in the focused (or specified) window, or with
-/// `absent` until there is none: a search of the whole tree found none, the element is gone, or the window it was asked
-/// for closed. Refuses immediately with `secret_protected` if the window may still show a secret.
 /// Tells ri3 that the browser in `window` took the keys it got (`renderer_confirmed`): a wait for what they do
 /// succeeded there, so a picture after a burst of keys need not wait 5 ms a key for its renderer (ri3 `wait.rs`,
 /// `RENDERER_PER_KEY`), nor say `renderer_unconfirmed`. ri3 takes it only for the window with the focus, which got the
@@ -2903,6 +2955,9 @@ fn confirm_renderer(session: &str, window: &WindowInfo) {
     let _ = to_session(session, json!({ "action": "renderer_confirmed", "window": window.id }));
 }
 
+/// Waits until an AT-SPI element matching `id` or `role`/`name` exists in the focused (or specified) window, or with
+/// `absent` until there is none: a search of the whole tree found none, the element is gone, or the window it was asked
+/// for closed. Refuses immediately with `secret_protected` if the window may still show a secret.
 pub fn wait_for_element(session: &str, params: &Value) -> Reply {
     let id = params["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let role = params["role"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
@@ -4579,6 +4634,27 @@ mod tests {
             .unwrap()
             .clone()
         );
+    }
+
+    #[test]
+    fn a_selection_replaced_in_text_beyond_u_ffff_is_told_by_the_text() {
+        let chars = |s: &str| s.chars().collect::<Vec<char>>();
+        let check = |before: &str, caret_before, after: &str, caret_after, typed: &str| {
+            replaced_selection(&chars(before), caret_before, &chars(after), caret_after, &chars(typed))
+        };
+        // "ab🚀cd", 🚀cd selected from the end (cursor at 2), replaced by XYZ.
+        assert!(check("ab🚀cd", 2, "abXYZ", 5, "XYZ"));
+        // Selected from the start (cursor at its end, 5), and with emoji in what is typed.
+        assert!(check("ab🚀cd", 5, "ab🛰 x", 5, "🛰 x") || check("ab🚀cd", 2, "ab🛰 x", 5, "🛰 x"));
+        assert!(check("🚀 go 🚀!", 7, "🚀 go 🌍", 6, "🌍"));
+        // Half of it typed yet: the end of the text is not what followed the selection.
+        assert!(!check("ab🚀cd", 2, "abXcd", 3, "XYZ"));
+        assert!(!check("ab🚀cd", 2, "abXY", 4, "XYZ"));
+        // "aa" then "aaaa" typed half: the cursor was at neither end of a selection that would explain it.
+        assert!(!check("aa🚀", 3, "aa🚀aa", 5, "aaaa"));
+        // The text before the selection changed, or the cursor is not after what was typed.
+        assert!(!check("ab🚀cd", 2, "aXXYZ", 5, "XYZ"));
+        assert!(!check("ab🚀cd", 2, "abXYZ", 4, "XYZ"));
     }
 
     #[test]
