@@ -3,9 +3,9 @@
 //! Every change of the tree ends in [`Ri3::apply_layout`]: the new layout becomes a snapshot, its windows are
 //! asked for their new sizes, and it replaces the one on screen once they have drawn themselves (see
 //! `ri3_tree::transaction`). Until then the old layout stays, with the old contents: commits of windows that are
-//! ready early are held back, so everything changes in the same frame. With `immediate_resize` (the default) a layout
-//! waits only for new windows' first pictures and for a new focus; windows that have contents get their place at
-//! once, as on X11, and show their new size when they have drawn it.
+//! ready early are held back, so everything changes in the same frame. With `immediate_resize enabled` a layout waits
+//! only for new windows' first pictures and for a new focus; windows that have contents get their place at once, as
+//! on X11, and show their new size when they have drawn it.
 //!
 //! That is worth a frame or two, which most windows do not need, but not more ([`TIMEOUT`]). A window that took longer
 //! the last time is not waited for at all, until it is quick again. It gets its place at once, where its old contents
