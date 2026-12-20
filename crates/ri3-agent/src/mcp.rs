@@ -162,7 +162,8 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                      text_unconfirmed, no Return: maxlength, a page that stops keys). Screenshots report input_acked, settled, settle_reason (when unsettled) and waited_ms; \
                      settled: true only with confidence: typed text is checked in the browser field, and other keys \
                      into a browser, whose renderer may still be busy with them, count as taken 5 ms a key later: the \
-                     picture (and wait_for_idle) waits for that up to 2 s, else says renderer_unconfirmed. A wait for \
+                     picture (and wait_for_idle) waits for that up to 2 s, once for the same keys, else says \
+                     renderer_unconfirmed. A wait for \
                      the result of the last key that was not so when it began (wait_for_value equals/length, \
                      wait_for_state, wait_for_element) confirms it; with confirm_renderer: true any wait says it holds \
                      the final result. \

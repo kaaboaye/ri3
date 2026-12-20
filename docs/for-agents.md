@@ -116,7 +116,8 @@ step in. It looks the same to you whatever they do with that window, also while 
   field did not take all of them (`maxlength`, a page that stops keys) or changed them. A full field that dropped
   `123` does not count as showing it because it has `123` already. Look, and type it again. After
   many keys into a browser it also waits for its renderer as a picture does (below, at most 2 s); if that was not enough
-  it says `"renderer_unconfirmed": true`, and the next picture does too.
+  it says `"renderer_unconfirmed": true`, and the next picture does too, at once: the 2 s are for those keys, whoever
+  waited them out (`wait_for_idle` or a picture), and only keys after them are waited for anew.
 - A browser gives a key to its page first and acts on a shortcut of its own (Ctrl+L, Ctrl+T, Ctrl+F) only once the page
   let it pass; text typed at once would go into the page. `type` right after a key with Ctrl, Alt or Super into a
   browser waits until it acted on it (it drew the change and then nothing for 0.03 s, at most 1 s).
@@ -134,7 +135,7 @@ step in. It looks the same to you whatever they do with that window, also while 
   accessibility tree, a selection it replaces included. Other keys into a browser are taken as done 5 ms each after
   the one before (an assumption: a page may take longer): the picture waits for that, but at most 2 s, and then comes
   when the screen is still with `settled: false` and `settle_reason: "renderer_unconfirmed"` (usually right, but not
-  certain). So 400 arrow keys wait about 2 s for a settled picture, 5000 about 2 s for an unconfirmed one, and a few
+  certain); not again where `wait_for_idle` or a picture already waited those 2 s for the same keys. So 400 arrow keys wait about 2 s for a settled picture, 5000 about 2 s for an unconfirmed one, and a few
   nothing beyond the usual. `settled` is never `true` without that, unless you waited for the result: a
   `wait_for_value` with `equals` or `length` in the window that got the keys, or a `wait_for_state` or
   `wait_for_element` (also `absent`), that was not so at its first look counts as the browser having taken them, so wait

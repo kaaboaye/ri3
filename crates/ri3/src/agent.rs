@@ -125,6 +125,11 @@ pub(super) struct BurstTracker {
     renderer_until: Option<Instant>,
     /// When `ri3-agent` confirmed that: what a picture waits for after input counts from then.
     pub renderer_confirmed_at: Option<Instant>,
+    /// Whether a picture or `wait_for_idle` already waited as long as it may for the renderer to take these keys
+    /// (`wait::RENDERER_WAIT`) and it was not sure then: the next one does not wait for that again, it says
+    /// `renderer_unconfirmed` at once (round 6: `wait_for_idle` after 5000 keys waited 2 s, the picture after it 2 s
+    /// more). More keys are waited for anew.
+    pub renderer_waited_out: bool,
 }
 
 impl BurstTracker {
@@ -169,6 +174,13 @@ impl BurstTracker {
     pub fn record_browser_key(&mut self, now: Instant) {
         let from = self.renderer_until.map_or(now, |until| until.max(now));
         self.renderer_until = Some(from + wait::RENDERER_PER_KEY);
+        self.renderer_waited_out = false;
+    }
+
+    /// How long a picture or `wait_for_idle` that began at `started` waits at most for the renderer: not again where
+    /// one waited for these keys as long as it may (see [`BurstTracker::renderer_waited_out`]).
+    pub fn renderer_wait_until(&self, started: Instant) -> Instant {
+        if self.renderer_waited_out { started } else { started + wait::RENDERER_WAIT }
     }
 
     /// Until when a browser's renderer may still be busy with keys, if that has not passed by `now`.
@@ -181,6 +193,7 @@ impl BurstTracker {
         self.reset();
         self.renderer_until = None;
         self.renderer_confirmed_at = confirmed_at;
+        self.renderer_waited_out = false;
     }
 
     /// Starts a new burst. What a browser's renderer may still have to work through stays.

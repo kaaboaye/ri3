@@ -665,7 +665,7 @@ impl Ri3 {
         // Keys into a browser: not settled before the renderer surely took them (see [`RENDERER_PER_KEY`]); waited for
         // up to a bound.
         let unconfirmed = self.renderer_unconfirmed_until(wait.options, now);
-        let confirmed_by = unconfirmed.map(|until| (until, wait.started + RENDERER_WAIT));
+        let confirmed_by = unconfirmed.map(|until| (until, self.agent.burst.renderer_wait_until(wait.started)));
         settle_decision(
             now,
             wait.deadline,
@@ -712,6 +712,9 @@ impl Ri3 {
         // A settling before more input (`drawn`) keeps what the burst was.
         if outcome.settled && wait.mode != SettleMode::Drawn {
             self.agent.burst.renderer_done(None);
+        }
+        if outcome.reason == Some("renderer_unconfirmed") {
+            self.agent.burst.renderer_waited_out = true;
         }
         let mut reply = match wait.shot {
             ShotKind::Screenshot { scale } => self.agent_screenshot(scale, &wait.release),
@@ -915,9 +918,11 @@ impl Ri3 {
         if answered && now >= self.idle_due(wait, now) {
             let mut reply = json!({ "success": true, "waited_ms": waited_ms });
             if !wait.submit && self.idle_renderer(wait, now).is_some() {
-                // Not through with the keys yet as far as anyone knows: the picture after says so too.
+                // Not through with the keys yet as far as anyone knows: the picture after says so too, without waiting
+                // for them again.
                 reply["renderer_unconfirmed"] = json!(true);
                 self.agent.burst.reset();
+                self.agent.burst.renderer_waited_out = true;
             } else if !wait.submit {
                 self.agent.burst.renderer_done(None);
             }
@@ -947,7 +952,8 @@ impl Ri3 {
     /// surely took its keys or was waited for as long as a picture would ([`RENDERER_WAIT`]).
     fn idle_due(&self, wait: &IdleWait, now: Instant) -> Instant {
         let quiet = wait.quiet_since + self.idle_effective_quiet(wait);
-        let renderer = self.idle_renderer(wait, now).map(|until| until.min(wait.started + RENDERER_WAIT).min(wait.deadline));
+        let at_most = self.agent.burst.renderer_wait_until(wait.started);
+        let renderer = self.idle_renderer(wait, now).map(|until| until.min(at_most).min(wait.deadline));
         renderer.map_or(quiet, |renderer| quiet.max(renderer))
     }
 
@@ -1301,6 +1307,26 @@ mod tests {
             settle_decision(deadline, deadline, true, t0, Some(t0), INPUT_WINDOW, QUIET_AFTER_INPUT, true, true, false, Some((ms(20_000), bound))),
             Decision::Done(o) if !o.settled && o.reason == Some("renderer_unconfirmed")
         ));
+    }
+
+    #[test]
+    fn the_renderer_is_waited_for_once_for_the_same_keys() {
+        let t0 = Instant::now();
+        let mut burst = super::super::BurstTracker::default();
+        burst.record_input(t0);
+        (0..5000).for_each(|_| burst.record_browser_key(t0));
+        assert_eq!(burst.renderer_wait_until(t0), t0 + RENDERER_WAIT);
+        // wait_for_idle waited its 2 s and was not sure: the picture after it is not settled, at once.
+        burst.renderer_waited_out = true;
+        let later = t0 + RENDERER_WAIT;
+        let unconfirmed = burst.renderer_until(later).map(|until| (until, burst.renderer_wait_until(later)));
+        assert!(matches!(
+            settle_decision(later, later + STILL_AT_MOST, false, t0, Some(t0), INPUT_WINDOW, QUIET_AFTER_INPUT, true, false, false, unconfirmed),
+            Decision::Done(o) if !o.settled && o.reason == Some("renderer_unconfirmed")
+        ));
+        // More keys are waited for anew.
+        burst.record_browser_key(later);
+        assert_eq!(burst.renderer_wait_until(later), later + RENDERER_WAIT);
     }
 
     /// How long a picture waits for `keys` sent at once into a browser, and whether it is settled then.

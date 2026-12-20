@@ -252,6 +252,37 @@ def enter(mcp):
     wait_for(lambda: find_win(mcp, contains="enter-test") is None, 10)
 
 
+def double_wait(mcp):
+    """The wait for a browser's renderer is the same for the same keys: a picture after wait_for_idle, which waited its
+    2 s for 5000 keys, does not wait another 2 s but says renderer_unconfirmed (round 6: 2 s and 2 s again). New keys
+    after it are waited for anew."""
+    print("== double_wait: wait_for_idle and a picture after 5000 keys into a browser")
+    win = r5.open_page(mcp, r5.R5_PAGE, "round5", "Go")
+    r5.counter_reset(mcp, heavy=True)
+    t0 = time.monotonic()
+    raw = mcp.call_raw("batch", actions=r5.arrows(5000) + [{"action": "wait_for_idle", "timeout": 10}], screenshot=True,
+                       settle="input")
+    took = time.monotonic() - t0
+    r = raw["structuredContent"]
+    idle = next((x for x in r.get("results", []) if x.get("action") == "wait_for_idle"), {})
+    print(f"     5000 keys: {took:.1f} s idle={idle} settled={r.get('settled')} reason={r.get('settle_reason')} "
+          f"picture waited={r.get('waited_ms')} ms")
+    check("wait_for_idle waited for the renderer and says renderer_unconfirmed",
+          (idle.get("renderer_unconfirmed"), idle.get("waited_ms", 0) >= 1500), (True, True))
+    check("the picture does not wait for it again: renderer_unconfirmed at once",
+          (r.get("settled"), r.get("settle_reason"), r.get("waited_ms", 9999) < 1000),
+          (False, "renderer_unconfirmed", True))
+    check("the page got them all", mcp.call("wait_for_value", role="status", equals="K5000", timeout=30).get("success"),
+          True)
+    # The next keys are waited for again: 400 keys take 2 s, and are settled then.
+    raw = mcp.call_raw("batch", actions=r5.arrows(400), screenshot=True, settle="input")
+    r = raw["structuredContent"]
+    print(f"     400 keys after: settled={r.get('settled')} reason={r.get('settle_reason')} waited={r.get('waited_ms')}")
+    check("400 keys after it: waited for", r.get("waited_ms", 0) >= 1000, True)
+    mcp.call("i3_command", command=f"[con_id={win}] kill")
+    wait_for(lambda: find_win(mcp, contains="round5") is None, 10)
+
+
 def main():
     mcp = Mcp()
     try:
@@ -259,7 +290,8 @@ def main():
         check("session starts", started.get("success"), True)
         if not started.get("success"):
             return
-        for name, section in [("x11_unicode", x11_unicode), ("wtype_x11", wtype_x11), ("enter", enter)]:
+        for name, section in [("x11_unicode", x11_unicode), ("wtype_x11", wtype_x11), ("enter", enter),
+                              ("double_wait", double_wait)]:
             if wanted(name):
                 try:
                     t0 = time.monotonic()
