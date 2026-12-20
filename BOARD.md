@@ -14,7 +14,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| Layouts waiting for windows (from Later): X11 apps that never answer `_NET_WM_SYNC_REQUEST`, frame callbacks without a limit while a layout waits, e2e `fences`' flake, the xterm p95 | now (Opus) | recordings and the perf suite before merging |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
 | Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Also forged `XdndEnter/Position/Leave/Drop`, drop targets that vanish and stalled INCR (2026-12-20); not covered: a forged `XdndFinished` after the drop, Xwayland's own memory. The tests that failed in full runs are fixed (see Done); the agent's taking over of control too (2026-12-20); left in Later: three seen once | done | next to it the hourly `./health` |
 
@@ -75,15 +74,8 @@ tell the developer what to try, remove the worktree.
   Maybe the same cause as the bar that died (2026-12-20): ri3 said Ready before its input devices were open, so windows
   often came back without a size within `ri3-session`'s second. Watch the log for `the input devices are open after=`.
 - `second_gpu` failed once in the VM: the new GPU could not be read yet when it was announced.
-- e2e `fences` ("a new layout waits again") fails now and then on a busy machine: after a long hold the window counts
-  as slow and the next layout no longer waits for it. Passes alone.
 - `restart` in the VM failed once at "and can be unlocked" (after a crash while locked), and `restart_input` let go of
   Shift one letter early, both with four test runs side by side on 2026-12-18; both pass alone.
-- X11 apps that promise to say when they have drawn a new size (`_NET_WM_SYNC_REQUEST`) and never do stay at their old
-  size for half a second at each resize. Resizing next to an xterm took 38 ms instead of 21 once in ten (p95), not
-  explained.
-- Windows a layout waits for get their frame callbacks at once, without a limit: a client that draws without pause and
-  answers late (video, a game) draws as fast as it can for up to 30 ms, longer while an edge is dragged.
 - A frame drawn when a layout stopped waiting for a slow window is not counted in the reserve before vblank: if that
   takes longer than the reserve, such changes of focus come a refresh late every time. Look at `extra` in
   `RUST_LOG=ri3::frames=debug` on the real monitor.
@@ -138,6 +130,14 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 Layouts waiting for windows: X11 apps that announce `_NET_WM_SYNC_REQUEST` and never answer no longer
+  stay at their old size for half a second at every resize: after one missed answer they are asked but not waited for
+  until they answer again (smithay fork; e2e `x11-sync`: 502 → 4–7 ms). A window a layout waits for that draws without
+  pause and answers late (video, a game) draws two pictures at once, then at its monitor's pace until shortly before it
+  was last ready, so its answer comes as soon as before: for a client 20 ms late, pictures per answer 82 → 22, CPU over
+  40 resizes client 291 → 140 ms, ri3 1195 → 645 ms (e2e `waited-frames`). e2e `fences`' flake was the test's twice
+  (a hold that outlasted 2 s on a busy machine, `hold` reaching the client after the resize). Resizing next to xterm
+  is 8.8 ms (p95 9.9) now; the 38 ms predated holding xterm's commits. Perf suite: 0 problems.
 - 2026-12-20 X11 drags and clipboard against buggy and hostile apps (GPT-6 Sol): an X11 owner that never sent the last
   INCR chunk kept a Wayland app's paste open for good, an X11 reader that never took its data kept the Wayland writer
   open; both now close after 5 s without progress on either side (as wlroots), and the timer goes with the transfer, so
