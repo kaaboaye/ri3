@@ -1376,6 +1376,15 @@ impl Ri3 {
         };
         self.sync_hidden_titles();
         self.apply_layout();
+        // What the input does goes out to the apps before the agent hears that it was done, not at the end of this turn
+        // of the event loop: whatever ri3 does in between (other requests, a frame), an app reads it before anything
+        // the agent sends after the reply. An agent session in a window here took control from the user's scroll, or
+        // gave it back as their pointer left, only after the agent's next action (e2e `agent`, now and then in full runs).
+        if (input || matches!(action, "key_up" | "left_mouse_up"))
+            && let Err(err) = self.display_handle.flush_clients()
+        {
+            tracing::debug!(?err, "could not send the agent's input to the apps at once");
+        }
         let mut reply = result.unwrap_or_else(Failure::reply);
         if (mutating || matches!(action, "key_up" | "left_mouse_up")) && reply["success"] == true {
             self.agent.record_action();

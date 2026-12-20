@@ -85,6 +85,37 @@ $U scroll "$1" "$2" down 1 >/dev/null
 check "scrolling does" "$(agent type no)" "False user_in_control"
 $U mouse_move 1200 333 >/dev/null
 check "until the pointer leaves" "$(agent key Return)" "True "
+# The user's ri3 answers an action only once what it does went out to the session: the agent's next action sees it,
+# also where the user's ri3 has more to do right after its answer (here a picture asked for in the same breath), and
+# the agent acts at once. (Full runs failed both checks above now and then.)
+busy_then() { # ACTION X Y: the user's ACTION at X Y, then at once the agent's mouse_move; prints the agent's reply
+    python3 - "$@" <<'PY'
+import json, os, socket, struct, sys
+def ipc(name):
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(os.path.realpath(os.path.join(os.environ["XDG_RUNTIME_DIR"], "ri3", f"agent-{name}.sock")))
+    return s
+def message(request):
+    payload = json.dumps(request).encode()
+    return b"i3-ipc" + struct.pack("=II", len(payload), 0x72690001) + payload
+def reply(s):
+    length = struct.unpack("=I", s.recv(14, socket.MSG_WAITALL)[6:10])[0]
+    return json.loads(s.recv(length, socket.MSG_WAITALL))
+user, session = ipc("agent"), ipc("demo")
+action, x, y = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
+request = {"action": action, "coordinate": [x, y]}
+if action == "scroll":
+    request.update(scroll_direction="down", scroll_amount=1)
+user.sendall(message(request) + message({"action": "screenshot"}))
+first = reply(user)
+session.sendall(message({"action": "mouse_move", "coordinate": [100, 100]}))
+answer = reply(session)
+reply(user)
+print(first.get("success"), answer.get("success"), answer.get("code"))
+PY
+}
+check "scrolling does, at once" "$(busy_then scroll "$1" "$2")" "True False user_in_control"
+check "and leaving gives it back at once" "$(busy_then mouse_move 1200 333)" "True True None"
 
 echo "== who is in control"
 check "nobody" "$($A session_status | field "r['user_in_control'], r['screen'], r['focused']['title']")" "False [1280, 800] inside"
