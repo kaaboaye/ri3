@@ -425,18 +425,29 @@ impl Ri3 {
     }
 
     /// Until when the queued layout waits, if at all. A layout shown at once (`immediate_resize`) does not wait for its
-    /// windows, but the next one waits until the visible windows drew the size the one before gave them, at most as long
-    /// as a layout waits for them: a border dragged with the mouse asks a window for a new size only once it has drawn
-    /// the last one, as when layouts wait for their windows (see `ri3_tree::transaction`), instead of at every move of
-    /// the mouse. Not for windows that are slow: they are not waited for either way.
+    /// windows, but one that gives a window another size while it has not drawn the one before waits until it has, at
+    /// most as long as a layout waits for a window: a border dragged with the mouse asks a window for a new size only
+    /// once it has drawn the last one, as when layouts wait for their windows (see `ri3_tree::transaction`), instead of
+    /// at every move of the mouse. A layout that leaves their sizes alone (a new focus, another workspace) does not wait,
+    /// and nothing waits for windows that are slow.
     fn paced_until(&self) -> Option<Instant> {
         if !self.config.config.immediate_resize {
             return None;
         }
-        let layout = self.layouts.transactions.current();
+        let (shown, queued) = (self.layouts.transactions.current(), self.layouts.transactions.latest());
+        let resized_again = |id: WindowId| {
+            let Some(p) = queued.placement(id).filter(|p| queued.is_seen(p) && !p.natural_size) else { return false };
+            let Some(window) = self.windows.get(id) else { return false };
+            match window.x11_surface() {
+                Some(x11) => crate::xwayland::will_resize(x11, p.rect),
+                None => window.toplevel().is_some_and(|toplevel| {
+                    toplevel.with_pending_state(|state| state.size) != Some((p.rect.width, p.rect.height).into())
+                }),
+            }
+        };
         let now = Instant::now();
         let drawing = self.layouts.asked.iter().filter(|(id, _)| {
-            !self.layouts.slow.contains(*id) && layout.placement(**id).is_some_and(|p| layout.is_seen(p))
+            !self.layouts.slow.contains(*id) && shown.placement(**id).is_some_and(|p| shown.is_seen(p)) && resized_again(**id)
         });
         drawing.map(|(_, since)| *since + self.layouts.timeout).filter(|due| *due > now).max()
     }
