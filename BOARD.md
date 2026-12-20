@@ -15,7 +15,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | what | where | notes |
 | --- | --- | --- |
 | MCP: the agent that gave the feedback (GPT Astra, 9/10 after round 4) tests round 5; what it finds goes here and is fixed, round after round, until the MCP is the best there is. Left: a burst of more than about 400 keys to a browser always waits 2 s for its picture (`renderer_unconfirmed`) unless the agent waits for the result; 5 ms a key is still an assumption; a pointer move that redraws nothing after a real backlog of acks may hold a picture up to 6 s (as before round 4) | Astra's feedback thread | asked by the developer 2026-12-18 |
-| A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | proofs in tests/security, to become regression tests |
+| A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
 | Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`, seeds 1–6000), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps` with GTK 3 and 4, Chromium, X11) are done. Next: Wayland protocols fuzzed from a client that sends what a buggy or hostile app could (the security scan left them out): a panic or a hang there takes the whole desktop down | subagent "łowca błędów 6" (GPT-6 Sol, Daybreak) | next to it the hourly `./health` |
 | Next 1, the last operations slower than i3: a layout that resizes windows shown at once (6–8 ms first change, i3 1), foot close, float and open, gtk3-demo float, X11 apps' finished picture; and the new window's black tile when the app takes more than 30 ms (Later) if it has the same cause | subagent "dogonić i3 w ostatnich operacjach" (Opus) | measured anew first; the recording and the efficiency suite before merging |
 
@@ -142,6 +142,9 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 The proofs of the security scan are e2e tests (`portal-direct`: six direct calls to the portal backend
+  get `AccessDenied`; `agent-origin`), and an app of an agent session started more than 64 processes deep was taken for
+  the user's and saw the host's screencopy (the walk up its parents stopped after 64): it now goes up to the end.
 - 2026-12-20 What the bug hunts left open: bars at scale 1.25 reach the edge (smithay's layer map rounded the output
   size down where the space rounds up); an X11 window gone right after it was paired, or withdrawn while fullscreen, no
   longer leaves a pending pairing or its fullscreen state behind (smithay); `[criteria] focus prev sibling` onto a
