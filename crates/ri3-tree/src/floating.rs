@@ -205,6 +205,32 @@ impl Tree {
         natural || self.get(fc).rect != before
     }
 
+    /// A new floating window that sticks out of its workspace on its output is made to fit it (as far as its minimum
+    /// size lets it) and moved onto it, its title first. GTK puts an X11 dialog that is larger than the monitor in its
+    /// middle, so above it (a file chooser that kept its size from a larger monitor: Mousepad's Save As 46 px above the
+    /// 800 px of an agent session, its name field out of reach), and a dialog centered over a smaller window sticks out
+    /// as well. i3 keeps a window where it asked to be, or where it centered it, as long as its middle is on the output
+    /// (`floating_enable` in i3/src/floating.c), so the top of such a dialog is off the screen there too.
+    pub(crate) fn floating_fit_output(&mut self, fc: ConId, ws: ConId) {
+        let area = self.workspace_area_on_output(ws);
+        let r = self.get(fc).rect;
+        let inside = r.x >= area.x
+            && r.y >= area.y
+            && r.x + r.width <= area.x + area.width
+            && r.y + r.height <= area.y + area.height;
+        if area.width <= 0 || area.height <= 0 || inside {
+            return;
+        }
+        {
+            let r = &mut self.get_mut(fc).rect;
+            r.width = r.width.min(area.width);
+            r.height = r.height.min(area.height);
+        }
+        self.floating_check_size(fc);
+        self.floating_keep_inside(fc, area);
+        self.render_con(fc);
+    }
+
     /// Moves a floating container so that it does not stick out of `area`, if it fits.
     fn floating_keep_inside(&mut self, fc: ConId, area: Rect) {
         let r = &mut self.get_mut(fc).rect;

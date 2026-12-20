@@ -149,6 +149,63 @@ fn dialogs_float_centered() {
 }
 
 #[test]
+fn new_floating_windows_are_kept_on_their_output() {
+    // Astra's Mousepad on X11: GTK centers a Save As of 1203x936 (its size from a larger monitor) on a 1280x800 screen
+    // at y = -68; i3 leaves its top off the screen.
+    let mut tree = Tree::new(Settings::default());
+    tree.add_output("AGENT", Rect::new(0, 0, 1280, 800), Owner::User);
+    let parent = tree.manage(window(1));
+    let mut info = window(2);
+    info.window_type = Some("dialog".into());
+    info.transient_for = Some(WindowId(1));
+    info.requested_size = Some((1203, 936));
+    info.requested_pos = Some((38, -68));
+    let d = tree.manage(info);
+    tree.render(&[]);
+    let fc = tree.floating_con_of(d).unwrap();
+    let r = tree.get(fc).rect;
+    assert!(r.y >= 0 && r.x >= 0 && r.y + r.height <= 800 && r.x + r.width <= 1280, "{r:?}");
+    assert_eq!((r.width, r.height), (1203 + tree.get(fc).rect.width - tree.get(d).window_rect.width, 800));
+    let w = tree.get(d).window_rect;
+    assert!(tree.get(d).rect.y + w.y >= 0 && w.height < 800, "the window itself, below its title: {w:?}");
+    assert_eq!(tree.focused(&Owner::User), Some(d));
+    assert!(tree.is_window_visible(parent));
+
+    // One that fits but sticks out (a position from another layout): moved onto the output, at its size.
+    let mut info = window(3);
+    info.window_type = Some("dialog".into());
+    info.requested_size = Some((400, 300));
+    info.requested_pos = Some((1100, 700));
+    let e = tree.manage(info);
+    tree.render(&[]);
+    let r = tree.get(tree.floating_con_of(e).unwrap()).rect;
+    assert_eq!((r.x + r.width, r.y + r.height), (1280, 800));
+    assert_eq!(tree.get(e).window_rect.width, 400);
+
+    // One whose minimum size is larger than the output: as small as i3's size limits let it be (the window as large as
+    // all outputs at most), its top left on the output.
+    let mut info = window(4);
+    info.window_type = Some("dialog".into());
+    info.requested_size = Some((1500, 900));
+    info.requested_pos = Some((-100, -50));
+    info.min_size = Some((1400, 850));
+    let f = tree.manage(info);
+    tree.render(&[]);
+    let r = tree.get(tree.floating_con_of(f).unwrap()).rect;
+    assert_eq!((r.x, r.y), (0, 0));
+
+    // A floating window that fits where it asked to be stays there.
+    let mut info = window(5);
+    info.window_type = Some("dialog".into());
+    info.requested_size = Some((300, 200));
+    info.requested_pos = Some((40, 60));
+    let g = tree.manage(info);
+    tree.render(&[]);
+    let r = tree.get(tree.floating_con_of(g).unwrap()).rect;
+    assert_eq!((r.x, r.y), (40, 60));
+}
+
+#[test]
 fn agent_focus_is_independent() {
     let (mut tree, _) = tree_with_output();
     let agent = Owner::Agent("claude".into());

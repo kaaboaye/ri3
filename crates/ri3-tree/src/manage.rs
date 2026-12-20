@@ -154,6 +154,9 @@ impl Tree {
         }
         if want_floating && self.floating_enable(nc, true, &owner) {
             self.get_mut(nc).floating = FloatingState::AutoOn;
+            if let Some(fc) = self.floating_con_of(nc) {
+                self.floating_fit_output(fc, ws);
+            }
         }
         if self.get(nc).border_width == -1 {
             self.get_mut(nc).border_width = if want_floating {
