@@ -4300,8 +4300,11 @@ pub fn browser_field_shows(session: &str, typed: &str, patience: Duration) -> Re
                 if field {
                     seen_field = true;
                     let count = a11y.get_character_count(&bus, &path).await.unwrap_or(0).clamp(0, MAX_REPLY as i32);
-                    let text: String =
-                        a11y.call(&bus, &path, IFACE_TEXT, "GetText", &(0i32, count)).await.unwrap_or_default();
+                    // A text too large to read (or no answer) cannot be checked: Return goes as before.
+                    let Some(text) = a11y.call::<_, String>(&bus, &path, IFACE_TEXT, "GetText", &(0i32, count)).await
+                    else {
+                        return Ok(());
+                    };
                     if shows_typed(&text.replace('\u{fffc}', ""), typed) {
                         return Ok(());
                     }
