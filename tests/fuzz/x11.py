@@ -235,3 +235,54 @@ class X11:
 
     def key(self, code, down):
         self.fake(KEY_PRESS if down else KEY_RELEASE, code)
+
+    # ----- monitors (RandR 1.5) -----
+
+    def _randr(self):
+        if getattr(self, "randr", None) is None:
+            name = b"RANDR"
+            reply = self.reply(self.request(98, 0, struct.pack("<Hxx", len(name)) + name))
+            if not reply or not reply[8]:
+                raise OSError("no RandR")
+            self.randr = reply[9]
+            self.reply(self.request(self.randr, 0, struct.pack("<II", 1, 6)))
+        return self.randr
+
+    def set_monitor(self, name, x, y, width, height, primary=False):
+        """Adds a monitor (RRSetMonitor), or changes the one of that name, without an output under it."""
+        body = struct.pack("<IIBBHhhHHII", self.root, self.atom(name), primary, 0, 0, x, y, width, height,
+                           width * 254 // 960, height * 254 // 960)
+        self.request(self._randr(), 43, body)
+        self.sync()
+
+    def delete_monitor(self, name):
+        self.request(self._randr(), 44, struct.pack("<II", self.root, self.atom(name)))
+        self.sync()
+
+    def screen_off(self):
+        """Turns off every CRTC, so that the X server makes no monitor of its own for the screen."""
+        randr = self._randr()
+        reply = self.reply(self.request(randr, 25, struct.pack("<I", self.root)))  # GetScreenResourcesCurrent
+        _, config_time, crtcs = struct.unpack_from("<IIH", reply, 8)
+        for i in range(crtcs):
+            crtc = struct.unpack_from("<I", reply, 32 + 4 * i)[0]
+            self.reply(self.request(randr, 21, struct.pack("<IIIhhIHxx", crtc, 0, config_time, 0, 0, 0, 1)))
+
+    def monitors(self):
+        """(name, x, y, width, height) of every monitor."""
+        reply = self.reply(self.request(self._randr(), 42, struct.pack("<IBxxx", self.root, 1)))
+        count = struct.unpack_from("<I", reply, 12)[0]
+        at, found = 32, []
+        for _ in range(count):
+            atom, _, _, outputs, x, y, width, height = struct.unpack_from("<IBBHhhHH", reply, at)
+            raw = self.reply(self.request(17, 0, struct.pack("<I", atom)))
+            length = struct.unpack_from("<H", raw, 8)[0]
+            found.append((raw[32 : 32 + length].decode(), x, y, width, height))
+            at += 24 + 4 * outputs
+        return found
+
+    def screen_size(self, width, height):
+        """Changes the size of the screen (RRSetScreenSize), within what the server allows."""
+        body = struct.pack("<IHHII", self.root, width, height, width * 254 // 960, height * 254 // 960)
+        self.request(self._randr(), 7, body)
+        self.sync()

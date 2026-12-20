@@ -319,16 +319,27 @@ class Xvfb:
 class I3(Session):
     name = "i3"
 
-    def __init__(self, directory, config, outputs, like_wayland=False):
-        """`like_wayland`: windows say about themselves what Wayland ones can say."""
+    def __init__(self, directory, config, outputs, like_wayland=False, monitors=None, screen=None):
+        """`like_wayland`: windows say about themselves what Wayland ones can say. `monitors`: the names of RandR 1.5
+        monitors, one for each output, instead of `fake-outputs`, so that tests can plug in and unplug them
+        (`X11.set_monitor`); `outputs` are then the ones there at the start, and the screen is as large as `monitors`
+        are together, or `screen` ([width, height, x, y] each) if given."""
+        self.monitors = monitors
         super().__init__(directory, config, outputs)
         self.like_wayland = like_wayland
-        self.xvfb = Xvfb(max(x + w for w, _, x, _ in outputs), max(y + h for _, h, _, y in outputs))
+        everywhere = list(screen or (monitors or {}).values()) + list(outputs)
+        self.xvfb = Xvfb(max(x + w for w, _, x, _ in everywhere), max(y + h for _, h, _, y in everywhere))
         self.display = self.xvfb.display
         self.sync_client = X11(self.display)
         self.sync_client.pointer(*POINTER)
         self.sync_window = self.sync_client.create(override=True)
         self.sync_client.sync()
+        if monitors:
+            self.sync_client.screen_off()
+            for name, (w, h, x, y) in zip(self.output_names(), outputs):
+                self.sync_client.set_monitor(name, x, y, w, h)
+            # As xrandr makes it: as large as the monitors reach.
+            self.sync_client.screen_size(max(x + w for w, _, x, _ in outputs), max(y + h for _, h, _, y in outputs))
         env = {**os.environ, "DISPLAY": self.display, "XDG_RUNTIME_DIR": directory}
         env.pop("I3SOCK", None)
         with open(f"{directory}/log", "w") as log:
@@ -344,9 +355,11 @@ class I3(Session):
         self.settle()
 
     def output_names(self):
-        return [f"fake-{i}" for i in range(len(self.outputs))]
+        return list(self.monitors) if self.monitors else [f"fake-{i}" for i in range(len(self.outputs))]
 
     def own_config(self):
+        if self.monitors:
+            return ["# i3 config file (v4)", f"ipc-socket {self.socket}"]
         # The first one is the primary output, as in ri3.
         places = [f"{w}x{h}+{x}+{y}{'' if i else 'P'}" for i, (w, h, x, y) in enumerate(self.outputs)]
         return ["# i3 config file (v4)", f"fake-outputs {','.join(places)}", f"ipc-socket {self.socket}"]
