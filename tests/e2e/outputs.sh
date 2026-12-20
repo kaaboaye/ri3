@@ -23,6 +23,20 @@ else
     echo "wlr-randr is not installed, skipping wlr-output-management"
 fi
 
+# A scale whose logical size is not a whole number: the tiles reach the edge of the output (smithay's layer map rounds
+# 819.2 down, the output rounds it up). Found by tests/fuzz/outputs.py.
+wlr-randr --output HEADLESS-2 --custom-mode 1024x768 --scale 1.25 --transform normal
+sleep 0.3
+ws_rect=$($M -t get_workspaces | python3 -c "
+import json, sys
+print(*[f\"{w['rect']['width']}x{w['rect']['height']}\" for w in json.load(sys.stdin) if w['visible'] and w['output'] == 'HEADLESS-2'])")
+out_rect=$($M -t get_outputs | python3 -c "
+import json, sys
+print(*[f\"{o['rect']['width']}x{o['rect']['height']}\" for o in json.load(sys.stdin) if o['name'] == 'HEADLESS-2'])")
+[ "$ws_rect" = 820x615 ] && [ "$out_rect" = 820x615 ] && echo "ok: tiles cover a 1024x768 output at scale 1.25" ||
+    echo "FAIL: workspace $ws_rect on an output of $out_rect at scale 1.25, want 820x615"
+$M reload >/dev/null; sleep 0.5
+
 # A monitor that is plugged in while the session is locked: black, then the locker's surface; never the desktop.
 rm -f /tmp/ri3-unlock-outputs
 wlr-randr --output HEADLESS-2 --off
