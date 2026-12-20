@@ -150,14 +150,17 @@ impl Tree {
             queue.push(c);
         }
         while let Some(current) = queue.pop() {
-            if self.fullscreen_mode(current) == mode {
+            let c = self.get(current);
+            // As `fullscreen_mode`, without looking for the output of every workspace a global search passes.
+            let found = if c.kind == ConKind::Workspace {
+                mode != FullscreenMode::Global && self.fullscreen_mode(current) == mode
+            } else {
+                c.fullscreen == mode
+            };
+            if found {
                 return Some(current);
             }
-            let c = self.get(current);
-            for &child in &c.nodes {
-                queue.push(child);
-            }
-            for &child in &c.floating_nodes {
+            for &child in c.nodes.iter().chain(&c.floating_nodes) {
                 queue.push(child);
             }
         }
@@ -328,8 +331,12 @@ impl Tree {
     /// Whether there is a tiling neighbour in `direction` (i3's `resize_find_tiling_participants` as used by
     /// `gaps_has_adjacent_container`).
     pub fn has_tiling_neighbour(&self, id: ConId, direction: Direction) -> bool {
+        // Like i3, only what is fullscreen within the workspace counts, also globally: a window fullscreen elsewhere
+        // does not change the gaps of the workspaces it hides (which are laid out meanwhile).
         let ws = self.workspace_of(id);
-        let fullscreen = ws.and_then(|w| self.fullscreen_covering(w));
+        let fullscreen = ws.and_then(|w| {
+            self.fullscreen_con(w, FullscreenMode::Global).or_else(|| self.fullscreen_con(w, FullscreenMode::Output))
+        });
         if fullscreen == Some(id) {
             return false;
         }
@@ -643,7 +650,8 @@ impl Tree {
 
         if self.gaps_should_inset(id) {
             let g = self.effective_gaps(id);
-            let half = |d| if self.has_tiling_neighbour(id, d) { g.inner / 2 } else { g.inner };
+            // Without inner gaps a neighbour changes nothing, and looking for one costs four searches per window.
+            let half = |d| if g.inner != 0 && self.has_tiling_neighbour(id, d) { g.inner / 2 } else { g.inner };
             let mut inset = Rect::new(
                 half(Direction::Left),
                 half(Direction::Up),
