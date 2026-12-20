@@ -538,6 +538,10 @@ impl Session {
             let client = &self.clients[&id];
             if is_over(client.restoring, SIZES) {
                 self.with_client(id, Client::stop_waiting);
+                if let Some(client) = self.clients.get(&id).filter(|c| c.connection.late() > 0) {
+                    let (late, pid) = (client.connection.late(), client.pid);
+                    log(&format!("client {id} (pid {pid}): ri3 gave {late} of its windows no size within {SIZES:?} of the restart, they are shown once it does"));
+                }
             } else if self.ready && is_over(client.abandoned, ABANDONED) {
                 // ri3 goes on without this client.
                 self.clients.remove(&id);

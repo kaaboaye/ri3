@@ -39,7 +39,8 @@ pub struct Client {
     pub server: Option<OwnedFd>,
     /// When ri3 ended the connection.
     pub abandoned: Option<Instant>,
-    /// The client's windows have not come back yet, since when.
+    /// The client's windows have not come back yet: since it was connected to ri3, and from the moment ri3 answered on,
+    /// which the time for their sizes counts from.
     pub restoring: Option<Instant>,
     pub connection: Connection,
     from_client: Inbox,
@@ -136,6 +137,7 @@ impl Client {
     fn read_server(&mut self) -> Result<(), Closed> {
         let Some(server) = &self.server else { return Ok(()) };
         let open = fill(server.as_fd(), &mut self.from_server).unwrap_or(false);
+        let sizing = self.connection.waits_for_sizes();
         let mut at = 0;
         while let Some(header) = wire::header(&self.from_server.bytes[at..]).map_err(|_| nonsense("a bad event size"))? {
             let body = &self.from_server.bytes[at + wire::HEADER..at + header.size];
@@ -156,6 +158,10 @@ impl Client {
             self.restoring = None;
             // What the client said while it was waiting.
             self.handle_requests()?;
+        } else if !sizing && self.connection.waits_for_sizes() {
+            // The time for sizes starts once ri3 answers: before that it may still be starting up (on real hardware it
+            // takes about a second to open the input devices after it took the apps).
+            self.restoring = Some(Instant::now());
         }
         Ok(())
     }

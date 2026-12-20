@@ -909,3 +909,138 @@ fn window_hidden_by_null_buffer_stays_hidden_across_restart() {
     let shown = w.server();
     assert!(shown.iter().any(|l| l.contains(".commit(")), "{shown:#?}");
 }
+
+/// What a client draws while the compositor has not given its window a size since the restart.
+fn draw(w: &mut World, surface: u32, pool: u32, buffer: u32) {
+    w.request(pool, "create_buffer", &[new(buffer), n(0), n(5), n(5), n(20), n(0)]);
+    w.request(surface, "attach", &[o(buffer), n(0), n(0)]);
+    w.request(surface, "damage_buffer", &[n(0), n(0), n(5), n(5)]);
+    w.request(surface, "commit", &[]);
+}
+
+/// The keeper answers the late size in the client's place and shows what the client drew last.
+fn shown_late(w: &World, shell: u32, serial: u32, surface: u32, buffer: u32) -> [String; 4] {
+    let (shell, surface, buffer) = (w.on_server(shell), w.on_server(surface), w.on_server(buffer));
+    let name = w.objects[&shell].name;
+    [
+        format!("{name}@{shell}.ack_configure({serial})"),
+        format!("wl_surface@{surface}.attach(@{buffer}, 0, 0)"),
+        format!("wl_surface@{surface}.damage_buffer(0, 0, 2147483647, 2147483647)"),
+        format!("wl_surface@{surface}.commit()"),
+    ]
+}
+
+#[test]
+fn a_window_draws_only_once_it_has_a_size_that_came_late() {
+    let mut w = World::new();
+    w.window();
+    w.restart();
+    // The compositor does not answer within a second. The client has had its size since before the restart.
+    w.connection.stop_waiting();
+    assert!(w.connection.is_live());
+    assert_eq!(w.server(), [""; 0], "without a size there is nothing to show yet");
+    draw(&mut w, 9, 12, 14);
+    let sent = w.server();
+    // Contents on a window without an answered size end the client (`must ack the initial configure before attaching
+    // buffer`).
+    assert!(!sent.iter().any(|l| l.contains(".attach(")), "{sent:#?}");
+    w.configure(1);
+    assert_eq!(w.server(), shown_late(&w, 10, 1, 9, 14));
+    assert_eq!(w.client(), ["xdg_toplevel@11.configure(640, 480, array)", "xdg_surface@10.configure(1)"]);
+    // The compositor heard the answer already, and from now on the client's pictures go straight through.
+    w.request(10, "ack_configure", &[n(1)]);
+    assert_eq!(w.server(), [""; 0]);
+    w.request(9, "attach", &[o(13), n(0), n(0)]);
+    w.request(9, "commit", &[]);
+    let surface = w.on_server(9);
+    assert_eq!(w.server(), [format!("wl_surface@{surface}.attach(@{}, 0, 0)", w.on_server(13)), format!("wl_surface@{surface}.commit()")]);
+}
+
+#[test]
+fn a_panel_that_gets_its_size_late_may_go_on_drawing() {
+    // ri3-bar was ended on 2026-12-20: ri3 restarted while the session was locked and the monitor off, gave the bar its
+    // size a moment after the keeper had stopped waiting for it, and the bar's next picture got there first.
+    let mut w = World::new();
+    w.bind(9, "zwlr_layer_shell_v1");
+    w.request(3, "create_surface", &[new(10)]);
+    w.request(9, "get_layer_surface", &[new(11), o(10), o(0), n(2), s("i3bar")]);
+    w.request(11, "set_size", &[n(0), n(23)]);
+    w.request(11, "set_anchor", &[n(13)]);
+    w.request(10, "commit", &[]);
+    w.server();
+    w.event(11, "configure", &[n(5), n(1280), n(23)]);
+    w.request(11, "ack_configure", &[n(5)]);
+    w.request(4, "create_pool", &[new(12), fd(), n(100)]);
+    draw(&mut w, 10, 12, 13);
+    w.server();
+    w.client();
+    w.restart();
+    w.connection.stop_waiting();
+    // It reconnects to ri3's IPC and draws, and then the clock moves on.
+    draw(&mut w, 10, 12, 14);
+    draw(&mut w, 10, 12, 15);
+    let sent = w.server();
+    assert!(!sent.iter().any(|l| l.contains(".attach(")), "{sent:#?}");
+    w.event(w.on_server(11), "configure", &[n(1), n(1280), n(23)]);
+    assert_eq!(w.server(), shown_late(&w, 11, 1, 10, 15));
+    assert_eq!(w.client(), ["zwlr_layer_surface_v1@11.configure(1, 1280, 23)"]);
+    w.request(11, "ack_configure", &[n(1)]);
+    assert_eq!(w.server(), [""; 0]);
+}
+
+#[test]
+fn a_lock_screen_that_gets_its_size_late_does_not_commit_before() {
+    let mut w = World::new();
+    w.bind(9, "wl_output");
+    w.bind(10, "ext_session_lock_manager_v1");
+    w.request(10, "lock", &[new(11)]);
+    w.request(3, "create_surface", &[new(12)]);
+    w.request(11, "get_lock_surface", &[new(13), o(12), o(9)]);
+    w.server();
+    w.event(11, "locked", &[]);
+    w.event(13, "configure", &[n(5), n(1280), n(720)]);
+    w.request(13, "ack_configure", &[n(5)]);
+    w.request(4, "create_pool", &[new(14), fd(), n(100)]);
+    draw(&mut w, 12, 14, 15);
+    w.server();
+    w.client();
+    w.restart();
+    w.connection.stop_waiting();
+    // A lock screen may not even commit before it has a size.
+    draw(&mut w, 12, 14, 16);
+    let sent = w.server();
+    assert!(!sent.iter().any(|l| l.contains(".attach(") || l.contains(".commit(")), "{sent:#?}");
+    w.event(w.on_server(13), "configure", &[n(1), n(1280), n(720)]);
+    assert_eq!(w.server(), shown_late(&w, 13, 1, 12, 16));
+}
+
+#[test]
+fn sync_points_wait_with_the_contents_for_a_late_size() {
+    const SYNC: (u32, &str, u32) = (7, "wp_linux_drm_syncobj_manager_v1", 1);
+    let mut w = World::new();
+    w.announce(&[SYNC]);
+    w.window();
+    w.request(2, "bind", &[n(7), s(SYNC.1), n(1), new(14)]);
+    w.request(14, "get_surface", &[new(15), o(9)]);
+    w.request(14, "import_timeline", &[new(16), fd()]);
+    w.server();
+    w.objects = HashMap::from([(1, WlDisplay::interface())]);
+    w.connection.restart();
+    w.server();
+    w.announce(&GLOBALS);
+    w.announce(&[SYNC]);
+    w.synchronized(3);
+    w.server();
+    w.connection.stop_waiting();
+    w.request(15, "set_acquire_point", &[o(16), n(0), n(1)]);
+    w.request(15, "set_release_point", &[o(16), n(0), n(2)]);
+    draw(&mut w, 9, 12, 17);
+    let sent = w.server();
+    // Points without contents are an error too.
+    assert!(!sent.iter().any(|l| l.contains("_point") || l.contains(".attach(")), "{sent:#?}");
+    w.configure(1);
+    let shown = w.server();
+    let position = |what: &str| shown.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("{what}: {shown:#?}"));
+    assert!(position("ack_configure") < position("attach"), "{shown:#?}");
+    assert!(position("attach") < position("set_acquire_point") && position("set_release_point") < position(".commit("), "{shown:#?}");
+}

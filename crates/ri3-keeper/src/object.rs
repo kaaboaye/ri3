@@ -153,6 +153,9 @@ pub struct Shell {
     pub ready: bool,
     /// Serials the client has not acknowledged yet, and the keeper has not on the client's behalf.
     pub serials: VecDeque<u32>,
+    /// The compositor gave it no size after a restart before the keeper stopped waiting, while the client has had one all
+    /// along: what the client shows waits for that size (see `Connection::late_size`).
+    pub late: bool,
 }
 
 impl Object {

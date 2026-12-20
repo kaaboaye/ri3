@@ -11,6 +11,10 @@
 //!
 //! The client sees none of that, only what could happen at any time: its windows lose the focus and get it back,
 //! menus close, outputs announce themselves again. What it sends meanwhile waits.
+//!
+//! A window whose size does not come within a second (see `stop_waiting`) does not hold up the client's others. The
+//! client draws it as before, but the compositor has to hear an answer to a size before its first picture, or it ends
+//! the client. So until the size comes, the keeper keeps what the client shows there to itself (`late_size`).
 
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
@@ -133,6 +137,11 @@ impl Connection {
         self.phase == Phase::Live
     }
 
+    /// Whether the compositor answered the restart so far, and the keeper waits for the sizes of windows.
+    pub fn waits_for_sizes(&self) -> bool {
+        self.phase == Phase::Sizes
+    }
+
     // ---- Requests ----
 
     /// Handles a request: `body` is the message without its header.
@@ -224,7 +233,8 @@ impl Connection {
                 surface.surface(|s| s.shell = Rc::downgrade(object));
             }
             "xdg_toplevel" => {
-                creation.target.shell(|shell| shell.ready = true);
+                // A new window asks for its size like any other.
+                creation.target.shell(|shell| (shell.ready, shell.late) = (true, false));
             }
             "wl_subsurface" => {
                 if let [surface, parent, ..] = objects[..] {
@@ -248,11 +258,12 @@ impl Connection {
                 if let Some(Value::Object(buffer)) = args.first() {
                     target.surface(|s| s.pending = Some(buffer.clone()));
                 }
-                true
+                waits_for_size(&target).is_none()
             }
             ("wl_surface", "commit") => {
                 self.committed(&target);
-                true
+                // Without its contents a window or panel may commit, a lock screen not even that.
+                !waits_for_size(&target).is_some_and(|shell| shell.is("ext_session_lock_surface_v1"))
             }
             (_, "ack_configure") => {
                 let serial = args.first().and_then(number).unwrap_or_default();
@@ -274,7 +285,9 @@ impl Connection {
                     sync.pending.retain(|(o, _)| *o != opcode);
                     sync.pending.push((opcode, args.clone()));
                 }
-                true
+                // They go with the contents, which wait.
+                let surface = target.creation.borrow().as_ref().and_then(|c| c.args.iter().find_map(as_object).cloned());
+                surface.is_none_or(|surface| waits_for_size(&surface).is_none())
             }
             ("wl_data_device" | "zwp_primary_selection_device_v1", "set_selection") => {
                 self.selections.retain(|(device, _)| !Rc::ptr_eq(device, &target));
@@ -456,6 +469,8 @@ impl Connection {
             .unwrap_or((None, false, None));
         if unmapped && let Some(shell) = shell {
             shell.kept.borrow_mut().retain(|k| k.key != Some("set_window_geometry"));
+            // Taken off the screen, it asks for a size anew, which the client knows.
+            shell.shell(|s| s.late = false);
         }
         drop(old);
         self.drop_leftovers();
@@ -582,6 +597,8 @@ impl Connection {
             if self.unsized_shells.is_empty() {
                 self.show_contents();
             }
+        } else if self.phase == Phase::Live && desc.name == "configure" && target.shell(|s| s.late) == Some(true) {
+            self.late_size(&target);
         }
         Ok(())
     }
@@ -893,7 +910,10 @@ impl Connection {
         self.phase = Phase::Sizes;
         for object in &objects {
             let surface = object.shell(|s| (s.ready).then(|| s.surface.upgrade()).flatten()).flatten();
-            object.shell(|s| s.serials.clear());
+            object.shell(|s| {
+                s.serials.clear();
+                s.late = false;
+            });
             let Some(surface) = surface.filter(|_| object.server_id.get() != 0) else { continue };
             if surface.surface(|s| s.committed) == Some(true) {
                 // Lock screens get their size right away, and must not commit before that.
@@ -923,42 +943,48 @@ impl Connection {
         // Parts of a window before the window, so it appears in one piece.
         surfaces.sort_by_key(|s| std::cmp::Reverse(s.depth()));
         for surface in surfaces {
-            let Some((shell, buffer, sync)) = surface.surface(|s| (s.shell.upgrade(), s.buffer.clone(), s.sync.upgrade())) else {
-                continue;
-            };
-            if let Some(shell) = shell.filter(|s| !s.ended.get()) {
-                // Without an answer it has to wait for the client, which gets the size as usual.
-                let Some(serial) = shell.shell(|s| s.serials.back().copied()).flatten() else { continue };
-                // This answers the earlier sizes too. The client answers them all itself as well, but the compositor
-                // forgot them with this answer: hearing about one again would be an error that ends the client.
-                shell.shell(|s| s.serials.clear());
-                self.send(&shell, shell.request("ack_configure"), &[Value::Plain(Arg::Number(serial))], None);
-            }
-            if let Some(buffer) = buffer.filter(|b| self.ensure(b)) {
-                let zero = || Value::Plain(Arg::Number(0));
-                let all = || Value::Plain(Arg::Number(i32::MAX as u32));
-                self.send(&surface, surface.request("attach"), &[Value::Object(Some(buffer)), zero(), zero()], None);
-                let damage = if surface.version >= 4 { "damage_buffer" } else { "damage" };
-                self.send(&surface, surface.request(damage), &[zero(), zero(), all(), all()], None);
-                if let Some(sync) = sync.filter(|s| !s.ended.get()) {
-                    let points = if let Detail::Sync(sync) = &*sync.detail.borrow() { sync.committed.clone() } else { Vec::new() };
-                    for (opcode, args) in points {
-                        if self.ensure_all(&args) {
-                            self.send(&sync, opcode, &args, None);
-                        }
-                    }
-                }
-            }
-            self.send(&surface, surface.request("commit"), &[], None);
+            self.show(&surface);
         }
-        // What the client attached or prepared for sync, but did not commit yet.
         for surface in self.client.iter().filter(|o| o.is("wl_surface")).cloned().collect::<Vec<_>>() {
-            if let Some(buffer) = surface.surface(|s| s.pending.clone()).flatten() {
-                let zero = || Value::Plain(Arg::Number(0));
-                self.send(&surface, surface.request("attach"), &[Value::Object(buffer), zero(), zero()], None);
+            if waits_for_size(&surface).is_none() {
+                self.show_pending(&surface);
             }
-            if let Some(sync) = surface.surface(|s| s.sync.upgrade()).flatten().filter(|s| !s.ended.get()) {
-                let points = if let Detail::Sync(sync) = &*sync.detail.borrow() { sync.pending.clone() } else { Vec::new() };
+        }
+        self.offer_selections();
+        self.signal_old_points();
+        self.drop_leftovers();
+        self.phase = Phase::Live;
+    }
+
+    /// Gives a surface the contents the client committed last, and answers the last size of its window. A window without
+    /// an answer stays as it is until the size comes (see [`Connection::late_size`]).
+    fn show(&mut self, surface: &Rc<Object>) {
+        let Some((shell, buffer, sync)) = surface.surface(|s| (s.shell.upgrade(), s.buffer.clone(), s.sync.upgrade())) else {
+            return;
+        };
+        if let Some(shell) = shell.filter(|s| !s.ended.get()) {
+            let Some(serial) = shell.shell(|s| s.serials.back().copied()).flatten() else {
+                // The client got its size from the previous compositor and goes on drawing as if it had one.
+                let exists = shell.server_id.get() != 0;
+                shell.shell(|s| s.late = s.ready && exists);
+                return;
+            };
+            // This answers the earlier sizes too. The client answers them all itself as well, but the compositor
+            // forgot them with this answer: hearing about one again would be an error that ends the client.
+            shell.shell(|s| {
+                s.serials.clear();
+                s.late = false;
+            });
+            self.send(&shell, shell.request("ack_configure"), &[Value::Plain(Arg::Number(serial))], None);
+        }
+        if let Some(buffer) = buffer.filter(|b| self.ensure(b)) {
+            let zero = || Value::Plain(Arg::Number(0));
+            let all = || Value::Plain(Arg::Number(i32::MAX as u32));
+            self.send(surface, surface.request("attach"), &[Value::Object(Some(buffer)), zero(), zero()], None);
+            let damage = if surface.version >= 4 { "damage_buffer" } else { "damage" };
+            self.send(surface, surface.request(damage), &[zero(), zero(), all(), all()], None);
+            if let Some(sync) = sync.filter(|s| !s.ended.get()) {
+                let points = if let Detail::Sync(sync) = &*sync.detail.borrow() { sync.committed.clone() } else { Vec::new() };
                 for (opcode, args) in points {
                     if self.ensure_all(&args) {
                         self.send(&sync, opcode, &args, None);
@@ -966,10 +992,41 @@ impl Connection {
                 }
             }
         }
-        self.offer_selections();
-        self.signal_old_points();
+        self.send(surface, surface.request("commit"), &[], None);
+    }
+
+    /// What the client attached or prepared for sync, but did not commit yet.
+    fn show_pending(&mut self, surface: &Rc<Object>) {
+        if let Some(buffer) = surface.surface(|s| s.pending.clone()).flatten() {
+            let zero = || Value::Plain(Arg::Number(0));
+            self.send(surface, surface.request("attach"), &[Value::Object(buffer), zero(), zero()], None);
+        }
+        if let Some(sync) = surface.surface(|s| s.sync.upgrade()).flatten().filter(|s| !s.ended.get()) {
+            let points = if let Detail::Sync(sync) = &*sync.detail.borrow() { sync.pending.clone() } else { Vec::new() };
+            for (opcode, args) in points {
+                if self.ensure_all(&args) {
+                    self.send(&sync, opcode, &args, None);
+                }
+            }
+        }
+    }
+
+    /// The compositor gives a window its size only after the keeper stopped waiting, while the client has been drawing
+    /// it all along: the keeper answers in the client's place, as it would have done before, and shows what the client
+    /// drew last. The client's own answer comes too late and is dropped (see [`Shell::acknowledge`]).
+    fn late_size(&mut self, shell: &Rc<Object>) {
+        let Some(surface) = shell.shell(|s| s.surface.upgrade()).flatten() else { return };
+        if waits_for_size(&surface).is_none() {
+            return;
+        }
+        self.show(&surface);
+        self.show_pending(&surface);
         self.drop_leftovers();
-        self.phase = Phase::Live;
+    }
+
+    /// How many windows, panels and lock screens wait for their size since the keeper stopped waiting for them.
+    pub fn late(&self) -> usize {
+        self.client.iter().filter(|o| is_late(o)).count()
     }
 
     /// The old compositor owed the client a signal for every buffer it was done with.
@@ -1087,6 +1144,17 @@ impl Shell {
 
 fn number(value: &Value) -> Option<u32> {
     if let Value::Plain(arg) = value { arg.number() } else { None }
+}
+
+/// Whether the client draws a window, panel or lock screen that the compositor has not given its size since the restart.
+fn is_late(shell: &Object) -> bool {
+    !shell.ended.get() && shell.shell(|s| s.late && s.ready) == Some(true)
+}
+
+/// The window, panel or lock screen of a surface, while what the client shows there waits for its size (see
+/// [`Connection::late_size`]).
+fn waits_for_size(surface: &Object) -> Option<Rc<Object>> {
+    surface.surface(|s| s.shell.upgrade()).flatten().filter(|shell| is_late(shell))
 }
 
 fn as_object(value: &Value) -> Option<&Rc<Object>> {
