@@ -31,6 +31,11 @@ app() { # name app-id args…: starts an app; its output is in $work/name, endin
     name=$1
     shift
     printf '[Desktop Entry]\nType=Application\nName=%s\nExec=true\n' "$1" >"$APPS/$1.desktop"
+    # The portal learns of a new .desktop file from a file monitor, late on a busy machine: once the app's registration
+    # came first ("App info not found", on the GPU in a full run). A registration of a connection that ends at once
+    # works only when it knows the file.
+    wait_for "gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop \
+        --method org.freedesktop.host.portal.Registry.Register '$1' '{}'" || fail "the portal does not know $1"
     mkfifo "$work/$name.in"
     sleep 100 >"$work/$name.in" &
     echo $! >"$work/$name.pid"
