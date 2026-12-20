@@ -850,9 +850,10 @@ impl Ri3 {
             }
             let revealed = !previous.placement(p.window).is_some_and(|old| previous.is_seen(old));
             let (serial, focus, size_changed) = if let Some(x11) = window.x11_surface().cloned() {
+                // Also when the layout is shown at once (`immediate_resize`): what the app commits meanwhile is half drawn
+                // (xterm draws its lines and then clears some of them again).
                 if !x11.sync_request_supported()
                     && !self.layouts.slow.contains(&p.window)
-                    && !(self.config.config.immediate_resize && self.windows.has_content(p.window))
                     && crate::xwayland::will_resize(&x11, p.rect)
                     && let Some(until) = self.x11_hold_deadline(now, output_of(layout, p.window))
                 {
