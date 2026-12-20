@@ -161,6 +161,14 @@ sleep 0.5
 check "return to workspace: focused tab is activated again" "$(last "$LOG_A")" "activated"
 check "return to workspace: background tab stays inactive" "$(last "$LOG_B")" "inactive"
 
+$M 'workspace 2; [title="^B$"] focus prev sibling' >/dev/null
+sleep 0.5
+check "IPC focus follows the sibling" "$($M -t get_tree | jq -r '.. | objects | select(.focused == true) | .name')" A
+check "workspace stays hidden" "$($M -t get_workspaces | jq -r '.[] | select(.name == "1") | .visible')" false
+$A key z >/dev/null
+sleep 0.3
+check "the hidden sibling gets no key" "$(grep -c '^key z' "$LOG_A")" 0
+
 kill $CLIENT_A $CLIENT_B
 echo "== $fails failures"
 $M exit >/dev/null

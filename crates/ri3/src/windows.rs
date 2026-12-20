@@ -453,6 +453,9 @@ impl Ri3 {
         self.layer_keyboard_focus().map(KeyboardFocusTarget::Surface).or_else(|| {
             self.tree
                 .focused(&Owner::User)
+                // A criteria-based sibling command can focus a hidden workspace's
+                // child in IPC. Like i3 (x.c:1405,1449), send it no keys.
+                .filter(|&con| self.tree.get(con).mapped)
                 .and_then(|con| self.tree.get(con).window.as_ref().and_then(|w| w.id))
                 .and_then(|id| self.windows.get(id))
                 .and_then(|w| match w.x11_surface() {

@@ -1168,9 +1168,14 @@ impl Tree {
         current == self.root
     }
 
-    /// Whether `con` is hidden behind a fullscreen container (so i3 does not map or give X11 input focus to it).
-    fn is_covered_by_fullscreen(&self, con: ConId) -> bool {
+    /// Whether i3 would skip X11 focus because the workspace or window is hidden.
+    fn is_hidden_for_focus(&self, con: ConId) -> bool {
         let Some(ws) = self.workspace_of(con) else { return false };
+        if ws == self.scratch_workspace || !self.is_visible_workspace(ws) {
+            // Global fullscreen is drawn even when its workspace is hidden.
+            let Some(global) = self.fullscreen_con(self.root, FullscreenMode::Global) else { return true };
+            return con != global && !self.has_ancestor(con, global);
+        }
         let Some(fs) = self.fullscreen_covering(ws) else { return false };
         if con == fs || self.has_ancestor(con, fs) {
             return false;
@@ -1185,7 +1190,7 @@ impl Tree {
     /// when it pushes focus to X11 after a change, skipping unmapped/fullscreen-covered containers).
     pub(crate) fn announce_focus(&mut self) {
         let focused = self.focused(&Owner::User);
-        if focused.is_some_and(|f| self.is_covered_by_fullscreen(f)) {
+        if focused.is_some_and(|f| self.is_hidden_for_focus(f)) {
             self.announced_focus = None;
             return;
         }
