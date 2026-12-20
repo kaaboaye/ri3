@@ -120,7 +120,10 @@ def run(case, verbose=False, steps_done=None):
         try:
             restarts = any(s[0] == "restart" for s in case["steps"])
             ri3 = Ri3(f"{directory}/ri3", case["config"], case["outputs"], x11=case.get("x11", False), keeper=restarts)
+            states = [None, None]
             for step, what in enumerate([None, *case["steps"]], -1):
+                before = states[0]
+                compare.POPUP = compare.config_value(case, step, "popup_during_fullscreen", "smart")
                 replies = [perform(wm, what) if what else None for wm in (i3, ri3)]
                 if what is None and len(case["outputs"]) > 1:
                     # Which workspace was the previous one at the start depends on how the outputs came up.
@@ -144,8 +147,12 @@ def run(case, verbose=False, steps_done=None):
                         print(f"      ri3 {compare.picture(states[1]['tree'])}")
                 if steps_done is not None:
                     steps_done.value += 1
+                hidden = not found and compare.latent(states[0]["tree"], states[1]["tree"])
+                if hidden:
+                    return Result(step, [], None, excuse=hidden)
                 if found:
-                    excuse = compare.excuse(what, case, found, states[0]["tree"], states[1]["tree"], at=step)
+                    excuse = compare.excuse(what, case, found, states[0]["tree"], states[1]["tree"], at=step,
+                                            i3_before=before and before["tree"])
                     return Result(step, found, None, excuse=excuse) if excuse else Result(step, found, signature(found))
                 if "panicked at" in ri3.log():
                     raise Died("panic")

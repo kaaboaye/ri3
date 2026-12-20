@@ -25,6 +25,16 @@ class Difference:
         return f"{self.where}: {self.field}: i3 {self.i3!r}, ri3 {self.ri3!r}"
 
 
+NOT_A_NUMBER = "not a number"
+
+
+def rename(text, names):
+    """`text` with the outputs called outputN, also inside it (a workspace renamed to `{out0}`)."""
+    for name, generic in names.items():
+        text = text.replace(name, generic)
+    return text
+
+
 def simplify(tree, names, x11=True):
     """The tree with only what is compared, containers known by their position instead of their id."""
     names = {name: f"output{i}" for i, name in enumerate(names)}
@@ -39,12 +49,18 @@ def simplify(tree, names, x11=True):
             value = node.get(field)
             if field in ("rect", "deco_rect", "window_rect", "geometry"):
                 value = rect(value)
+            elif field == "percent" and isinstance(value, str):
+                # i3's share became NaN or infinite: yajl writes no number, so the next key is its value.
+                value = NOT_A_NUMBER
             elif field == "percent" and value is not None:
-                value = round(value, 5)
+                # Kept exact: `trees` takes the same share computed in another order (1e-9 apart) as the same.
+                value = float(value)
             elif field == "gaps" and value:
                 value = tuple(sorted(value.items()))
-            out[field] = names.get(value, value) if isinstance(value, str) else value
+            out[field] = rename(value, names) if isinstance(value, str) else value
         out["window"], out["x11"] = node.get("window_type") is not None, x11
+        # Not compared (`trees` leaves out what starts with "_"): what popup_during_fullscreen looks at.
+        out["_id"], out["_transient"] = node.get("window"), (node.get("window_properties") or {}).get("transient_for")
         properties = node.get("window_properties") or {}
         for key in PROPERTIES:
             out[f"window {key}"] = properties.get(key)
@@ -105,23 +121,67 @@ def covered_by_fullscreen(node, parents):
     return bool(ws and has_output_fullscreen(ws))
 
 
-def floating_not_laid_out(node, parents, other_parents):
+# popup_during_fullscreen of the config in force, set by i3diff before each comparison.
+POPUP = "smart"
+
+
+def fullscreen_con(con, mode):
+    """i3's con_get_fullscreen_con: breadth first, tiling before floating, not `con` itself."""
+    queue = [con]
+    while queue:
+        current = queue.pop(0)
+        if current is not con and current["type"] in ("con", "floating_con") and current["fullscreen_mode"] == mode:
+            return current
+        queue += current["nodes"] + current["floating_nodes"]
+    return None
+
+
+def descend_focused(node):
+    while node["focus"] and node["focus"][0] != "?":
+        node = (node["nodes"] + node["floating_nodes"])[node["focus"][0]]
+    return node
+
+
+def transient_for(start, target, root):
+    """i3's con_find_transient_for_window."""
+    by_id = {w["_id"]: w for w, _ in windows(root) if w["_id"] is not None}
+    current, seen = start, set()
+    while current is not None and current["_transient"] and id(current) not in seen:
+        if current["_transient"] == target:
+            return True
+        seen.add(id(current))
+        current = by_id.get(current["_transient"])
+    return False
+
+
+def floating_not_laid_out(node, parents):
     """A window in a floating container that a fullscreen window keeps from being drawn: render_root skips it
-    (fullscreen_blocks_floating_render, i3/src/render.c:306-309), so its window keeps the rectangle of whenever it was
-    laid out last (floating_enable lays it out at once, floating.c:408; tree_close_internal in the middle of commands,
-    tree.c:294). The floating container's own rectangle is compared: only its contents were not laid out, which shows
-    where they differ from it on either side."""
-    fc = next((i for i, p in enumerate(parents) if p["type"] == "floating_con"), None)
-    if fc is None or node["fullscreen_mode"]:
-        return False
+    (fullscreen_blocks_floating_render, i3/src/render.c:253-271, 296-302), so it keeps the rectangles of whenever it was
+    laid out last, which differs (ri3 lays out hidden workspaces at once, i3 in the middle of some commands). The
+    floating container's own rectangle is compared: it is where the window goes, not a result of laying out."""
+    fc = next((p for p in parents if p["type"] == "floating_con"), None)
     ws = workspace_in(parents)
-    if not ws or not (has_output_fullscreen(ws) or has_global_fullscreen(parents[0])):
+    if fc is None or ws is None or not ws["fullscreen_mode"]:
         return False
-    inside = [p for p in parents[fc + 1 :] if p["type"] == "con"] + [node]
-    others = [p for p in other_parents[fc + 1 :] if p["type"] == "con"]
-    return any(c["rect"] != parents[fc]["rect"] for c in inside[:1]) or any(
-        c["rect"] != other_parents[fc]["rect"] for c in others[:1]
-    )
+    fs = fullscreen_con(parents[0], 2) or fullscreen_con(ws, 1)
+    if fs is None:
+        return False
+    if POPUP in ("leave_fullscreen", "ignore"):
+        return True
+    if POPUP == "all":
+        return not any(p is fc for p in path_to(parents[0], fs))
+    return not fs["window"] or not transient_for(descend_focused(fc), fs["_id"], parents[0])
+
+
+def path_to(tree, target, parents=()):
+    """The parents of `target`."""
+    if tree is target:
+        return list(parents)
+    for child in tree["nodes"] + tree["floating_nodes"]:
+        found = path_to(child, target, (*parents, tree))
+        if found is not None:
+            return found
+    return None
 
 
 def same_tree(node, other, field, parents, other_parents):
@@ -132,8 +192,8 @@ def same_tree(node, other, field, parents, other_parents):
         return "i3 lays out a workspace when it is shown, ri3 at once: its windows are ready then, and it can be shared"
     if field in LAYOUT and covered_by_fullscreen(node, parents):
         return "a tiling container behind a fullscreen one is not laid out (i3/src/render.c:132-143, 347-353)"
-    if field in LAYOUT and floating_not_laid_out(node, parents, other_parents):
-        return "a floating window behind a fullscreen one is not laid out (i3/src/render.c:306-309)"
+    if field in LAYOUT and floating_not_laid_out(node, parents):
+        return "a floating window behind a fullscreen one is not laid out (i3/src/render.c:253-271, 296-302)"
     if field == "percent" and {mine, theirs} == {None, 1.0} and parents and len(parents[-1]["nodes"]) == 1:
         return "an only child has all the space, whether it says so or not"
     if not node["x11"] and floats(node, parents) and field in LAYOUT:
@@ -246,10 +306,6 @@ def title_of(case, at, name):
     return titles[-1] if titles else name
 
 
-def window_named(tree, name):
-    return next(((w, p) for w, p in windows(tree) if w["name"] == name), (None, ()))
-
-
 def focused_workspace(tree, parents=()):
     """The name of the workspace with the focus."""
     if tree["focused"]:
@@ -295,6 +351,20 @@ def i3_content_focus_hidden(i3_tree, ri3_tree):
     return bool(diffs) and all(diffs)
 
 
+def config_lines(case, at):
+    """The config in force after step `at`."""
+    config = case["config"]
+    for step in case["steps"][: at + 1]:
+        if step[0] == "reload":
+            config = step[1]
+    return config
+
+
+def config_value(case, at, key, default):
+    values = [line.split(None, 1)[1].strip() for line in config_lines(case, at) if line.startswith(key + " ")]
+    return values[-1] if values else default
+
+
 def rules(case, at):
     """The `for_window` rules (criteria, command) of the config in force at step `at`."""
     config = case["config"]
@@ -308,12 +378,9 @@ def rule_matches(criteria, window, parents):
     """The criteria of generate.py's rule_criteria against a window of a simplified tree."""
     key, _, value = criteria.partition("=")
     value = value.strip('"')
-    if key == "all":
+    if key in ("all", "floating", "tiling"):
+        # Whether a window floats changes while i3 manages it again (dialogs float first, a rule may change it).
         return True
-    if key == "floating":
-        return floats(window, parents)
-    if key == "tiling":
-        return not floats(window, parents)
     if key == "class":
         return re.search(value, window["window class"] or "") is not None
     if key == "title":
@@ -323,29 +390,37 @@ def rule_matches(criteria, window, parents):
     return True
 
 
-def excuse(step, case, found, i3_tree=None, ri3_tree=None, at=None):
+def excuse(step, case, found, i3_tree=None, ri3_tree=None, at=None, i3_before=None):
     """Why a step may end differently altogether, None if it must not. The case is over then: later steps start from
-    different trees. `at` is the step's index in the case."""
+    different trees. `at` is the step's index in the case, `i3_before` i3's tree before it."""
     if not step:
         return None
+    if i3_tree is not None and has_value(i3_tree, "percent", NOT_A_NUMBER):
+        return "i3's share of a container is not a number, so get_tree has no value for it (yajl refuses it, i3/src/ipc.c:413-418)"
+    if i3_tree is not None and broken_focus(i3_tree):
+        return "i3's tree lost a container: a focus list names one that is not a child (move container to the mark of a workspace, con_move_to_target, i3/src/con.c:1520-1533)"
     at = len(case["steps"]) if at is None else at
     before = case["steps"][:at]
     command = step[1] if step[0] == "command" else ""
     fields = {d.field for d in found}
     if step[0] == "open" and step[1].get("transient") and i3_tree and ri3_tree:
         name, parent = step[1]["name"], title_of(case, at, step[1]["transient"])
-        owner, owner_parents = window_named(i3_tree, parent)
-        home = workspace_in(owner_parents)
-        if owner and home and home["name"] != "__i3_scratch" and home["name"] != focused_workspace(i3_tree):
+        before = i3_before or i3_tree
+        homes = {(workspace_in(p) or {}).get("name") for w, p in windows(before) if w["name"] == parent}
+        if homes - {None, "__i3_scratch", focused_workspace(before)}:
             return "a dialog opens on the workspace of its window, in i3 on the one the user is on"
         if fields <= set(LAYOUT) and centered_over_parent(i3_tree, ri3_tree, name, parent, found):
             return "a dialog without a position is centered over its window, in i3 over the workspace (i3/src/floating.c:372-381 centers only over WM_CLIENT_LEADER)"
+    if fields <= set(LAYOUT) and i3_tree is not None and centered_on_nothing(i3_tree, found):
+        return "i3 centers a floating window on a workspace it has not laid out yet around (0, 0): it has no rectangle with a set default_orientation (i3/src/workspace.c:59-70, floating.c:381), and manage.c:601-608 lays it out only afterwards"
     if re.search(r"\].*resize set.*(ppt|\b0\b)|\].*resize set (width|height) ", command):
         return "resize set for several windows: i3 keeps what it computed for a floating one for the next ones (i3/src/commands.c:639-646)"
     if found[0].field == "reply" and "Invalid match: regular expression" in str(found[0].ri3):
         return "criteria with an invalid pattern: i3 leaves the pattern out and takes every window, ri3 refuses"
-    if found[0].field == "reply" and "Invalid match:" in str(found[0].ri3) and re.search(r"\b(unmark|layout toggle)\b", command):
-        return "i3's cmd_unmark and cmd_layout_toggle do not check criteria (no HANDLE_EMPTY_MATCH, i3/src/commands.c:967, 1628)"
+    if found[0].field == "reply" and "Invalid match:" in str(found[0].ri3) and re.search(
+        r"\b(unmark|layout toggle|scratchpad show)\b|\]\s*focus\s*($|[;,])", command
+    ):
+        return "i3's cmd_unmark, cmd_layout_toggle, cmd_scratchpad_show and cmd_focus do not check criteria (no HANDLE_EMPTY_MATCH, i3/src/commands.c:967, 1628, 1939, 1431)"
     if re.search(r"(^|[];,]) *output ", command):
         return "ri3 has the command `output`"
     if len(case["outputs"]) > 1 and re.search(r"\b(workspace|output) (next|prev)\b", command):
@@ -369,16 +444,21 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None, at=None):
         and i3_content_focus_hidden(i3_tree, ri3_tree)
     ):
         return "i3 leaves a hidden workspace first in its output's focus: con_activate on another output (i3/src/con.c:1281-1285), or a renamed one attached again (commands.c:2155-2157)"
+    if (
+        re.search(r"\brename workspace\b", command)
+        and all(d.field == "focus" and d.where.endswith("/content") and sorted(d.i3) == sorted(d.ri3) for d in found)
+    ) or re.search(r"\brename workspace\b[^;,]*[;,]\s*\S", command):
+        return "i3 attaches a renamed workspace again at the end of its output's focus order (i3/src/commands.c:2155-2157), which the next commands of the line take for the shown one"
     if len(case["outputs"]) > 1 and i3_tree is not None and ri3_tree is not None and (
-        (step[0] == "open" and "pos" in step[1] and fields <= {"rect", "deco_rect", "window_rect", "floating_nodes", "focus", "focused"})
-        or (re.search(r"\bmove (absolute )?position\b", command) and fields <= {"rect", "deco_rect", "window_rect", "floating_nodes", "focus", "focused"})
-    ):
+        (step[0] == "open" and "pos" in step[1]) or re.search(r"\bmove (absolute )?position\b|\bfloating (enable|toggle)\b", command)
+    ) and fields <= {"rect", "deco_rect", "window_rect", "floating_nodes", "focus", "focused"}:
         outputs = output_rects(i3_tree)
         rects = [d.i3 for d in found if d.field == "rect"] + [d.ri3 for d in found if d.field == "rect"]
         if step[0] == "open":
             rects.append((*step[1]["pos"], *step[1]["size"]))
         for tree in (i3_tree, ri3_tree):
             rects += [f["rect"] for w, p in windows(tree) for f in p if f["type"] == "floating_con"]
+            rects += [w["geometry"] for w, _ in windows(tree)]
         if any(i3_takes_last_output(r, outputs) for r in rects):
             return "i3's output_containing_rect takes the last output a window touches, not the one with most of it (i3/src/randr.c:205)"
     if (
@@ -418,14 +498,23 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None, at=None):
         step[0] == "open"
         and len(found) == 1
         and found[0].field == "events"
-        and [e.replace("window move container=None", f"window move container={step[1]['name']}") for e in found[0].i3] == found[0].ri3
+        and not events([e.replace("window move container=None", f"window move container={step[1]['name']}") for e in found[0].i3], found[0].ri3)
     ):
         return "i3 sends window::move for an assigned output before the container has its window (i3/src/manage.c:355, 392)"
     return None
 
 
-def laid_out(tree, where):
-    """Whether i3 lays out the container at `where` (see `same_tree`): on a shown workspace, not behind fullscreen."""
+def has_value(tree, field, value):
+    return tree.get(field) == value or any(has_value(c, field, value) for c in tree["nodes"] + tree["floating_nodes"])
+
+
+def broken_focus(tree):
+    """Whether a focus list of the simplified tree names a container that is not a child ("?")."""
+    return "?" in tree["focus"] or any(broken_focus(c) for c in tree["nodes"] + tree["floating_nodes"])
+
+
+def node_at(tree, where):
+    """The node at `where` (as `trees` names it) and its parents, or (None, [])."""
     def find(node, parents, at):
         at = f"{at}/{node['name'] or node['layout'] or node['type']}"
         if at == where:
@@ -437,10 +526,19 @@ def laid_out(tree, where):
             if found:
                 return found
         return None
-    found = find(tree, [], "")
-    if not found:
+    return find(tree, [], "") or (None, [])
+
+
+def has_children(tree, where):
+    node, _ = node_at(tree, where) if tree else (None, [])
+    return bool(node and (node["nodes"] or node["floating_nodes"]))
+
+
+def laid_out(tree, where):
+    """Whether i3 lays out the container at `where` (see `same_tree`): on a shown workspace, not behind fullscreen."""
+    node, parents = node_at(tree, where)
+    if node is None:
         return True
-    node, parents = found
     shown = all(p["fullscreen_mode"] for p in [*parents, node] if p["type"] == "workspace")
     return shown and not covered_by_fullscreen(node, parents)
 
@@ -460,24 +558,68 @@ def path_of(tree, target, where=""):
 def centered_over_parent(i3_tree, ri3_tree, name, parent, found):
     """Whether the differences are those of a new dialog that ri3 put in the middle of its window (floating_home), i3 in
     the middle of the workspace: only where the dialog is differs, and in ri3 its middle is on its window. (Where
-    exactly depends on how large the window was then: the dialog may have taken an empty container from it.)"""
-    _, parents = window_named(ri3_tree, name)
-    owner, _ = window_named(ri3_tree, parent)
-    _, i3_parents = window_named(i3_tree, name)
-    i3_fc = next((p for p in reversed(i3_parents) if p["type"] == "floating_con"), None)
-    fc = next((p for p in reversed(parents) if p["type"] == "floating_con"), None)
-    if not owner or not i3_fc or not fc:
-        return False
-    x, y, w, h = fc["rect"]
-    if not contains(owner["rect"], x + w // 2, y + h // 2):
-        return False
-    home = path_of(i3_tree, i3_fc)
+    exactly depends on how large the window was then: the dialog may have taken an empty container from it.) Titles
+    can repeat (`title` steps), so every window with them is tried."""
+    owners = [w for w, _ in windows(ri3_tree) if w["name"] == parent]
+    for _, i3_parents in [(w, p) for w, p in windows(i3_tree) if w["name"] == name]:
+        i3_fc = next((p for p in reversed(i3_parents) if p["type"] == "floating_con"), None)
+        fc = i3_fc and counterpart(i3_tree, ri3_tree, i3_fc)
+        if not fc:
+            continue
+        home = path_of(i3_tree, i3_fc)
+        if any(d.where != home and not d.where.startswith(home + "/") for d in found):
+            continue
+        if any(d.field == "rect" and d.i3[2:] != d.ri3[2:] for d in found):
+            continue
+        x, y, w, h = fc["rect"]
+        if any(contains(owner["rect"], x + w // 2, y + h // 2) for owner in owners):
+            return True
+    return False
+
+
+def latent(i3_tree, ri3_tree):
+    """What i3 got wrong where nothing is compared yet (a hidden workspace) but will show later in another form:
+    a floating window it centered around (0, 0) (see `centered_on_nothing`) and ri3 did not. Ends the case."""
+    for window, parents in windows(i3_tree):
+        fc = next((p for p in reversed(parents) if p["type"] == "floating_con"), None)
+        if not fc:
+            continue
+        other = counterpart(i3_tree, ri3_tree, fc)
+        if at_a_corner(fc["rect"], i3_tree) and other is not None and other["rect"] != fc["rect"]:
+            return "i3 centers a floating window on a workspace it has not laid out yet around (0, 0): it has no rectangle with a set default_orientation (i3/src/workspace.c:59-70, floating.c:381), and manage.c:601-608 lays it out only afterwards"
+    return None
+
+
+def centered_on_nothing(i3_tree, found):
+    """Whether everything that differs is in floating containers that i3 has with their middle at an output's corner
+    (see `at_a_corner`; it shows only once their workspace is, so not necessarily when the window opened)."""
     for d in found:
-        if d.where != home and not d.where.startswith(home + "/"):
+        node, parents = node_at(i3_tree, d.where)
+        fc = next((p for p in reversed([*parents, node]) if p and p["type"] == "floating_con"), None)
+        if not fc:
             return False
-        if d.field == "rect" and d.i3[2:] != d.ri3[2:]:
+        if not at_a_corner(fc["rect"], i3_tree):
             return False
-    return True
+    return bool(found)
+
+
+def at_a_corner(rect, tree):
+    """Whether the middle of `rect` is at the top left corner of an output: where i3 centers a window on a rectangle
+    (0, 0, 0, 0), also after floating_fix_coordinates moved it to another output at the same relative place."""
+    x, y, w, h = rect
+    return any(abs(x + w // 2 - ox) <= 1 and abs(y + h // 2 - oy) <= 1 for ox, oy, _, _ in output_rects(tree))
+
+
+def counterpart(tree, other, target):
+    """The node of `other` where `target` is in `tree` (both have the same shape there)."""
+    if tree is target:
+        return other
+    for field in ("nodes", "floating_nodes"):
+        for a, b in zip(tree[field], other[field]):
+            found = counterpart(a, b, target)
+            if found:
+                return found
+    return None
 
 
 def clamped_by_screen(found, tree):
@@ -489,28 +631,50 @@ def clamped_by_screen(found, tree):
 
 
 def restart_excuse(case, found, i3_tree, ri3_tree, at):
-    """i3 restarts by starting anew and managing the windows again, ri3 keeps its tree."""
-    fields = {d.field for d in found}
-    if all(d.field == "focus" and d.i3[:1] == d.ri3[:1] for d in found):
-        return "i3's manage_window puts a window it swallows behind a fullscreen one second in focus (i3/src/manage.c:446-458)"
-    if case.get("x11") and any(d.field == "urgent" and d.i3 and not d.ri3 for d in found) and all(
-        (d.field == "urgent" and d.i3 and not d.ri3) or (d.field == "focus" and d.i3[:1] == d.ri3[:1]) for d in found
-    ):
-        return "i3 reads the urgency hint of a window again when it manages it after a restart (i3/src/manage.c:216, 678)"
+    """i3 restarts by starting anew and managing the windows again, ri3 keeps its tree. Differences that one of the
+    reasons below explains are taken out one after the other; the step is excused if none are left."""
+    reasons = []
+
+    def take(reason, which):
+        nonlocal found
+        taken = [d for d in found if which(d)]
+        if taken:
+            found = [d for d in found if d not in taken]
+            reasons.append(reason)
+
+    # load_layout.c sets num_marks to 0 at every "marks" key, also at those of the children, before json_end_map of
+    # the container applies its pending marks (i3/src/load_layout.c:167-176, 293-296).
+    take("i3 loses the marks of a container with children when it restarts (i3/src/load_layout.c:293-296)",
+         lambda d: d.field == "marks" and d.i3 == [] and d.ri3 and has_children(i3_tree, d.where))
+    if case.get("x11"):
+        take("i3 reads the urgency hint of a window again when it manages it after a restart (i3/src/manage.c:216, 678)",
+             lambda d: d.field == "urgent" and d.i3 and not d.ri3)
+    take("i3 sets the urgency of a window it manages after a restart from its hint alone (i3/src/manage.c:678)",
+         lambda d: d.field == "urgent" and not d.i3 and d.ri3)
+    if len(case["outputs"]) > 1 and i3_tree is not None:
+        clamped = [d for d in found if d.field in LAYOUT]
+        if clamped and clamped_by_screen(clamped, i3_tree):
+            take("i3's tree_restore calls floating_check_size before the outputs are known, against the X screen (i3/src/main.c:926, 947; floating.c:23-25)",
+                 lambda d: d.field in LAYOUT)
+    take("ri3 keeps the binding mode across a restart (tests/e2e/restart.sh checks it), i3 starts anew in the default one",
+         lambda d: d.field == "mode" and d.i3 == "default")
     windows_now = [w for tree in (i3_tree, ri3_tree) if tree for w in windows(tree)]
-    if any(rule_matches(criteria, w, p) for criteria, _ in rules(case, at) for w, p in windows_now):
-        return "i3 runs the for_window rules again for the windows it manages after a restart (i3/src/manage.c run_assignments)"
-    if fields <= {"focus", "focused", "urgent"} and all(d.field != "urgent" or (not d.i3 and d.ri3) for d in found):
-        if all(d.field == "urgent" for d in found):
-            return "i3 sets the urgency of a window it manages after a restart from its hint alone (i3/src/manage.c:678)"
-        if len(case["outputs"]) > 1 and any(d.where == "/root" and d.field == "focus" for d in found):
-            return "after a restart i3 focuses the output with the pointer (i3/src/main.c:990-1005)"
-    if fields <= {"focus", "focused"}:
+    if found and any(rule_matches(criteria, w, p) for criteria, _ in rules(case, at) for w, p in windows_now):
+        take("i3 runs the for_window rules again for the windows it manages after a restart (i3/src/manage.c:588, 746)",
+             lambda d: True)
+    fields = {d.field for d in found}
+    if found and all(d.field == "focus" and d.i3[:1] == d.ri3[:1] for d in found):
+        take("i3's manage_window puts a window it swallows behind a fullscreen one second in focus (i3/src/manage.c:446-458)",
+             lambda d: True)
+    elif found and fields <= {"focus", "focused"}:
         ri3_focused = [d.where for d in found if d.field == "focused" and d.ri3 and not d.i3]
         i3_focused = [d.where for d in found if d.field == "focused" and d.i3 and not d.ri3]
         if len(ri3_focused) == 1 and len(i3_focused) == 1 and i3_focused[0].startswith(ri3_focused[0] + "/"):
-            return "after a restart i3 focuses a window, not the container that was focused (con_descend_focused, i3/src/main.c:1005)"
-    return None
+            take("after a restart i3 focuses a window, not the container that was focused (con_descend_focused, i3/src/main.c:1005)",
+                 lambda d: True)
+        elif len(case["outputs"]) > 1 and any(d.where == "/root" and d.field == "focus" for d in found):
+            take("after a restart i3 focuses the output with the pointer (i3/src/main.c:990-1005)", lambda d: True)
+    return "; ".join(reasons) if reasons and not found else None
 
 
 def trees(i3, ri3):
@@ -521,7 +685,9 @@ def trees(i3, ri3):
         label = a["name"] or a["layout"] or a["type"]
         where = f"{where}/{label}"
         for field in a:
-            if field in ("nodes", "floating_nodes") or a[field] == b[field]:
+            if field in ("nodes", "floating_nodes") or field.startswith("_") or a[field] == b[field]:
+                continue
+            if field == "percent" and all(isinstance(v, float) for v in (a[field], b[field])) and abs(a[field] - b[field]) < 1e-6:
                 continue
             reason = same_tree(a, b, field, parents, other_parents)
             if reason:
@@ -589,7 +755,7 @@ def event_line(kind, event, names):
     for key in ("container", "current", "old"):
         node = event.get(key)
         if node is not None:
-            line.append(f"{key}={names.get(node.get('name'), node.get('name'))}")
+            line.append(f"{key}={rename(node['name'], names) if isinstance(node.get('name'), str) else node.get('name')}")
     return " ".join(line)
 
 
@@ -636,8 +802,10 @@ def workspaces(reply, names, fixed_urgent=None, not_laid_out=()):
     `not_laid_out` (see `not_laid_out_workspace`)."""
     names = {name: f"output{i}" for i, name in enumerate(names)}
     fixed_urgent = fixed_urgent or {}
-    return [(w["num"], w["name"], w["visible"], w["focused"], fixed_urgent.get(w["name"], w["urgent"]),
-             w["visible"] and w["name"] not in not_laid_out and rect(w["rect"]), names.get(w["output"])) for w in reply]
+    return [(w["num"], rename(w["name"], names), w["visible"], w["focused"],
+             fixed_urgent.get(rename(w["name"], names), w["urgent"]),
+             w["visible"] and rename(w["name"], names) not in not_laid_out and rect(w["rect"]), names.get(w["output"]))
+            for w in reply]
 
 
 def mismatched_urgent_workspaces(tree):
