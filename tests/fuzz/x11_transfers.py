@@ -38,7 +38,8 @@ def request(x, target, timeout=3):
     return struct.unpack_from("<IIIII", event, 4)
 
 
-def x11_to_wayland(wm, x, receiver, abort_after=None):
+def x11_to_wayland(wm, x, receiver, abort_after=None, chunk_size=CHUNK, terminate_after=None,
+                   overlap=False):
     owner = x.create()
     x.request(22, 0, struct.pack("<III", owner, x.atom("CLIPBOARD"), 0))
     x.sync()
@@ -71,14 +72,24 @@ def x11_to_wayland(wm, x, receiver, abort_after=None):
         selection_notify(x, requestor, selection, target, prop, timestamp)
         data = pattern(SIZE)
         started = time.monotonic()
-        for at in range(0, SIZE, CHUNK):
+        for at in range(0, SIZE, chunk_size):
             deleted = x.wait_event(lambda e: e[0] & 127 == 28 and e[16] == 1 and
                                    struct.unpack_from("<II", e, 4) == (requestor, prop), 3)
             if not deleted:
                 raise AssertionError(f"ri3 stopped acknowledging INCR after {at} bytes; "
                                      f"X11 errors={x.errors}, log={wm.log()[-1500:]}")
-            x.property(requestor, "_WL_SELECTION", "UTF8_STRING", 8, data[at:at + CHUNK])
+            x.property(requestor, "_WL_SELECTION", "UTF8_STRING", 8, data[at:at + chunk_size])
             x.sync()
+            if overlap:
+                # The owner sends the next value without waiting for its property to be deleted.
+                x.property(requestor, "_WL_SELECTION", "CARDINAL", 32, struct.pack("<I", 0xffffffff))
+                x.destroy(owner)
+                x.sync()
+                reader.join(3)
+                if reader.is_alive():
+                    raise AssertionError("overlapping INCR chunks left the Wayland receiver open")
+                wm.ipc.ask(VERSION)
+                return time.monotonic() - started
             if abort_after is not None and at >= abort_after:
                 x.destroy(owner)
                 x.sync()
@@ -86,6 +97,16 @@ def x11_to_wayland(wm, x, receiver, abort_after=None):
                 if reader.is_alive():
                     raise AssertionError("Wayland receiver stayed open after X11 owner vanished")
                 wm.ipc.ask(VERSION)
+                return time.monotonic() - started
+            if terminate_after is not None and at + chunk_size >= terminate_after:
+                if not x.wait_event(lambda e: e[0] & 127 == 28 and e[16] == 1 and
+                                    struct.unpack_from("<II", e, 4) == (requestor, prop), 3):
+                    raise AssertionError("ri3 did not acknowledge a large INCR chunk")
+                x.property(requestor, "_WL_SELECTION", "UTF8_STRING", 8, b"")
+                x.sync()
+                reader.join(3)
+                if reader.is_alive() or received != data[:at + chunk_size]:
+                    raise AssertionError(f"early zero INCR chunk gave {len(received)} bytes")
                 return time.monotonic() - started
         if not x.wait_event(lambda e: e[0] & 127 == 28 and e[16] == 1 and
                             struct.unpack_from("<II", e, 4) == (requestor, prop), 3):
@@ -248,6 +269,10 @@ def main():
         print(f"Wayland -> X11 INCR: {SIZE} bytes in {duration:.3f} s")
         duration = x11_to_wayland(wm, x, receiver, abort_after=CHUNK)
         print(f"X11 owner vanished during INCR: receiver closed in {duration:.3f} s")
+        duration = x11_to_wayland(wm, x, receiver, chunk_size=128 * 1024, terminate_after=128 * 1024)
+        print(f"X11 large INCR chunk then early zero: 131072 bytes in {duration:.3f} s")
+        duration = x11_to_wayland(wm, x, receiver, overlap=True)
+        print(f"X11 overlapping INCR chunks then owner vanished: receiver closed in {duration:.3f} s")
         for repeat in range(2):
             before, after = stalled_x11_requestor(wm, x)
             wm.ipc.ask(VERSION)
