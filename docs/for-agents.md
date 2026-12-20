@@ -239,6 +239,10 @@ step in. It looks the same to you whatever they do with that window, also while 
     "secret_protected": true`, and the session's own `ri3-msg -t get_tree`, its events and window lists show a
     placeholder. Pictures programs inside the session take (`grim`) are covered the same way. All of that holds for
     every other window of that browser too, and a window it opens afterwards stays covered until it closes.
+    `wait_for_window`, `expect_focus` and a batch's `"if": {"window": …}` match such a window by its title only once
+    its page is gone, by the title `windows` shows then, so a `wait_for_window` for the page after the login (`"title":
+    "Dashboard - Chromium"`) finds it without a screenshot before. A title that may still show the secret never
+    matches, also not a pattern; by `app_id` or `window_id` the window is found as always, with `"title": null`.
   - That ends by itself once the browser shows another page: a new document that finished loading, with that field and
     its page gone (a single-page app that only changes its address or content does not count). The next screenshot
     shows the window then, without waiting; if the browser does not answer within a few hundredths of a second, that

@@ -650,6 +650,16 @@ impl Ri3 {
         }
     }
 
+    /// A window's title as the agent may see it while `protected` (see [`Ri3::protected`]) is so, and whether it is shown:
+    /// its own one, also where the tree has a placeholder, unless it is protected. What the waits match: a title that may
+    /// still show a secret is never matched, also not by a pattern that would tell what is in it.
+    fn title_seen(&self, con: ConId, protected: &(Vec<u32>, Vec<u64>)) -> (Option<String>, bool) {
+        if self.is_protected(con, protected) {
+            return (None, false);
+        }
+        (self.shown_title(con, true).0, true)
+    }
+
     /// What `status` tells: who is in control, whether the picture is still, which window has the focus. `own_titles`:
     /// with hidden titles, for `ri3-agent`'s checks (no security boundary, see the guards' requests); `release`: with
     /// those of windows it releases (see [`Ri3::protected`]).

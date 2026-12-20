@@ -255,8 +255,23 @@ struct IdleWait {
 struct WindowWait {
     started: Instant,
     deadline: Instant,
-    timeout_s: f64,
     matcher: WindowMatcher,
+    /// `ri3-agent`'s `release` (see [`Ri3::protected`]): windows whose hidden titles it may match, as `windows` shows them.
+    release: Value,
+    /// `ri3-agent` wants to hear when only a window whose title is hidden matches, by its own title (`title_hidden`),
+    /// to look whether its page is gone. Never passed on: the agent learns nothing of a title that may show a secret.
+    hidden_matches: bool,
+    /// How long `ri3-agent` waited before it asked, and its whole timeout (see [`Ri3::start_wait_for_window`]).
+    waited_before: Duration,
+    timeout_total: f64,
+}
+
+/// What a wait for a window found.
+enum Found {
+    Window(Value),
+    /// Only a window whose title is hidden, by its own title (see [`WindowWait::hidden_matches`]).
+    Hidden,
+    Nothing,
 }
 
 struct ChangeWait {
@@ -415,23 +430,27 @@ enum Decision {
 }
 
 impl Ri3 {
-    /// Checks whether the currently focused window matches `window_id`, `title`, and/or `app_id`.
-    pub(super) fn expect_focus(&self, r: &Value) -> Result<Value, Failure> {
+    /// Checks whether the currently focused window matches `window_id`, `title`, and/or `app_id`. A title hidden after a
+    /// secret counts only where the request's `release` shows it (see [`Ri3::title_seen`]).
+    pub(super) fn expect_focus(&mut self, r: &Value) -> Result<Value, Failure> {
         let matcher = WindowMatcher::parse(r, "expect_focus", false)?;
+        let protected = self.protected(&r["release"]);
         let focused_con = self.tree.focused(&Owner::User);
         let focused_window = focused_con.and_then(|con| {
             let win = self.tree.get(con).window.as_ref()?;
-            Some((con.0, win.title.as_deref(), win.class.as_deref(), self.window_json(con)))
+            let (title, shown) = self.title_seen(con, &protected);
+            Some((con.0, title, shown, win.class.as_deref(), self.window_entry(con, shown)))
         });
-        if let Some((id, title, app_id, info)) = focused_window {
-            if matcher.matches(id, title, app_id, true) {
+        if let Some((id, title, shown, app_id, info)) = focused_window {
+            if matcher.matches(id, title.as_deref(), app_id, true) {
                 return Ok(json!({ "success": true, "focused": info }));
             }
-            let got = format!(
-                "id {id} {} (app_id: {})",
-                title.map_or_else(|| "untitled".into(), |t| format!("{t:?}")),
-                app_id.map_or_else(|| "none".into(), |a| format!("{a:?}")),
-            );
+            let title = match (title, shown) {
+                (Some(title), _) => format!("{title:?}"),
+                (None, true) => "untitled".into(),
+                (None, false) => "with its title hidden after a secret".into(),
+            };
+            let got = format!("id {id} {title} (app_id: {})", app_id.map_or_else(|| "none".into(), |a| format!("{a:?}")));
             return Ok(json!({
                 "success": false,
                 "code": "focus_changed",
@@ -448,6 +467,10 @@ impl Ri3 {
     }
 
     /// Starts a `wait_for_window` request. Replies immediately if already matched, or defers until matched/timeout.
+    ///
+    /// `ri3-agent` waits for a title with a `release` of the windows whose pages it saw gone (see [`Ri3::protected`]),
+    /// `hidden_matches` (see [`WindowWait::hidden_matches`]), `waited_ms`, how long it waited already, and
+    /// `timeout_total`, the whole time it waits (for the reply's `waited_ms` and the message of its timeout).
     pub(super) fn start_wait_for_window(
         &mut self,
         client_id: u64,
@@ -462,21 +485,49 @@ impl Ri3 {
             Ok(t) => t,
             Err(f) => return Some(f.reply()),
         };
-        if let Some(window) = self.find_matching_window(&matcher) {
-            return Some(json!({ "success": true, "window": window, "waited_ms": 0 }));
-        }
         let now = Instant::now();
-        let timeout = Duration::from_secs_f64(timeout_s);
-        if timeout.is_zero() {
-            return Some(window_timeout_reply(&matcher, timeout_s));
+        let wait = WindowWait {
+            started: now,
+            deadline: now + Duration::from_secs_f64(timeout_s),
+            matcher,
+            release: r["release"].clone(),
+            hidden_matches: r["hidden_matches"] == true,
+            waited_before: Duration::from_millis(r["waited_ms"].as_u64().unwrap_or(0)),
+            timeout_total: r["timeout_total"].as_f64().filter(|t| t.is_finite()).unwrap_or(timeout_s),
+        };
+        if let Some(reply) = self.window_wait_reply(&wait, now) {
+            return Some(reply);
         }
-        self.agent.waits.pending.push(PendingWait {
-            client_id,
-            message_type,
-            kind: WaitKind::Window(WindowWait { started: now, deadline: now + timeout, timeout_s, matcher }),
-        });
+        self.agent.waits.pending.push(PendingWait { client_id, message_type, kind: WaitKind::Window(wait) });
         self.arm_agent_wait_timer(now);
         None
+    }
+
+    /// The reply to a wait for a window, once it can go.
+    fn window_wait_reply(&mut self, wait: &WindowWait, now: Instant) -> Option<Value> {
+        let waited = wait.waited_before + now.saturating_duration_since(wait.started);
+        match self.find_matching_window(&wait.matcher, &wait.release) {
+            Found::Window(window) => Some(json!({ "success": true, "window": window, "waited_ms": waited.as_millis() as u64 })),
+            Found::Hidden if wait.hidden_matches => Some(json!({
+                "success": false,
+                "code": "title_hidden",
+                "error": "only a window whose title is hidden after a secret matches",
+            })),
+            _ if now >= wait.deadline => {
+                let protected = self.protected(&wait.release);
+                let hidden = wait.matcher.title.is_some()
+                    && self.tree.all_windows().into_iter().any(|con| self.is_protected(con, &protected));
+                let mut reply = window_timeout_reply(&wait.matcher, wait.timeout_total);
+                if hidden && let Some(error) = reply["error"].as_str() {
+                    reply["error"] = json!(format!(
+                        "{error}; a window whose title is hidden after a secret (secret_protected in windows) is matched \
+                         by its title only once its page is gone"
+                    ));
+                }
+                Some(reply)
+            }
+            _ => None,
+        }
     }
 
     /// Starts a `wait_for_change` request. Defers until pixels in `region` differ from their initial hash or timeout.
@@ -554,18 +605,27 @@ impl Ri3 {
         }
     }
 
-    fn find_matching_window(&self, matcher: &WindowMatcher) -> Option<Value> {
+    /// The first window `matcher` matches. A title hidden after a secret counts only where `release` shows it, as
+    /// `windows` does (see [`Ri3::title_seen`]); else such a window is matched by everything but its title.
+    fn find_matching_window(&mut self, matcher: &WindowMatcher, release: &Value) -> Found {
+        let protected = self.protected(release);
         let focused = self.tree.focused(&Owner::User);
+        let mut hidden = false;
         for con in self.tree.all_windows() {
             if !self.window_has_drawn(con) {
                 continue;
             }
             let Some(win) = self.tree.get(con).window.as_ref() else { continue };
-            if matcher.matches(con.0, win.title.as_deref(), win.class.as_deref(), focused == Some(con)) {
-                return self.window_json(con);
+            let (title, shown) = self.title_seen(con, &protected);
+            if matcher.matches(con.0, title.as_deref(), win.class.as_deref(), focused == Some(con)) {
+                return self.window_entry(con, shown).map_or(Found::Nothing, Found::Window);
+            }
+            if !shown {
+                let own = self.shown_title(con, true).0;
+                hidden |= matcher.matches(con.0, own.as_deref(), win.class.as_deref(), focused == Some(con));
             }
         }
-        None
+        if hidden { Found::Hidden } else { Found::Nothing }
     }
 
     /// Resets `quiet_since` on active `wait_for_idle` waiters when renderer text-input activity arrives.
@@ -986,24 +1046,10 @@ impl Ri3 {
                     }
                     Decision::Until(_) => remaining.push(wait),
                 },
-                WaitKind::Window(win_wait) => {
-                    if let Some(window) = self.find_matching_window(&win_wait.matcher) {
-                        let waited_ms = now.saturating_duration_since(win_wait.started).as_millis() as u64;
-                        replies.push((
-                            wait.client_id,
-                            wait.message_type,
-                            json!({ "success": true, "window": window, "waited_ms": waited_ms }),
-                        ));
-                    } else if now >= win_wait.deadline {
-                        replies.push((
-                            wait.client_id,
-                            wait.message_type,
-                            window_timeout_reply(&win_wait.matcher, win_wait.timeout_s),
-                        ));
-                    } else {
-                        remaining.push(wait);
-                    }
-                }
+                WaitKind::Window(win_wait) => match self.window_wait_reply(win_wait, now) {
+                    Some(reply) => replies.push((wait.client_id, wait.message_type, reply)),
+                    None => remaining.push(wait),
+                },
                 WaitKind::Change(chg) => {
                     let mut done_reply = None;
                     if std::mem::take(&mut chg.needs_check) {

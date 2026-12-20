@@ -727,6 +727,12 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
             Ok(status)
         }
         "windows" => with_titles(session, json!({ "action": "windows" })),
+        "wait_for_window" => wait_for_window(session, request),
+        // By a title: one ri3 hides after a secret counts where its page is gone, as `windows` shows it.
+        "expect_focus" if params["title"].is_string() => {
+            request["action"] = json!(name);
+            with_titles(session, request)
+        }
         "unlock_screenshots" => {
             let status = to_session(session, json!({ "action": "status" }))?;
             let guards = crate::a11y::guards(&status).into_iter().chain(crate::a11y::retired_guards(&status));
@@ -1122,9 +1128,9 @@ fn released_picture(session: &str, mut request: Value) -> Reply {
     to_session(session, request)
 }
 
-/// `windows` or `status` (`request`). ri3 hides the titles of apps a secret was typed into, also of those whose page
-/// was replaced but may come back; where looks before and after the request see the pages gone or still away, as for
-/// pictures, it is asked for with them shown, and the guards of pages gone are lifted.
+/// `windows`, `status` or `expect_focus` (`request`). ri3 hides the titles of apps a secret was typed into, also of
+/// those whose page was replaced but may come back; where looks before and after the request see the pages gone or
+/// still away, as for pictures, it is asked for with them shown, and the guards of pages gone are lifted.
 fn with_titles(session: &str, mut request: Value) -> Reply {
     let status = to_session(session, json!({ "action": "status" }))?;
     let (guards, retired) = (crate::a11y::guards(&status), crate::a11y::retired_guards(&status));
@@ -1150,6 +1156,82 @@ fn with_titles(session: &str, mut request: Value) -> Reply {
     }
     request["release"] = Value::Null;
     to_session(session, request)
+}
+
+/// How long a wait for a window pauses at first, and at most, before it looks again at a page whose window would match
+/// by its hidden title (see [`wait_for_window`]).
+const HIDDEN_PAUSE: Duration = Duration::from_millis(20);
+const HIDDEN_PAUSE_MOST: Duration = Duration::from_millis(250);
+/// What ri3 waits for a window by default.
+const WINDOW_WAIT: f64 = 5.0;
+
+/// `wait_for_window` (`request`). ri3 hides the titles of apps a secret was typed into; by its title such a window is
+/// found, as `windows` shows it, only where looks before and after see its page gone (or a lifted one still away), and
+/// its guard is lifted then. ri3 says when only such a window would match by its own title (`title_hidden`, never
+/// passed on): the wait looks then, and again after a pause that grows while the page is still there, until its time is
+/// up. A title that may still show the secret is never matched, also not by a pattern that would tell what is in it.
+fn wait_for_window(session: &str, mut request: Value) -> Reply {
+    request["action"] = json!("wait_for_window");
+    if !request["title"].is_string() {
+        return to_session(session, request);
+    }
+    let status = to_session(session, json!({ "action": "status" }))?;
+    let (guards, retired) = (crate::a11y::guards(&status), crate::a11y::retired_guards(&status));
+    let timeout = match &request["timeout"] {
+        Value::Null => Some(WINDOW_WAIT),
+        value => value.as_f64().filter(|t| t.is_finite() && (0.0..=300.0).contains(t)),
+    };
+    // Nothing to look at; or a timeout ri3 refuses, which it says.
+    let Some(timeout) = timeout.filter(|_| !retired.is_empty() || guards.iter().any(|g| g.doc.is_some())) else {
+        return to_session(session, request);
+    };
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs_f64(timeout);
+    let mut pause = HIDDEN_PAUSE;
+    let ask = |release: &Value, until: Instant, hidden_matches: bool| {
+        let mut ask = request.clone();
+        ask["release"] = release.clone();
+        ask["hidden_matches"] = json!(hidden_matches);
+        ask["timeout"] = json!(until.saturating_duration_since(Instant::now()).as_secs_f64());
+        ask["waited_ms"] = json!(started.elapsed().as_millis() as u64);
+        ask["timeout_total"] = json!(timeout);
+        to_session(session, ask)
+    };
+    loop {
+        let before = crate::a11y::look(session, LOOK_BUDGET)?;
+        if before.cut_short {
+            verify_later(session);
+        }
+        let release = json!({ "serials": before.gone, "retired": before.away, "focus_serial": before.focus_serial });
+        let mut reply = ask(&release, deadline, true)?;
+        if reply["code"] == "title_hidden" {
+            // Its page may be about to go (a browser names the new page before it finished loading): another look after
+            // a pause, and meanwhile any window that matches as things are. The last stretch has no look, so that the
+            // wait ends when its time is up, as one that matches nothing does: how long it took tells nothing of the
+            // hidden title.
+            let last = Instant::now() + pause + 2 * LOOK_BUDGET >= deadline;
+            reply = ask(&release, if last { deadline } else { Instant::now() + pause }, false)?;
+            pause = (pause * 2).min(HIDDEN_PAUSE_MOST);
+            if reply["code"] == "timeout" && !last {
+                continue;
+            }
+        }
+        if reply["success"] != true || (before.gone.is_empty() && before.away.is_empty()) {
+            return Ok(reply);
+        }
+        let after = crate::a11y::look(session, LOOK_BUDGET)?;
+        let still = |seen: &[u64], now: &[u64]| seen.iter().all(|serial| now.contains(serial));
+        if still(&before.gone, &after.gone) && still(&before.away, &after.away) {
+            if !before.gone.is_empty() {
+                to_session(session, json!({ "action": "secret_guard_lift", "serials": before.gone }))?;
+            }
+            return Ok(reply);
+        }
+        // The page came back meanwhile: as things are now, once the time is up.
+        if Instant::now() >= deadline {
+            return ask(&Value::Null, deadline, false);
+        }
+    }
 }
 
 /// Starts a look in the background (`verify-secret-pages`), unless one runs: it lifts the guards whose pages it sees
@@ -1282,9 +1364,8 @@ fn check_condition(session: &str, condition: &Value, pinned: Option<u64>, allow_
     let timeout = condition["timeout"].as_f64().unwrap_or(0.0);
     let reply = if let Some(window) = condition.get("window") {
         let mut request = window.clone();
-        request["action"] = json!("wait_for_window");
         request["timeout"] = json!(timeout);
-        to_session(session, request).unwrap_or_else(|failure| failure.reply())
+        wait_for_window(session, request).unwrap_or_else(|failure| failure.reply())
     } else {
         let (selector, absent) = match condition.get("element") {
             Some(element) => (element, false),

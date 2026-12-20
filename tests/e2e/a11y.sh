@@ -493,6 +493,22 @@ else
     echo "note: the browser loaded the page anew instead of from its cache; not tested"
 fi
 
+echo "== waiting for the window after a login, without a picture before"
+# Its title is hidden while the page with the secret may be shown. Once that is gone, wait_for_window, expect_focus and
+# a step's condition find the window by its title, as windows shows it.
+nav "https://example.test:$HTTPS_PORT/login-nav?wait=1" "LoginNav"
+echo "{\"actions\":[
+  {\"action\":\"focus_element\",\"role\":\"password text\"},
+  {\"action\":\"type\",\"from_command\":[\"printf\",\"SECRETwait\"],\"expect_domain\":\"example.test\",\"expect_password\":true},
+  {\"action\":\"click_element\",\"role\":\"button\",\"name\":\"Continue\"},
+  {\"action\":\"wait_for_window\",\"title\":\"Dashboard - Chromium\",\"timeout\":5},
+  {\"action\":\"expect_focus\",\"title\":\"Dashboard - Chromium\"},
+  {\"action\":\"wait\",\"duration\":0,\"if\":{\"window\":{\"title\":\"Dashboard - Chromium\"}}}
+],\"compact\":false}" | ag batch >"$work/wait_reply.json"
+check "wait_for_window finds the window by its title once the page is gone" "$(field "r['success'], r['done'], r['results'][3].get('window', {}).get('title'), r['results'][3].get('window', {}).get('secret_protected')" <"$work/wait_reply.json")" "True 6 Dashboard - Chromium False"
+check "so do expect_focus and a step's condition" "$(field "[r['results'][i].get(k) for i, k in ((4, 'success'), (5, 'skipped'))]" <"$work/wait_reply.json")" "[True, None]"
+echo "     waited for the window $(field "r['results'][3].get('waited_ms')" <"$work/wait_reply.json") ms"
+
 echo "== a window opened after a secret"
 nav "https://example.test:$HTTPS_PORT/login-nav?popup=1" "LoginNav"
 ag focus_element --role "password text" >/dev/null
@@ -577,6 +593,14 @@ sleep 0.5
 check "screenshots cover it although the address changed" "$(ag screenshot | field "r['success'], r.get('redacted') == [$chr_win_id]")" "True True"
 check "no text of the page" "$(ag elements | field "r['success'], r['code']")" "False secret_protected"
 check "no title" "$(ag windows | field "[w['title'] for w in r['windows'] if w['id']==$chr_win_id]")" "[None]"
+# Its own title has the secret in it ("SPA SECRETspa - Chromium"): nothing matches it, also by a pattern.
+check "wait_for_window does not match the title" "$(ag wait_for_window --title '^SPA .ECRETspa' --regex --timeout 1 | field "r['success'], r['code']")" "False timeout"
+# Nor does how long that takes: the wait ends when its time is up, as one for a title that is not there.
+hidden_ms=$(timed wait_for_window --title '^SPA .ECRETspa' --regex --timeout 1)
+other_ms=$(timed wait_for_window --title '^SPA nothing' --regex --timeout 1)
+echo "     a wait of 1 s for the hidden title took $hidden_ms ms, for another one $other_ms ms"
+check "nor does expect_focus" "$(ag expect_focus --title 'SPA .ECRETspa' --regex | field "r['success'], r['code'], r['focused']['title']")" "False focus_changed None"
+check "nor a step's condition" "$(echo '{"actions": [{"action": "wait", "duration": 0, "if": {"window": {"title": "^SPA .ECRETspa", "regex": true}, "timeout": 0.5}}], "compact": false}' | ag batch | field "r['success'], r['results'][0].get('skipped')")" "True True"
 check "no title in the session's get_tree" "$(in_session $M -t get_tree | tee "$work/session-tree" | grep -c SECRET)" 0
 check "but a placeholder" "$(grep -c 'hidden: a secret was typed' "$work/session-tree")" 1
 check "nor in its window list (foreign-toplevel)" "$(in_session $F list | tee "$work/session-list" | grep -c SECRET)" 0

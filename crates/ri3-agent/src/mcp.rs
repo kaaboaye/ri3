@@ -193,8 +193,9 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                      the field and give type from_command (e.g. op read) with where it may go: expect_domain (and \
                      expect_password) for a website, expect_window for another app. You never see it, and it is refused \
                      if the target does not match. Afterwards screenshots cover (redacted) the window of a page that may \
-                     show it, and elements/wait_for_element/wait_for_value refuse it with secret_protected until the \
-                     browser shows another page.{}",
+                     show it, elements/wait_for_element/wait_for_value refuse it with secret_protected, and its title \
+                     is hidden (null in windows; wait_for_window and expect_focus match it by title only then) until \
+                     the browser shows another page.{}",
                     ri3_ipc::guide_hint()
                 ),
             }))),
