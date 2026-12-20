@@ -205,7 +205,12 @@ sleep 1.5
 hold Scroll_Lock 100
 check "an app that ended meanwhile does not get in the way" "$(heard talk 0.5)" "pressed talk, released talk"
 
-pkill -f "$(echo "$PORTAL" | sed 's|.* /usr|/usr|')" # the one in this container
+# The portal on this session bus, not by its command line: the other portal scenarios run theirs side by side in this
+# container with the same one (it ended screencast.sh's in the middle, in full runs).
+portal=$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.GetConnectionUnixProcessID org.freedesktop.portal.Desktop | sed 's/.* \([0-9]*\),)$/\1/')
+kill "$portal"
+wait_for "! kill -0 $portal" || fail "xdg-desktop-portal $portal did not end"
 sleep 0.5
 typed >/dev/null
 hold Scroll_Lock 50

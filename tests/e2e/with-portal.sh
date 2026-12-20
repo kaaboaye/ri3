@@ -24,6 +24,13 @@ if [ "$1" = inside ]; then
     { $PORTAL; echo "xdg-desktop-portal ended with $? at $(date +%T.%N)"; } >"/src/target/e2e/$name-xdp.log" 2>&1 &
     gdbus wait --session --timeout 10 org.freedesktop.portal.Desktop
     "$3"
+    # The portal on the bus is still one of $PORTAL, else somebody else ended it in the middle (a script that ends it
+    # starts it again, app-shortcuts.sh; one that D-Bus starts for the next call has none of the settings above).
+    owner=$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.GetConnectionUnixProcessID org.freedesktop.portal.Desktop 2>/dev/null |
+        sed 's/.* \([0-9]*\),)$/\1/')
+    tr '\0' '\n' <"/proc/${owner:-0}/environ" 2>/dev/null | grep -qx "XDG_DESKTOP_PORTAL_DIR=$work/portals" ||
+        echo "FAIL xdg-desktop-portal ended before the script: $(grep 'ended with' "/src/target/e2e/$name-xdp.log")"
     "$BIN/ri3-msg" -q exit
     exit
 fi
