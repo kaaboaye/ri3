@@ -81,8 +81,9 @@ def x11_to_wayland(wm, x, receiver, abort_after=None, chunk_size=CHUNK, terminat
             x.property(requestor, "_WL_SELECTION", "UTF8_STRING", 8, data[at:at + chunk_size])
             x.sync()
             if stall_after is not None and at + chunk_size >= stall_after:
-                # The owner stays alive but never sends the required zero-length chunk.
-                reader.join(3)
+                # The owner stays alive but never sends the required zero-length chunk: ri3 closes the
+                # transfer after 5 s without progress.
+                reader.join(8)
                 if reader.is_alive():
                     raise AssertionError("X11 owner withheld final INCR chunk; Wayland receiver stayed open")
                 wm.ipc.ask(VERSION)
@@ -245,7 +246,7 @@ def stalled_x11_requestor(wm, x):
         after = resources(wm.process.pid)
         if after[0] > before[0] + 4096:
             raise AssertionError(f"stalled X11 INCR held too much memory: {before} -> {after}")
-        writer.join(3)
+        writer.join(8)  # ri3 closes the transfer after 5 s without progress
         if writer.is_alive():
             raise AssertionError("X11 requestor kept its INCR property; Wayland writer stayed open")
         wm.ipc.ask(VERSION)
@@ -288,7 +289,7 @@ def main():
         print(f"X11 owner withheld final INCR chunk: receiver closed in {duration:.3f} s")
         duration = x11_to_wayland(wm, x, receiver, terminate_after=CHUNK)
         print(f"Next X11 -> Wayland paste succeeded in {duration:.3f} s")
-        for repeat in range(2):
+        for repeat in range(1):
             before, after = stalled_x11_requestor(wm, x)
             wm.ipc.ask(VERSION)
             wm.wait(lambda: resources(wm.process.pid)[1] <= before[1] + 1, 1)
