@@ -1,0 +1,53 @@
+{
+  "seed": 0,
+  "target": "zwp_primary_selection_device_manager_v1",
+  "backend": "headless",
+  "steps": [
+    [
+      "bind",
+      "wl_seat"
+    ],
+    [
+      "bind",
+      "zwp_primary_selection_device_manager_v1"
+    ],
+    [
+      "call",
+      5,
+      "create_source",
+      []
+    ],
+    [
+      "call",
+      6,
+      "offer",
+      [
+        "text/plain"
+      ]
+    ],
+    [
+      "call",
+      5,
+      "get_device",
+      [
+        {
+          "object": 4
+        }
+      ]
+    ],
+    [
+      "call",
+      7,
+      "set_selection",
+      [
+        {
+          "object": 6
+        },
+        0
+      ]
+    ],
+    [
+      "sync"
+    ]
+  ]
+}

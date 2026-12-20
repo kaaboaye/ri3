@@ -1,0 +1,10 @@
+{
+  "seed": 0,
+  "target": "xdg_wm_base",
+  "steps": [
+    ["bind", "xdg_wm_base"],
+    ["call", 4, "create_positioner", []],
+    ["call", 5, "set_size", [0, 0]],
+    ["sync"]
+  ]
+}

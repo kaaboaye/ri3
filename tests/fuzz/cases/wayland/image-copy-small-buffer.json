@@ -1,0 +1,108 @@
+{
+  "seed": 0,
+  "target": "ext_image_copy_capture_manager_v1",
+  "backend": "headless",
+  "steps": [
+    [
+      "bind",
+      "wl_output"
+    ],
+    [
+      "bind",
+      "ext_output_image_capture_source_manager_v1"
+    ],
+    [
+      "call",
+      5,
+      "create_source",
+      [
+        {
+          "object": 4
+        }
+      ]
+    ],
+    [
+      "bind",
+      "ext_image_copy_capture_manager_v1"
+    ],
+    [
+      "call",
+      7,
+      "create_session",
+      [
+        {
+          "object": 6
+        },
+        0
+      ]
+    ],
+    [
+      "call",
+      8,
+      "create_frame",
+      []
+    ],
+    [
+      "bind",
+      "wl_shm"
+    ],
+    [
+      "memfd",
+      "pool",
+      4096
+    ],
+    [
+      "call",
+      10,
+      "create_pool",
+      [
+        {
+          "fd_ref": "pool"
+        },
+        4096
+      ]
+    ],
+    [
+      "call",
+      11,
+      "create_buffer",
+      [
+        0,
+        16,
+        16,
+        64,
+        0
+      ]
+    ],
+    [
+      "call",
+      9,
+      "attach_buffer",
+      [
+        {
+          "object": 12
+        }
+      ]
+    ],
+    [
+      "call",
+      9,
+      "damage_buffer",
+      [
+        0,
+        0,
+        2147483647,
+        2147483647
+      ]
+    ],
+    [
+      "call",
+      9,
+      "capture",
+      []
+    ],
+    [
+      "sync"
+    ]
+  ]
+}

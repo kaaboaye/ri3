@@ -1,0 +1,12 @@
+{
+  "seed": 609,
+  "target": "zwlr_layer_shell_v1",
+  "steps": [
+    ["bind", "wl_compositor"],
+    ["call", 4, "create_surface", []],
+    ["bind", "zwlr_layer_shell_v1"],
+    ["call", 6, "get_layer_surface", [{"object": 5}, null, 2, "fuzz"]],
+    ["call", 7, "set_size", [-1, 4096]],
+    ["sync"]
+  ]
+}

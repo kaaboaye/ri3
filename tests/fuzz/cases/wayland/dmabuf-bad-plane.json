@@ -1,0 +1,51 @@
+{
+  "seed": 0,
+  "target": "zwp_linux_dmabuf_v1",
+  "backend": "headless-gpu",
+  "steps": [
+    [
+      "bind",
+      "zwp_linux_dmabuf_v1"
+    ],
+    [
+      "call",
+      4,
+      "create_params",
+      []
+    ],
+    [
+      "memfd",
+      "plane",
+      4096
+    ],
+    [
+      "call",
+      5,
+      "add",
+      [
+        {
+          "fd_ref": "plane"
+        },
+        0,
+        2147483647,
+        64,
+        0,
+        0
+      ]
+    ],
+    [
+      "call",
+      5,
+      "create_immed",
+      [
+        16,
+        16,
+        875713112,
+        0
+      ]
+    ],
+    [
+      "sync"
+    ]
+  ]
+}

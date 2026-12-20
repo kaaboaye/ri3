@@ -1,0 +1,53 @@
+{
+  "seed": 0,
+  "target": "ext_session_lock_manager_v1",
+  "backend": "headless",
+  "steps": [
+    [
+      "bind",
+      "wl_compositor"
+    ],
+    [
+      "call",
+      4,
+      "create_surface",
+      []
+    ],
+    [
+      "bind",
+      "wl_output"
+    ],
+    [
+      "bind",
+      "ext_session_lock_manager_v1"
+    ],
+    [
+      "call",
+      7,
+      "lock",
+      []
+    ],
+    [
+      "call",
+      8,
+      "get_lock_surface",
+      [
+        {
+          "object": 5
+        },
+        {
+          "object": 6
+        }
+      ]
+    ],
+    [
+      "call",
+      5,
+      "commit",
+      []
+    ],
+    [
+      "sync"
+    ]
+  ]
+}

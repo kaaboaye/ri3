@@ -1,0 +1,63 @@
+{
+  "seed": 0,
+  "target": "zwlr_layer_shell_v1",
+  "backend": "headless",
+  "steps": [
+    [
+      "bind",
+      "wl_compositor"
+    ],
+    [
+      "call",
+      4,
+      "create_surface",
+      []
+    ],
+    [
+      "bind",
+      "zwlr_layer_shell_v1"
+    ],
+    [
+      "call",
+      6,
+      "get_layer_surface",
+      [
+        {
+          "object": 5
+        },
+        null,
+        2,
+        "fuzz"
+      ]
+    ],
+    [
+      "call",
+      7,
+      "set_size",
+      [
+        64,
+        64
+      ]
+    ],
+    [
+      "call",
+      7,
+      "set_margin",
+      [
+        2147483647,
+        0,
+        0,
+        0
+      ]
+    ],
+    [
+      "call",
+      5,
+      "commit",
+      []
+    ],
+    [
+      "sync"
+    ]
+  ]
+}

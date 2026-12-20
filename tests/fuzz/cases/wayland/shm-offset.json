@@ -1,0 +1,52 @@
+{
+  "target": "wl_shm",
+  "steps": [
+    [
+      "bind",
+      "wl_compositor"
+    ],
+    [
+      "call",
+      4,
+      "create_surface",
+      []
+    ],
+    [
+      "bind",
+      "wl_shm"
+    ],
+    [
+      "memfd",
+      "pool",
+      4096
+    ],
+    [
+      "call",
+      6,
+      "create_pool",
+      [
+        {
+          "fd_ref": "pool"
+        },
+        4096
+      ]
+    ],
+    [
+      "call",
+      7,
+      "create_buffer",
+      [
+        2147483647,
+        16,
+        16,
+        64,
+        0
+      ]
+    ],
+    [
+      "sync"
+    ]
+  ],
+  "seed": 0,
+  "backend": "headless"
+}

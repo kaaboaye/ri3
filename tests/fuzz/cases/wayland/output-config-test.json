@@ -1,0 +1,51 @@
+{
+  "seed": 0,
+  "target": "zwlr_output_manager_v1",
+  "backend": "headless",
+  "steps": [
+    [
+      "bind",
+      "zwlr_output_manager_v1"
+    ],
+    [
+      "sync"
+    ],
+    [
+      "call",
+      4,
+      "create_configuration",
+      [
+        "@output_done"
+      ]
+    ],
+    [
+      "call",
+      6,
+      "enable_head",
+      [
+        {
+          "object_interface": "zwlr_output_head_v1"
+        }
+      ]
+    ],
+    [
+      "call",
+      7,
+      "set_custom_mode",
+      [
+        1280,
+        720,
+        60000
+      ]
+    ],
+    [
+      "call",
+      6,
+      "test",
+      []
+    ],
+    [
+      "sync"
+    ]
+  ]
+}

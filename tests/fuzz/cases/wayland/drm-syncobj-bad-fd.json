@@ -1,0 +1,29 @@
+{
+  "seed": 0,
+  "target": "wp_linux_drm_syncobj_manager_v1",
+  "backend": "headless-gpu",
+  "steps": [
+    [
+      "bind",
+      "wp_linux_drm_syncobj_manager_v1"
+    ],
+    [
+      "memfd",
+      "syncobj",
+      4096
+    ],
+    [
+      "call",
+      4,
+      "import_timeline",
+      [
+        {
+          "fd_ref": "syncobj"
+        }
+      ]
+    ],
+    [
+      "sync"
+    ]
+  ]
+}

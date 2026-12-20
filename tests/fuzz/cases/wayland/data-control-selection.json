@@ -1,0 +1,52 @@
+{
+  "seed": 0,
+  "target": "zwlr_data_control_manager_v1",
+  "backend": "headless",
+  "steps": [
+    [
+      "bind",
+      "wl_seat"
+    ],
+    [
+      "bind",
+      "zwlr_data_control_manager_v1"
+    ],
+    [
+      "call",
+      5,
+      "create_data_source",
+      []
+    ],
+    [
+      "call",
+      6,
+      "offer",
+      [
+        "text/plain"
+      ]
+    ],
+    [
+      "call",
+      5,
+      "get_data_device",
+      [
+        {
+          "object": 4
+        }
+      ]
+    ],
+    [
+      "call",
+      7,
+      "set_selection",
+      [
+        {
+          "object": 6
+        }
+      ]
+    ],
+    [
+      "sync"
+    ]
+  ]
+}

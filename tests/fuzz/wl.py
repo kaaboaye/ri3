@@ -19,7 +19,8 @@ import xml.etree.ElementTree as ElementTree
 FILES = ["/usr/share/wayland/wayland.xml", "/usr/share/wayland-protocols/stable/*/*.xml",
          "/usr/share/wayland-protocols/staging/*/*.xml", "/usr/share/wayland-protocols/unstable/*/*.xml",
          "/home/dev/.cargo/registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/*.xml",
-         "/home/dev/.cargo/registry/src/*/wayland-protocols-misc-*/misc/*.xml"]
+         "/home/dev/.cargo/registry/src/*/wayland-protocols-misc-*/protocols/*.xml",
+         "/home/dev/.cargo/registry/src/*/wayland-protocols-plasma-*/plasma-wayland-protocols/src/protocols/*.xml"]
 # Version 5 of the shell had the same interface names in another meaning.
 NOT = ("xdg-shell-unstable-v5", "fullscreen-shell", "tablet-unstable-v1", "text-input-unstable-v1", "input-method-unstable-v1")
 

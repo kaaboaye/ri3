@@ -1,0 +1,20 @@
+{
+  "seed": 147,
+  "target": "xdg_toplevel_icon_manager_v1",
+  "steps": [
+    ["bind", "wl_compositor"],
+    ["call", 4, "create_surface", []],
+    ["bind", "xdg_wm_base"],
+    ["call", 6, "get_xdg_surface", [{"object": 5}]],
+    ["call", 7, "get_toplevel", []],
+    ["bind", "xdg_toplevel_icon_manager_v1"],
+    ["call", 9, "create_icon", []],
+    ["bind", "wl_shm"],
+    ["memfd", "icon", 4096],
+    ["call", 11, "create_pool", [{"fd_ref": "icon"}, 4096]],
+    ["call", 12, "create_buffer", [0, 16, 16, 64, 0]],
+    ["call", 9, "set_icon", [{"object": 8}, {"object": 10}]],
+    ["call", 10, "add_buffer", [{"object": 13}, 1]],
+    ["sync"]
+  ]
+}

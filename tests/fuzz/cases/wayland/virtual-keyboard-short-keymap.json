@@ -1,0 +1,11 @@
+{
+  "seed": 566,
+  "target": "zwp_virtual_keyboard_manager_v1",
+  "steps": [
+    ["bind", "wl_seat"],
+    ["bind", "zwp_virtual_keyboard_manager_v1"],
+    ["call", 5, "create_virtual_keyboard", [{"object": 4}]],
+    ["call", 6, "keymap", [1, {"fd": "empty"}, 4]],
+    ["sync"]
+  ]
+}

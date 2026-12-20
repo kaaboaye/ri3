@@ -1,0 +1,11 @@
+{
+  "seed": 0,
+  "target": "wl_shm",
+  "steps": [
+    ["bind", "wl_shm"],
+    ["memfd", "pool", 4096],
+    ["call", 4, "create_pool", [{"fd_ref": "pool"}, 4096]],
+    ["call", 5, "resize", [1]],
+    ["sync"]
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "seed": 0,
+  "target": "xdg_wm_base",
+  "backend": "headless",
+  "steps": [
+    [
+      "bind",
+      "xdg_wm_base"
+    ],
+    [
+      "call",
+      4,
+      "create_positioner",
+      []
+    ],
+    [
+      "call",
+      5,
+      "set_size",
+      [
+        2147483647,
+        1
+      ]
+    ],
+    [
+      "call",
+      5,
+      "set_anchor_rect",
+      [
+        2147483647,
+        2147483647,
+        1,
+        1
+      ]
+    ],
+    [
+      "sync"
+    ]
+  ]
+}

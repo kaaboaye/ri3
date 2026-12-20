@@ -1,0 +1,59 @@
+{
+  "target": "wl_subcompositor",
+  "steps": [
+    [
+      "bind",
+      "wl_compositor"
+    ],
+    [
+      "call",
+      4,
+      "create_surface",
+      []
+    ],
+    [
+      "call",
+      4,
+      "create_surface",
+      []
+    ],
+    [
+      "bind",
+      "wl_subcompositor"
+    ],
+    [
+      "call",
+      7,
+      "get_subsurface",
+      [
+        {
+          "object": 6
+        },
+        {
+          "object": 5
+        }
+      ]
+    ],
+    [
+      "sync"
+    ],
+    [
+      "call",
+      7,
+      "get_subsurface",
+      [
+        {
+          "object": 5
+        },
+        {
+          "object": 6
+        }
+      ]
+    ],
+    [
+      "sync"
+    ]
+  ],
+  "seed": 0,
+  "backend": "headless"
+}

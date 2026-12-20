@@ -1,0 +1,10 @@
+{
+  "seed": 99,
+  "target": "zwlr_screencopy_manager_v1",
+  "steps": [
+    ["bind", "wl_output"],
+    ["bind", "zwlr_screencopy_manager_v1"],
+    ["call", 5, "capture_output_region", [0, {"object": 4}, 1, 0, 2147483647, 1]],
+    ["sync"]
+  ]
+}

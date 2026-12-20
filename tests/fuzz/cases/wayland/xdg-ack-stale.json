@@ -1,0 +1,86 @@
+{
+  "seed": 0,
+  "target": "xdg_wm_base",
+  "backend": "headless",
+  "steps": [
+    [
+      "bind",
+      "wl_compositor"
+    ],
+    [
+      "call",
+      4,
+      "create_surface",
+      []
+    ],
+    [
+      "bind",
+      "xdg_wm_base"
+    ],
+    [
+      "call",
+      6,
+      "get_xdg_surface",
+      [
+        {
+          "object": 5
+        }
+      ]
+    ],
+    [
+      "call",
+      7,
+      "get_toplevel",
+      []
+    ],
+    [
+      "call",
+      5,
+      "commit",
+      []
+    ],
+    [
+      "wait_configure",
+      1
+    ],
+    [
+      "call",
+      7,
+      "ack_configure",
+      [
+        "@configure"
+      ]
+    ],
+    [
+      "call",
+      8,
+      "set_fullscreen",
+      [
+        null
+      ]
+    ],
+    [
+      "wait_configure",
+      2
+    ],
+    [
+      "call",
+      7,
+      "ack_configure",
+      [
+        "@configure"
+      ]
+    ],
+    [
+      "call",
+      7,
+      "ack_configure",
+      [
+        "@previous_configure"
+      ]
+    ],
+    [
+      "sync"
+    ]
+  ]
+}
