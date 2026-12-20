@@ -842,9 +842,9 @@ impl Ri3 {
         // What was put off while the windows drew (a floating window resized with the mouse) comes next.
         if self.layouts.put_off {
             self.apply_layout();
-        } else {
-            self.start_layouts();
         }
+        // Also when that laid out nothing new: a layout queued meanwhile starts now.
+        self.start_layouts();
         self.layouts.chained = false;
     }
 

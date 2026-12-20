@@ -397,16 +397,16 @@ impl Tree {
         self.focused.get(owner).copied().filter(|&c| self.exists(c))
     }
 
-    /// Focuses `con` for `owner`: moves it to the front of every focus stack up to the root (i3's
-    /// `con_focus`) and clears its urgency. Which workspace an output shows is not a focus matter (i3 tracks
-    /// it separately), so the workspace order of an output's content container is left alone; see
-    /// [`Tree::show_workspace`].
     /// Makes `con` what `owner` has focused, without touching the focus stacks (see [`Tree::focus`]).
     pub(crate) fn set_focused(&mut self, owner: &Owner, con: ConId) {
         self.generation += 1;
         self.focused.insert(owner.clone(), con);
     }
 
+    /// Focuses `con` for `owner`: moves it to the front of every focus stack up to the root (i3's
+    /// `con_focus`) and clears its urgency. Which workspace an output shows is not a focus matter (i3 tracks
+    /// it separately), so the workspace order of an output's content container is left alone; see
+    /// [`Tree::show_workspace`].
     pub fn focus(&mut self, con: ConId, owner: &Owner) {
         if self.get(con).kind == ConKind::Dockarea || self.is_dock(con) {
             return;
