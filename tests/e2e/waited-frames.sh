@@ -29,8 +29,9 @@ while [ "$(cat /proc/$ri3/comm)" != ri3 ] && [ "$ri3" -gt 1 ]; do ri3=$(awk '{ p
 # What the answers in FILE from line FROM on say: `summary`; `count`: how many; `paced`: `yes` if they were let draw at most two pictures
 # between 5 and 12 ms after their configure (median; the first answer left out: a window is let draw at once until it
 # was late once), else how many; `quick`: `yes` if they waited for their turn to draw the answer while they were
-# ready at most 2 ms longer than they had their turn after a picture at the quickest (medians; both grow on a busy
-# machine), else how much longer.
+# ready at most 4 ms longer than they had their turn after a picture at the quickest (medians; both grow on a busy
+# machine, by 2.4 ms in a full run on a GPU; what this guards against, waiting for the monitor's pace, is up to a
+# refresh of 17 ms), else how much longer.
 answers() { # file from what
     tail -n +"$2" "$1" | python3 -c '
 import re, statistics, sys
@@ -51,7 +52,7 @@ elif sys.argv[1] == "paced":
     paced = statistics.median([sum(5 <= t < 12 for t in times) for times in let[1:]] or [0])
     print("yes" if paced <= 2 else paced)
 else:
-    print("yes" if waited <= turn + 2 else round(waited - turn, 2))' "$3"
+    print("yes" if waited <= turn + 4 else round(waited - turn, 2))' "$3"
 }
 resizes() { # count
     i=0
