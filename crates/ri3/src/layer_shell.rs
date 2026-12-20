@@ -153,13 +153,7 @@ impl Ri3 {
                 // Picks up output size changes.
                 map.arrange();
                 let zone = map.non_exclusive_zone();
-                // The layer map rounds the output's logical size, the space (and the tree, `logical_size`) rounds it
-                // up: at scale 1.25 a 1024x768 monitor is 819x614 there and 820x615 here. An edge of the zone at the
-                // map's edge is at the output's, so tiles do not leave a pixel of the monitor bare.
-                let (map_w, map_h) = rounded_size(output);
-                let right = if zone.loc.x + zone.size.w >= map_w { geo.size.w } else { zone.loc.x + zone.size.w };
-                let bottom = if zone.loc.y + zone.size.h >= map_h { geo.size.h } else { zone.loc.y + zone.size.h };
-                let now = Rect::new(geo.loc.x + zone.loc.x, geo.loc.y + zone.loc.y, right - zone.loc.x, bottom - zone.loc.y);
+                let now = Rect::new(geo.loc.x + zone.loc.x, geo.loc.y + zone.loc.y, zone.size.w, zone.size.h);
                 // Right after a restart the bars are not back yet.
                 let whole = Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
                 let before = self.handover.as_ref().and_then(|h| h.area(name, whole));
@@ -285,12 +279,4 @@ impl Ri3 {
         }
         true
     }
-}
-
-/// The output's logical size as smithay's layer map has it (`LayerMap::arrange`: rounded, where the space rounds up).
-fn rounded_size(output: &Output) -> (i32, i32) {
-    let Some(mode) = output.current_mode() else { return (0, 0) };
-    let size = mode.size.to_f64().to_logical(output.current_scale().fractional_scale()).to_i32_round();
-    let size = output.current_transform().transform_size(size);
-    (size.w, size.h)
 }

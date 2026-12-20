@@ -8,6 +8,9 @@ upstream. Cargo.toml names the commit.
 
 | commit on `ri3` | what | upstream |
 | --- | --- | --- |
+| `xwayland/xwm: Clear _NET_WM_STATE on withdrawal` | a window that remapped after being fullscreen took fullscreen from another window | not submitted |
+| `desktop/layer: Round logical output size up like Space` | a full-width panel was configured one logical pixel short at fractional scales | not submitted |
+| `xwayland/xwm: Forget pending surface serials on unmap, destroy or replacement` | a window could disappear before its Wayland commit, logging a warning or matching a reused XID | not submitted |
 | `xwayland/xwm: Don't hold a surface's state while withdrawing it` | the compositor hung as soon as an X11 window was unmapped (from smithay af83268 on) | not reported yet |
 | `xwayland/xwm: Select PropertyChange on requestors of incremental transfers` | pasting 64 KiB or more from a Wayland app into an X11 GTK 3 app got nothing | not reported yet |
 | `drm: Allow isolated frames to reach the display without waiting for vblank` | optional asynchronous primary plane flips with synchronized fallback | not submitted |

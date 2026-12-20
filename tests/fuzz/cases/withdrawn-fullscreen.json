@@ -1,0 +1,51 @@
+{
+ "seed": 3958,
+ "x11": true,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "assign [all] 3"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w1",
+    "class": "red",
+    "size": [
+     2000,
+     300
+    ],
+    "fullscreen": true
+   }
+  ],
+  [
+   "unmap",
+   "w1"
+  ],
+  [
+   "open",
+   {
+    "name": "w6",
+    "class": "green",
+    "size": [
+     90,
+     60
+    ]
+   }
+  ],
+  [
+   "remap",
+   "w1"
+  ]
+ ]
+}

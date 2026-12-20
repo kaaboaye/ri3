@@ -422,10 +422,7 @@ def check(ri3, monitors, before, output_step, log_start):
 
 # What ri3 rightly warns about because of what the case asked for: a config the generator made, commands with names that
 # are not there.
-CASE_WARNINGS = ["ri3::config", "no such binding mode",
-                 # smithay: an X11 window that went right after Xwayland paired it with its surface (the pairing stays
-                 # in `unpaired_surfaces`, refs/smithay/src/wayland/xwayland_shell.rs:340-361). Open, see the report.
-                 "Unknown X11 window associated to wl_surface"]
+CASE_WARNINGS = ["ri3::config", "no such binding mode"]
 
 
 def caused_by_the_case(line):

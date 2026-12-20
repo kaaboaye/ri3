@@ -23,8 +23,8 @@ else
     echo "wlr-randr is not installed, skipping wlr-output-management"
 fi
 
-# A scale whose logical size is not a whole number: the tiles reach the edge of the output (smithay's layer map rounds
-# 819.2 down, the output rounds it up). Found by tests/fuzz/outputs.py.
+# A scale whose logical size is not a whole number: the tiles reach the edge of the output, as do layer surfaces.
+# Found by tests/fuzz/outputs.py.
 wlr-randr --output HEADLESS-2 --custom-mode 1024x768 --scale 1.25 --transform normal
 sleep 0.3
 ws_rect=$($M -t get_workspaces | python3 -c "
@@ -35,6 +35,13 @@ import json, sys
 print(*[f\"{o['rect']['width']}x{o['rect']['height']}\" for o in json.load(sys.stdin) if o['name'] == 'HEADLESS-2'])")
 [ "$ws_rect" = 820x615 ] && [ "$out_rect" = 820x615 ] && echo "ok: tiles cover a 1024x768 output at scale 1.25" ||
     echo "FAIL: workspace $ws_rect on an output of $out_rect at scale 1.25, want 820x615"
+$M 'focus output HEADLESS-2' >/dev/null
+WAYLAND_DEBUG=client /src/target/debug/ri3-nagbar -m scaled 2>"$E/scaled-bar.log" &
+bar=$!
+sleep 0.7
+grep -Eq 'zwlr_layer_surface_v1.*configure\([0-9]+, 820,' "$E/scaled-bar.log" &&
+    echo "ok: layer spans the logical width" || echo "FAIL: expected a layer width of 820"
+kill "$bar"
 $M reload >/dev/null; sleep 0.5
 
 # A monitor that is plugged in while the session is locked: black, then the locker's surface; never the desktop.

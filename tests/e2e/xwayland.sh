@@ -46,6 +46,38 @@ x.XCloseDisplay(d)
 PY
 }
 
+# An override-redirect window may disappear before its first Wayland commit.
+# Reuse its XID immediately. Only the replacement's surface may remain.
+reused=$(PYTHONPATH=/src/tests/fuzz python3 -B - <<'PYTHON'
+import itertools
+import os
+import subprocess
+import time
+from PIL import Image
+from x11 import X11
+
+x = X11(os.environ["DISPLAY"])
+x.ids = itertools.repeat(1)
+old = x.create(override=True, color=0xff0000)
+x.map(old)
+x.sync()
+x.destroy(old)
+new = x.create(override=True, color=0x123456)
+x.map(new)
+x.sync()
+for _ in range(30):
+    time.sleep(0.1)
+    shot = "/src/target/e2e/xwayland-reused.png"
+    subprocess.run(["grim", "-o", "HEADLESS-1", shot], check=True)
+    if Image.open(shot).getpixel((50, 50))[:3] == (18, 52, 86):
+        print("drawn")
+        break
+x.close()
+PYTHON
+)
+check "a new X11 window with the same ID draws" "$reused" drawn
+check "no late X11 association warning" "$(grep -c 'Unknown X11 window associated' "$OUT/xwayland.log")" 0
+
 echo "DISPLAY=$DISPLAY"
 check "DISPLAY is set" "$(echo "$DISPLAY" | grep -c '^:[0-9]')" 1
 foot -T wayland-test sh -c 'echo hello from Wayland; sleep 60' &

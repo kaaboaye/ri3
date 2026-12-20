@@ -141,10 +141,10 @@ check "the keyboard is back at the terminal" back cat $D/typed.txt
 
 echo "== fractional scale"
 wlr-randr --output HEADLESS-1 --scale 1.5
-# The bar is 853x23 at 0,457: the icon is 28.5 pixels wide from 1248 on, whole pixels without blurred edges.
+# The bar is 854x23 at 0,457: the icon covers pixels 1249 through 1277, whole pixels without blurred edges.
 scaled() {
     grim $E/tray-scaled.png
-    for x in 1246 1249 1275 1278; do python3 /src/tests/e2e/png.py $E/tray-scaled.png $x 692; done | tr '\n' ' '
+    for x in 1248 1249 1277 1278; do python3 /src/tests/e2e/png.py $E/tray-scaled.png $x 692; done | tr '\n' ' '
 }
 check "sharp icons at the monitor's resolution" "$background ff0000 ff0000 $background " scaled
 $A right_click 840 468 >/dev/null
