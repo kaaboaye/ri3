@@ -45,7 +45,8 @@ for fd in os.listdir(path):
     try:
         target = os.readlink(path + "/" + fd)
         pipes += target.startswith("pipe:[")
-        handles += not target.startswith("/memfd:")
+        # Buffers come and go with what is drawn: memfds of shm pools, and with a GPU dmabufs and sync files.
+        handles += not target.startswith(("/memfd:", "/dmabuf:", "anon_inode:dmabuf", "anon_inode:sync_file"))
     except FileNotFoundError: pass
 print(pipes, handles)' "${ri3_pid}")
     echo "${rss} ${fds} ${pipes_and_handles}"
