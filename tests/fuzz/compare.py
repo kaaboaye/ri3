@@ -425,6 +425,9 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None, at=None, i3_before=No
         return "i3's cmd_unmark, cmd_layout_toggle, cmd_scratchpad_show and cmd_focus do not check criteria (no HANDLE_EMPTY_MATCH, i3/src/commands.c:967, 1628, 1939, 1431)"
     if re.search(r"(^|[];,]) *output ", command):
         return "ri3 has the command `output`"
+    if re.search(r"\bkill client\b", command) and killed_with_its_client(case, at, i3_before, i3_tree, ri3_tree):
+        return ("i3's `kill client` only asks the one window to close when it supports WM_DELETE_WINDOW (x_window_kill, "
+                "i3/src/x.c:328-358), its other windows stay; ri3 ends the whole client, as KILL_CLIENT means (i3/include/data.h:71-75)")
     if len(case["outputs"]) > 1 and re.search(r"\b(workspace|output) (next|prev)\b", command):
         return "which output follows which in the tree is up to the hardware"
     if step[0] == "restart":
@@ -512,6 +515,37 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None, at=None, i3_before=No
     ):
         return "i3 sends window::move for an assigned output before the container has its window (i3/src/manage.c:355, 392)"
     return None
+
+
+def clients(case, at):
+    """The windows of the case by the app they belong to, as `Session.client_for` makes them: a dialog is in its window's
+    connection (also when that window was closed before, which only makes the groups larger)."""
+    group = {}
+    for step in case["steps"][:at]:
+        if step[0] == "open":
+            name, parent = step[1]["name"], step[1].get("transient")
+            group[name] = group.get(parent, name) if parent in group else name
+    apps = collections.defaultdict(set)
+    for name, app in group.items():
+        apps[app].add(name)
+    return {name: apps[app] for name, app in group.items()}
+
+
+def killed_with_its_client(case, at, i3_before, i3_tree, ri3_tree):
+    """Whether ri3 lacks only windows of the apps whose window i3 closed in this step (`kill client`)."""
+    if i3_before is None or i3_tree is None or ri3_tree is None:
+        return False
+    titles = {name: title_of(case, at + 1, name) for name in clients(case, at)}
+    names = {title: name for name, title in titles.items()}
+
+    def present(tree):
+        return {names.get(w["name"], w["name"]) for w, _ in windows(tree)}
+
+    i3_now, ri3_now = present(i3_tree), present(ri3_tree)
+    closed = present(i3_before) - i3_now
+    missing = i3_now - ri3_now
+    same_app = set().union(*(clients(case, at).get(name, {name}) for name in closed)) if closed else set()
+    return bool(missing) and not ri3_now - i3_now and missing <= same_app
 
 
 def has_value(tree, field, value):

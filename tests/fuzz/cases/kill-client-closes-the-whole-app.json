@@ -1,0 +1,101 @@
+{
+ "seed": 3031,
+ "x11": false,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "mode \"resize\" {",
+  "bindsym Escape mode default",
+  "}",
+  "workspace_layout stacking"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w2",
+    "class": "Grey Box",
+    "size": [
+     300,
+     200
+    ]
+   }
+  ],
+  [
+   "open",
+   {
+    "name": "w3",
+    "class": "red",
+    "size": [
+     640,
+     480
+    ]
+   }
+  ],
+  [
+   "fullscreen",
+   "w2",
+   true
+  ],
+  [
+   "command",
+   "fullscreen  global"
+  ],
+  [
+   "open",
+   {
+    "name": "w4",
+    "class": "green",
+    "size": [
+     640,
+     480
+    ]
+   }
+  ],
+  [
+   "command",
+   "floating toggle"
+  ],
+  [
+   "command",
+   "[title=\"w3\"] fullscreen"
+  ],
+  [
+   "close",
+   "w3"
+  ],
+  [
+   "command",
+   "move to workspace prev"
+  ],
+  [
+   "open",
+   {
+    "name": "w6",
+    "class": "red",
+    "size": [
+     640,
+     480
+    ],
+    "transient": "w4"
+   }
+  ],
+  [
+   "command",
+   "move container to output next"
+  ],
+  [
+   "command",
+   "kill client"
+  ]
+ ]
+}
