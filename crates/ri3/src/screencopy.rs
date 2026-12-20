@@ -490,8 +490,8 @@ impl Dispatch2<ZwlrScreencopyManagerV1, Ri3> for WlrManagerData {
                 let s = output.current_scale().fractional_scale();
                 let x0 = ((x as f64 * s).round() as i32).clamp(0, w);
                 let y0 = ((y as f64 * s).round() as i32).clamp(0, h);
-                let x1 = (((x + rw) as f64 * s).round() as i32).clamp(0, w);
-                let y1 = (((y + rh) as f64 * s).round() as i32).clamp(0, h);
+                let x1 = (((f64::from(x) + f64::from(rw)) * s).round() as i32).clamp(0, w);
+                let y1 = (((f64::from(y) + f64::from(rh)) * s).round() as i32).clamp(0, h);
                 (x1 > x0 && y1 > y0).then(|| Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()))
             }
             _ => None,
