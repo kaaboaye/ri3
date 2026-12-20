@@ -14,12 +14,10 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| The agent at a window with a typed secret (from Later): `wait_for_window` by title, the screenshot's 11–15 ms, the name in "went away with its app"; and e2e `agent`'s flake at taking over control | now (Opus) | each with a test that fails on main |
 | The rest of the X11 drag and clipboard fuzzing: forged `XdndEnter/Position/Leave/Finished`, a drop target that vanishes in the middle, an INCR owner that never sends the last chunk | now (GPT-6 Sol) | |
 | Layouts waiting for windows (from Later): X11 apps that never answer `_NET_WM_SYNC_REQUEST`, frame callbacks without a limit while a layout waits, e2e `fences`' flake, the xterm p95 | now (Opus) | recordings and the perf suite before merging |
-| From Later: the accessibility bus after the first login, a window hidden by an empty buffer coming back after a restart, Chromium's "press Esc" off center in tabs | now (Opus) | |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
-| Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Not covered yet: forged `XdndEnter/Position/Leave/Finished`, a drop target that vanishes in the middle, an X11 owner that stays but never sends the last INCR chunk. The tests that failed in full runs are fixed (see Done); left in Later: the agent's taking over of control once in 8 full runs, and three seen once | done | next to it the hourly `./health` |
+| Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Not covered yet: forged `XdndEnter/Position/Leave/Finished`, a drop target that vanishes in the middle, an X11 owner that stays but never sends the last INCR chunk. The tests that failed in full runs are fixed (see Done); the agent's taking over of control too (2026-12-20); left in Later: three seen once | done | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -57,19 +55,10 @@ tell the developer what to try, remove the worktree.
 - A new window that takes longer than 30 ms with its first picture (gtk3-demo in 3–4 % of opens) is shown for a frame
   with an empty tile: since 2026-12-20 in the background color of that app's last picture (white for gtk3-demo), but an
   app's first window gets `client.background`, black by default as in i3.
-- e2e `agent` failed twice in about 16 full runs at the taking over of control (`scrolling does`, `until the pointer
-  leaves`): likely the user's ri3 answers `mouse_move`/`scroll` before the nested session read the `wl_pointer.leave`
-  or `axis` sent to it. Not looked into.
 - Seen once each in full runs: a panic in `screencast-client.log` (the log was overwritten), `protocols` (`held` instead
   of `reused` for an shm buffer), `agent-mcp6` (`page A opens`: Chromium opened no window in 30 s).
-- An agent's screenshot takes 11–15 ms instead of ~1 ms while a window with a secret it typed is guarded: each one reads
-  the accessibility tree. It could skip that when nothing was drawn and the focus stayed.
-- `wait_for_window` by title does not find a window with a typed secret: ri3 hides its title until `windows` or a
-  screenshot lifts the guard, so the natural step after a login times out.
 - e2e `agent-mcp5` failed once each with runs side by side: `ambiguous_window` in `conditions`, and a screenshot of a
   fresh Chromium that waited 3.8 s to settle. Not seen again.
-- The note "went away with its app" of an agent's `window_gone` names the window by its title when the agent first
-  gave it input, not by the placeholder the tree has where the title is hidden.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
   `display_manager` watches for it.
 - `Failed to render texture …, import for wrong devices` in the log now and then: a window's contents were not drawn for a
@@ -99,23 +88,23 @@ tell the developer what to try, remove the worktree.
 - A frame drawn when a layout stopped waiting for a slow window is not counted in the reserve before vblank: if that
   takes longer than the reserve, such changes of focus come a refresh late every time. Look at `extra` in
   `RUST_LOG=ri3::frames=debug` on the real monitor.
-- Chromium puts its "press Esc" hint off center when a window in tabs goes fullscreen.
-- Programs started after the first login complain that they cannot reach the accessibility bus: it still belongs to the X
-  session before.
 - X11 apps are blurry on scaled monitors. Tooltips of tray icons.
 - Nothing is sent to smithay (no issue, PR or comment) until the developer says so, and only after the README and docs
   were cleaned up. Then: the fixes of the fork (docs/smithay.md), and asking for ri3 in smithay's list of
   compositors as "i3-compatible tiling Wayland compositor with built-in computer use for AI agents".
 - `a second screen locker was refused: the session is already locked` in the log: swayidle starts swaylock again while
   the screen is locked (its timeout or before-sleep); ri3 refuses the second one and the first stays. Harmless.
-- A window an app hides by attaching an empty buffer comes back after a restart as an empty managed window
-  (ri3-session never resets `committed`). Rare: GTK, Qt and Chromium destroy their hidden windows.
 - In the VM's `restart` scenario "crash: the picture is the same" failed once with tests running side by side;
   passes alone.
 - Seen in recordings, the apps' own: GTK 3 looks unfocused for one frame after a workspace switch (the focus wait of
   the speed fixes should cover it); Chromium's scroll bar vanishes for a frame when it is resized, and a new Chromium
   window is white in its first frame.
 - e2e `fullscreen-video` now and then gets a Chromium window "Profile error occurred" in a busy full run.
+- A new Chromium surface (the "press Esc" notice) asks for its fractional scale before it is a subsurface of its window,
+  and gets the first monitor's (1.0 instead of 1.5) until the next layout, about 220 ms later: blurry for that time.
+  Only with a scaled monitor; needs a test client with fractional scale.
+- Going fullscreen, the old buffer with Chromium's shadow margins reaches 10 px onto the next monitor for a frame, and
+  ri3 sends the window an `enter` and `leave` of that monitor it never was on.
 - Chromium cuts emoji typed by key to 16 bits; text-input (see above) may be the way around it.
 - Custom modes, adaptive sync, the pointer in screenshots, dmabuf screencopy.
 
@@ -150,6 +139,18 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 The agent at a window with a typed secret: `wait_for_window`, `expect_focus` and a batch's `if: window` find
+  it by its title as soon as its page is gone, as `windows` shows it (it timed out after a login); a title that may hold
+  the secret never matches, not even by how long the wait took. A picture needs no new look at the pages while nothing
+  was drawn and the guards and the focus are the same (debug: 27 → 13 ms after a login, 51 → 40 ms while covered).
+  "went away with its app" names the window as the tree does. e2e `agent`'s flake was ri3's: an input action's events
+  went to the apps only at the end of the loop's turn, after its reply; now before it (a test forcing the order failed
+  4 of 4 times before).
+- 2026-12-20 Checked again from Later: the accessibility bus after logging in to X first, then to ri3, is the session's
+  own (fixed 2026-12-18; the VM scenario `display_manager_after_x11` now covers the developer's way through LightDM);
+  a window hidden by an empty buffer stays hidden across a restart (fixed 2026-12-18, e2e `restart-windows`).
+  Chromium's "press Esc" off center in tabs is Chromium 159's race: ri3 gives the whole monitor in its first configure
+  (checked in e2e `fullscreen-state`); `--enable-features=AsyncFullscreenWindowState` makes Chromium wait for it.
 - 2026-12-20 MCP round 8: typed text is checked exactly (the check had left out all but letters and digits, so
   `-27.50` that a digits-only field made `2750`, or `!?!` it refused, let Return through); `verify: "formatted"` lets
   a field add spaces, brackets and separators between what was typed, never drop a character; `verify: false` skips.
