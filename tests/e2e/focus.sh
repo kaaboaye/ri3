@@ -137,6 +137,12 @@ sleep 0.5
 /src/target/debug/examples/test_client activated B >"$LOG_B" &
 CLIENT_B=$!
 sleep 0.5
+# On a full run the client can finish its first configure after the fixed sleep.
+# Wait for both initial states before testing changes of focus.
+for _ in $(seq 100); do
+    grep -qE '^(activated|inactive)$' "$LOG_A" && grep -qE '^(activated|inactive)$' "$LOG_B" && break
+    sleep 0.05
+done
 last() { grep -E '^(activated|inactive)$' "$1" | tail -n 1; }
 check "side-by-side: focused window is activated" "$(last "$LOG_B")" "activated"
 check "side-by-side: unfocused window is inactive" "$(last "$LOG_A")" "inactive"
