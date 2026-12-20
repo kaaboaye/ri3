@@ -1567,3 +1567,16 @@ fn a_monitor_that_takes_two_shown_workspaces_keeps_no_empty_one_hidden() {
     let changes: Vec<&str> = tree.take_events().iter().filter(|e| e.change != "focus").map(|e| e.change).collect();
     assert_eq!(changes, ["init", "move", "init", "move", "empty", "unspecified"]);
 }
+
+#[test]
+fn the_workspace_an_output_gets_for_its_last_one_has_a_number_of_its_own() {
+    // Found by tests/fuzz/outputs.py: `4: mail` goes to a monitor that comes; the old output gets a workspace in its
+    // place, and i3 skips the one assigned to it whose number is taken already (workspace_move_to_output,
+    // i3/src/workspace.c:1083-1107); ri3 made a second workspace 4.
+    let cfg = ri3_config::Config::from_str("workspace \"4: mail\" output OUT-2 OUT-1\nworkspace 4 output OUT-1\n", "<test>").config;
+    let mut tree = Tree::new(Settings::from_config(&cfg, 18));
+    let one = tree.add_output("OUT-1", Rect::new(0, 0, 800, 600), Owner::User);
+    assert_eq!(tree.get(tree.visible_workspace(one).unwrap()).name(), "4: mail");
+    tree.add_output("OUT-2", Rect::new(800, 0, 1080, 1920), Owner::User);
+    assert_eq!(tree.get(tree.visible_workspace(one).unwrap()).name(), "1");
+}

@@ -814,6 +814,13 @@ impl Tree {
                 return ws_name.clone();
             }
         }
+        self.free_workspace_number_for(output)
+    }
+
+    /// The lowest number free for a new workspace on `output`: no workspace has it, and it is not assigned to another
+    /// output (i3's `create_workspace_on_output`).
+    pub(crate) fn free_workspace_number_for(&self, output: ConId) -> String {
+        let owner = &self.get(output).owner;
         // Agent outputs number their workspaces from 11 so they never shadow the user's 1-10.
         let start = if *owner == Owner::User { 1 } else { 11 };
         (start..)
@@ -1003,8 +1010,8 @@ impl Tree {
         let old_output = self.output_of(ws).unwrap();
         // The old output's new workspace first, as in i3 (its `init` before the `move`, i3/src/workspace.c:1083-1112).
         if self.get(self.output_content(old_output)).nodes.len() == 1 {
-            let name = self.free_workspace_name_for(old_output);
-            let new_ws = self.create_workspace(&name, old_output);
+            let owner = self.get(old_output).owner.clone();
+            let new_ws = self.create_replacement_workspace(old_output, &owner);
             self.transfer_workspace(ws, output);
             self.show_workspace_on_output(new_ws);
         } else {

@@ -430,8 +430,8 @@ impl Tree {
     }
 
     /// A workspace for an output that is about to lose its last one: the first workspace assigned to it that
-    /// does not exist yet, else the lowest free number.
-    fn create_replacement_workspace(&mut self, output: ConId, owner: &Owner) {
+    /// does not exist yet (by number, if it has one), else the lowest free number (i3/src/workspace.c:1083-1112).
+    pub(crate) fn create_replacement_workspace(&mut self, output: ConId, owner: &Owner) -> ConId {
         let assigned = self.settings.workspace_outputs.iter().map(|(name, _)| name.clone()).find(|name| {
             let triggers = self.output_assigned_to(name, -1, owner) == Some(output);
             let num = workspace_number(name);
@@ -442,8 +442,8 @@ impl Tree {
             };
             triggers && !exists
         });
-        let name = assigned.unwrap_or_else(|| self.free_workspace_name_for(output));
-        self.create_workspace(&name, output);
+        let name = assigned.unwrap_or_else(|| self.free_workspace_number_for(output));
+        self.create_workspace(&name, output)
     }
 
     /// Moves the workspace's tiling children into a new container with the workspace's layout, keeping their

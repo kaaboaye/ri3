@@ -1,0 +1,48 @@
+{
+ "seed": 5233,
+ "x11": false,
+ "monitors": [
+  [
+   800,
+   600,
+   0,
+   0
+  ],
+  [
+   1080,
+   1920,
+   800,
+   0
+  ],
+  [
+   2560,
+   1440,
+   1880,
+   0
+  ]
+ ],
+ "outputs": [
+  [
+   800,
+   600,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "mode \"resize\" {",
+  "bindsym Escape mode default",
+  "}",
+  "workspace \"4: mail\" output {out1} {out0}",
+  "workspace 4 output {out0}"
+ ],
+ "steps": [
+  [
+   "plug",
+   1
+  ]
+ ]
+}
