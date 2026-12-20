@@ -415,32 +415,48 @@ impl Tree {
         if let Some((min, max)) = limits {
             if let Some((w, h)) = min {
                 if w > 0 {
-                    r.width = (r.width - bw).max(w) + bw;
+                    r.width = r.width.saturating_sub(bw).max(w).saturating_add(bw);
                 }
                 if h > 0 {
-                    r.height = (r.height - bh).max(h) + bh;
+                    r.height = r.height.saturating_sub(bh).max(h).saturating_add(bh);
                 }
             }
             if let Some((w, h)) = max {
                 if w > 0 {
-                    r.width = (r.width - bw).min(w) + bw;
+                    r.width = r.width.saturating_sub(bw).min(w).saturating_add(bw);
                 }
                 if h > 0 {
-                    r.height = (r.height - bh).min(h) + bh;
+                    r.height = r.height.saturating_sub(bh).min(h).saturating_add(bh);
                 }
             }
         }
         if min_h != -1 {
-            r.height = (r.height - bh).max(if min_h == 0 { SANE_MIN_SIZE.1 } else { min_h }) + bh;
+            r.height = r
+                .height
+                .saturating_sub(bh)
+                .max(if min_h == 0 { SANE_MIN_SIZE.1 } else { min_h })
+                .saturating_add(bh);
         }
         if min_w != -1 {
-            r.width = (r.width - bw).max(if min_w == 0 { SANE_MIN_SIZE.0 } else { min_w }) + bw;
+            r.width = r
+                .width
+                .saturating_sub(bw)
+                .max(if min_w == 0 { SANE_MIN_SIZE.0 } else { min_w })
+                .saturating_add(bw);
         }
         if max_h != -1 && (max_h != 0 || total.1 > 0) {
-            r.height = (r.height - bh).min(if max_h == 0 { total.1 } else { max_h }) + bh;
+            r.height = r
+                .height
+                .saturating_sub(bh)
+                .min(if max_h == 0 { total.1 } else { max_h })
+                .saturating_add(bh);
         }
         if max_w != -1 && (max_w != 0 || total.0 > 0) {
-            r.width = (r.width - bw).min(if max_w == 0 { total.0 } else { max_w }) + bw;
+            r.width = r
+                .width
+                .saturating_sub(bw)
+                .min(if max_w == 0 { total.0 } else { max_w })
+                .saturating_add(bw);
         }
     }
 

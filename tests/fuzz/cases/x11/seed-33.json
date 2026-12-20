@@ -1,0 +1,27 @@
+{
+  "seed": 33,
+  "family": "relations",
+  "steps": [
+    {
+      "op": "create",
+      "window": "b"
+    },
+    {
+      "op": "transient",
+      "window": "b",
+      "parent": "b"
+    },
+    {
+      "op": "property",
+      "window": "b",
+      "name": "WM_NORMAL_HINTS",
+      "kind": "WM_SIZE_HINTS",
+      "format": 32,
+      "hex": "f00100000000008000000000ffffffff00800000ffffff7fff7f00000100000000000000ffffff7f00800000ff7f000001000000ffffff7f01000000ffffff7fff7f000000800000"
+    },
+    {
+      "op": "map",
+      "window": "b"
+    }
+  ]
+}

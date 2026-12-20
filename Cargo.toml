@@ -21,3 +21,8 @@ opt-level = 2
 # data): vendor/reis/RI3.md.
 [patch.crates-io]
 reis = { path = "vendor/reis" }
+
+# Temporary local smithay fix for malformed X11 size hints (docs/smithay.md).
+[patch."https://github.com/kaaboaye/smithay"]
+smithay = { path = "refs/smithay" }
+smithay-drm-extras = { path = "refs/smithay/smithay-drm-extras" }

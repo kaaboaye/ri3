@@ -1,0 +1,13 @@
+{
+  "seed": 2,
+  "family": "messages",
+  "steps": [
+    {"op": "create", "window": "a"},
+    {"op": "text", "window": "a", "name": "_NET_WM_NAME", "value": "fuzz-a"},
+    {"op": "map", "window": "a"},
+    {"op": "ipc", "command": "[title=\"fuzz-a\"] move to workspace 2"},
+    {"op": "ipc", "command": "workspace 1"},
+    {"op": "message", "window": "a", "name": "_NET_ACTIVE_WINDOW", "data": [1, 0, 0, 0, 0]},
+    {"op": "assert_workspace", "name": "1"}
+  ]
+}

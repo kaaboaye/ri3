@@ -1,0 +1,11 @@
+{
+  "seed": 33,
+  "family": "relations",
+  "steps": [
+    {"op": "create", "window": "a"},
+    {"op": "transient", "window": "a", "parent": "a"},
+    {"op": "numbers", "window": "a", "name": "WM_NORMAL_HINTS", "kind": "WM_SIZE_HINTS",
+     "values": [16, 0, 0, 0, 0, 2147483647, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+    {"op": "map", "window": "a"}
+  ]
+}

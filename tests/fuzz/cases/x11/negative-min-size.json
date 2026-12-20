@@ -1,0 +1,10 @@
+{
+  "seed": 13,
+  "family": "properties",
+  "steps": [
+    {"op": "create", "window": "a"},
+    {"op": "map", "window": "a"},
+    {"op": "numbers", "window": "a", "name": "WM_NORMAL_HINTS", "kind": "WM_SIZE_HINTS",
+     "values": [16, 0, 0, 0, 0, 4294967295, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}
+  ]
+}

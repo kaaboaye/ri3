@@ -1,0 +1,11 @@
+{
+  "seed": 4,
+  "family": "selections",
+  "steps": [
+    {"op": "create", "window": "a"},
+    {"op": "own", "window": "a", "selection": "CLIPBOARD"},
+    {"op": "convert", "window": "foreign", "selection": "CLIPBOARD"},
+    {"op": "own", "window": "a", "selection": "PRIMARY"},
+    {"op": "convert", "window": "foreign", "selection": "PRIMARY"}
+  ]
+}

@@ -119,8 +119,8 @@ class X11:
 
     # ----- windows -----
 
-    def create(self, x=0, y=0, width=100, height=100, override=False, color=None, parent=None, events=None):
-        window = self.base | next(self.ids)
+    def create(self, x=0, y=0, width=100, height=100, override=False, color=None, parent=None, events=None, xid=None):
+        window = xid if xid is not None else self.base | next(self.ids)
         values, mask = b"", 0
         if color is not None:
             mask |= 1 << 1
