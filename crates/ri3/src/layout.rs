@@ -365,10 +365,10 @@ impl Ri3 {
     /// Starts the queued layout, unless another one is still waiting for its windows.
     fn start_layouts(&mut self) {
         while self.layouts.transactions.has_next() {
-            if let Some(until) = self.paced_until() {
-                if self.layouts.pace_timer.as_ref().is_some_and(|t| t.set_earlier(&self.loop_handle, until)) {
-                    return;
-                }
+            if let Some(until) = self.paced_until()
+                && self.layouts.pace_timer.as_ref().is_some_and(|t| t.set_earlier(&self.loop_handle, until))
+            {
+                return;
             }
             self.slow_to_pace();
             let Some(layout) = self.layouts.transactions.take_next() else { break };
