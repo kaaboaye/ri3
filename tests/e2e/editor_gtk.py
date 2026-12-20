@@ -3,8 +3,10 @@
 opens GTK's Save As (a file chooser, transient for its window), Ctrl+D writes the document to OUT.doc, Ctrl+Shift+N
 opens another document window in the same process ("untitled N - Editor", whose files are OUT-N.*). Saving writes the
 name it was saved as to OUT.saved; a name that exists asks whether to replace it (a dialog of the Save As).
+RI3_DIALOG_SIZE=WxH gives the Save As that size, as GTK keeps a file chooser's size from a larger monitor.
 Usage: editor_gtk.py TITLE OUT"""
 
+import os
 import sys
 
 import gi
@@ -34,6 +36,8 @@ def document(win_title, win_out):
         dialog.set_do_overwrite_confirmation(True)
         dialog.set_current_folder("/tmp")
         dialog.set_current_name("untitled.txt")
+        if os.environ.get("RI3_DIALOG_SIZE"):
+            dialog.set_default_size(*(int(n) for n in os.environ["RI3_DIALOG_SIZE"].split("x")))
         if dialog.run() == Gtk.ResponseType.ACCEPT:
             with open(win_out + ".saved", "w") as f:
                 f.write(dialog.get_filename() or "")
