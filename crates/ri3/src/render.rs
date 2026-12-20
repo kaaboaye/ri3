@@ -452,9 +452,10 @@ pub fn push_window<R>(
 struct ContentAnchor(Cell<Option<Rect>>);
 
 /// The layout shown moves `window` from `old` to `new`. If the window drew `old` and `new` has another size, its contents
-/// stay where they are along an axis where an edge of its place stays, until it has drawn the new size: as an X11
-/// window's pixels stay on the screen until it redraws them. A window that grows to the left or gets a tab bar above it
-/// would otherwise show its contents moved over, and then back where they were once it has redrawn.
+/// stay where they are along an axis where an edge of its place stays, until it has drawn the new size, so that they
+/// change once, when it has redrawn. A window that grows to the left or gets a tab bar above it would otherwise show its
+/// contents moved over, and then back where they were (GTK's header bar, its close button) once it has redrawn. (X11
+/// moves a window's pixels with its top left corner, unless the app asks for static gravity.)
 pub fn content_moved(window: &Window, old: Rect, new: Rect) {
     window.user_data().insert_if_missing(ContentAnchor::default);
     let Some(anchor) = window.user_data().get::<ContentAnchor>() else { return };
