@@ -1086,7 +1086,8 @@ fn picture(session: &str, mut request: Value) -> Reply {
             Some(reply)
         }
     };
-    let mut reply = released_picture(session, request)?;
+    // A session's ri3 that keeps looks says how often its picture changed.
+    let mut reply = released_picture(session, request, status["drawn"].is_u64())?;
     // The picture itself was taken at once (`settle_reason: "settle_none"`): what counts is how the screen settled
     // before it, also where a field is not there (round 7: `settled: true` with the picture's `settle_none`).
     if let Some(settled) = settled.filter(|_| reply["success"] == true)
@@ -1103,14 +1104,29 @@ fn picture(session: &str, mut request: Value) -> Reply {
 }
 
 /// A picture (`request`, at once) with the windows of pages seen gone shown, see [`picture`].
-fn released_picture(session: &str, mut request: Value) -> Reply {
+///
+/// What a look saw holds while nothing is drawn, and the guards and the keyboard focus stay as they were: ri3 keeps it
+/// (`secret_looked`, where `keeps`), and a picture asks for it first (`"looked": true`), which ri3 checks as it takes
+/// the picture. Only where it does not hold (`look_needed`) does the picture look, which costs it 10 ms or more of
+/// AT-SPI; a picture by itself takes about one.
+fn released_picture(session: &str, mut request: Value, keeps: bool) -> Reply {
+    if keeps {
+        request["release"] = json!({ "looked": true });
+        let reply = to_session(session, request.clone())?;
+        if reply["code"] != "look_needed" {
+            return Ok(reply);
+        }
+    }
     let before = crate::a11y::look(session, LOOK_BUDGET)?;
     if before.cut_short {
         verify_later(session);
     }
-    request["release"] = json!({ "serials": before.gone, "retired": before.away, "focus_serial": before.focus_serial });
+    request["release"] = before.release();
     let reply = to_session(session, request.clone())?;
     if (before.gone.is_empty() && before.away.is_empty()) || reply["success"] != true {
+        if keeps && reply["success"] == true {
+            keep_look(session, &before, None);
+        }
         return Ok(reply);
     }
     let after = crate::a11y::look(session, LOOK_BUDGET)?;
@@ -1118,6 +1134,8 @@ fn released_picture(session: &str, mut request: Value) -> Reply {
     if still(&before.gone, &after.gone) && still(&before.away, &after.away) {
         if !before.gone.is_empty() {
             to_session(session, json!({ "action": "secret_guard_lift", "serials": before.gone }))?;
+        } else if keeps {
+            keep_look(session, &before, Some(&after));
         }
         return Ok(reply);
     }
@@ -1126,6 +1144,16 @@ fn released_picture(session: &str, mut request: Value) -> Reply {
     }
     request["release"] = Value::Null;
     to_session(session, request)
+}
+
+/// Has ri3 keep what `look` saw (and `after` saw again) for the pictures after it, see [`released_picture`]. Not a look
+/// that ran out of time, which saw less than there is, nor one that saw pages gone: their guards are lifted, and the
+/// next look sees them as they are then.
+fn keep_look(session: &str, look: &crate::a11y::Look, after: Option<&crate::a11y::Look>) {
+    if look.cut_short || after.is_some_and(|after| after.cut_short) || !look.gone.is_empty() || look.drawn.is_none() {
+        return;
+    }
+    let _ = to_session(session, json!({ "action": "secret_looked", "release": look.release() }));
 }
 
 /// `windows`, `status` or `expect_focus` (`request`). ri3 hides the titles of apps a secret was typed into, also of

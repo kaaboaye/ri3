@@ -482,6 +482,15 @@ echo "{\"actions\":[
 ],\"screenshot\":true}" | ag batch -o "$work/after-nav.png" >"$work/nav_reply.json"
 check "batch screenshot shows the window after navigating away from secret page" "$(field "r['success'], 'redacted' in r, 'file' in r" <"$work/nav_reply.json")" "True False True"
 check "and the title is back" "$(ag windows | field "[w['title'] for w in r['windows'] if w['id']==$chr_win_id]")" "['Dashboard - Chromium']"
+# A picture of a window that drew nothing since the last look needs no look of its own: it comes at once, also while
+# the browser does not answer (a look would run out of time, and cover the window).
+ag screenshot -o "$work/looked.png" >/dev/null
+chr_pid=$(ag windows | field "next(w['pid'] for w in r['windows'] if w['id'] == $chr_win_id)")
+kill -STOP "$chr_pid"
+set -- $(timed_shot "$work/unchanged.png" --settle none)
+kill -CONT "$chr_pid"
+echo "     a screenshot of a window that drew nothing since the last look: $1 ms"
+check "a window that drew nothing since the last look is shown without a look" "$2 $3" "True 0"
 # Going back shows the page again, with what was typed, if the browser kept it: then it is hidden again.
 loads=$(events "print(sum(e.startswith('/load/login-nav') for e in ev))")
 ag key alt+Left >/dev/null

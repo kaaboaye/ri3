@@ -401,6 +401,8 @@ pub struct SessionA11y {
     pub scale: f64,
     pub supervisor_pid: Option<i32>,
     pub focus_serial: Option<u64>,
+    /// How often the picture changed, as ri3 said before the look (see [`Look::drawn`]).
+    pub drawn: Option<u64>,
     pub guards: Vec<Guard>,
     pub retired: Vec<Guard>,
     pub windows: Vec<WindowInfo>,
@@ -452,6 +454,7 @@ impl SessionA11y {
         };
         let supervisor_pid = status["supervisor_pid"].as_i64().map(|p| p as i32);
         let focus_serial = status["focus_serial"].as_u64();
+        let drawn = status["drawn"].as_u64();
         let guards = guards(&status);
         let retired = retired_guards(&status);
         let screen = status["screen"]
@@ -503,6 +506,7 @@ impl SessionA11y {
             scale,
             supervisor_pid,
             focus_serial,
+            drawn,
             guards,
             retired,
             windows,
@@ -3239,6 +3243,7 @@ pub fn capture_browser_field_baseline(session: &str) -> Option<BrowserFieldBasel
             scale,
             supervisor_pid,
             focus_serial,
+            drawn: None,
             guards: active_guards,
             retired,
             windows: Vec::new(),
@@ -3390,6 +3395,7 @@ pub fn confirm_browser_typed(
             scale: 1.0,
             supervisor_pid: None,
             focus_serial: None,
+            drawn: None,
             guards: Vec::new(),
             retired: Vec::new(),
             windows: Vec::new(),
@@ -5098,8 +5104,18 @@ pub struct Look {
     pub away: Vec<u64>,
     /// The keyboard focus as ri3 told before the look; a picture shows the windows only if it is still so.
     pub focus_serial: Option<u64>,
+    /// How often the picture had changed when ri3 told that: what the look saw holds while it is the same, for ri3 to
+    /// keep (`secret_looked`, see [`Look::release`]).
+    pub drawn: Option<u64>,
     /// It ran out of time (an app did not answer in time): a look in the background may see more.
     pub cut_short: bool,
+}
+
+impl Look {
+    /// The `release` of a request that shows what this look saw gone or still away (see `actions::released_picture`).
+    pub fn release(&self) -> Value {
+        json!({ "serials": self.gone, "retired": self.away, "focus_serial": self.focus_serial, "drawn": self.drawn })
+    }
 }
 
 /// Looks, within `budget`, at the pages of the windows secrets were typed into: which are gone (see [`page_gone`]),
@@ -5121,7 +5137,7 @@ pub fn look(session: &str, budget: Duration) -> Result<Look, Failure> {
         let retired = a11y.retired.clone();
         let seen = check_retired(&a11y, session, &retired).await?;
         let away = seen.iter().filter(|(_, state)| *state == Retired::Hidden).map(|(serial, _)| *serial).collect();
-        Ok(Look { gone, away, focus_serial: a11y.focus_serial, cut_short: a11y.is_expired() })
+        Ok(Look { gone, away, focus_serial: a11y.focus_serial, drawn: a11y.drawn, cut_short: a11y.is_expired() })
     })
 }
 

@@ -217,6 +217,11 @@ pub struct AgentState {
     typing: typing::Typing,
     /// When the picture changed last, as far as ri3 knows: something was drawn or moved.
     changed: Instant,
+    /// Counts the times it changed so (see [`Ri3::note_drawn`]): a look at pages kept with its count holds while it is
+    /// the same (see [`KeptLook`]).
+    drawn: u64,
+    /// What `ri3-agent`'s last look at the pages of guards saw (`secret_looked`).
+    kept_look: Option<KeptLook>,
     /// Incremented every time a rendered frame actually changed the picture.
     frame_seq: u64,
     /// When the last mutating agent action ran.
@@ -244,6 +249,16 @@ pub struct AgentState {
     closed: VecDeque<(ConId, String)>,
 }
 
+/// What a look of `ri3-agent` at the pages of guards saw, as the `release` of a picture (see [`Ri3::protected`]), kept for
+/// the pictures after it: while nothing is drawn, the guards and the keyboard focus stay as they were, a picture shows
+/// what that look let one show, so it needs no look of its own (an AT-SPI look took 11–15 ms of a picture that takes 1).
+struct KeptLook {
+    release: Value,
+    drawn: u64,
+    /// The serials of the guards, kept and retired, as they were.
+    guards: (Vec<u64>, Vec<u64>),
+}
+
 /// How many names of closed windows [`AgentState::closed`] keeps.
 const CLOSED_NAMES: usize = 16;
 
@@ -265,6 +280,8 @@ impl Default for AgentState {
             launches: Default::default(),
             typing: Default::default(),
             changed: Instant::now(),
+            drawn: 0,
+            kept_look: None,
             frame_seq: 0,
             last_action: None,
             burst: Default::default(),
@@ -709,6 +726,8 @@ impl Ri3 {
             "typing_aborted": self.agent.typing.was_aborted(),
             "secret_guards": secret_guards,
             "retired_guards": retired,
+            // How often the picture changed, for a look to be kept with (see [`KeptLook`]).
+            "drawn": self.agent.drawn,
         });
         if let Some(supervisor) = self.agent.supervisor {
             reply["supervisor_pid"] = json!(supervisor);
@@ -724,10 +743,39 @@ impl Ri3 {
         reply
     }
 
+    /// The picture changed: something was drawn or moved, or is about to be.
+    fn note_drawn(&mut self, now: Instant) {
+        self.agent.changed = now;
+        self.agent.drawn += 1;
+    }
+
+    /// The look `ri3-agent` kept (see [`KeptLook`]), while it holds: nothing was drawn since, nor waits to be, and the
+    /// guards and the keyboard focus are as they were.
+    fn kept_look(&mut self) -> Option<Value> {
+        let focus_serial = self.sync_focus_serial();
+        let guards = self.guard_serials();
+        let look = self.agent.kept_look.as_ref()?;
+        let holds = look.drawn == self.agent.drawn
+            && !self.needs_redraw
+            && self.damaged_outputs.is_empty()
+            && look.release["focus_serial"].as_u64() == Some(focus_serial)
+            && look.guards == guards;
+        if !holds {
+            self.agent.kept_look = None;
+        }
+        self.agent.kept_look.as_ref().map(|look| look.release.clone())
+    }
+
+    /// The serials of the guards, kept and retired.
+    fn guard_serials(&mut self) -> (Vec<u64>, Vec<u64>) {
+        let kept = self.secret_guards().iter().map(|g| g.serial).collect();
+        (kept, self.agent.retired_guards.iter().map(|g| g.serial).collect())
+    }
+
     /// Runs after every turn of the event loop in a session.
     pub fn agent_after_dispatch(&mut self) {
         if self.needs_redraw || !self.damaged_outputs.is_empty() {
-            self.agent.changed = Instant::now();
+            self.note_drawn(Instant::now());
         }
         self.sync_focus_serial();
         self.type_queued(false);
@@ -743,7 +791,7 @@ impl Ri3 {
         if changed {
             let now = Instant::now();
             self.agent.frame_seq += 1;
-            self.agent.changed = now;
+            self.note_drawn(now);
             self.agent.burst.record_update(now);
             if !self.agent.waits.is_empty() {
                 self.mark_change_waits_for_damage(damage);
@@ -763,7 +811,7 @@ impl Ri3 {
         let now = Instant::now();
         // A browser's renderer tells so that it took input, and draws after; other apps draw what they took.
         if self.focused_is_browser() {
-            self.agent.changed = now;
+            self.note_drawn(now);
         }
         self.agent.burst.record_update(now);
         self.mark_idle_waits_active(now);
@@ -950,6 +998,7 @@ impl Ri3 {
                 | "settle"
                 | "secret_guard_clear"
                 | "secret_guard_lift"
+                | "secret_looked"
                 | "secret_verify_claim"
                 | "secret_verify_done"
                 | "secret_guard_rearm"
@@ -1025,8 +1074,15 @@ impl Ri3 {
             Ok(settle) => settle.filter(|_| self.agent_name.is_some()),
             Err(failure) => return Some(failure.reply()),
         };
-        // A picture's `release` counts when it is taken (see [`Ri3::covered_windows`]).
-        let release = r["release"].clone();
+        // A picture's `release` counts when it is taken (see [`Ri3::covered_windows`]). `{"looked": true}`: the look
+        // `ri3-agent` kept, if it still holds when the picture is taken at once; else it has to look (`look_needed`).
+        let mut release = r["release"].clone();
+        if release["looked"] == true && matches!(action, "screenshot" | "zoom") {
+            match self.kept_look().filter(|_| settle.is_none()) {
+                Some(kept) => release = kept,
+                None => return Some(error("look_needed", "no look holds: look at the pages first")),
+            }
+        }
         let settle_options = wait::SettleOptions::from_request(r);
         if let (Some(mode), "screenshot") = (settle, action) {
             return match Self::parse_scale(&r["scale"]) {
@@ -1233,6 +1289,18 @@ impl Ri3 {
                 let count = lifted.len();
                 self.agent.retired_guards.extend(lifted.into_iter().filter(|g| !g.page.is_null()));
                 Ok(json!({ "success": true, "count": count }))
+            }
+            "secret_looked" => {
+                // What ri3-agent's look saw, from when ri3 said `drawn` before it (see [`KeptLook`]).
+                let release = r["release"].clone();
+                match release["drawn"].as_u64() {
+                    Some(drawn) => {
+                        let guards = self.guard_serials();
+                        self.agent.kept_look = Some(KeptLook { release, drawn, guards });
+                    }
+                    None => self.agent.kept_look = None,
+                }
+                Ok(json!({ "success": true }))
             }
             "secret_verify_claim" => {
                 // One look in the background at a time (see ri3-agent's `verify_pages`), for at most so long.
