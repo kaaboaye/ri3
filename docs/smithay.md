@@ -8,6 +8,9 @@ upstream. Cargo.toml names the commit.
 
 | commit on `ri3` | what | upstream |
 | --- | --- | --- |
+| `wayland/virtual_keyboard: Copy bounded keymaps instead of mapping client fds` | a client could declare a keymap longer than its fd (or truncate it during parsing), causing SIGBUS and killing ri3; smithay now reads at most 4 MiB from a regular file before handing a stable copy to xkbcommon | not submitted |
+| `wayland/wlr_layer: Reject sizes that overflow i32` | `set_size(0xffffffff, 4096)` wrapped to a negative size and panicked in geometry construction; the client now receives `invalid_size` | not submitted |
+| `wayland/xdg_toplevel_icon: Stop after immutable icon protocol error` | a client that called `set_name` or `add_buffer` after assigning an icon to a toplevel made smithay hit its own immutability assertion and panic the compositor; the client now receives `immutable` and only its connection ends | not submitted |
 | `xwayland/xwm: Clear _NET_WM_STATE on withdrawal` | a window that remapped after being fullscreen took fullscreen from another window | not submitted |
 | `desktop/layer: Round logical output size up like Space` | a full-width panel was configured one logical pixel short at fractional scales | not submitted |
 | `xwayland/xwm: Forget pending surface serials on unmap, destroy or replacement` | a window could disappear before its Wayland commit, logging a warning or matching a reused XID | not submitted |
