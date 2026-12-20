@@ -88,6 +88,20 @@ check "on the whole monitor" "$(covers)" 1
 check "IPC clients see a fullscreen container all along" "$(mode)" 1
 after command 'fullscreen disable' >/dev/null
 
+# In tabs, where its tile is narrower and below the tab bar. Chromium places its "press Esc" notice before it has an
+# answer, from the size it had (see docs/moving-from-i3.md), so the first answer has to be the whole monitor.
+run '[title="^client$"] focus; split v; layout tabbed'
+foot -T tab sh -c 'exec sleep 120' &
+for _ in $(seq 50); do tree | grep -q 'tab client\|client tab' && break; sleep 0.1; done
+run '[title="^client$"] focus'
+sleep 0.3
+check "a window in tabs" "$(tree)" "3: left T[client* tab]"
+tab=$(told)
+check "asking there is answered with the whole monitor at once" "$(after order enter)" "1280x720 fullscreen,"
+check "which it covers" "$(covers)" 1
+check "leaving gets it back into its tab" "$(after order leave)" "$tab,"
+check "below the tab bar" "$(tree)" "3: left T[client* tab]"
+
 exec 3>&-
 run '[title="^client$"] kill'
 sleep 0.5
