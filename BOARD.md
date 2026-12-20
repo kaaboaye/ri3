@@ -14,10 +14,9 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| The rest of the X11 drag and clipboard fuzzing: forged `XdndEnter/Position/Leave/Finished`, a drop target that vanishes in the middle, an INCR owner that never sends the last chunk | now (GPT-6 Sol) | |
 | Layouts waiting for windows (from Later): X11 apps that never answer `_NET_WM_SYNC_REQUEST`, frame callbacks without a limit while a layout waits, e2e `fences`' flake, the xterm p95 | now (Opus) | recordings and the perf suite before merging |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
-| Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Not covered yet: forged `XdndEnter/Position/Leave/Finished`, a drop target that vanishes in the middle, an X11 owner that stays but never sends the last INCR chunk. The tests that failed in full runs are fixed (see Done); the agent's taking over of control too (2026-12-20); left in Later: three seen once | done | next to it the hourly `./health` |
+| Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Also forged `XdndEnter/Position/Leave/Drop`, drop targets that vanish and stalled INCR (2026-12-20); not covered: a forged `XdndFinished` after the drop, Xwayland's own memory. The tests that failed in full runs are fixed (see Done); the agent's taking over of control too (2026-12-20); left in Later: three seen once | done | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -139,6 +138,11 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 X11 drags and clipboard against buggy and hostile apps (GPT-6 Sol): an X11 owner that never sent the last
+  INCR chunk kept a Wayland app's paste open for good, an X11 reader that never took its data kept the Wayland writer
+  open; both now close after 5 s without progress on either side (as wlroots), and the timer goes with the transfer, so
+  a paste wakes nothing later. Forged `XdndEnter/Position/Leave/Drop` from another window or not at the drag's target
+  are ignored, `XdndTypeList` is read up to 256 types. Regressions in `tests/fuzz/x11_transfers.py` and e2e `drag`.
 - 2026-12-20 The agent at a window with a typed secret: `wait_for_window`, `expect_focus` and a batch's `if: window` find
   it by its title as soon as its page is gone, as `windows` shows it (it timed out after a login); a title that may hold
   the secret never matches, not even by how long the wait took. A picture needs no new look at the pages while nothing
