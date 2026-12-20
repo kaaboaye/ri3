@@ -69,10 +69,14 @@ pub struct Supervisor {
     hung: bool,
     /// … and the session has not looked after Xwayland since.
     hung_news: bool,
+    /// How many ri3 processes were started.
+    spawned: u64,
 }
 
 /// A ri3 process.
 pub struct Compositor {
+    /// Which one it is, of all that were started: its sockets may get the numbers of those of one before.
+    pub serial: u64,
     process: Child,
     /// Our ends of the sockets to it. Closed once it has nothing more to say.
     pub control: Option<OwnedFd>,
@@ -229,6 +233,7 @@ impl Supervisor {
             limit,
             hung: false,
             hung_news: false,
+            spawned: 0,
         })
     }
 
@@ -256,7 +261,7 @@ impl Supervisor {
     }
 
     /// `waits`: for the running ri3 to end.
-    fn spawn(&self, waits: bool) -> Result<Compositor, String> {
+    fn spawn(&mut self, waits: bool) -> Result<Compositor, String> {
         let pair = || {
             socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)
                 .map_err(|err| format!("socketpair: {err}"))
@@ -294,7 +299,9 @@ impl Supervisor {
         }
         let process = command.spawn().map_err(|err| format!("cannot start {}: {err}", program.display()))?;
         let ended = pidfd_open(Pid::from_child(&process), PidfdFlags::empty()).map_err(|err| format!("pidfd: {err}"))?;
+        self.spawned += 1;
         Ok(Compositor {
+            serial: self.spawned,
             program: File::open(format!("/proc/{}/exe", process.id())).ok(),
             process,
             control: Some(control),

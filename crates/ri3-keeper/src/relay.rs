@@ -37,6 +37,9 @@ pub struct Client {
     pub socket: OwnedFd,
     /// Our end of the connection to ri3, while there is one.
     pub server: Option<OwnedFd>,
+    /// How many connections to ri3 it had, so the number of the one in `server`: a new socket can get the file
+    /// descriptor number of one closed before it.
+    pub links: u64,
     /// When ri3 ended the connection.
     pub abandoned: Option<Instant>,
     /// The client's windows have not come back yet: since it was connected to ri3, and from the moment ri3 answered on,
@@ -65,6 +68,7 @@ impl Client {
             sandbox: None,
             socket,
             server: None,
+            links: 0,
             abandoned: None,
             restoring: None,
             connection: Connection::new(),
@@ -86,6 +90,7 @@ impl Client {
         // What the client said while there was no ri3 changes what has to be put back.
         self.read_client()?;
         let had_server = self.server.replace(ours).is_some();
+        self.links += 1;
         // A connection that never had a compositor has nothing to put back.
         if self.abandoned.take().is_some() || had_server {
             self.from_server = Inbox::default();
@@ -102,13 +107,14 @@ impl Client {
         [(client_can_talk, !to_client.is_empty()), (to_client.len() < FULL, !to_server.is_empty())]
     }
 
-    /// Moves everything that can be moved now.
-    pub fn transfer(&mut self) -> Result<(), Closed> {
+    /// Moves everything that can be moved now, after the client's socket (`client`), ri3's (`server`) or both said
+    /// that there is something to read, room to write or that they hung up.
+    pub fn transfer(&mut self, client: bool, server: bool) -> Result<(), Closed> {
         let [(from_client, _), (from_server, _)] = self.interest();
-        if from_server {
+        if from_server && server {
             self.read_server()?;
         }
-        if from_client {
+        if from_client && client {
             self.read_client()?;
         }
         self.flush()
@@ -203,12 +209,19 @@ fn nonsense(what: &str) -> Closed {
 
 /// Reads what is there. `false` at the end of the connection.
 fn fill(socket: BorrowedFd<'_>, inbox: &mut Inbox) -> rustix::io::Result<bool> {
+    thread_local! {
+        /// Not cleared for each read: 16 KiB of zeros at every message through the keeper.
+        static BUFFER: std::cell::RefCell<Box<[u8]>> = std::cell::RefCell::new(vec![0; 16 * 1024].into_boxed_slice());
+    }
+    BUFFER.with_borrow_mut(|buffer| fill_with(socket, inbox, buffer))
+}
+
+fn fill_with(socket: BorrowedFd<'_>, inbox: &mut Inbox, buffer: &mut [u8]) -> rustix::io::Result<bool> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS_IN))];
-    let mut buffer = [0; 16 * 1024];
     while inbox.bytes.len() < FULL {
         let mut ancillary = RecvAncillaryBuffer::new(&mut space);
         let flags = RecvFlags::CMSG_CLOEXEC | RecvFlags::DONTWAIT;
-        let received = match recvmsg(socket, &mut [IoSliceMut::new(&mut buffer)], &mut ancillary, flags) {
+        let received = match recvmsg(socket, &mut [IoSliceMut::new(buffer)], &mut ancillary, flags) {
             Ok(received) => received.bytes,
             Err(Errno::AGAIN) => return Ok(true),
             Err(Errno::INTR) => continue,

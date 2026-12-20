@@ -2,21 +2,22 @@
 //! Takes the same arguments as ri3 and passes them on. See the library for how it works.
 
 mod listener;
+mod poller;
 mod seat;
 mod supervisor;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use ri3_keeper::control::{self, FromSeat, ToCompositor, ToKeeper, ToSeat};
 use ri3_keeper::relay::{Client, Closed};
 use ri3_keeper::x11::{self, X11, Xwayland};
 
 use crate::listener::Listener;
+use crate::poller::Poller;
 use crate::seat::SeatHolder;
 use crate::supervisor::{Next, Supervisor};
 
@@ -63,10 +64,15 @@ struct Session {
     restoring: bool,
     /// Sandboxes' sockets (Flatpak's), see [`ri3_keeper::object::SandboxListener`].
     sandboxes: Vec<Sandboxed>,
+    last_sandbox: u64,
+    poller: Poller<Key, Source>,
+    /// What happened in this turn; kept for the next one's.
+    happened: Vec<Source>,
 }
 
 /// A sandbox's socket the keeper listens on.
 struct Sandboxed {
+    id: u64,
     socket: std::os::unix::net::UnixListener,
     /// Hangs up when the sandbox wants no more clients there.
     close: std::os::fd::OwnedFd,
@@ -74,11 +80,11 @@ struct Sandboxed {
 }
 
 impl Sandboxed {
-    fn new(listener: ri3_keeper::object::SandboxListener) -> Option<Sandboxed> {
+    fn new(id: u64, listener: ri3_keeper::object::SandboxListener) -> Option<Sandboxed> {
         let owned = |fd: std::rc::Rc<std::os::fd::OwnedFd>| std::rc::Rc::try_unwrap(fd).or_else(|fd| fd.try_clone()).ok();
         let socket = std::os::unix::net::UnixListener::from(owned(listener.listen)?);
         socket.set_nonblocking(true).ok()?;
-        Some(Sandboxed { socket, close: owned(listener.close)?, sandbox: listener.sandbox })
+        Some(Sandboxed { id, socket, close: owned(listener.close)?, sandbox: listener.sandbox })
     }
 }
 
@@ -111,6 +117,7 @@ fn run(arguments: Vec<OsString>) -> Result<ExitCode, String> {
     let child_events = child_events().inspect_err(|err| log(&format!("using periodic pings: {err}"))).ok();
     supervisor.start()?;
     let clients = HashMap::new();
+    let poller = Poller::new().map_err(|err| format!("epoll: {err}"))?;
     let mut session = Session {
         child_events,
         listener,
@@ -122,6 +129,9 @@ fn run(arguments: Vec<OsString>) -> Result<ExitCode, String> {
         ready: false,
         restoring: false,
         sandboxes: Vec::new(),
+        last_sandbox: 0,
+        poller,
+        happened: Vec::new(),
     };
     loop {
         if let Some(code) = session.turn()? {
@@ -130,7 +140,7 @@ fn run(arguments: Vec<OsString>) -> Result<ExitCode, String> {
     }
 }
 
-/// What a file descriptor in the poll list belongs to.
+/// What happened: a file descriptor that can be read, written to or hung up, by what it belongs to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Listener,
@@ -154,91 +164,122 @@ enum Source {
     XwaylandEnded,
     /// ri3 made a place for Xwayland.
     StandIn,
-    Client(u64),
+    /// A client's socket, and our end of its connection to ri3.
+    App(u64),
+    Server(u64),
     /// An app connects through a sandbox's socket, or the sandbox closes it.
-    Sandbox(usize),
-    SandboxClosed(usize),
+    Sandbox(u64),
+    SandboxClosed(u64),
+}
+
+/// One file descriptor the keeper watches, for as long as it is open (see [`poller`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Listener,
+    Child,
+    Sandbox(u64),
+    SandboxClosed(u64),
+    /// Of a ri3 process, by its serial.
+    Control(u64),
+    SeatRequest(u64),
+    Ended(u64),
+    Seat,
+    StandIn,
+    X11App(usize),
+    /// Of an Xwayland, by its client.
+    XwaylandStarted(u64),
+    XwaylandEnded(u64),
+    App(u64),
+    /// A client's connection to ri3, by the client and the number of the connection.
+    Server(u64, u64),
 }
 
 impl Session {
     /// Waits for something to happen and handles it. Returns the exit code at the end.
     fn turn(&mut self) -> Result<Option<ExitCode>, String> {
         let timeout = self.deadline().map(|at| at.saturating_duration_since(Instant::now()));
-        let mut sources = Vec::new();
-        let mut fds: Vec<BorrowedFd<'_>> = Vec::new();
-        let mut watch = |source, fd| {
-            sources.push((source, PollFlags::IN));
-            fds.push(fd);
-        };
-        watch(Source::Listener, self.listener.socket.as_fd());
+        self.watch();
+        let mut happened = std::mem::take(&mut self.happened);
+        happened.clear();
+        self.poller.wait(timeout, &mut happened).map_err(|err| format!("epoll: {err}"))?;
+        let result = self.handle(&happened);
+        self.happened = happened;
+        result
+    }
+
+    /// Tells the poller what to wait for in this turn.
+    fn watch(&mut self) {
+        let poller = &mut self.poller;
+        let mut watch = |key, fd, source| poller.watch(key, fd, true, false, (source, None));
+        watch(Key::Listener, self.listener.socket.as_fd(), Source::Listener);
         if let Some(fd) = &self.child_events {
-            watch(Source::Child, fd.as_fd());
+            watch(Key::Child, fd.as_fd(), Source::Child);
         }
-        for (i, sandboxed) in self.sandboxes.iter().enumerate() {
-            watch(Source::Sandbox(i), sandboxed.socket.as_fd());
-            watch(Source::SandboxClosed(i), sandboxed.close.as_fd());
-        }
-        let mut writable = Vec::new();
-        for (compositor, source) in [(&self.supervisor.running, Source::ControlRoom), (&self.supervisor.next, Source::NextControlRoom)] {
-            if let Some(control) = compositor.as_ref().filter(|c| c.has_outbox()).and_then(|c| c.control.as_ref()) {
-                writable.push((source, control.as_fd()));
-            }
+        for sandboxed in &self.sandboxes {
+            watch(Key::Sandbox(sandboxed.id), sandboxed.socket.as_fd(), Source::Sandbox(sandboxed.id));
+            watch(Key::SandboxClosed(sandboxed.id), sandboxed.close.as_fd(), Source::SandboxClosed(sandboxed.id));
         }
         if let Some(running) = &self.supervisor.running {
-            running.control.iter().for_each(|socket| watch(Source::Control, socket.as_fd()));
-            running.seat.iter().for_each(|socket| watch(Source::SeatRequest, socket.as_fd()));
-            watch(Source::Ended, running.ended.as_fd());
+            running.seat.iter().for_each(|socket| watch(Key::SeatRequest(running.serial), socket.as_fd(), Source::SeatRequest));
+            watch(Key::Ended(running.serial), running.ended.as_fd(), Source::Ended);
         }
         if let Some(next) = &self.supervisor.next {
-            next.control.iter().for_each(|socket| watch(Source::NextControl, socket.as_fd()));
-            watch(Source::NextEnded, next.ended.as_fd());
+            watch(Key::Ended(next.serial), next.ended.as_fd(), Source::NextEnded);
         }
         if let Some(seat) = self.seat.as_mut().and_then(SeatHolder::fd) {
-            watch(Source::Seat, seat);
+            watch(Key::Seat, seat, Source::Seat);
         }
         if let Some(x11) = &self.x11 {
-            watch(Source::StandIn, x11.stand_ins.as_fd());
+            watch(Key::StandIn, x11.stand_ins.as_fd(), Source::StandIn);
             match &x11.server {
                 Some(server) => {
-                    watch(Source::XwaylandEnded, server.ended.as_fd());
-                    server.starting.iter().for_each(|pipe| watch(Source::XwaylandStarted, pipe.as_fd()));
+                    watch(Key::XwaylandEnded(server.client), server.ended.as_fd(), Source::XwaylandEnded);
+                    if let Some(pipe) = &server.starting {
+                        watch(Key::XwaylandStarted(server.client), pipe.as_fd(), Source::XwaylandStarted);
+                    }
                 }
-                None if self.ready => x11.listeners.iter().for_each(|l| watch(Source::X11App, l.as_fd())),
+                None if self.ready => {
+                    for (i, listener) in x11.listeners.iter().enumerate() {
+                        watch(Key::X11App(i), listener.as_fd(), Source::X11App);
+                    }
+                }
                 None => {}
             }
         }
-        for client in self.clients.values() {
-            let sockets = [Some(&client.socket), client.server.as_ref()];
-            for (socket, (read, write)) in sockets.into_iter().zip(client.interest()) {
-                let Some(socket) = socket else { continue };
-                let mut flags = PollFlags::empty();
-                flags.set(PollFlags::IN, read);
-                flags.set(PollFlags::OUT, write);
-                sources.push((Source::Client(client.id), flags));
-                fds.push(socket.as_fd());
+        // ri3's messages, and room for those that wait for it.
+        let compositors = [(&self.supervisor.running, Source::Control, Source::ControlRoom), (&self.supervisor.next, Source::NextControl, Source::NextControlRoom)];
+        for (compositor, messages, room) in compositors {
+            let Some(compositor) = compositor else { continue };
+            if let Some(control) = &compositor.control {
+                let waiting = compositor.has_outbox();
+                poller.watch(Key::Control(compositor.serial), control.as_fd(), true, waiting, (messages, waiting.then_some(room)));
             }
         }
-        for (source, fd) in writable {
-            sources.push((source, PollFlags::OUT));
-            fds.push(fd);
+        for client in self.clients.values() {
+            let [(read, write), (read_server, write_server)] = client.interest();
+            poller.watch(Key::App(client.id), client.socket.as_fd(), read, write, (Source::App(client.id), None));
+            if let Some(server) = &client.server {
+                let key = Key::Server(client.id, client.links);
+                poller.watch(key, server.as_fd(), read_server, write_server, (Source::Server(client.id), None));
+            }
         }
-        let mut polled: Vec<PollFd<'_>> =
-            fds.iter().zip(&sources).map(|(fd, (_, flags))| PollFd::from_borrowed_fd(*fd, *flags)).collect();
-        let timeout = timeout.map(|t| Timespec { tv_sec: t.as_secs() as i64, tv_nsec: t.subsec_nanos().into() });
-        match poll(&mut polled, timeout.as_ref()) {
-            Ok(_) | Err(rustix::io::Errno::INTR) => {}
-            Err(err) => return Err(format!("poll: {err}")),
-        }
-        let happened: Vec<Source> =
-            polled.iter().zip(&sources).filter(|(p, _)| !p.revents().is_empty()).map(|(_, (source, _))| *source).collect();
+    }
 
+    /// Handles what happened.
+    fn handle(&mut self, happened: &[Source]) -> Result<Option<ExitCode>, String> {
         // Clients first: what ri3 told them before it ended still counts.
-        let mut ids: Vec<u64> = happened.iter().filter_map(|s| if let Source::Client(id) = s { Some(*id) } else { None }).collect();
+        let mut ids: Vec<u64> =
+            happened.iter().filter_map(|s| if let Source::App(id) | Source::Server(id) = s { Some(*id) } else { None }).collect();
+        ids.sort_unstable();
         ids.dedup();
         for id in ids {
-            self.with_client(id, Client::transfer);
+            let (client, server) = (happened.contains(&Source::App(id)), happened.contains(&Source::Server(id)));
+            self.with_client(id, |c| c.transfer(client, server));
             let made = self.clients.get_mut(&id).map(|c| std::mem::take(&mut c.connection.sandboxes)).unwrap_or_default();
-            self.sandboxes.extend(made.into_iter().filter_map(Sandboxed::new));
+            for listener in made {
+                self.last_sandbox += 1;
+                self.sandboxes.extend(Sandboxed::new(self.last_sandbox, listener));
+            }
         }
         if happened.contains(&Source::Seat) {
             self.seat_news();
@@ -259,7 +300,7 @@ impl Session {
         if happened.contains(&Source::Control) {
             self.control();
         }
-        self.x11_events(&happened);
+        self.x11_events(happened);
         if happened.contains(&Source::Listener)
             && let Some((socket, pid)) = self.listener.accept()
         {
@@ -269,7 +310,7 @@ impl Session {
                 self.introduce(self.last_id);
             }
         }
-        self.sandbox_events(&happened);
+        self.sandbox_events(happened);
         if happened.contains(&Source::Ended)
             && let Some(code) = self.compositor_ended()?
         {
@@ -299,8 +340,8 @@ impl Session {
     /// Apps that connect through sandboxes' sockets, and sockets that are closed.
     fn sandbox_events(&mut self, happened: &[Source]) {
         for source in happened {
-            let Source::Sandbox(i) = *source else { continue };
-            let Some(sandboxed) = self.sandboxes.get(i) else { continue };
+            let Source::Sandbox(id) = *source else { continue };
+            let Some(sandboxed) = self.sandboxes.iter().find(|s| s.id == id) else { continue };
             let Ok((socket, _)) = sandboxed.socket.accept() else { continue };
             if socket.set_nonblocking(true).is_err() {
                 continue;
@@ -314,11 +355,10 @@ impl Session {
                 self.introduce(self.last_id);
             }
         }
-        let mut closed: Vec<usize> = happened.iter().filter_map(|s| if let Source::SandboxClosed(i) = s { Some(*i) } else { None }).collect();
-        closed.sort_unstable();
-        closed.dedup();
-        for i in closed.into_iter().rev() {
-            self.sandboxes.remove(i);
+        for source in happened {
+            if let Source::SandboxClosed(id) = *source {
+                self.sandboxes.retain(|s| s.id != id);
+            }
         }
     }
 
@@ -534,7 +574,9 @@ impl Session {
     fn check_deadlines(&mut self) {
         let now = Instant::now();
         let is_over = |since: Option<Instant>, limit: Duration| since.is_some_and(|since| now >= since + limit);
-        for id in self.clients.keys().copied().collect::<Vec<_>>() {
+        let ready = self.ready;
+        let due = |c: &&Client| is_over(c.restoring, SIZES) || (ready && is_over(c.abandoned, ABANDONED));
+        for id in self.clients.values().filter(due).map(|c| c.id).collect::<Vec<_>>() {
             let client = &self.clients[&id];
             if is_over(client.restoring, SIZES) {
                 self.with_client(id, Client::stop_waiting);
