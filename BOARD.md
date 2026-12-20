@@ -14,9 +14,9 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| MCP: the agent that gave the feedback (GPT Astra, 8.5/10 after round 5, 9 after round 4) tests round 6 (see Done), then again, round after round, until the MCP is the best there is | Astra, testing round 6 | asked by the developer 2026-12-18 |
+| MCP: the agent that gave the feedback (GPT Astra, 9/10 after round 6, 8.5 after round 5) found that `type` into an X11 app turns letters outside the layout into digits (`Zażółć` → `Za1234`, a file `próba 01.txt` saved as `pr2ba 01.txt`) and says it worked; round 7 fixes that first, then Return after `set_text` (or after typing text the field already held) that submits a value the field did not take, the second 2 s wait of a screenshot after a `wait_for_idle` that already gave up, `elapsed_ms` and step times, `zoom` in Chromium maybe slower. Then Astra tests again, round after round, until the MCP is the best there is | subagent "MCP runda 7" (Opus), then Astra | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
-| Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`) and X11 clients (`tests/fuzz/x11_clients.py`) from a buggy or hostile app are done; not yet: a whole X11 → Wayland transfer through INCR and a whole XDND drag. Now: a whole INCR transfer and XDND drag from a buggy or hostile X11 client; the four e2e failures once in 8–13 full runs (Later: `agent-input`, `screencast`, `move` on the GPU, `session-management`) | subagents "fuzzing XDND i INCR" (GPT-6 Sol) and "rzadkie porażki e2e" (Opus) | next to it the hourly `./health` |
+| Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Not covered yet: forged `XdndEnter/Position/Leave/Finished`, a drop target that vanishes in the middle, an X11 owner that stays but never sends the last INCR chunk. Now: the four e2e failures once in 8–13 full runs (Later: `agent-input`, `screencast`, `move` on the GPU, `session-management`) | subagent "rzadkie porażki e2e" (Opus) | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -149,6 +149,13 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 X11 clipboard transfers in pieces (INCR) and XDND drags, also from a buggy or hostile X11 client
+  (`tests/fuzz/x11_transfers.py`, run by `tests/check.sh`; e2e `drag`): pasting a few MB from an X11 app into a Wayland
+  one ended after 96–164 KiB (each piece was acknowledged twice, the second time erasing the next one), now 3 MB
+  arrive in 0.11 s byte for byte (Wayland → X11 0.06 s); an X11 owner that vanished in the middle left the Wayland
+  app waiting forever, now it ends within 2 ms; an X11 app that never takes the pieces made ri3 hold the whole
+  clipboard (12 MiB → +14.7 MiB), now it waits for it (+2.3 MiB); a forged `XdndDrop` of another X11 client ended
+  the real drag without its data. All in the smithay fork.
 - 2026-12-20 MCP round 6: `set_text` on a field that does not take the focus (a disabled one) typed into the field
   focused before and said it worked; now `focus_element` and `set_text` go on only once the tree shows the focus on
   the element (else `disabled`, `not_focusable` or `focus_unconfirmed`, no key sent), and `click_element`,
