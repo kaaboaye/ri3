@@ -439,8 +439,9 @@ redraws and redrawn pixels within 5 %, wakeups within 10 % (not while idle: a ha
 - llvmpipe's CPU time per frame also depends on how busy ri3 keeps the processors, which the host clocks down between
   short bursts (intel_pstate, powersave): dragging a window, the same frames, damage and buffer ages took llvmpipe 240
   to 480 ms a second on 861d791 and 680 once ri3's own work fell from 300 to 85, and drawing in ri3's own thread
-  (`--ri3-env LP_NUM_THREADS=0`) the whole of it stayed at 400 ms a second on both. Compare `wm.render_cpu_ms` only
-  where ri3's own work is about the same.
+  (`--ri3-env LP_NUM_THREADS=0`) the whole of it stayed at 400 ms a second on both. The commit that only made the tree's
+  look-ups cheaper (7c3f99f, nothing about what is drawn) already took it from 172–203 to 255–337 in paired runs. Compare
+  `wm.render_cpu_ms` only where ri3's own work is about the same.
 - Ten `--quick --check` runs of an unchanged ri3 (`main` at 6811481) against its baseline passed, with other agents'
   builds and benchmarks running meanwhile.
 

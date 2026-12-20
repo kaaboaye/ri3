@@ -42,8 +42,10 @@
 //!     protocols_client fixes                       makes a registry and destroys it through `wl_fixes`, prints `fixed`
 //!     protocols_client vpointer ACTION…            a virtual pointer (`wlr-virtual-pointer`) does each of: `abs X Y`
 //!                                                  (on the whole layout), `abs-on OUTPUT X Y`, `rel DX DY`, `click`,
-//!                                                  `hold MS` (the left button, for MS milliseconds), `scroll DY`;
-//!                                                  prints `done` or `refused`
+//!                                                  `hold MS` (the left button, for MS milliseconds), `scroll DY`,
+//!                                                  `path DX DY STEPS MS` (the left button held along STEPS motions
+//!                                                  of DX,DY in all, MS apart, as a hand drags); prints `done` or
+//!                                                  `refused`
 
 use std::time::Duration;
 
@@ -593,8 +595,8 @@ impl App {
             match action {
                 "abs" | "abs-on" => {
                     let (x, y) = (number(actions.next()), number(actions.next()));
-                    // In thousandths of the area.
-                    pointer.motion_absolute(time, x as u32, y as u32, 1000, 1000);
+                    // In thousandths of the area, to a thousandth of those.
+                    pointer.motion_absolute(time, (x * 1000.0) as u32, (y * 1000.0) as u32, 1_000_000, 1_000_000);
                 }
                 "rel" => pointer.motion(time, number(actions.next()), number(actions.next())),
                 "click" => {
@@ -617,6 +619,21 @@ impl App {
                     pointer.motion(time + 5, dx, dy);
                     pointer.frame();
                     pointer.button(time + 10, 0x110, wl_pointer::ButtonState::Released);
+                }
+                "path" => {
+                    let (dx, dy) = (number(actions.next()), number(actions.next()));
+                    let (steps, ms) = (number(actions.next()).max(1.0), number(actions.next()));
+                    pointer.button(time, 0x110, wl_pointer::ButtonState::Pressed);
+                    pointer.frame();
+                    conn.roundtrip().expect("roundtrip");
+                    for step in 1..=steps as u32 {
+                        std::thread::sleep(Duration::from_secs_f64(ms / 1000.0));
+                        pointer.motion(time + step * ms as u32, dx / steps, dy / steps);
+                        pointer.frame();
+                        conn.flush().expect("flush");
+                    }
+                    time += steps as u32 * ms as u32;
+                    pointer.button(time + 1, 0x110, wl_pointer::ButtonState::Released);
                 }
                 "scroll" => {
                     pointer.axis_source(wl_pointer::AxisSource::Wheel);

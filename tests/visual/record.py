@@ -6,7 +6,7 @@ See README.md.
     ./dev tests/visual/record.py                              all scenarios, into target/visual/TIME
     ./dev tests/visual/record.py --scenarios foot,x11
     ./dev tests/visual/record.py --before target/old          side by side with a ri3 built earlier
-    ./dev tests/visual/record.py --mouse                      also focus that follows the mouse
+    ./dev tests/visual/record.py --mouse                      also focus that follows the mouse, a floating window dragged and resized
     ./dev tests/visual/record.py --before target/release --config 'immediate_resize enabled' --before-config ''
                                                               the same ri3 side by side with another config
     ./dev tests/visual/record.py --analyze target/visual/…    again, recordings kept with --keep
@@ -51,6 +51,19 @@ SCENARIOS = {
 POINTER = "exec --no-startup-id /src/target/release/examples/protocols_client vpointer abs {x} {y}"
 
 
+def focused(node):
+    """The focused container in a tree from ri3."""
+    if node.get("focused"):
+        return node
+    return next(filter(None, map(focused, node["nodes"] + node["floating_nodes"])), None)
+
+
+def drag(x, y, dx, dy, size=(1920, 1080)):
+    """A command that drags with the left button from (the middle of) pixel x,y by dx,dy in 60 motions 4 ms apart."""
+    at = POINTER.format(x=f"{(int(x) + 0.5) * 1000 / size[0]:.3f}", y=f"{(int(y) + 0.5) * 1000 / size[1]:.3f}")
+    return f"{at} path {dx} {dy} 60 4"
+
+
 class Recorder(latency.Bench):
     """latency.py's operations, noting when each command was sent instead of timing it."""
 
@@ -80,6 +93,16 @@ class Recorder(latency.Bench):
         self.still()
         self.mark(operation, commands)
         self.desktop.watcher.watch(commands, 0.03, self.quiet)
+        if self.mouse and commands == ("floating enable",):
+            # The floating window dragged by its title bar and resized by its bottom right corner, at 250 Hz: ri3 lays out
+            # a drag once per picture, and a resize once the window drew the size before.
+            con = focused(self.desktop.ipc.request(latency.GET_TREE))
+            rect = con["rect"]
+            self.measure("drag floating", drag(rect["x"] + rect["width"] / 2, rect["y"] + con["deco_rect"]["height"] / 2,
+                                               240, 120))
+            rect = focused(self.desktop.ipc.request(latency.GET_TREE))["rect"]
+            self.measure("resize floating", drag(rect["x"] + rect["width"] - 1, rect["y"] + rect["height"] - 1, 160, 100))
+            self.command("move position center")
         if self.mouse and operation == "six quick keys":
             # Onto the left window and back onto the right one. ri3 does not wait for a window to draw its new focus
             # then, as the next motion would end the wait anyway: its border can change a frame before its contents.
@@ -131,7 +154,8 @@ def main():
     parser.add_argument("--size", default="1920x1080", help="of the screen")
     parser.add_argument("--config", default="", help="more lines for ri3's config")
     parser.add_argument("--mouse", action="store_true",
-                        help="also focus by mouse (focus_follows_mouse; build the examples too: cargo build --examples)")
+                        help="also focus by mouse (focus_follows_mouse) and drag and resize a floating window with"
+                             " it (build the examples too: cargo build --examples)")
     parser.add_argument("--before-config", help="more lines for the config of the ri3 of --before (default: --config)")
     parser.add_argument("--keep", action="store_true", help="keep the recordings (gigabytes) for --analyze")
     parser.add_argument("--frames", action="store_true", help="also save each operation's frames at full size")
