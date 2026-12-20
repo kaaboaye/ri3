@@ -1,0 +1,35 @@
+{
+ "seed": 3715,
+ "x11": false,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no"
+ ],
+ "steps": [
+  [
+   "command",
+   "open"
+  ],
+  [
+   "command",
+   "layout splith"
+  ],
+  [
+   "command",
+   "focus parent; floating toggle"
+  ],
+  [
+   "command",
+   "focus right"
+  ]
+ ]
+}

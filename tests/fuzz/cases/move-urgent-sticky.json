@@ -1,0 +1,45 @@
+{
+ "seed": 4780,
+ "x11": false,
+ "outputs": [
+  [
+   1280,
+   720,
+   0,
+   0
+  ],
+  [
+   1920,
+   1080,
+   1280,
+   0
+  ]
+ ],
+ "config": [
+  "font pango:DejaVu Sans Mono 10",
+  "force_display_urgency_hint 0 ms",
+  "focus_follows_mouse no",
+  "assign [all] number 3"
+ ],
+ "steps": [
+  [
+   "open",
+   {
+    "name": "w6",
+    "class": "red",
+    "size": [
+     640,
+     480
+    ]
+   }
+  ],
+  [
+   "command",
+   "workspace number 2: two"
+  ],
+  [
+   "command",
+   "[class=\"(?i)RED\"] floating enable, sticky toggle, move to workspace next_on_output"
+  ]
+ ]
+}

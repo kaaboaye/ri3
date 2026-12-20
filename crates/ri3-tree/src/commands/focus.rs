@@ -174,7 +174,7 @@ impl Tree {
         if let Some(ws) = self.workspace_of(next) {
             self.show_workspace(ws, owner);
         }
-        let leaf = self.descend_focused(next);
+        let leaf = self.descend_focused_for(next, owner);
         self.activate(leaf, owner);
     }
 

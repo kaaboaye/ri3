@@ -240,6 +240,8 @@ impl Tree {
         }
 
         let urgent = self.get(con).urgent;
+        // Focusing the moved window can clear its urgency before we refresh the old workspace.
+        let had_urgent_child = self.has_urgent_child(con);
         let current_ws = self.focused(owner).and_then(|f| self.workspace_of(f));
         let source_output = self.output_of(con);
         let dest_output = self.output_of(target_ws);
@@ -321,7 +323,7 @@ impl Tree {
                 self.update_workspace_urgency(source_ws);
             }
             self.set_urgent(con, true);
-        } else if self.has_urgent_child(con) {
+        } else if had_urgent_child {
             // A floating container wrapping an urgent window (e.g. `move scratchpad`) is not itself marked urgent;
             // still refresh workspace urgency so the old workspace does not keep a stale urgent flag.
             if self.exists(source_ws) {
