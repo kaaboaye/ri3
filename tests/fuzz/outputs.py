@@ -4,7 +4,7 @@ i3 (on Xvfb, with RandR 1.5 monitors) as long as i3 is meant to end the same.
 
     outputs.py --seconds 60 [--seed 1] [--jobs 4] [--steps 40] [--x11 0.3] [--restarts 0.1] [--no-i3]   look for bugs
     outputs.py --replay case.json …                                                                 cases step by step
-    outputs.py --replay tests/fuzz/cases/outputs-*.json                                            what was found and fixed
+    outputs.py --replay tests/fuzz/cases/outputs/*.json                                            what was found and fixed
     outputs.py --show 133                                                                     the case of one seed
 
 A case has every monitor it uses in `monitors` ([width, height, x, y]), the ones connected at the start first

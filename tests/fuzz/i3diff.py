@@ -130,6 +130,8 @@ def run(case, verbose=False, steps_done=None):
                     # Which workspace was the previous one at the start depends on how the outputs came up.
                     compared = [look(wm, case.get("x11", False)) for wm in (i3, ri3)]
                     found = compare.trees(*(c["tree"] for c in compared))
+                    if found and compare.assigned_to_a_later_output(case):
+                        return Result(step, [], None, excuse=compare.FAKE_OUTPUTS_ONE_BY_ONE)
                     if found:
                         return Result(step, found, signature(found))
                     for wm in (i3, ri3):

@@ -520,6 +520,15 @@ def excuse(step, case, found, i3_tree=None, ri3_tree=None, at=None, i3_before=No
     return None
 
 
+FAKE_OUTPUTS_ONE_BY_ONE = ("i3's fake-outputs makes the outputs and their workspaces one after the other (i3/src/fake_outputs.c:"
+                           "80-81); with RandR, as on real hardware, all outputs are there before any gets a workspace "
+                           "(randr.c:1004-1061), which ri3 does: a workspace assigned to a later output starts there")
+
+
+def assigned_to_a_later_output(case):
+    return len(case["outputs"]) > 1 and any(re.match(r"workspace .* output .*\{out[1-9]\}", line) for line in case["config"])
+
+
 def assigned_by_number_with_output(case, at, found):
     """Whether every workspace whose gaps differ has a name that is not its number, which has a `gaps` line and an
     `output` line after it in the config."""
