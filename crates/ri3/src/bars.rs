@@ -312,11 +312,11 @@ impl Ri3 {
 
     /// Keeps a bar process and notices when it ends.
     fn watch_bar(&mut self, bar: Bar) {
-        let pid = bar.pid;
+        let (pid, since) = (bar.pid, bar.since);
         self.bars.processes.push(bar);
         let Ok(process) = pidfd_open(pid, PidfdFlags::NONBLOCK) else { return };
         let watch = self.loop_handle.insert_source(Generic::new(process, Interest::READ, Mode::OneShot), move |_, _, state| {
-            state.bar_ended(pid);
+            state.bar_ended(pid, since);
             Ok(PostAction::Remove)
         });
         if let Err(err) = watch {
@@ -324,9 +324,9 @@ impl Ri3 {
         }
     }
 
-    /// A bar process ended. One that ri3 stopped is gone from its list already.
-    fn bar_ended(&mut self, pid: Pid) {
-        let Some(i) = self.bars.processes.iter().position(|bar| bar.pid == pid) else { return };
+    /// A bar process ended. One that ri3 stopped is gone from its list already (and a later one may have its number).
+    fn bar_ended(&mut self, pid: Pid, since: Instant) {
+        let Some(i) = self.bars.processes.iter().position(|bar| bar.pid == pid && bar.since == since) else { return };
         let mut bar = self.bars.processes.remove(i);
         // Only ri3's own children tell how they ended; ri3-bar ends with 0 only when asked to.
         let status = bar.child.as_mut().and_then(|child| child.wait().ok());
