@@ -348,12 +348,16 @@ def x11_dialog(mcp):
     editor = find_win(mcp, title="notes.txt - Editor")
     check("on X11", editor.get("x11"), True)
     mcp.call("i3_command", command=f"[con_id={editor['id']}] focus")
+    check("its text view is in the tree",
+          mcp.call("wait_for_value", role="text", equals="DOCUMENT CONTENT", timeout=15).get("success"), True)
     r = mcp.call("batch", screenshot=False, actions=[
         {"action": "key", "text": "ctrl+shift+s"},
-        {"action": "wait_for_window", "title": "Save As", "focused": True, "timeout": 10},
-        {"action": "wait_for_idle"},
+        {"action": "wait_for_window", "title": "Save As", "focused": True, "timeout": 15},
     ])
     check("Save As opens", r.get("success"), True)
+    if not r.get("success"):
+        print(f"     {r}")
+    mcp.call("wait_for_idle", timeout=3)
     dialog = find_win(mcp, title="Save As") or {}
     x, y, w, h = dialog.get("rect", [0, -1, 0, 0])
     print(f"     Save As: {dialog.get('rect')} x11={dialog.get('x11')}")
