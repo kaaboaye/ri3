@@ -16,7 +16,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | MCP: the agent that gave the feedback (GPT Astra, 9/10 after round 4) tested round 4; round 5 fixes what it found: `allow_dialogs` let a batch pinned to one window act in the dialog of another window of the same process (the check is the PID only), `wait_for_idle` forgets a long key burst so the picture after it says `settled` too early, `select_option` reports a failure on a disabled option but changes it anyway; then a visible element that a large page's tree cuts off, emoji in a replaced selection reported unconfirmed, a jump at 400 keys (398 wait 2 s, 402 wait 0.26 s), a confirmed value still reported `renderer_unconfirmed`, real conditions in a batch, `document: true` in all selectors, `zoom` 3 → 6 ms to check. Then Astra tests again, round after round, until the MCP is the best there is | subagent "MCP runda 5" (Opus), then Astra | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | proofs in tests/security, to become regression tests |
-| Finding bugs before the developer does: ri3 compared with the real i3 on random commands and windows (a tool and fixes left unchecked on 2026-12-17, branch `test-agent-differential-i3-fuzzing`), then monitors that come and go, restarts under ri3-session with real GTK and Chromium apps | subagent "łowca błędów 3" (Opus, after Neon ran out of quota with 19 fixes from seeds 1–600 on branch `test-agent-differential-i3-fuzzing-2`) | next to it the hourly `./health` |
+| Finding bugs before the developer does: ri3 against the real i3 is done for random commands and windows (`tests/fuzz/i3diff.py`, seeds 1–3600, two cases left: 2722 the focus order of two floating windows after an urgent dialog, 3031 i3 keeps the container of a killed client on a hidden workspace); next monitors that come and go, and restarts under ri3-session with real GTK and Chromium apps | subagent "łowca błędów 4" (Opus) | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -139,6 +139,14 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 ri3 against the real i3 on random commands and windows (`tests/fuzz/i3diff.py`, seeds 1–3600: 2396 the
+  same to the end, 1202 up to an allowed difference, each with the line of i3 that explains it): 32 differences fixed,
+  among them a panic when a tab closed while its layout waited, a dialog of a window in the scratchpad that opened in
+  the hidden scratchpad, an X11 dialog shown again that crept down by its titlebar, `window::focus` and `mode` events
+  in i3's order, `for_window` rules that match a title set after the window opened, gaps of a workspace named by number,
+  and the tree laid out in the middle of a command where i3 does it (`move` then `resize set` in pixels). The allowed
+  differences Neon added were reviewed: two were bugs of the tool, the rest narrowed. `tests/fuzz/cases/` replays the 11
+  shortest cases.
 - 2026-12-19 Less work than before where the efficiency suite found ri3 doing more than i3: no frame for a commit
   that changes nothing on the screen (Chromium redraws a corner of its shadow after each change of focus: frames a second
   28.7 → 20.3 switching the focus, pointer over windows 29 → 20 redraws a second), and drawing with the processor copies
