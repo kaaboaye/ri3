@@ -18,7 +18,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
 | **The bar died at a restart** (2026-12-20 07:00, `./update` with the session locked and the monitors off): it drew its clock for the new minute while the new ri3 took over and got "must ack the initial configure before attaching buffer" for its layer surface; ri3 does not start a bar that died again, so the desktop was left without one (brought back by a restart). A race of the handover: whether other roles can lose their app the same way, a deterministic test, and whether a bar that died should be started again | subagent "pasek ginie przy restarcie" (Opus) | reported by `./health` |
 | Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols from a buggy or hostile client (`tests/fuzz/wayland.py`, every advertised global) are done. Next: X11 clients through Xwayland sending what a buggy or hostile app could (properties, hints, map and unmap storms, override-redirect, selections and drag and drop) | subagent "łowca błędów 7" (GPT-6 Sol, Daybreak) | next to it the hourly `./health` |
-| Next 1, the last operations slower than i3: a layout that resizes windows shown at once (6–8 ms first change, i3 1), foot close, float and open, gtk3-demo float, X11 apps' finished picture; and the new window's black tile when the app takes more than 30 ms (Later) if it has the same cause | subagent "dogonić i3 w ostatnich operacjach" (Opus) | measured anew first; the recording and the efficiency suite before merging |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -30,18 +29,23 @@ tell the developer what to try, remove the worktree.
 
 ## Next
 
-1. Still slower than i3 (tests/perf/latency.py headless, first change | finished, medians): a layout that resizes
-   windows 6–8 ms first (i3 1: ri3 shows it once the windows drew their new size, i3 at once); foot finishes close in 8.8
-   ms (i3 5.3), float 7.9 (4.4), open 20.7 (17.8); gtk3-demo float 12.0 (8.4). Quicker than i3 by now: finished picture
-   of tab and workspace switches, resizes and tabs of xfce4-terminal. On the monitor the first
-   change waits for the refresh: measured on the real GPU once the developer has tried tearing. X11 apps (xterm through
-   Xwayland), finished picture: resize, split, float and tabs 6–10 ms (i3 4–7), the rest is the first change (see
-   showing a layout at once). GTK on X11 draws a new focus in 4–15 ms, which is GTK and XRender, not ri3 (measured);
-   with tearing it often misses half a refresh. XDamage instead of the fixed hold of at most 5 ms was measured: no gain.
+1. Still slower than i3 (tests/perf/latency.py headless, medians): a layout that resizes windows shows first after
+   6–11 ms (i3 0.4–1.3), because ri3 waits until the windows drew their new size; `immediate_resize enabled` shows it
+   after 0.4–1.5 ms, old contents in place and the window's own background beside them as on X11, but on a monitor with
+   vblank (the VM: vkms 60 Hz, no tearing) its finished picture came 5 ms later on average (the picture in between takes
+   a refresh and the processor), so it is not the default: it needs the real GPU with tearing to decide. The finished
+   picture of resizes is 7–12 ms (i3 4–8): the Wayland apps draw their new size in that time (foot 5–6 ms, GTK 6–11 ms;
+   xterm under i3 redraws in the X server in about 3), ri3's own part is 1–2 ms. Quicker than i3 by now: finished
+   picture of tab and workspace switches, xfce4-terminal. GTK on X11 draws a new focus in 4–15 ms, which is GTK and
+   XRender, not ri3 (measured). XDamage instead of the fixed hold of at most 5 ms was measured: no gain.
 2. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
 
 ## Waiting for the developer
 
+- Showing a resized layout at once (`immediate_resize enabled` in the config, then `ri3-msg reload`): the first change
+  after a key in under 2 ms as on i3, old contents in place and the window's background beside them until the app drew.
+  In the VM it made the finished picture later; on the real GPU with tearing it may not. How does it look and feel to
+  you? (`ri3-msg -t timings` and `ri3-msg -t frames` show the numbers.)
 - The speed work is live: do focus, tabs and workspaces feel as quick as on i3, and is the first frame after a key
   torn where you can see it? (`tearing_on_input disabled` turns that off; `RUST_LOG=ri3::frames=debug` shows frames that
   miss the refresh.)
@@ -60,11 +64,9 @@ tell the developer what to try, remove the worktree.
   makes it one: `ri3-msg -t frames` on the developer's monitor. A playing video costs ri3 3 times Xorg's CPU a frame
   (64.5 against 18.9 ms/s): one copy into a texture, the rest protocol; shm buffers cannot be scanned out. A pointer
   crossing windows redraws what the clients redraw on a change of focus (whole windows, as under i3).
-- A new window's tile is black for one frame now and then: when an app takes longer than 30 ms with its first picture,
-  the layout is shown without waiting any longer and the empty tile is drawn black (only its title tab); the picture comes
-  a frame later. gtk3-demo in 3–4 % of opens (7 of 186 recorded, 6 of 186 before the speed work: not new). Ideas: keep a
-  new window out of the layout until its first picture, wait longer for one without a picture, or fill its tile with
-  `client.background`.
+- A new window that takes longer than 30 ms with its first picture (gtk3-demo in 3–4 % of opens) is shown for a frame
+  with an empty tile: since 2026-12-20 in the background color of that app's last picture (white for gtk3-demo), but an
+  app's first window gets `client.background`, black by default as in i3.
 - e2e `restart` ("the same tree after a crash") fails about once in five, also alone: a crash right after `mark` loses
   the mark when the layout was saved less than 100 ms before (saves are rate-limited, `SAVE_INTERVAL`), so the saved
   layout is that much older. Seen 2026-12-18.
@@ -143,6 +145,11 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 `immediate_resize` made right: the empty part of a resized window is filled with its own background color,
+  sampled when it committed (no smeared gradient), and its contents stay at the edge that did not move (no flicker);
+  X11 commits are held there too; hidden windows get their new size after the visible ones drew. Measured against the
+  waiting layout on a monitor with vblank it made the finished picture later, so the default stays (see Next 1). A new
+  window slower than 30 ms is shown in its app's background color instead of black. Nothing slower than `main`.
 - 2026-12-20 Wayland protocols fuzzed from a client (`tests/fuzz/wayland.py`: 57 globals, every request, seeds and
   shortest cases replayed): four ways one app could take the whole desktop down are fixed, a screencopy region of
   `width=INT_MAX` (overflow), an icon changed after it was set, a virtual keyboard map shorter than it says (SIGBUS in
