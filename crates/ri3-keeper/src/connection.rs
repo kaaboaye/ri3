@@ -84,6 +84,8 @@ pub struct Connection {
     barrier: Option<Rc<Object>>,
     /// Windows whose size the restart still waits for.
     unsized_shells: Vec<Rc<Object>>,
+    /// Some window got no size in time since the last restart (see `late_size`): only then destroyed buffers are looked at.
+    any_late: bool,
     /// Objects the client destroyed that had to be made again because others need them.
     leftovers: Vec<Rc<Object>>,
     /// Who offers what to paste: data devices with the source that was set on them.
@@ -119,6 +121,7 @@ impl Connection {
             phase: Phase::Live,
             barrier: None,
             unsized_shells: Vec::new(),
+            any_late: false,
             leftovers: Vec::new(),
             selections: Vec::new(),
             stand_ins: Vec::new(),
@@ -497,6 +500,9 @@ impl Connection {
 
     /// Whether a buffer is what the client shows, or is about to, where that waits for a late size.
     fn holds(&self, buffer: &Rc<Object>) -> bool {
+        if !self.any_late {
+            return false;
+        }
         let is_it = |b: Option<&Rc<Object>>| b.is_some_and(|b| Rc::ptr_eq(b, buffer));
         self.client.iter().filter(|o| waits_for_size(o).is_some()).any(|surface| {
             surface.surface(|s| is_it(s.buffer.as_ref()) || is_it(s.pending.as_ref().and_then(Option::as_ref))) == Some(true)
@@ -740,6 +746,7 @@ impl Connection {
         self.leftovers.clear();
         self.selections.extend(self.stand_ins.drain(..).map(|(device, source, _)| (device, source)));
         self.unsized_shells.clear();
+        self.any_late = false;
         self.phase = Phase::Globals;
         for global in &mut self.globals {
             global.server_name = None;
@@ -994,6 +1001,7 @@ impl Connection {
                 // The client got its size from the previous compositor and goes on drawing as if it had one.
                 let exists = shell.server_id.get() != 0;
                 shell.shell(|s| s.late = s.ready && exists);
+                self.any_late |= is_late(&shell);
                 return;
             };
             // This answers the earlier sizes too. The client answers them all itself as well, but the compositor
