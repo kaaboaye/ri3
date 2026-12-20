@@ -141,7 +141,8 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                      zoom) at the end instead of making separate calls (each separate MCP call pays a full harness round \
                      trip); its results are compact (no plain successes of input actions) unless compact: false, and a \
                      step with optional: true that fails with not_found or timeout is skipped, and one with if: \
-                     {{element|absent|window: {{…}}, timeout}} runs only when that holds. All batch options and \
+                     {{element|absent|window: {{…}}, timeout}} runs only when that holds (else skipped with reason \
+                     condition_false, or tree_incomplete where the accessibility tree was too large to tell). All batch options and \
                      actions are validated upfront before anything runs. By default, if the window that received previous input in a batch \
                      disappears (closes or crashes), the batch stops with window_gone (plus a screenshot) so nothing \
                      leaks into another window, while clean closure of a dialog or same-process child window and normal \
@@ -152,13 +153,17 @@ pub fn serve(mut current: Option<String>) -> ExitCode {
                      accessibility actions then go to whichever has the focus). \
                      Use wait_for_window, expect_focus (supports window_id, title, app_id), \
                      wait_for_change (always with a region), wait_for_idle, wait_for_element, wait_for_value and wait_for_state inside \
-                     the batch. Input goes at the pace of the app, and Return right after typing waits until a dialog is \
-                     ready for it. Screenshots report input_acked, settled, settle_reason (when unsettled) and waited_ms; \
+                     the batch. focus_element and set_text succeed only once the focus is on the element, and fail with \
+                     disabled, not_focusable or focus_unconfirmed without a key sent. Input goes at the pace of the app, \
+                     typing right after a shortcut into a browser (Ctrl+L) waits until it acted on it, and Return right \
+                     after typing waits until a dialog is ready for it, and in a browser until its text field shows the \
+                     text (else text_unconfirmed, no Return). Screenshots report input_acked, settled, settle_reason (when unsettled) and waited_ms; \
                      settled: true only with confidence: typed text is checked in the browser field, and other keys \
                      into a browser, whose renderer may still be busy with them, count as taken 5 ms a key later: the \
                      picture (and wait_for_idle) waits for that up to 2 s, else says renderer_unconfirmed. A wait for \
-                     the result of the last key (wait_for_value equals/length, or a wait_for_state/wait_for_element \
-                     that came true while waiting) confirms it. \
+                     the result of the last key that was not so when it began (wait_for_value equals/length, \
+                     wait_for_state, wait_for_element) confirms it; with confirm_renderer: true any wait says it holds \
+                     the final result. \
                      Errors have a code in structuredContent: user_in_control means the user is working in the session \
                      and nothing was done, so call wait_for_control and take a new screenshot. To type a secret, focus \
                      the field and give type from_command (e.g. op read) with where it may go: expect_domain (and \

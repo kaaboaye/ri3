@@ -169,7 +169,10 @@ pub const ACTIONS: &[Action] = &[
         name: "type",
         description: "Type text into the focused window. Any Unicode works, emoji included, regardless of the keyboard layout. \
                       Line ends and tabs press Return and Tab. Give text, or from_command for a secret: the program's output \
-                      is typed but never shown to you, and only where expect_domain, expect_url or expect_window says.",
+                      is typed but never shown to you, and only where expect_domain, expect_url or expect_window says. \
+                      Right after a shortcut into a browser (Ctrl+L) it waits until the browser acted on it; Return right \
+                      after typing into a browser's text field waits until the field shows the text, else it fails with \
+                      text_unconfirmed and Return is not pressed.",
         params: || json!({
             "text": { "type": "string" },
             "from_command": {
@@ -274,21 +277,26 @@ pub const ACTIONS: &[Action] = &[
     Action {
         name: "click_element",
         description: "Activate or click a UI element by id (from elements) or by role and/or name. Uses the AT-SPI action \
-                      when available, otherwise clicks the center of its bounding rectangle.",
+                      when available, otherwise clicks the center of its bounding rectangle. A disabled element is \
+                      refused with disabled, and nothing is clicked.",
         params: element_selector,
         required: &[],
     },
     Action {
         name: "focus_element",
         description: "Move keyboard focus to a UI element by id or by role and/or name (via AT-SPI GrabFocus, or by \
-                      clicking its center).",
+                      clicking its center). Succeeds only once the accessibility tree shows the focus on it (or in it), \
+                      so a type after it goes there; else it fails with disabled, not_focusable or focus_unconfirmed \
+                      and a batch stops before typing anywhere else.",
         params: element_selector,
         required: &[],
     },
     Action {
         name: "set_text",
         description: "Replace the text of an editable field identified by id or role/name (via AT-SPI EditableText, or \
-                      focus + select-all + type where EditableText is unavailable). Refuses password fields: use \
+                      focus + select-all + type where EditableText is unavailable, only once the tree shows the focus \
+                      on the field). A disabled field is refused with disabled, one that does not take the focus with \
+                      not_focusable or focus_unconfirmed; no key is sent then. Refuses password fields: use \
                       focus_element and type with from_command and expect_domain for secrets.",
         params: || {
             let mut p = element_selector();
@@ -375,8 +383,9 @@ pub const ACTIONS: &[Action] = &[
         name: "wait_for_element",
         description: "Wait until an AT-SPI accessibility element matching id or role/name appears in the focused (or \
                       specified) window, or with absent: true until none is left (a dialog or spinner went away). Useful \
-                      inside batch after clicks or navigation instead of blind sleeps. Refuses secret-protected windows \
-                      with secret_protected.",
+                      inside batch after clicks or navigation instead of blind sleeps. A timeout says tree_incomplete: \
+                      true where the tree was too large to search in full, so there may be one. Refuses \
+                      secret-protected windows with secret_protected.",
         params: || json!({
             "absent": { "type": "boolean", "description": "wait until no matching element is left (the whole tree was searched, the element is gone, or its window closed), default false" },
             "id": { "type": "string", "description": "short element id from elements" },
@@ -395,8 +404,10 @@ pub const ACTIONS: &[Action] = &[
         name: "wait_for_value",
         description: "Wait until an AT-SPI accessibility element's text or value satisfies a condition (equals, \
                       not_equals, contains, length, min_length, or non_empty). Reliable way to wait for a browser \
-                      renderer (Chromium/Firefox) to finish processing heavy input or DOM updates. Refuses \
-                      secret-protected windows and password fields with secret_protected.",
+                      renderer (Chromium/Firefox) to finish processing heavy input or DOM updates: equals or length \
+                      that did not hold when it began confirms the keys before it (or any condition with \
+                      confirm_renderer: true). Refuses secret-protected windows and password fields with \
+                      secret_protected.",
         params: || {
             let mut p = element_selector();
             p["equals"] = json!({ "type": "string", "description": "element text/value must equal this string" });
@@ -466,8 +477,9 @@ pub const ACTIONS: &[Action] = &[
                       step). Give a step \"optional\": true to go on when it fails with not_found or timeout (an element \
                       or dialog that may not be there): it is marked skipped. Give it \"if\" to run it only when an \
                       element is there ({\"element\": {…}}), is not ({\"absent\": {…}}) or a window is open \
-                      ({\"window\": {…}}), now or within \"timeout\" seconds; else it is skipped, and when it runs and \
-                      fails, the batch stops.",
+                      ({\"window\": {…}}), now or within \"timeout\" seconds; else it is skipped with reason \
+                      condition_false, or tree_incomplete where the accessibility tree was too large to tell (if: \
+                      \"unknown\"), and when it runs and fails, the batch stops.",
         params: || json!({
             "actions": {
                 "type": "array",
@@ -477,7 +489,7 @@ pub const ACTIONS: &[Action] = &[
                 "items": { "type": "object", "properties": {
                     "action": { "type": "string" },
                     "optional": { "type": "boolean", "description": "go on if this step fails with not_found or timeout" },
-                    "if": { "type": "object", "description": "run this step only if the condition holds, now or within timeout seconds (default 0), else skip it: {\"element\": {role, name, id, window, document, interactive, include_hidden}} (such an element is there), {\"absent\": {…the same…}} (none is left: the whole tree searched), or {\"window\": {window_id, title, app_id, regex, focused}} (such a window is open); e.g. {\"action\": \"click_element\", \"name\": \"Accept cookies\", \"if\": {\"element\": {\"role\": \"button\", \"name\": \"Accept cookies\"}, \"timeout\": 2}}" },
+                    "if": { "type": "object", "description": "run this step only if the condition holds, now or within timeout seconds (default 0), else skip it (reason: condition_false, or tree_incomplete where the tree could not be searched in full): {\"element\": {role, name, id, window, document, interactive, include_hidden}} (such an element is there), {\"absent\": {…the same…}} (none is left: the whole tree searched), or {\"window\": {window_id, title, app_id, regex, focused}} (such a window is open); e.g. {\"action\": \"click_element\", \"name\": \"Accept cookies\", \"if\": {\"element\": {\"role\": \"button\", \"name\": \"Accept cookies\"}, \"timeout\": 2}}" },
                 }, "required": ["action"] },
             },
             "screenshot": { "type": "boolean", "description": "end with a screenshot once the picture settles after the last action" },

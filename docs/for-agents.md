@@ -72,13 +72,17 @@ step in. It looks the same to you whatever they do with that window, also while 
   with `not_found` or `timeout` is skipped (`"skipped": true` in its result, `skipped` counts them) and the batch goes
   on, for what may or may not be there: `[{"action": "click_element", "role": "button", "name": "Accept cookies",
   "optional": true}, …]`. Any other failure still stops it. A step with `"if"` runs only when its condition holds, now
-  or within `"timeout"` seconds (default 0), and is skipped otherwise (`"skipped": true, "if": false`): `{"element":
+  or within `"timeout"` seconds (default 0), and is skipped otherwise (`"skipped": true, "if": false, "reason":
+  "condition_false"`): `{"element":
   {…}}` (an element like that is there: `role`, `name`, `id`, `window`, `document`, `interactive`, `include_hidden`),
   `{"absent": {…}}` (none is left: the whole tree searched) or `{"window": {…}}` (a window like that is open:
   `window_id`, `title`, `app_id`, `regex`, `focused`). Unlike `optional`, a step whose condition holds and that fails
   stops the batch: `{"action": "click_element", "name": "Accept all", "if": {"element": {"role": "dialog", "name":
-  "Cookies"}, "timeout": 2}}`. A condition that cannot be checked (`secret_protected`, the focus outside a pinned
-  window) stops it too.
+  "Cookies"}, "timeout": 2}}`. Where the accessibility tree is too large to be searched in full (a long article), an
+  element that was not found may still be in what was not read, and one that was not found does not prove it gone: such
+  a step is skipped with `"if": "unknown", "reason": "tree_incomplete"`, not taken as false (look with `elements`, or
+  give the element a `role` and `name` that are on the screen). A condition that cannot be checked otherwise
+  (`secret_protected`, the focus outside a pinned window) stops the batch.
 - **Batches stop if the window receiving input disappears.** By default, if the window that received previous input in
   a `batch` closes or crashes before a later input action, the batch stops immediately with `window_gone` and captures
   a screenshot (unless `"screenshot": false` was given) so nothing leaks into another window. Clean closure of a dialog
@@ -95,7 +99,8 @@ step in. It looks the same to you whatever they do with that window, also while 
   dialog's field, never the document behind it. An element (by id or `window`) in another window, or one they would
   act on while another window has the focus, fails with `focus_changed` and nothing is done. Where the accessibility
   tree cannot tell that window apart from another of its app (two with the same title), they fail with
-  `ambiguous_window`.
+  `ambiguous_window`; a window whose tree names it with more than its title (Chromium's "… (Incognito)") is told
+  apart where nothing else of its app is named like it.
 - **Give `wait_for_change` the region where the result will appear** (`"region": [x0, y0, x1, y1]`: the search
   results, the status line, the list that fills). Without one any change on the screen counts, also a blinking text
   cursor or a hover effect, so it returns after a few milliseconds and tells you nothing.
@@ -103,9 +108,14 @@ step in. It looks the same to you whatever they do with that window, also while 
   in seconds for another time, `timeout` 5 s by default; after a large input burst it adapts its quiet period to the
   window's frame and text-input cadence). Put it before a key that submits something an app checks in the background, or
   after opening a heavy dialog. Return right after `type` (a `key` Return or a line end at the end of the text) does
-  that on its own in dialogs: GTK's file chooser ignores Return for ~0.2 s after a name was typed. After many keys into a
-  browser it also waits for its renderer as a picture does (below, at most 2 s); if that was not enough it says
-  `"renderer_unconfirmed": true`, and the next picture does too.
+  that on its own in dialogs: GTK's file chooser ignores Return for ~0.2 s after a name was typed. In a browser it waits
+  until the text field with the focus shows what was typed (at most 2 s); if it does not, Return is not pressed and it
+  fails with `text_unconfirmed`, as the keys went elsewhere or the field changed them: look, and type it again. After
+  many keys into a browser it also waits for its renderer as a picture does (below, at most 2 s); if that was not enough
+  it says `"renderer_unconfirmed": true`, and the next picture does too.
+- A browser gives a key to its page first and acts on a shortcut of its own (Ctrl+L, Ctrl+T, Ctrl+F) only once the page
+  let it pass; text typed at once would go into the page. `type` right after a key with Ctrl, Alt or Super into a
+  browser waits until it acted on it (it drew the change and then nothing for 0.03 s, at most 1 s).
 - Input goes at the pace of the app: a batch of a thousand keys takes as long as the app needs for them, and no app
   loses keys or its connection. If the window goes away before it took your input (its app crashed or exited while more
   input remained), the batch stops with `window_gone` and the picture shows what is left.
@@ -123,8 +133,11 @@ step in. It looks the same to you whatever they do with that window, also while 
   certain). So 400 arrow keys wait about 2 s for a settled picture, 5000 about 2 s for an unconfirmed one, and a few
   nothing beyond the usual. `settled` is never `true` without that, unless you waited for the result: a
   `wait_for_value` with `equals` or `length` in the window that got the keys, or a `wait_for_state` or
-  `wait_for_element` (also `absent`) that was not so at its first look, counts as the browser having taken them, so wait
-  for what your last key does (the counter at 2000, not one that contains `K`). For deterministic waits on DOM or app
+  `wait_for_element` (also `absent`), that was not so at its first look counts as the browser having taken them, so wait
+  for what your last key does (the counter at 2000, not one that contains `K`). What held already when the wait began (a
+  field the keys did not change, a counter whose length is 5 at 13000 and at 18000) confirms nothing. Where you know
+  that what you wait for is the final result although it may hold at once (the browser was fast), say so with
+  `"confirm_renderer": true` on the wait: then it confirms whenever it holds. For deterministic waits on DOM or app
   state (page loads, counters, heavy browser updates, the result of many keys), put `wait_for_element`,
   `wait_for_value`, `wait_for_state`, `wait_for_window` or `wait_for_change` in the batch. Screenshots default to 1280x800; pass `scale` (`--scale`, 0.25–1.0) for a smaller
   preview — action coordinates always stay in 1280x800 pixels.
@@ -137,13 +150,19 @@ step in. It looks the same to you whatever they do with that window, also while 
   waits, `if` in a batch). What is on the screen is read first: a heading you see at the end of a long article is found by
   `elements`, `click_element`, `wait_for_element` and the others also where the page is too large to be read in full
   (`truncated: true`), and a flat list that is cut short has what is on the screen first, then the rest, each in the
-  page's order; with several matches, actions take one on the screen first. `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions
-  where available and falling back to coordinate clicks) and also work inside `batch`. `select_option` chooses an
+  page's order; with several matches, actions take one on the screen first (also where the page's content overflows a
+  box that is off the screen, as on Wikipedia). `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions
+  where available and falling back to coordinate clicks) and also work inside `batch`. `focus_element`, and `set_text`
+  where it has to type, go on only once the accessibility tree shows the focus on that element: a disabled one is
+  refused with `disabled` (also by `click_element` and `select_option`), one that takes no focus with `not_focusable`,
+  and one whose focus does not show within a second with `focus_unconfirmed`. No key is sent then, so a `type` after
+  `focus_element` in a batch never goes into another field. `select_option` chooses an
   option of a dropdown (`<select>`, a GTK combo box) or list by `option` (its name) or `option_index`, without opening
   it, and checks that the list shows it; a disabled option (`<option disabled>`) is refused at once with `disabled`,
   and nothing changes. `scroll_into_view` scrolls until an element is on the screen and gives its
   rect. `wait_for_element` waits until a matching element exists, or with `absent` until none is left (the whole tree
-  searched, the element gone, or its window closed); `wait_for_value` waits until an element's text or value matches
+  searched, the element gone, or its window closed); where it timed out without having searched the whole tree it says
+  `"tree_incomplete": true`; `wait_for_value` waits until an element's text or value matches
   `equals`, `not_equals`, `contains`, `length`, `min_length` or `non_empty` (the value of a dropdown is the option
   chosen; a control is preferred to its label); `wait_for_state` waits until an element is `checked`, `selected`,
   `enabled`, `focused`, `expanded`, `pressed`, `editable`, `busy`, `indeterminate`, `invalid` or `visible`, or with
@@ -226,8 +245,10 @@ step in. It looks the same to you whatever they do with that window, also while 
   `not_responding` (the app did not take its input for 10 s; nothing more was sent); `no_text_field`;
   `a11y_unavailable` (no accessibility tree to look at); `domain_mismatch` (the field is not in a page of the expected
   domain; nothing was typed); `domain_changed` (the page or field changed while typing; the rest of the batch was not
-  run); `ambiguous_window`; `x11_unsupported`; `not_editable`; `not_password_field`; `not_focused`; `disabled` (an option
-  `select_option` may not choose; nothing was done); `secret_protected`
+  run); `ambiguous_window`; `x11_unsupported`; `not_editable`; `not_password_field`; `not_focused`; `disabled` (an
+  element or an option that is disabled; nothing was done); `not_focusable` and `focus_unconfirmed` (the element did not
+  take the focus; no key was sent); `text_unconfirmed` (Return after typing was not pressed: the browser's field does not
+  show the text); `secret_protected`
   (`elements`, `wait_for_element`, or `wait_for_value` on a secret-protected window or password field); `timeout`; `session_stopping`; `no_ri3`; `failed` for
   anything else.
 
