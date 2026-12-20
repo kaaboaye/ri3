@@ -94,6 +94,7 @@ $M 'layout tabbed' >/dev/null
 GDK_BACKEND=x11 /src/tests/e2e/entry_gtk.py gtkx11 dialog >"$W/gtkx11" 2>/dev/null &
 mark_new gtkx11 gtkx11
 check "two monitors" 1 shows "HEADLESS-1 shows 2"
+sleep 1 # a busy machine: the apps that just opened draw and take the keyboard
 everyone_types a
 $M '[con_mark="^xterm$"] focus' >/dev/null
 sleep 0.5
