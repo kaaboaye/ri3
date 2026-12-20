@@ -14,7 +14,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| MCP: the agent that gave the feedback (GPT Astra, 9.2/10 after round 7, 9 after round 6) found that the check of typed text leaves out what is no letter or digit, so `-27.50` that became `2750` in a digits-only field, or `!?!` that a field refused, still let Return through; round 8 makes the check exact by default (a formatting mode only when asked), `settled: true` with a `settle_reason`, a clear `verified` in each reply, quicker finding and clicking on large pages (1.6 s for a click at the end of a Wikipedia article), `timings: "summary"`. Then Astra tests again, round after round, until the MCP is the best there is | subagent "MCP runda 8" (Opus), then Astra | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
 | Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Not covered yet: forged `XdndEnter/Position/Leave/Finished`, a drop target that vanishes in the middle, an X11 owner that stays but never sends the last INCR chunk. The tests that failed in full runs are fixed (see Done); left in Later: the agent's taking over of control once in 8 full runs, and three seen once | done | next to it the hourly `./health` |
 
@@ -41,6 +40,9 @@ tell the developer what to try, remove the worktree.
 
 ## Waiting for the developer
 
+- The MCP after round 8 (GPT Astra gave 9.2/10 after round 7; its findings were real each time, each reproduced by a
+  test that failed on main): go on round after round, or stop and test once with another model on a real task, then
+  fix only what real use finds? (asked 2026-12-20; recommended: stop)
 - Showing a resized layout at once (`immediate_resize enabled` in the config, then `ri3-msg reload`): the first change
   after a key in under 2 ms as on i3, old contents in place and the window's background beside them until the app drew.
   In the VM it made the finished picture later; on the real GPU with tearing it may not. How does it look and feel to
@@ -73,6 +75,10 @@ tell the developer what to try, remove the worktree.
   of `reused` for an shm buffer), `agent-mcp6` (`page A opens`: Chromium opened no window in 30 s).
 - An agent's screenshot takes 11–15 ms instead of ~1 ms while a window with a secret it typed is guarded: each one reads
   the accessibility tree. It could skip that when nothing was drawn and the focus stayed.
+- `wait_for_window` by title does not find a window with a typed secret: ri3 hides its title until `windows` or a
+  screenshot lifts the guard, so the natural step after a login times out.
+- e2e `agent-mcp5` failed once each with runs side by side: `ambiguous_window` in `conditions`, and a screenshot of a
+  fresh Chromium that waited 3.8 s to settle. Not seen again.
 - The note "went away with its app" of an agent's `window_gone` names the window by its title when the agent first
   gave it input, not by the placeholder the tree has where the title is hidden.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
@@ -150,6 +156,14 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 MCP round 8: typed text is checked exactly (the check had left out all but letters and digits, so
+  `-27.50` that a digits-only field made `2750`, or `!?!` it refused, let Return through); `verify: "formatted"` lets
+  a field add spaces, brackets and separators between what was typed, never drop a character; `verify: false` skips.
+  Every `set_text` (and Return after text in a browser) says `verified`: `exact`, `formatted`, `unreadable`,
+  `skipped`. `settle_reason` only where the picture did not settle. Finding and clicking on long pages: the search
+  ends at the best possible match, and a browser is asked once for all elements of a role (`Collection.GetMatches`):
+  a click at the end of the Wikipedia article "Wrocław" 925–1474 → 91–309 ms, `wait_for_element absent` there no
+  longer times out. `timings: "summary"`. Test: e2e `agent-mcp8` (71 failures with main before).
 - 2026-12-20 MCP round 7: letters the layout lacks, typed into an X11 app, came as digits (`Zażółć` → `Za1234`): ri3
   put its keymap back right after the keys, and an X11 app looks a key up in the X server's keymap only when it
   handles it. Now the temporary keymap stays until the X11 window answered two `_NET_WM_PING` sent after the keys;
