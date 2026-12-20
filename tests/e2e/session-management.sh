@@ -38,6 +38,19 @@ win_open() {
     [ "$(win_state "$1")" != none ] && echo yes || echo no
 }
 
+# WIDTHxHEIGHT of the window itself, as ri3 asks the app to draw it.
+win_size() {
+    $M -t get_tree | python3 -c "
+import json, sys
+def walk(n):
+    if n.get('name') == '$1':
+        return n['window_rect']
+    return next((r for c in n.get('nodes', []) + n.get('floating_nodes', []) if (r := walk(c))), None)
+r = walk(json.load(sys.stdin))
+print(f\"{r['width']}x{r['height']}\" if r else 'none')
+"
+}
+
 # 1. Protocol error enforcement.
 check "in_use error" "error in_use ok" sh -c "$C error in_use 2>/dev/null | tail -1"
 check "already_mapped error" "error already_mapped ok" sh -c "$C error already_mapped 2>/dev/null | tail -1"
@@ -75,14 +88,21 @@ check "restored workspace and geometry" "$saved_state" win_state sess-win2
 # Hide via null buffer commit, re-map, and verify session tracking + rename still work.
 echo "hide" >&4
 check "window 2 hidden" "none" win_state sess-win2
-# It answers its sizes late now, like an app on a busy machine: the command below comes before its next picture. Once
-# in a full run that picture undid the command (the window was centered with its own size, and came back so in step 4).
-echo "slow 300" >&4
+# It answers its sizes a second late now, like an app on a busy machine, so the command below comes before its next
+# picture. Once in a full run that picture undid the command (before the fix in ri3-tree the window chose its own size,
+# 300x200, and was centered with it; it came back so in step 4). ri3 manages the window again at once, before that
+# picture: waiting for it would let the window draw first, and the test would pass without the fix.
+echo "slow 1000" >&4
 echo "show" >&4
 check "window 2 shown again" "yes" win_open sess-win2
-drew=$(grep -c '^drew ' "$work/out2")
+seen=$(wc -l <"$work/out2")
 $M '[title="^sess-win2$"] move container to workspace 3; workspace 3; [title="^sess-win2$"] floating enable, resize set 500 350, move position 200 120' >/dev/null
-check "window 2 answered after the command" "yes" sh -c "[ \$(grep -c '^drew ' '$work/out2') -ge $((drew + 2)) ] && echo yes || echo no"
+check "the command came before window 2 drew again" "no" \
+    sh -c "sed -n '/^shown\$/,\$p' '$work/out2' | grep -q '^drew ' && echo yes || echo no"
+# Its answer to the command, however many configures came before it: a picture of the size the command gave it.
+size=$(win_size sess-win2)
+check "window 2 drew the size the command gave it ($size)" "yes" \
+    sh -c "tail -n +$((seen + 1)) '$work/out2' | grep -qx 'drew $size' && echo yes || echo no"
 check "window 2 keeps the place the command gave it" "$saved_state" win_state sess-win2
 echo "slow 0" >&4
 
