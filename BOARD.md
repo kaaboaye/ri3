@@ -16,7 +16,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | MCP: the agent that gave the feedback (GPT Astra, 9/10 after round 6, 8.5 after round 5) found that `type` into an X11 app turns letters outside the layout into digits (`Zażółć` → `Za1234`, a file `próba 01.txt` saved as `pr2ba 01.txt`) and says it worked; round 7 fixes that first, then Return after `set_text` (or after typing text the field already held) that submits a value the field did not take, the second 2 s wait of a screenshot after a `wait_for_idle` that already gave up, `elapsed_ms` and step times, `zoom` in Chromium maybe slower. Then Astra tests again, round after round, until the MCP is the best there is | subagent "MCP runda 7" (Opus), then Astra | asked by the developer 2026-12-18 |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
-| Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Not covered yet: forged `XdndEnter/Position/Leave/Finished`, a drop target that vanishes in the middle, an X11 owner that stays but never sends the last INCR chunk. Now: the four e2e failures once in 8–13 full runs (Later: `agent-input`, `screencast`, `move` on the GPU, `session-management`) | subagent "rzadkie porażki e2e" (Opus) | next to it the hourly `./health` |
+| Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Not covered yet: forged `XdndEnter/Position/Leave/Finished`, a drop target that vanishes in the middle, an X11 owner that stays but never sends the last INCR chunk. The tests that failed in full runs are fixed (see Done); left in Later: the agent's taking over of control once in 8 full runs, and three seen once | done | next to it the hourly `./health` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -66,14 +66,13 @@ tell the developer what to try, remove the worktree.
 - A new window that takes longer than 30 ms with its first picture (gtk3-demo in 3–4 % of opens) is shown for a frame
   with an empty tile: since 2026-12-20 in the background color of that app's last picture (white for gtk3-demo), but an
   app's first window gets `client.background`, black by default as in i3.
-- e2e `agent-input` failed twice in 13 full runs: when the app took all keys before it died, the batch stops with the
-  general "the target window went away; nothing more was sent" of the check of the previous window, without naming
-  the window. It stops right; the message should name the window.
-- e2e `screencast` failed once in 13 full runs: xdg-desktop-portal ended in the middle of the test, right after an
-  unlock. Its log now gives its exit code.
-- e2e `move` on the GPU failed once in 5 runs: the last `unlock()` hung, a new locker took the lock but the session did
-  not unlock, until the 180 s limit.
-- e2e `session-management` failed once in 13 full runs: a floating window came back at a wrong place. Not looked at.
+- e2e `agent` failed twice in about 16 full runs at the taking over of control (`scrolling does`, `until the pointer
+  leaves`): likely the user's ri3 answers `mouse_move`/`scroll` before the nested session read the `wl_pointer.leave`
+  or `axis` sent to it. Not looked into.
+- Seen once each in full runs: a panic in `screencast-client.log` (the log was overwritten), `protocols` (`held` instead
+  of `reused` for an shm buffer), `agent-mcp6` (`page A opens`: Chromium opened no window in 30 s).
+- The note "went away with its app" of an agent's `window_gone` names the window by its title when the agent first
+  gave it input, not by the placeholder the tree has where the title is hidden.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
   `display_manager` watches for it.
 - `Failed to render texture …, import for wrong devices` in the log now and then: a window's contents were not drawn for a
@@ -149,6 +148,12 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-20 The four e2e failures once in 8–13 full runs: two were ri3's. A Wayland window that got `floating enable,
+  resize set …, move position …` before it drew (`for_window`, or a window shown again by session management) was
+  given the size of its first picture and centered, whatever the commands said; now a size or a place a command (or
+  the mouse) gave it stays. An agent's input into a window whose app ended in the same turn of the event loop got a
+  `window_gone` without the window's name. Two were tests that stopped another scenario's portal (`pkill -f`) or
+  deleted its locker's unlock file; ri3's lock was right.
 - 2026-12-20 X11 clipboard transfers in pieces (INCR) and XDND drags, also from a buggy or hostile X11 client
   (`tests/fuzz/x11_transfers.py`, run by `tests/check.sh`; e2e `drag`): pasting a few MB from an X11 app into a Wayland
   one ended after 96–164 KiB (each piece was acknowledged twice, the second time erasing the next one), now 3 MB
