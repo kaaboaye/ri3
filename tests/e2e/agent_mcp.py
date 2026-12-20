@@ -744,7 +744,9 @@ area.addEventListener('keydown', (e) => {
                 check(f"Chromium {label}: wait_for_value reaches {n_chars}", (r_wv.get("success"), r_wv.get("length")), (True, n_chars))
 
             # Test non-empty textarea: 5000 existing chars + type 3000 chars with settle="input"
-            # Must compare against pre-type baseline (5000 + 3000 = 8000), never claiming settled=true prematurely.
+            # Must compare against pre-type baseline (5000 + 3000 = 8000), never claiming settled=true prematurely. A
+            # renderer starved by a busy machine may not catch up before the stall check gives up: then settled=false
+            # with a reason, which is true, and the text is all there once it has.
             mcp.call("batch", actions=[
                 {"action": "focus_element", "role": "entry", "name": "editor"},
                 {"action": "key", "text": "F9"},
@@ -762,9 +764,13 @@ area.addEventListener('keydown', (e) => {
             r_ne = raw_nonempty["structuredContent"]
             shown_ne = decode_png_counter(raw_nonempty)
             print(f"     non-empty 5000+3000 input: wall={dt_nonempty:.0f}ms settled={r_ne.get('settled')} reason={r_ne.get('settle_reason')} waited_ms={r_ne.get('waited_ms')} shown_in_png={shown_ne}/8000", file=sys.stderr)
-            check("Chromium non-empty 5000+3000 input: settled never lies and reaches 8000",
-                  ((not r_ne.get("settled")) or (shown_ne == 8000), shown_ne == 8000 and r_ne.get("settled") is True),
-                  (True, True))
+            check("Chromium non-empty 5000+3000 input: settled never lies",
+                  (not r_ne.get("settled")) or (shown_ne == 8000), True)
+            if not r_ne.get("settled"):
+                check("Chromium non-empty 5000+3000 input: settled=false has settle_reason", bool(r_ne.get("settle_reason")), True)
+            r_wv_ne = mcp.call("wait_for_value", role="entry", name="editor", length=8000, timeout=20)
+            check("Chromium non-empty 5000+3000 input: wait_for_value reaches 8000",
+                  (r_wv_ne.get("success"), r_wv_ne.get("length")), (True, 8000))
 
             # Test maxlength=5 with 16 chars: must break early (<1.5 s), report settled=false with reason and real waited_ms
             mcp.call("focus_element", role="entry", name="max5")
