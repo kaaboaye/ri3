@@ -296,6 +296,10 @@ def main():
             if settled[1] > before[1] + 1:
                 raise AssertionError(f"descriptors remained after stalled transfer: {before} -> {settled}")
             print(f"X11 requestor stalled during INCR #{repeat + 1}: ri3 resources {before} -> {after} -> {settled}")
+        recovery_sender = Wayland(wm.wayland)
+        clients.append(recovery_sender)
+        duration = wayland_to_x11(wm, x, recovery_sender)
+        print(f"Next Wayland -> X11 paste succeeded in {duration:.3f} s")
     finally:
         for client in clients:
             client.close()
