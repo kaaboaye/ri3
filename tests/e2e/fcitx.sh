@@ -51,7 +51,14 @@ XDG_CONFIG_HOME=$work/config XDG_DATA_HOME=$work/data fcitx5 --disable=kimpanel,
 on_bus() { dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.NameHasOwner string:org.fcitx.Fcitx5; }
 for _ in $(seq 150); do on_bus | grep -q true && break; sleep 0.1; done
 check "fcitx5 runs with Hangul" hangul sh -c 'fcitx5-remote -o 2>/dev/null; fcitx5-remote -n 2>/dev/null'
-# gksrmf, space, Return. Not all at once: foot drops what is written at the very moment it says that its cursor moved.
+# It answers on the bus before it holds the keyboard on Wayland (it starts the desktop portal first, slow on a busy
+# machine), and keys go to foot as they are until then: a busy full run got "g나글". g and Return on a line of their own
+# give ㅎ once it takes them. Not all at once: foot drops what is written at the very moment it says that its cursor
+# moved.
+takes() { keys 34; sleep 0.05; keys 28; sleep 0.1; [ "$(last foot)" = "ㅎ" ]; }
+for _ in $(seq 50); do takes && break; done
+check "fcitx5 takes the keys" "ㅎ" last foot
+# gksrmf, space, Return.
 for key in 34 37 31 19 50 33 57 28; do keys $key; sleep 0.05; done
 check "Hangul in foot" "한글 " last foot
 /src/tests/e2e/entry_gtk.py gtk-win >"$work/gtk" 2>/dev/null &
