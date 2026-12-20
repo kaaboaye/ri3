@@ -27,6 +27,11 @@ draws meanwhile. Its pictures have to wait for that size (ri3-bar was ended for 
 Scripts check themselves (`ok`/`FAIL` lines) or print what happened, which is compared with `expected/NAME`; after
 an intended change, copy the new output from `target/e2e/out/NAME`. Screenshots and logs land in `target/e2e/`.
 
+run-all.sh runs the scenarios side by side in one container, each with its own `XDG_RUNTIME_DIR`
+(`/tmp/ri3-e2e/NAME`). A scenario keeps its files there or in a `mktemp` directory, and ends and deletes only what is
+its own: `pkill -f` and `rm /tmp/…-*` reach the others. Both made scenarios fail now and then in full runs (lock.sh
+deleted move.sh's unlock file, app-shortcuts.sh ended screencast.sh's xdg-desktop-portal).
+
 There are three ways to draw without a monitor: `headless` uses the CPU, `headless-gpu` a GPU's render node through
 the code that also drives real monitors (run the scenarios on it after changing anything about rendering), and
 `one.sh NAME winit` a window on a virtual X server. `fences.sh` needs the GPU: its client
