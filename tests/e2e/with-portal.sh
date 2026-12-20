@@ -20,7 +20,8 @@ if [ "$1" = inside ]; then
     dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP I3SOCK 2>/dev/null
     export PORTAL="env XDG_DESKTOP_PORTAL_DIR=$work/portals XDG_CONFIG_HOME=$work/config XDG_DATA_HOME=$work/data \
         /usr/lib/xdg-desktop-portal -r"
-    $PORTAL >"/src/target/e2e/$name-xdp.log" 2>&1 &
+    # When it ends before the script, the log says how (once it ended in the middle of screencast.sh).
+    { $PORTAL; echo "xdg-desktop-portal ended with $? at $(date +%T.%N)"; } >"/src/target/e2e/$name-xdp.log" 2>&1 &
     gdbus wait --session --timeout 10 org.freedesktop.portal.Desktop
     "$3"
     "$BIN/ri3-msg" -q exit

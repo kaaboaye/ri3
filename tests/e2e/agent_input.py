@@ -132,6 +132,8 @@ if reply.get("code") != "window_gone":
 check("  after the key that crashed it", 50 <= (reply.get("failed_at") or 0) < 300, True)
 check("  with a picture of what is left", "file" in reply, True)
 check("  and says which window", "fragile" in (reply.get("error") or ""), True)
+if "fragile" not in (reply.get("error") or ""):
+    print(f"     error: {reply.get('error')!r} windows: {titles()}")
 check("the next batch goes on", batch(keys(2)).get("success"), True)
 launch(f"python3 {EDITOR} fragile 30", "fragile")
 reply = batch(keys(300))
