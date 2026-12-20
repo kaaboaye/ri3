@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use crate::commands::Effect;
 use crate::con::*;
 use crate::event::{Event, IpcEvent};
+use crate::id_map::IdMap;
 use crate::rect::Rect;
 use crate::settings::Settings;
 
@@ -14,12 +15,12 @@ pub const INTERNAL_OUTPUT: &str = "__i3";
 pub const SCRATCH_WORKSPACE: &str = "__i3_scratch";
 
 pub struct Tree {
-    pub(crate) cons: HashMap<ConId, Con>,
+    pub(crate) cons: IdMap<ConId, Con>,
     pub(crate) next_id: u64,
     pub root: ConId,
     pub settings: Settings,
     /// The focused container of each owner (user, agents).
-    pub(crate) focused: HashMap<Owner, ConId>,
+    pub(crate) focused: IdMap<Owner, ConId>,
     /// Name of the previously focused workspace per owner, for `workspace back_and_forth`.
     pub previous_workspace: HashMap<Owner, String>,
     pub(crate) events: Vec<IpcEvent>,
@@ -43,11 +44,11 @@ pub struct Tree {
 impl Tree {
     pub fn new(settings: Settings) -> Tree {
         let mut tree = Tree {
-            cons: HashMap::new(),
+            cons: IdMap::default(),
             next_id: 1,
             root: ConId(0),
             settings,
-            focused: HashMap::new(),
+            focused: IdMap::default(),
             previous_workspace: HashMap::new(),
             events: Vec::new(),
             event_mask: u32::MAX,
