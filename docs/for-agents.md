@@ -171,7 +171,8 @@ step in. It looks the same to you whatever they do with that window, also while 
   (`truncated: true`), and a flat list that is cut short has what is on the screen first, then the rest, each in the
   page's order; with several matches, actions take one on the screen first (also where the page's content overflows a
   box that is off the screen, as on Wikipedia). Give a `role` where you know it: in a browser that finds an element in
-  a few tens of milliseconds also at the end of a long article, where a name alone may take some hundreds. `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions
+  a few tens of milliseconds also at the end of a long article, where a name alone may take some hundreds, and
+  `elements` with a role lists all of them there (up to 500 of the role), not only those a walk of the page reaches. `click_element`, `focus_element` and `set_text` act by `id` or by `role`/`name` (using AT-SPI actions
   where available and falling back to coordinate clicks) and also work inside `batch`. `focus_element`, and `set_text`
   where it has to type, go on only once the accessibility tree shows the focus on that element: a disabled one is
   refused with `disabled` (also by `click_element` and `select_option`), one that takes no focus with `not_focusable`,

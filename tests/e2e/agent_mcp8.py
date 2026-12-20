@@ -330,6 +330,19 @@ def speed(mcp):
         check(f"{action} by role finds the heading on the screen", (r.get("success"), r.get("element", {}).get("role"),
                                                                    0 <= rect[1] < 800), (True, "heading", True))
         check(f"{action} by role: under 300 ms", ms < 300, True)
+    ms, r = median_ms(mcp, "elements", heading)
+    found = r.get("elements") or [{}]
+    print(f"     elements {heading}: {ms} ms {found} truncated={r.get('truncated')} url={r.get('url')}")
+    check("elements by role lists the heading, as a walk does", ([e.get("name") for e in found], r.get("truncated"),
+          isinstance(found[0].get("depth"), int), (r.get("url") or "").startswith("http")),
+          (["External links"], False, True, True))
+    check("elements by role: under 250 ms", ms < 250, True)
+    r = mcp.call("elements", role="heading")
+    names = [e.get("name") for e in r.get("elements", [])]
+    check("all headings of the article, the one on the screen first, none left out",
+          (len(names), names[:2], r.get("truncated")), (29, ["External links", "Section 0"], False))
+    r = mcp.call("elements", role="heading", max_depth=3)
+    check("max_depth as a walk", (r.get("count"), r.get("truncated")), (0, False))
     r = mcp.call("click_element", role="link", name="External site 3")
     check("a role with more elements than are asked for at once (links): walked, found", (r.get("success"),
           (r.get("element") or {}).get("name")), (True, "External site 3"))

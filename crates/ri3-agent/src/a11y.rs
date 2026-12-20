@@ -1889,6 +1889,9 @@ async fn walk_flat(
     opts: &ElementsOpts,
     walk: &mut WalkState,
 ) -> Vec<Value> {
+    if let Some(items) = flat_of_role(a11y, window, place, (bus, path), opts, walk).await {
+        return items;
+    }
     let mut walker = ScreenFirst::new(Visit::root(bus, path, place), opts.include_hidden, opts.max_depth);
     let mut out: Vec<(bool, Vec<u32>, Value)> = Vec::new();
     loop {
@@ -1940,6 +1943,58 @@ async fn walk_flat(
     walk.truncated |= walker.cut;
     out.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     out.into_iter().map(|(_, _, item)| item).collect()
+}
+
+/// [`walk_flat`] with a role, in a browser: of all elements of the role (see [`role_matches`]), on the screen first, then
+/// the rest, each in page order, as a walk lists them; `None` where it walks. Cut short only by `max_elements` or the
+/// size of the reply.
+async fn flat_of_role(
+    a11y: &SessionA11y,
+    window: &WindowInfo,
+    place: Placement,
+    root: (&str, &str),
+    opts: &ElementsOpts,
+    walk: &mut WalkState,
+) -> Option<Vec<Value>> {
+    let role = opts.role.as_deref()?;
+    let found =
+        role_matches(a11y, window, place, root, role, opts.name.as_deref(), opts.include_hidden, opts.max_text).await?;
+    let mut found: Vec<_> = found.into_iter().filter(|(_, _, node)| !opts.interactive || node.is_interactive()).collect();
+    found.sort_by_key(|(hidden, order, _)| (*hidden, *order));
+    let mut items = Vec::new();
+    for (_, _, node) in found {
+        if walk.over_budget(a11y, opts.max_elements) {
+            walk.truncated = true;
+            break;
+        }
+        let (place, depth, document) = placement_below(a11y, root, place, &node.bus, &node.path).await;
+        // A walk goes no deeper.
+        if depth > opts.max_depth {
+            continue;
+        }
+        if walk.doc_url.is_none()
+            && let Some((dbus, dpath)) = &document
+        {
+            walk.doc_url = a11y.get_document_url(dbus, dpath).await;
+        }
+        let node = read_node(a11y, window, place, &node.bus, &node.path, opts.max_text).await.unwrap_or(node);
+        let item = node.to_json(Some(depth));
+        let item_bytes = serde_json::to_string(&item).map_or(0, |s| s.len() + 1);
+        if walk.emitted > 0 && walk.response_bytes + item_bytes > MAX_RESPONSE_BYTES {
+            walk.truncated = true;
+            break;
+        }
+        walk.response_bytes += item_bytes;
+        walk.emitted += 1;
+        items.push(item);
+    }
+    if walk.doc_url.is_none() {
+        let (mut visited, mut seen) = (0usize, HashSet::new());
+        if let Scan::Found((dbus, dpath)) = find_top_document(a11y, root.0, root.1, 0, &mut visited, &mut seen).await {
+            walk.doc_url = a11y.get_document_url(&dbus, &dpath).await;
+        }
+    }
+    Some(items)
 }
 
 /// The elements of a window as a tree: each under the nearest of them it is in, unnamed wrappers left out; what is on
@@ -2197,27 +2252,34 @@ async fn nodes_of_role(a11y: &SessionA11y, root: (&str, &str), filter: &str) -> 
 /// Whether a node of `role` may match a search for `name`: its name, description or text (as [`read_node`] reads them)
 /// contains it. Read one after the other, so that a node of another name costs a few calls instead of a full read
 /// (about ten); never the text of a password field.
-async fn may_be_named(a11y: &SessionA11y, bus: &str, path: &str, role: &str, name: &str) -> bool {
+async fn may_be_named(a11y: &SessionA11y, bus: &str, path: &str, role: &str, name: &str, max_text: usize) -> bool {
     let contains = |s: &str| s.to_ascii_lowercase().contains(name);
     a11y.get_name(bus, path).await.is_some_and(|n| contains(&n))
         || a11y.get_description(bus, path).await.is_some_and(|d| contains(d.trim()))
         || (role != "password text"
             && a11y.get_interfaces(bus, path).await.iter().any(|i| i == IFACE_TEXT)
-            && a11y.get_text(bus, path, DEFAULT_MAX_TEXT).await.is_some_and(|t| contains(&t)))
+            && a11y.get_text(bus, path, max_text).await.is_some_and(|t| contains(&t)))
 }
 
 /// Whether a node a search by `name` alone (no role) visits is worth reading in full: it may have the name (see
 /// [`may_be_named`]), or it is a document, whose place counts for what is in it. `None`: it is gone.
 async fn worth_reading_named(a11y: &SessionA11y, visit: &Visit, name: &str) -> Option<bool> {
     let role = a11y.get_role_name(&visit.bus, &visit.path).await?;
-    Some(is_document_role(&role) || may_be_named(a11y, &visit.bus, &visit.path, &role, name).await)
+    Some(is_document_role(&role) || may_be_named(a11y, &visit.bus, &visit.path, &role, name, DEFAULT_MAX_TEXT).await)
 }
 
 /// Where a node found without a walk is placed (see [`Placement`]): by the outermost document between it and `root`, the
-/// root included, as a walk from the root places it.
-async fn placement_below(a11y: &SessionA11y, root: (&str, &str), place: Placement, bus: &str, path: &str) -> Placement {
+/// root included, as a walk from the root places it; with how deep below the root it is, and that document.
+async fn placement_below(
+    a11y: &SessionA11y,
+    root: (&str, &str),
+    place: Placement,
+    bus: &str,
+    path: &str,
+) -> (Placement, usize, Option<(String, String)>) {
     let mut at = (bus.to_string(), path.to_string());
     let mut outermost = None;
+    let mut depth = 0;
     for _ in 0..MAX_DEPTH_LIMIT {
         if a11y.get_role_name(&at.0, &at.1).await.is_some_and(|role| is_document_role(&role)) {
             outermost = Some(at.clone());
@@ -2229,11 +2291,13 @@ async fn placement_below(a11y: &SessionA11y, root: (&str, &str), place: Placemen
             Some(parent) => at = parent,
             None => break,
         }
+        depth += 1;
     }
-    match outermost {
-        Some((dbus, dpath)) => a11y.document_placement(place, &dbus, &dpath).await,
+    let place = match &outermost {
+        Some((dbus, dpath)) => a11y.document_placement(place, dbus, dpath).await,
         None => place,
-    }
+    };
+    (place, depth, outermost)
 }
 
 /// The nodes a search with a role finds in a browser's window, each as `(not shown, document order, node)`, without
@@ -2249,6 +2313,7 @@ async fn role_matches(
     role: &str,
     name: Option<&str>,
     include_hidden: bool,
+    max_text: usize,
 ) -> Option<Vec<(bool, u32, NodeData)>> {
     if !crate::domain::is_browser_app_id(window.app_id.as_deref()) {
         return None;
@@ -2261,7 +2326,7 @@ async fn role_matches(
         }
         if let Some(name) = name {
             let Some(actual) = a11y.get_role_name(&bus, &path).await else { continue };
-            if !may_be_named(a11y, &bus, &path, &actual, name).await {
+            if !may_be_named(a11y, &bus, &path, &actual, name, max_text).await {
                 continue;
             }
         }
@@ -2269,7 +2334,7 @@ async fn role_matches(
         if states.is_defunct() || (!include_hidden && !states.is_visible()) {
             continue;
         }
-        let Some(node) = read_node(a11y, window, place, &bus, &path, DEFAULT_MAX_TEXT).await else { continue };
+        let Some(node) = read_node(a11y, window, place, &bus, &path, max_text).await else { continue };
         if node.matches(Some(role), name, false) {
             found.push((!Visit::shown(states), order as u32, node));
         }
@@ -2279,7 +2344,7 @@ async fn role_matches(
 
 /// A node of [`role_matches`] read again with its place.
 async fn placed(a11y: &SessionA11y, window: &WindowInfo, place: Placement, root: (&str, &str), node: NodeData) -> NodeData {
-    let place = placement_below(a11y, root, place, &node.bus, &node.path).await;
+    let (place, _, _) = placement_below(a11y, root, place, &node.bus, &node.path).await;
     read_node(a11y, window, place, &node.bus, &node.path, DEFAULT_MAX_TEXT).await.unwrap_or(node)
 }
 
@@ -2293,7 +2358,7 @@ async fn matching_of_role(
     search: &Search<'_>,
 ) -> Option<Vec<NodeData>> {
     let role = search.role?;
-    let found = role_matches(a11y, window, place, root, role, search.name, search.include_hidden).await?;
+    let found = role_matches(a11y, window, place, root, role, search.name, search.include_hidden, DEFAULT_MAX_TEXT).await?;
     let mut ranked: Vec<_> = found
         .into_iter()
         .map(|(hidden, order, node)| ((search.rank(&node), hidden, order), node))
@@ -2971,7 +3036,7 @@ async fn find_first_matching(
 ) -> (Option<NodeData>, bool) {
     // In a browser all nodes of a role are known at once: the first that is shown, else the first; and none means none.
     if let Some(role) = role
-        && let Some(found) = role_matches(a11y, window, place, (bus, path), role, name, include_hidden).await
+        && let Some(found) = role_matches(a11y, window, place, (bus, path), role, name, include_hidden, DEFAULT_MAX_TEXT).await
     {
         let first = found.into_iter().filter(|(_, _, node)| !interactive || node.is_interactive()).min_by_key(|m| (m.0, m.1));
         return match first {
