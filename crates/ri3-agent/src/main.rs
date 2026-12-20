@@ -72,12 +72,12 @@ actions (coordinates are pixels of the session's screenshots):
                                        wait until pixels in the region change (without one: anything on the screen,
                                        even a blinking text cursor)
   wait_for_idle [--timeout S]          wait until the focused window took all input and drew nothing for 0.25 s
-  wait_for_element [--id ID] [--role R] [--name N] [--interactive] [--include-hidden] [--absent] [--window ID] [--document] [--timeout S]
+  wait_for_element [--id ID] [--role R] [--name N] [--interactive] [--include-hidden] [--absent] [--window ID] [--document] [--timeout S] [--confirm-renderer]
                                        wait until an AT-SPI element appears in the focused (or specified) window, or with
                                        --absent until none is left
-  wait_for_value [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document] [--equals S] [--not-equals S] [--contains S] [--length N] [--min-length N] [--non-empty] [--timeout S]
+  wait_for_value [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document] [--equals S] [--not-equals S] [--contains S] [--length N] [--min-length N] [--non-empty] [--timeout S] [--confirm-renderer]
                                        wait until an AT-SPI element's text or value matches a condition
-  wait_for_state [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document] --state S [--value false] [--timeout S]
+  wait_for_state [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document] --state S [--value false] [--timeout S] [--confirm-renderer]
                                        wait until an element is checked, selected, enabled, focused, expanded, … (or not)
   select_option [--id ID] [--role R] [--name N] [--index N] [--window ID] [--document] (--option NAME | --option-index N)
                                        choose an option of a dropdown or list
@@ -612,6 +612,10 @@ fn main() -> ExitCode {
                         p["absent"] = json!(true);
                         i += 1;
                     }
+                    "--confirm-renderer" => {
+                        p["confirm_renderer"] = json!(true);
+                        i += 1;
+                    }
                     "--document" => {
                         p["document"] = json!(true);
                         i += 1;
@@ -623,7 +627,7 @@ fn main() -> ExitCode {
         }
         "wait_for_state" | "select_option" | "scroll_into_view" => {
             let numbers = ["index", "window", "timeout", "option_index"];
-            match parse_flags(&rest, &numbers, &["include_hidden", "document"]) {
+            match parse_flags(&rest, &numbers, &["include_hidden", "document", "confirm_renderer"]) {
                 Some(p) => p,
                 None => return usage(),
             }
@@ -685,6 +689,10 @@ fn main() -> ExitCode {
                     }
                     "--non-empty" => {
                         p["non_empty"] = json!(true);
+                        i += 1;
+                    }
+                    "--confirm-renderer" => {
+                        p["confirm_renderer"] = json!(true);
                         i += 1;
                     }
                     "--document" => {

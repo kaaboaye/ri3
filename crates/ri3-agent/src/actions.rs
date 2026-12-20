@@ -33,9 +33,22 @@ const PIECE_PAUSE: Duration = Duration::from_millis(40);
 /// Return after typing waits until the app is ready for it (see [`submit_guard`]), at most so long.
 const SUBMIT_PATIENCE: f64 = 1.0;
 
+/// Return right after typing into a browser's text field waits so long for it to show the text (see [`submit_guard`]).
+const BROWSER_SUBMIT_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Typing right after a key combination into a browser waits until it reacted, at most so long (see
+/// [`shortcut_guard`]), and for so long without anything drawn.
+const SHORTCUT_PATIENCE: f64 = 1.0;
+const SHORTCUT_QUIET: f64 = 0.03;
+
 thread_local! {
     /// Whether the last input was typed text.
     static TYPED: Cell<bool> = const { Cell::new(false) };
+    /// What was typed since the last other input, from its last line or tab on (never a secret): what a text field
+    /// has to show before Return submits it.
+    static TYPED_TEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Whether the last input was a key combination with Ctrl, Alt or Super (a shortcut).
+    static SHORTCUT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Actions that give the apps input. A batch with some ends when the apps took it all (see `sync`).
@@ -84,6 +97,16 @@ fn settle_param() -> Value {
                         the input, drew, and showed no later reaction for ~0.25 s (dialogs, page updates, suggestions). \
                         \"input\": only until it took the input and drew that (~0.05 s): for typing, scrolling, moving \
                         the text cursor. \"none\": at once",
+    })
+}
+
+fn confirm_renderer_param() -> Value {
+    json!({
+        "type": "boolean",
+        "description": "true: what this waits for is the final result of the keys sent to the browser before it (the \
+                        counter at 5000), so once it holds, the next picture counts the browser's renderer as done with \
+                        them (settled). Without it only a wait that was not yet true when it began confirms them, and of \
+                        wait_for_value only equals or length",
     })
 }
 
@@ -364,6 +387,7 @@ pub const ACTIONS: &[Action] = &[
             "window": { "type": "integer", "description": "window id from windows; defaults to the focused window" },
             "document": { "type": "boolean", "description": "only in the web page shown (its document), not the browser's own tabs, toolbar and menus" },
             "timeout": { "type": "number", "description": "seconds to wait, default 5" },
+            "confirm_renderer": confirm_renderer_param(),
         }),
         required: &[],
     },
@@ -382,6 +406,7 @@ pub const ACTIONS: &[Action] = &[
             p["min_length"] = json!({ "type": "integer", "description": "minimum character length of the element text" });
             p["non_empty"] = json!({ "type": "boolean", "description": "element text/value must be non-empty" });
             p["timeout"] = json!({ "type": "number", "description": "seconds to wait, default 5" });
+            p["confirm_renderer"] = confirm_renderer_param();
             p
         },
         required: &[],
@@ -397,6 +422,7 @@ pub const ACTIONS: &[Action] = &[
             p["value"] = json!({ "type": "boolean", "description": "true (default): until it has the state; false: until it has not" });
             p["include_hidden"] = json!({ "type": "boolean", "description": "also elements that are not shown (the options of a closed list)" });
             p["timeout"] = json!({ "type": "number", "description": "seconds to wait, default 5" });
+            p["confirm_renderer"] = confirm_renderer_param();
             p
         },
         required: &["state"],
@@ -495,10 +521,33 @@ pub fn find(name: &str) -> Option<&'static Action> {
 pub fn run(session: &str, name: &str, params: &Value) -> Reply {
     let reply = run_action(session, name, params);
     if INPUT.contains(&name) {
-        let typed = name == "type" && reply.as_ref().is_ok_and(|r| r["success"] == true);
+        let ok = reply.as_ref().is_ok_and(|r| r["success"] == true);
+        let typed = name == "type" && ok;
+        let plain = typed && params.get("from_command").is_none();
+        TYPED_TEXT.with_borrow_mut(|text| match params["text"].as_str().filter(|_| plain) {
+            Some(more) => {
+                if !TYPED.get() {
+                    text.clear();
+                }
+                text.push_str(more);
+                // Only what follows the last line end or tab is in the field that has the focus now.
+                if let Some(at) = text.rfind(['\n', '\r', '\t']) {
+                    text.drain(..=at);
+                }
+            }
+            None => text.clear(),
+        });
         TYPED.set(typed);
+        SHORTCUT.set(name == "key" && ok && is_shortcut(params["text"].as_str().unwrap_or("")));
     }
     reply
+}
+
+/// Whether a key combination is a shortcut: with Ctrl, Alt or Super, which a browser may act on itself.
+fn is_shortcut(combo: &str) -> bool {
+    let mut parts: Vec<String> = combo.split('+').map(|p| p.trim().to_ascii_lowercase()).collect();
+    parts.pop();
+    parts.iter().any(|m| matches!(m.as_str(), "ctrl" | "control" | "alt" | "super" | "mod1" | "mod4" | "meta" | "cmd" | "logo" | "win"))
 }
 
 fn run_action(session: &str, name: &str, params: &Value) -> Reply {
@@ -536,10 +585,18 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
                 return Err("expect_domain, expect_url, expect_window and expect_password go with from_command".into());
             }
             let guard = TypeGuard::from_params(params);
-            type_submitting(session, params["text"].as_str().ok_or("type needs text or from_command")?, guard)
+            let text = params["text"].as_str().ok_or("type needs text or from_command")?;
+            if SHORTCUT.get() {
+                let waited = shortcut_guard(session)?;
+                if waited["success"] != true {
+                    return Ok(waited);
+                }
+            }
+            type_submitting(session, text, guard)
         }
         "key" if is_submit(params["text"].as_str().unwrap_or("")) && TYPED.get() => {
-            let guard = submit_guard(session)?;
+            let typed = TYPED_TEXT.with_borrow(Clone::clone);
+            let guard = submit_guard(session, &typed)?;
             if guard["success"] != true {
                 return Ok(guard);
             }
@@ -626,9 +683,34 @@ fn is_submit(combo: &str) -> bool {
 
 /// Before Return after typing: the app has taken the text, and a dialog is done with it. GTK's file chooser, for one,
 /// checks a typed name in the background and ignores Return (and its Save button) until it is done, for ~0.2 s. Other
-/// windows only confirm they took the text, which takes a millisecond or two. Only a window that went away fails it.
-fn submit_guard(session: &str) -> Reply {
+/// windows only confirm they took the text, which takes a millisecond or two. A browser's text field with the focus has
+/// to show `typed` (what was typed since the last other input; see `a11y::browser_field_shows`): else Return is not
+/// pressed and it fails with `text_unconfirmed`, as the keys went elsewhere (round 6: after Ctrl+L into the page's
+/// field, as Chromium gives the address bar the focus only once its page let the shortcut pass), and Return would submit
+/// what is there. A window that went away fails it too.
+fn submit_guard(session: &str, typed: &str) -> Reply {
     let reply = to_session(session, json!({ "action": "wait_for_idle", "submit": true, "timeout": SUBMIT_PATIENCE }))?;
+    if matches!(reply["code"].as_str(), Some("window_gone" | "user_in_control")) {
+        return Ok(reply);
+    }
+    if !typed.is_empty()
+        && let Err(failure) = crate::a11y::browser_field_shows(session, typed, BROWSER_SUBMIT_PATIENCE)
+    {
+        return Ok(failure.reply());
+    }
+    Ok(json!({ "success": true }))
+}
+
+/// Before typing right after a shortcut into a browser: it took the shortcut and drew what it does, so that the text
+/// goes where the shortcut put the focus. Chromium gives a key to its page first and acts on a shortcut of its own
+/// (Ctrl+L, Ctrl+T, Ctrl+F) only once the page let it pass: text typed at once went into the page's field (round 6).
+/// Other windows act on a key as they take it, which ri3 waits for anyway.
+fn shortcut_guard(session: &str) -> Reply {
+    let status = to_session(session, json!({ "action": "status" }))?;
+    if !crate::domain::is_browser_app_id(status["focused"]["app_id"].as_str()) {
+        return Ok(json!({ "success": true }));
+    }
+    let reply = to_session(session, json!({ "action": "wait_for_idle", "quiet": SHORTCUT_QUIET, "timeout": SHORTCUT_PATIENCE }))?;
     match reply["code"].as_str() {
         Some("window_gone" | "user_in_control") => Ok(reply),
         _ => Ok(json!({ "success": true })),
@@ -726,7 +808,13 @@ fn type_submitting(session: &str, text: &str, mut guard: TypeGuard) -> Reply {
         guard.prev_pid = focused["pid"].as_u64().map(|p| p as u32);
         guard.prev_dialog = focused["dialog"] == true;
     }
-    let submit = submit_guard(session)?;
+    // What this line types after earlier text typed right before it, which is in the same field.
+    let mut typed = if TYPED.get() { TYPED_TEXT.with_borrow(Clone::clone) } else { String::new() };
+    typed.push_str(line);
+    if let Some(at) = typed.rfind(['\n', '\r', '\t']) {
+        typed.drain(..=at);
+    }
+    let submit = submit_guard(session, &typed)?;
     if submit["success"] != true {
         return Ok(submit);
     }
@@ -1035,8 +1123,19 @@ fn check_secret_anchor(session: &str, anchor: AnchorWindow, pinned: bool, allow_
     }
 }
 
+/// What a batch step's condition came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Condition {
+    Holds,
+    False,
+    /// It could not be told within its time: the accessibility tree was not searched in full (a page too large to read,
+    /// an app that did not answer), so an element may be there or not. Not false: `element` and `absent` of the same
+    /// would both be.
+    TreeIncomplete,
+}
+
 /// Whether a batch step's condition (see [`validate_condition`]) holds; `Err` with the reply of what could not tell.
-fn check_condition(session: &str, condition: &Value, pinned: Option<u64>, allow_dialogs: bool) -> Result<bool, Value> {
+fn check_condition(session: &str, condition: &Value, pinned: Option<u64>, allow_dialogs: bool) -> Result<Condition, Value> {
     let timeout = condition["timeout"].as_f64().unwrap_or(0.0);
     let reply = if let Some(window) = condition.get("window") {
         let mut request = window.clone();
@@ -1059,8 +1158,9 @@ fn check_condition(session: &str, condition: &Value, pinned: Option<u64>, allow_
         crate::a11y::wait_for_element(session, &params).unwrap_or_else(|failure| failure.reply())
     };
     match (reply["success"] == true, reply["code"].as_str()) {
-        (true, _) => Ok(true),
-        (false, Some("timeout" | "not_found")) => Ok(false),
+        (true, _) => Ok(Condition::Holds),
+        (false, Some("timeout" | "not_found")) if reply["tree_incomplete"] == true => Ok(Condition::TreeIncomplete),
+        (false, Some("timeout" | "not_found")) => Ok(Condition::False),
         _ => Err(reply),
     }
 }
@@ -1352,6 +1452,7 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
                     if !action["value"].is_null() && !action["value"].is_boolean() {
                         return Err("value must be a boolean".into());
                     }
+                    check_booleans(action, &["confirm_renderer"])?;
                     check_timeout(&action["timeout"], 300.0)?;
                 }
                 "select_option" => match (&action["option"], &action["option_index"]) {
@@ -1375,7 +1476,7 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
             if !action["window"].is_null() && action["window"].as_u64().is_none() {
                 return Err("window must be a non-negative integer".into());
             }
-            check_booleans(action, &["interactive", "include_hidden", "document"])?;
+            check_booleans(action, &["interactive", "include_hidden", "document", "confirm_renderer"])?;
             check_timeout(&action["timeout"], 300.0)?;
         }
         "wait_for_value" => {
@@ -1395,7 +1496,7 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
                     return Err(format!("{key} must be a string"));
                 }
             }
-            check_booleans(action, &["non_empty", "document"])?;
+            check_booleans(action, &["non_empty", "document", "confirm_renderer"])?;
             let has_cond = !action["equals"].is_null()
                 || !action["not_equals"].is_null()
                 || !action["contains"].is_null()
@@ -1563,9 +1664,13 @@ fn batch(session: &str, params: &Value) -> Reply {
         // A step whose condition does not hold is skipped; one that cannot be told (a secret-protected window, the
         // focus outside a pinned batch's window) stops the batch like a failing step.
         let condition_error = match condition.as_ref().map(|c| check_condition(session, c, config.pinned_id, allow_dialogs)) {
-            Some(Ok(false)) => {
+            Some(Ok(outcome @ (Condition::False | Condition::TreeIncomplete))) => {
                 skipped_count += 1;
-                let mut result = json!({ "success": true, "skipped": true, "if": false });
+                let mut result = if outcome == Condition::False {
+                    json!({ "success": true, "skipped": true, "if": false, "reason": "condition_false" })
+                } else {
+                    json!({ "success": true, "skipped": true, "if": "unknown", "reason": "tree_incomplete" })
+                };
                 if compact {
                     result["index"] = json!(index);
                     result["action"] = json!(name);
@@ -1574,7 +1679,7 @@ fn batch(session: &str, params: &Value) -> Reply {
                 continue;
             }
             Some(Err(reply)) => Some(reply),
-            Some(Ok(true)) | None => None,
+            Some(Ok(Condition::Holds)) | None => None,
         };
         let is_secret = name == "type" && action_params.get("from_command").is_some();
         let is_input = INPUT.contains(&name);
@@ -2040,6 +2145,33 @@ mod tests {
             { "action": "scroll_into_view", "id": "1.2/3" },
             { "action": "wait_for_element", "role": "dialog", "absent": true, "optional": true },
         ] })).is_ok());
+    }
+
+    #[test]
+    fn confirm_renderer_is_a_boolean_of_the_waits() {
+        let bad = |actions: Value| validate_batch(&json!({ "actions": actions })).err().map(|r| r["code"].clone());
+        let invalid = Some(json!("invalid_params"));
+        assert_eq!(bad(json!([{ "action": "wait_for_value", "role": "status", "equals": "K5", "confirm_renderer": "yes" }])), invalid);
+        assert_eq!(bad(json!([{ "action": "wait_for_state", "role": "button", "state": "enabled", "confirm_renderer": 1 }])), invalid);
+        assert_eq!(bad(json!([{ "action": "wait_for_element", "role": "dialog", "confirm_renderer": "true" }])), invalid);
+        assert!(validate_batch(&json!({ "actions": [
+            { "action": "wait_for_value", "role": "status", "length": 5, "confirm_renderer": true },
+            { "action": "wait_for_state", "role": "button", "state": "enabled", "confirm_renderer": false },
+            { "action": "wait_for_element", "role": "dialog", "absent": true, "confirm_renderer": true },
+        ] })).is_ok());
+        for name in ["wait_for_value", "wait_for_state", "wait_for_element"] {
+            assert!(((find(name).unwrap().params)())["confirm_renderer"].is_object(), "{name} offers confirm_renderer");
+        }
+    }
+
+    #[test]
+    fn shortcuts_are_keys_with_ctrl_alt_or_super() {
+        for combo in ["ctrl+l", "Ctrl+T", "alt+d", "ctrl+shift+n", "super+Return", "control+k"] {
+            assert!(is_shortcut(combo), "{combo}");
+        }
+        for combo in ["Return", "shift+Tab", "a", "ctrl", "F6"] {
+            assert!(!is_shortcut(combo), "{combo}");
+        }
     }
 
     #[test]

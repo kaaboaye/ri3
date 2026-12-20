@@ -1350,6 +1350,7 @@ impl ElementsOpts {
     }
 }
 
+#[derive(Clone)]
 struct NodeData {
     bus: String,
     path: String,
@@ -1620,6 +1621,12 @@ impl Visit {
 /// read first, the others in the second pass. So a heading on the screen at the end of a long article is found within
 /// the bounds of a walk, which the article's start, its table of contents and the first 256 paragraphs of one
 /// container used up before (round 4: `truncated`, not found). Apps that show all they have (GTK) are walked as before.
+///
+/// A node's own `showing` does not say that nothing in it is on the screen: Chromium takes it from the node's box, and
+/// what overflows a box is drawn outside it. On Wikipedia the page's whole content is in a box as high as the window at
+/// the top of the page, which is not shown while its content, scrolled to its end, is (round 6: the heading at the end
+/// was not found). So a node that is not shown, unless it lies below or right of the screen (where what overflows it
+/// goes too), is looked into first: one with a shown child is walked at once ([`ScreenFirst::peek`]).
 struct ScreenFirst {
     stack: Vec<Visit>,
     later: std::collections::VecDeque<Visit>,
@@ -1633,7 +1640,13 @@ struct ScreenFirst {
     deep: bool,
     include_hidden: bool,
     max_depth: usize,
+    /// Children of nodes that are not shown still to be looked at for one that is (see [`ScreenFirst::peek`]).
+    peeks: usize,
 }
+
+/// Of a node that is not shown, at most so many children are looked at for one that is, and so many in a walk.
+const PEEK_CHILDREN: usize = 32;
+const PEEK_BUDGET: usize = 600;
 
 impl ScreenFirst {
     fn new(root: Visit, include_hidden: bool, max_depth: usize) -> ScreenFirst {
@@ -1647,7 +1660,35 @@ impl ScreenFirst {
             deep: false,
             include_hidden,
             max_depth,
+            peeks: PEEK_BUDGET,
         }
+    }
+
+    /// Whether a node that is not shown has a child that is, so that what is in it is on the screen although its own box
+    /// is not (see [`ScreenFirst`]). Not looked into: a node whose box lies below or right of `window`'s part of the
+    /// screen, as what overflows a box goes down and right, nor any once the walk's budget for that is spent.
+    async fn peek(&mut self, a11y: &SessionA11y, window: &WindowInfo, visit: &Visit) -> bool {
+        if self.peeks == 0 || visit.depth >= self.max_depth {
+            return false;
+        }
+        let rect = a11y.get_extents(&visit.bus, &visit.path).await.and_then(|ext| a11y.map_rect(window, visit.place, ext));
+        if let Some([x, y, w, h]) = rect
+            && w > 0
+            && h > 0
+            && (y >= a11y.screen.1 || x >= a11y.screen.0)
+        {
+            return false;
+        }
+        let limit = PEEK_CHILDREN.min(self.peeks);
+        for (bus, path) in a11y.get_children_capped(&visit.bus, &visit.path, limit).await.list {
+            self.peeks = self.peeks.saturating_sub(1);
+            self.visited += 1;
+            let states = a11y.get_states(&bus, &path).await;
+            if !states.is_defunct() && Visit::shown(states) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether nodes are left that were not looked at.
@@ -1656,7 +1697,7 @@ impl ScreenFirst {
     }
 
     /// The next node to look at, with its states; `None` once the walk is through.
-    async fn next(&mut self, a11y: &SessionA11y) -> Option<(Visit, StateSet)> {
+    async fn next(&mut self, a11y: &SessionA11y, window: &WindowInfo) -> Option<(Visit, StateSet)> {
         loop {
             let visit = match self.stack.pop() {
                 Some(visit) => visit,
@@ -1683,7 +1724,7 @@ impl ScreenFirst {
             if states.is_defunct() || (!self.include_hidden && visit.depth > 0 && !states.is_visible()) {
                 continue;
             }
-            if !self.second && visit.depth > 0 && !Visit::shown(states) {
+            if !self.second && visit.depth > 0 && !Visit::shown(states) && !self.peek(a11y, window, &visit).await {
                 self.later.push_back(Visit { states: Some(states), ..visit });
                 continue;
             }
@@ -1853,7 +1894,7 @@ async fn walk_flat(
             walk.truncated |= walker.unfinished();
             break;
         }
-        let Some((visit, states)) = walker.next(a11y).await else { break };
+        let Some((visit, states)) = walker.next(a11y, window).await else { break };
         walk.visited = walker.visited;
         match worth_reading(a11y, &visit, opts.role.as_deref()).await {
             None => continue,
@@ -1917,7 +1958,7 @@ async fn walk_tree(
             walk.truncated |= walker.unfinished();
             break;
         }
-        let Some((visit, _)) = walker.next(a11y).await else { break };
+        let Some((visit, _)) = walker.next(a11y, window).await else { break };
         walk.visited = walker.visited;
         match worth_reading(a11y, &visit, opts.role.as_deref()).await {
             None => continue,
@@ -2069,7 +2110,7 @@ async fn find_matching(
     type Rank = ((u8, u8, bool), Vec<u32>);
     let mut matches: Vec<(Rank, NodeData)> = Vec::new();
     while walker.visited < MAX_VISITED && matches.len() < 100 && !a11y.is_expired() {
-        let Some((visit, states)) = walker.next(a11y).await else { break };
+        let Some((visit, states)) = walker.next(a11y, window).await else { break };
         match worth_reading(a11y, &visit, search.role).await {
             None => continue,
             Some(false) => {
@@ -2136,11 +2177,140 @@ fn center_on_screen(rect: Option<[i32; 4]>, screen: (i32, i32)) -> Option<[i32; 
     ((0..screen.0).contains(&cx) && (0..screen.1).contains(&cy)).then_some([cx, cy])
 }
 
+/// How long a focus asked for may take to show in the tree (a browser's renderer answers through its browser process).
+const FOCUS_CONFIRM: Duration = Duration::from_millis(1000);
+const FOCUS_POLL: Duration = Duration::from_millis(15);
+
+/// Whether `states` say an element can be used: enabled or sensitive.
+fn usable(states: StateSet) -> bool {
+    states.has(STATE_ENABLED) || states.has(STATE_SENSITIVE)
+}
+
+/// Whether an element is disabled (`<input disabled>`, an insensitive GTK entry, a `<fieldset disabled>` around it):
+/// it is neither enabled nor sensitive, where one of its ancestors says it is, so the toolkit tells those states at all.
+/// Not one that is read-only, which Chromium does not call enabled either, but which takes the focus.
+async fn is_disabled(a11y: &SessionA11y, node: &NodeData) -> bool {
+    if usable(node.states) || node.states.has(STATE_READ_ONLY) {
+        return false;
+    }
+    let (mut bus, mut path) = (node.bus.clone(), node.path.clone());
+    for _ in 0..MAX_DEPTH_LIMIT {
+        let Some((pbus, ppath)) = a11y.get_parent(&bus, &path).await else { return false };
+        if ppath == REGISTRY_ROOT || a11y.is_expired() {
+            return false;
+        }
+        if usable(a11y.get_states(&pbus, &ppath).await) {
+            return true;
+        }
+        (bus, path) = (pbus, ppath);
+    }
+    false
+}
+
+/// Refuses an element that is disabled with the code `disabled`: acting on it would do nothing, and keys meant for it
+/// would go to whatever still has the focus (round 6: `set_text` on a disabled field replaced the text of the field
+/// before it).
+async fn refuse_disabled(a11y: &SessionA11y, window: &WindowInfo, node: &NodeData, what: &str) -> Result<(), Failure> {
+    if !is_disabled(a11y, node).await {
+        return Ok(());
+    }
+    let element = if a11y.guards_of(window).is_empty() && !node.name.is_empty() {
+        format!("the {} {:?}", node.role, node.name)
+    } else {
+        format!("the {}", node.role)
+    };
+    Err(Failure::new("disabled", format!("{element} is disabled; {what}")))
+}
+
+/// Whether the element, or one of what it holds (GTK 4's entry has its text inside), has the keyboard focus now.
+async fn holds_focus(a11y: &SessionA11y, node: &NodeData) -> bool {
+    if a11y.get_states(&node.bus, &node.path).await.is_focused() {
+        return true;
+    }
+    // A few levels and nodes: a compound control, not a whole page.
+    let mut level = vec![(node.bus.clone(), node.path.clone())];
+    let mut looked = 0usize;
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for (bus, path) in &level {
+            for (cbus, cpath) in a11y.get_children_capped(bus, path, 16).await.list {
+                looked += 1;
+                if looked > 48 || a11y.is_expired() {
+                    return false;
+                }
+                if a11y.get_states(&cbus, &cpath).await.is_focused() {
+                    return true;
+                }
+                next.push((cbus, cpath));
+            }
+        }
+        level = next;
+    }
+    false
+}
+
+/// Moves the keyboard focus to `node` (AT-SPI `GrabFocus`, else a click at its middle) and waits until the tree shows
+/// it there. Nothing that types may follow without that: keys would go to whatever has the focus instead (a field
+/// before it). Fails with `disabled`, `not_focusable` (it cannot take the focus) or `focus_unconfirmed`, after which
+/// no key was sent; `what` says what was not done. Gives how the focus was moved.
+async fn focus_confirmed(
+    a11y: &mut SessionA11y,
+    session: &str,
+    params: &Value,
+    window: &WindowInfo,
+    node: &NodeData,
+    what: &str,
+) -> Result<&'static str, Failure> {
+    refuse_disabled(a11y, window, node, what).await?;
+    if holds_focus(a11y, node).await {
+        return Ok("none");
+    }
+    let grabbed = node.interfaces.iter().any(|i| i == IFACE_COMPONENT)
+        && a11y.grab_focus(&node.bus, &node.path).await.unwrap_or(false);
+    let method = if grabbed {
+        "grab_focus"
+    } else {
+        let Some(coord) = center_on_screen(node.rect, a11y.screen) else {
+            return Err(Failure::new(
+                "not_focusable",
+                format!("the {} cannot take the focus through accessibility and is not on the screen to be clicked; {what}", node.role),
+            ));
+        };
+        let click = to_session(session, pinned_input(params, window, json!({ "action": "left_click", "coordinate": coord })))?;
+        if click["success"] != true {
+            let code = click["code"].as_str().map_or("failed", static_code);
+            return Err(Failure::new(code, click["error"].as_str().unwrap_or("the click failed").to_string()));
+        }
+        "click"
+    };
+    let until = Instant::now() + FOCUS_CONFIRM;
+    a11y.deadline = a11y.deadline.max(until + Duration::from_millis(500));
+    loop {
+        if holds_focus(a11y, node).await {
+            return Ok(method);
+        }
+        if Instant::now() >= until {
+            break;
+        }
+        std::thread::sleep(FOCUS_POLL);
+    }
+    let states = a11y.get_states(&node.bus, &node.path).await;
+    refuse_disabled(a11y, window, &NodeData { states, ..node.clone() }, what).await?;
+    if !states.has(STATE_FOCUSABLE) && !states.is_editable() {
+        return Err(Failure::new("not_focusable", format!("the {} did not take the focus (it is not focusable); {what}", node.role)));
+    }
+    Err(Failure::new(
+        "focus_unconfirmed",
+        format!("the {} did not show the focus within {} s after {method}; {what}", node.role, FOCUS_CONFIRM.as_secs_f64()),
+    ))
+}
+
 /// Clicks an element by AT-SPI `DoAction`, falling back to clicking the center of its bounding rectangle.
 pub fn click_element(session: &str, params: &Value) -> Reply {
     zbus::block_on(async {
         let mut a11y = SessionA11y::connect(session, true).await?;
         let (window, node) = resolve_element(&mut a11y, params, Prefer::Interactive, Access::Write).await?;
+        refuse_disabled(&a11y, &window, &node, "nothing was clicked").await?;
         let tainted = !a11y.guards_of(&window).is_empty();
         let summary = if tainted {
             json!({ "id": node.id, "role": node.role, "rect": node.rect })
@@ -2169,41 +2339,15 @@ pub fn click_element(session: &str, params: &Value) -> Reply {
     })
 }
 
-/// Focuses an element via AT-SPI `Component.GrabFocus`, falling back to clicking its center.
+/// Focuses an element via AT-SPI `Component.GrabFocus`, falling back to clicking its center, and succeeds only once the
+/// tree shows the focus on it (see [`focus_confirmed`]).
 pub fn focus_element(session: &str, params: &Value) -> Reply {
     zbus::block_on(async {
         let mut a11y = SessionA11y::connect(session, true).await?;
         let (window, node) = resolve_element(&mut a11y, params, Prefer::Interactive, Access::Write).await?;
-        let tainted = !a11y.guards_of(&window).is_empty();
-        let summary = if tainted {
-            json!({ "id": node.id, "role": node.role, "rect": node.rect })
-        } else {
-            json!({ "id": node.id, "role": node.role, "name": node.name, "rect": node.rect })
-        };
-
-        if node.interfaces.iter().any(|i| i == IFACE_COMPONENT)
-            && let Ok(true) = a11y.grab_focus(&node.bus, &node.path).await
-        {
-            for _ in 0..10 {
-                if a11y.get_states(&node.bus, &node.path).await.is_focused() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            return Ok(json!({ "success": true, "method": "grab_focus", "element": summary }));
-        }
-
-        let Some(coord) = center_on_screen(node.rect, a11y.screen) else {
-            return Err(Failure::new(
-                "failed",
-                "element cannot grab focus and has no on-screen bounding box to click",
-            ));
-        };
-        let click = to_session(session, pinned_input(params, &window, json!({ "action": "left_click", "coordinate": coord })))?;
-        if click["success"] != true {
-            return Ok(click);
-        }
-        Ok(json!({ "success": true, "method": "click", "coordinate": coord, "element": summary }))
+        let summary = summary(&a11y, &window, &node);
+        let method = focus_confirmed(&mut a11y, session, params, &window, &node, "the focus was not moved there").await?;
+        Ok(json!({ "success": true, "method": method, "element": summary }))
     })
 }
 
@@ -2233,6 +2377,7 @@ pub fn set_text(session: &str, params: &Value) -> Reply {
         if !is_editable {
             return Err(Failure::new("not_editable", format!("element ({}) is not an editable text field", node.role)));
         }
+        refuse_disabled(&a11y, &window, &node, "nothing was typed").await?;
         // The name is the page's text, which may show a secret typed into it.
         let tainted = !a11y.guards_of(&window).is_empty();
         let summary = if tainted {
@@ -2245,25 +2390,9 @@ pub fn set_text(session: &str, params: &Value) -> Reply {
             return Ok(json!({ "success": true, "method": "editable_text", "element": summary }));
         }
 
-        // Fallback for toolkits without EditableText (such as Chromium web inputs): focus, wait until focused,
-        // select all, clear, and type.
-        let focused = node.interfaces.iter().any(|i| i == IFACE_COMPONENT)
-            && a11y.grab_focus(&node.bus, &node.path).await.unwrap_or(false);
-        if !focused {
-            let Some(coord) = center_on_screen(node.rect, a11y.screen) else {
-                return Err(Failure::new("failed", "cannot focus editable element"));
-            };
-            let click = to_session(session, pinned_input(params, &window, json!({ "action": "left_click", "coordinate": coord })))?;
-            if click["success"] != true {
-                return Ok(click);
-            }
-        }
-        for _ in 0..10 {
-            if a11y.get_states(&node.bus, &node.path).await.is_focused() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        // Fallback for toolkits without EditableText (such as Chromium web inputs): focus, and only once the tree shows
+        // it on the field, select all, clear, and type.
+        focus_confirmed(&mut a11y, session, params, &window, &node, "nothing was typed").await?;
         // Only into the element's window: ctrl+a and BackSpace in another one would clear what that shows.
         let select_all = to_session(session, json!({ "action": "key", "text": "ctrl+a", "target_window": window.id }))?;
         if select_all["success"] != true {
@@ -2529,7 +2658,7 @@ async fn find_first_matching(
             cut |= walker.unfinished();
             break;
         }
-        let Some((visit, states)) = walker.next(a11y).await else { break };
+        let Some((visit, states)) = walker.next(a11y, window).await else { break };
         match worth_reading(a11y, &visit, role).await {
             None => {
                 cut |= !states.is_defunct();
@@ -2964,14 +3093,24 @@ pub fn confirm_browser_typed(
 ///
 /// Honest where the wait saw the end of the input, not a moment on the way: a renderer takes its input in order, and
 /// its accessibility tree is what it made of it, so a value only the last key leads to is there only once it took that
-/// key. What the agent waited for is its word, and the guide asks for what the last key does. Of the waits that count:
+/// key. What the agent waited for is its word, and the guide asks for what the last key does. Of the waits that count,
+/// only where what they waited for was not so at their first look and came while they waited: a value, a state or an
+/// element that was there before (another field the keys did not change, a counter whose length was 5 before as after,
+/// a button that is always enabled) says nothing about the keys (round 6: `settled` at 427 of 5000 keys):
 /// - `wait_for_value` with `equals` or `length`: one exact value. `contains`, `min_length`, `non_empty` and `not_equals`
 ///   hold on the way too (`K1` is in `K12`), and do not count.
-/// - `wait_for_state` and `wait_for_element` (also `absent`) only where what they waited for was not so at their first
-///   look and came while they waited: a state or an element that was there before (a button that is always enabled)
-///   says nothing about the keys.
+/// - `wait_for_state` and `wait_for_element` (also `absent`).
+///
+/// With `confirm_renderer: true` the agent says that what it waits for is the final result, and any of them confirms
+/// once it holds, also at the first look.
 fn confirm_renderer(session: &str, window: &WindowInfo) {
     let _ = to_session(session, json!({ "action": "renderer_confirmed", "window": window.id }));
+}
+
+/// Whether a wait whose condition holds now confirms the renderer (see [`confirm_renderer`]): it did not at the first
+/// look, or the agent says it is the final result. `counts`: the kind of condition counts at all.
+fn confirms(params: &Value, counts: bool, held_at_first_look: bool) -> bool {
+    params["confirm_renderer"] == true || (counts && !held_at_first_look)
 }
 
 /// Waits until an AT-SPI element matching `id` or `role`/`name` exists in the focused (or specified) window, or with
@@ -3079,16 +3218,16 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
             };
 
             let held = if absent { found.is_none() && complete } else { found.is_some() };
-            let changed = !*first_look.get_or_insert(held);
+            let confirmed = confirms(params, true, *first_look.get_or_insert(held));
             match found {
                 None if absent && complete => {
-                    if changed {
+                    if confirmed {
                         confirm_renderer(session, &window);
                     }
                     return Ok(gone(started));
                 }
                 Some((win, node)) if !absent => {
-                    if changed {
+                    if confirmed {
                         confirm_renderer(session, &win);
                     }
                     a11y.refresh(session)?;
@@ -3117,14 +3256,24 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
                     name.as_deref().unwrap_or("*"),
                 );
                 let message = match (absent, complete) {
-                    (false, _) => format!("no matching element appeared within {timeout_s} s {what}"),
+                    (false, true) => format!("no matching element appeared within {timeout_s} s {what}"),
+                    (false, false) => format!(
+                        "no matching element was found within {timeout_s} s {what}, but the accessibility tree was not \
+                         searched in full (too large, or it did not answer), so there may be one"
+                    ),
                     (true, true) => format!("a matching element is still there after {timeout_s} s {what}"),
                     (true, false) => format!(
                         "could not tell within {timeout_s} s that no matching element is left {what}: the accessibility \
                          tree did not answer in full"
                     ),
                 };
-                return Err(Failure::new("timeout", message));
+                // Whether the answer is known: `if` in a batch tells a condition that is false from one it could not
+                // check (`tree_incomplete`).
+                let mut reply = Failure::new("timeout", message).reply();
+                if !complete {
+                    reply["tree_incomplete"] = json!(true);
+                }
+                return Ok(reply);
             }
             let sleep_for = WAIT_POLL.min(overall_deadline.saturating_duration_since(Instant::now()));
             if !sleep_for.is_zero() {
@@ -3155,6 +3304,8 @@ pub fn wait_for_value(session: &str, params: &Value) -> Reply {
         let overall_deadline = started + Duration::from_secs_f64(timeout_s);
         let mut a11y = SessionA11y::connect(session, false).await?;
         let mut last_len: Option<(WindowInfo, usize)> = None;
+        // Whether the value matched at the first look (see `confirm_renderer`).
+        let mut first_look: Option<bool> = None;
 
         loop {
             let now = Instant::now();
@@ -3186,11 +3337,13 @@ pub fn wait_for_value(session: &str, params: &Value) -> Reply {
                     return Err(Failure::new("secret_protected", "cannot inspect the value or text of a password field"));
                 }
                 let (text, len) = read_element_value(&a11y, &node, cond.needs_full_text()).await;
-                if cond.matches(&text, len) {
+                let matched = cond.matches(&text, len);
+                let held_at_first = *first_look.get_or_insert(matched);
+                if matched {
                     a11y.refresh(session)?;
                     a11y.deadline = Instant::now() + VERIFY_DEADLINE;
                     check_pages_gone(&mut a11y, session, &win).await?;
-                    if cond.is_exact() {
+                    if confirms(params, cond.is_exact(), held_at_first) {
                         confirm_renderer(session, &win);
                     }
                     let serials: Vec<u64> = a11y.guards_of(&win).iter().map(|g| g.serial).collect();
@@ -3219,6 +3372,8 @@ pub fn wait_for_value(session: &str, params: &Value) -> Reply {
                     return Ok(reply);
                 }
                 last_len = Some((win, len));
+            } else {
+                first_look.get_or_insert(false);
             }
 
             if Instant::now() >= overall_deadline {
@@ -3307,11 +3462,11 @@ pub fn wait_for_state(session: &str, params: &Value) -> Reply {
                 Err(_) => None,
             };
             let held = resolved.as_ref().is_some_and(|(_, node)| node.states.has(bit) == wanted);
-            let changed = !*first_look.get_or_insert(held);
+            let confirmed = confirms(params, true, *first_look.get_or_insert(held));
             if let Some((window, node)) = resolved {
                 check_pages_gone(&mut a11y, session, &window).await?;
                 if node.states.has(bit) == wanted {
-                    if changed {
+                    if confirmed {
                         confirm_renderer(session, &window);
                     }
                     return Ok(json!({
@@ -3424,6 +3579,7 @@ pub fn select_option(session: &str, params: &Value) -> Reply {
     zbus::block_on(async {
         let mut a11y = SessionA11y::connect(session, true).await?;
         let (window, node) = resolve_element(&mut a11y, params, Prefer::Choice, Access::Write).await?;
+        refuse_disabled(&a11y, &window, &node, "nothing was chosen").await?;
         let options = list_options(&a11y, &node.bus, &node.path).await;
         let tainted = !a11y.guards_of(&window).is_empty();
         let pick = match (&wanted_name, wanted_index) {
@@ -3610,8 +3766,10 @@ fn pick_unique_frame(candidates: &[FrameCandidate]) -> Result<Option<(String, St
 
 /// Binds a window (a secret goes into, or a pinned batch acts in) to one of the live AT-SPI frames `(bus, path, name)`
 /// of its process: only if no other window of that process in the session has the same title, and exactly one frame
-/// has that title as its name. Two browser windows of one process with the same title, or a frame whose name could not
-/// be read, are refused rather than guessed. `None`: the process has no frames, so no accessibility tree to check.
+/// has that title as its name; where none has, the one frame named like it with something added ([`named_like`]: an
+/// Incognito window's), among those named like none of the process's windows, and that no other of them is named like
+/// as closely. Two browser windows of one process with the same title, or a frame whose name could not be read, are
+/// refused rather than guessed. `None`: the process has no frames, so no accessibility tree to check.
 ///
 /// A window without a title only with `untitled`, and only if it is the one untitled window of its process and exactly
 /// one frame is left once those named like its other windows are set aside: GTK's questions have no title, and the
@@ -3637,15 +3795,66 @@ fn bind_frame(
         return Err(ambiguous());
     }
     let named = |name: &str| if title.is_empty() { name.is_empty() || !titles.contains(&name) } else { name == title };
-    let mut named: Vec<(String, String)> = frames
-        .into_iter()
+    let mut named: Vec<(String, String, String)> = frames
+        .iter()
         .filter(|(_, _, name)| name.as_deref().is_some_and(named))
-        .map(|(b, p, _)| (b, p))
+        .map(|(b, p, n)| (b.clone(), p.clone(), n.clone().unwrap_or_default()))
         .collect();
     match named.len() {
-        1 => Ok(named.pop()),
-        _ => Err(ambiguous()),
+        1 => return Ok(named.pop().map(|(b, p, _)| (b, p))),
+        0 if !title.is_empty() => {}
+        _ => return Err(ambiguous()),
     }
+    // Named like it with more (see `named_like`): only among the frames named like none of the process's windows, and
+    // only the one frame that is so for this window and for none of those other windows more closely or as closely.
+    let others: Vec<&str> = titles
+        .iter()
+        .copied()
+        .filter(|t| !t.is_empty() && *t != title && !frames.iter().any(|(_, _, n)| n.as_deref() == Some(*t)))
+        .collect();
+    let left: Vec<(&str, &str, &str)> = frames
+        .iter()
+        .filter_map(|(b, p, n)| Some((b.as_str(), p.as_str(), n.as_deref()?)))
+        .filter(|(_, _, n)| !titles.contains(n))
+        .collect();
+    for closeness in [Likeness::Annotated, Likeness::Words] {
+        let close = |name: &str, title: &str| named_like(name, title).is_some_and(|l| l <= closeness);
+        let found: Vec<&(&str, &str, &str)> = left.iter().filter(|(_, _, n)| close(n, title)).collect();
+        match found.as_slice() {
+            [] => continue,
+            [(b, p, n)] if !others.iter().any(|t| close(n, t)) => return Ok(Some((b.to_string(), p.to_string()))),
+            _ => return Err(ambiguous()),
+        }
+    }
+    Err(ambiguous())
+}
+
+/// How a frame's name is like a window's title beyond being the same, closest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Likeness {
+    /// The title and something after it: Chromium names the frame of an Incognito window "TITLE (Incognito)", of a
+    /// guest's "TITLE (Guest)", in the language of the browser.
+    Annotated,
+    /// The title's words in order among more, from its first word on: Chromium names a frame after the tab with what it
+    /// does besides ("Song - Audio playing - Chromium" for "Song - Chromium").
+    Words,
+}
+
+/// Whether, and how closely, an AT-SPI frame named `name` is named like the window `title` with something added (see
+/// [`Likeness`]); `None` where it is not, or is the same.
+fn named_like(name: &str, title: &str) -> Option<Likeness> {
+    if title.trim().is_empty() || name == title {
+        return None;
+    }
+    if name.strip_prefix(title).is_some_and(|rest| rest.starts_with(char::is_whitespace)) {
+        return Some(Likeness::Annotated);
+    }
+    let (name, title): (Vec<&str>, Vec<&str>) = (name.split_whitespace().collect(), title.split_whitespace().collect());
+    if name.len() <= title.len() || name.first() != title.first() {
+        return None;
+    }
+    let mut words = name.iter();
+    title.iter().all(|t| words.any(|n| n == t)).then_some(Likeness::Words)
 }
 
 /// Strictly matches a confirmed AT-SPI window frame `(pid, title)` to a unique session window.
@@ -4006,6 +4215,118 @@ pub fn verify_non_browser_window_a11y(session: &str, window_id: u64, expect_pass
     })
 }
 
+/// Whether a text field's `text` shows `typed`: it is in it, or, where the field formats what it takes (a phone number
+/// `(123) 456-7890` from `1234567890`), its letters and digits are, in the same order.
+fn shows_typed(text: &str, typed: &str) -> bool {
+    if text.contains(typed) {
+        return true;
+    }
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let wanted = plain(typed);
+    !wanted.is_empty() && plain(text).contains(&wanted)
+}
+
+/// The element with the keyboard focus in a browser's window: one of its own controls (the address bar) before one in
+/// its page, as the page keeps the state `focused` on its field while the address bar has the focus.
+async fn browser_focus(a11y: &SessionA11y, bus: &str, path: &str) -> Option<(String, String)> {
+    let mut stack = vec![(bus.to_string(), path.to_string(), 0usize)];
+    let mut documents = Vec::new();
+    let mut visited = 0usize;
+    while let Some((bus, path, depth)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_VISITED || depth > MAX_DEPTH_LIMIT || a11y.is_expired() {
+            return None;
+        }
+        let states = a11y.get_states(&bus, &path).await;
+        if states.is_defunct() || (depth > 0 && !states.is_visible()) {
+            continue;
+        }
+        if depth > 0 && states.is_focused() {
+            return Some((bus, path));
+        }
+        if a11y.get_role_name(&bus, &path).await.is_some_and(|r| is_document_role(&r)) {
+            documents.push((bus, path));
+            continue;
+        }
+        for (cbus, cpath) in a11y.get_children(&bus, &path).await.into_iter().rev() {
+            stack.push((cbus, cpath, depth + 1));
+        }
+    }
+    for (dbus, dpath) in documents {
+        let mut seen = HashSet::new();
+        let mut visited = 0usize;
+        if let Some(found) = find_focused_node(a11y, &dbus, &dpath, 1, &mut visited, &mut seen).await {
+            return Some(found);
+        }
+        if a11y.get_states(&dbus, &dpath).await.is_focused() {
+            return Some((dbus, dpath));
+        }
+    }
+    None
+}
+
+/// Before Return right after typing into a browser (see `actions::submit_guard`): waits until the text field with the
+/// focus shows `typed`, at most `patience`. Fails with `text_unconfirmed` if it does not: the keys went elsewhere, and
+/// Return would submit what the field has. Does not look (and does not fail) where the focus is not in a text field
+/// (keys a page takes itself), in a password field, in a window a secret was typed into, or without an accessibility tree.
+pub fn browser_field_shows(session: &str, typed: &str, patience: Duration) -> Result<(), Failure> {
+    zbus::block_on(async {
+        let Ok(mut a11y) = SessionA11y::connect_with_budget(session, false, patience + VERIFY_DEADLINE, CALL_TIMEOUT).await
+        else {
+            return Ok(());
+        };
+        let Some(window) = a11y.windows.iter().find(|w| w.focused).cloned() else { return Ok(()) };
+        if !crate::domain::is_browser_app_id(window.app_id.as_deref())
+            || !a11y.guards_of(&window).is_empty()
+            || !guards_of(&a11y.retired, &a11y.windows, window.id).is_empty()
+        {
+            return Ok(());
+        }
+        let Ok(Some((fbus, fpath, _))) = a11y.frame_for_window(&window).await else { return Ok(()) };
+        let until = Instant::now() + patience;
+        // A field that gets the focus a moment later (the address bar after Ctrl+L) counts too.
+        let field_grace = Instant::now() + Duration::from_millis(150);
+        let mut seen_field = false;
+        loop {
+            if let Some((bus, path)) = browser_focus(&a11y, &fbus, &fpath).await {
+                let role = a11y.get_role_name(&bus, &path).await.unwrap_or_default();
+                if role == "password text" {
+                    return Ok(());
+                }
+                let states = a11y.get_states(&bus, &path).await;
+                let ifaces = a11y.get_interfaces(&bus, &path).await;
+                let field = (states.is_editable() || is_editable_role(&role)) && ifaces.iter().any(|i| i == IFACE_TEXT);
+                if field {
+                    seen_field = true;
+                    let count = a11y.get_character_count(&bus, &path).await.unwrap_or(0).clamp(0, MAX_REPLY as i32);
+                    let text: String =
+                        a11y.call(&bus, &path, IFACE_TEXT, "GetText", &(0i32, count)).await.unwrap_or_default();
+                    if shows_typed(&text.replace('\u{fffc}', ""), typed) {
+                        return Ok(());
+                    }
+                }
+            }
+            let now = Instant::now();
+            if (!seen_field && now >= field_grace) || now >= until {
+                break;
+            }
+            std::thread::sleep(WAIT_POLL);
+        }
+        if !seen_field {
+            return Ok(());
+        }
+        Err(Failure::new(
+            "text_unconfirmed",
+            format!(
+                "Return was not pressed: the browser's text field with the focus did not show what was typed within {} s, \
+                 so the keys went elsewhere (after a shortcut like Ctrl+L, maybe into the page) or the field changed \
+                 them; look with elements or a screenshot, type it again, or wait for it with wait_for_value",
+                patience.as_secs_f64()
+            ),
+        ))
+    })
+}
+
 const SECRET_PROTECTED: &str = "the window a secret was typed into may still show it, so its text is not given out, and \
     pictures cover it. That ends once its page was replaced by another one (not only changed), or the window closed; \
     else use unlock_screenshots when you are sure the secret is not shown";
@@ -4316,6 +4637,13 @@ fn static_code(code: &str) -> &'static str {
         "not_focused" => "not_focused",
         "secret_protected" => "secret_protected",
         "ambiguous_window" => "ambiguous_window",
+        "window_gone" => "window_gone",
+        "not_responding" => "not_responding",
+        "session_stopping" => "session_stopping",
+        "disabled" => "disabled",
+        "not_focusable" => "not_focusable",
+        "focus_unconfirmed" => "focus_unconfirmed",
+        "text_unconfirmed" => "text_unconfirmed",
         _ => "failed",
     }
 }
@@ -4566,6 +4894,92 @@ mod tests {
         // The same title in another process does not count.
         let others = [window(1, 100, "Login - Chromium"), window(2, 200, "Login - Chromium")];
         assert_eq!(bound(&others, vec![frame("/f1", Some("Login - Chromium"))]).unwrap(), Some((":1.5".into(), "/f1".into())));
+    }
+
+    #[test]
+    fn a_field_shows_what_was_typed_also_formatted() {
+        assert!(shows_typed("https://example.com/", "https://example.com/"));
+        assert!(shows_typed("example.com/path", "example.com"), "the address bar completes it");
+        assert!(shows_typed("(123) 456-7890", "1234567890"), "a field that formats a phone number");
+        assert!(shows_typed("ABC", "abc"), "one that makes it upper case");
+        assert!(!shows_typed("data:text/html,<title>Text</title>", "https://example.com/"), "the old address");
+        assert!(!shows_typed("", "abc"));
+        assert!(!shows_typed("+-", "*/"), "without letters or digits only as it is");
+    }
+
+    #[test]
+    fn only_a_wait_that_saw_the_change_confirms_the_renderer() {
+        // equals on another field, or length 5 from 13000 to 18000: held at the first look, so nothing is confirmed.
+        assert!(!confirms(&json!({}), true, true));
+        // The counter reached 5000 while it waited.
+        assert!(confirms(&json!({}), true, false));
+        // contains and min_length hold on the way.
+        assert!(!confirms(&json!({}), false, false));
+        // The agent says it is the final result.
+        assert!(confirms(&json!({ "confirm_renderer": true }), true, true));
+        assert!(confirms(&json!({ "confirm_renderer": true }), false, true));
+        assert!(!confirms(&json!({ "confirm_renderer": false }), true, true));
+    }
+
+    #[test]
+    fn frames_named_with_more_than_the_title_bind_only_beyond_doubt() {
+        let window = |id: u64, pid: u32, title: &str, parent: Option<u64>| WindowInfo {
+            id,
+            app_id: Some("chromium".into()),
+            title: Some(title.into()),
+            pid: Some(pid),
+            focused: id == 1,
+            transient_for: parent,
+            surface_origin: (0.0, 0.0),
+        };
+        let frame = |path: &str, name: &str| (":1.5".to_string(), path.to_string(), Some(name.to_string()));
+        let bound = |windows: &[WindowInfo], at: usize, frames| bind_frame(windows, &windows[at], frames, false);
+        let at = |path: &str| Some((":1.5".to_string(), path.to_string()));
+
+        // Astra's Incognito window: the compositor has its title, AT-SPI adds "(Incognito)"; also translated.
+        let one = [window(1, 100, "ri3 · Text - Chromium", None)];
+        assert_eq!(bound(&one, 0, vec![frame("/f1", "ri3 · Text - Chromium (Incognito)")]).unwrap(), at("/f1"));
+        assert_eq!(bound(&one, 0, vec![frame("/f1", "ri3 · Text - Chromium (tryb incognito)")]).unwrap(), at("/f1"));
+        // A tab that plays sound: its state in the middle of the name.
+        let song = [window(1, 100, "Song - Chromium", None)];
+        assert_eq!(bound(&song, 0, vec![frame("/f1", "Song - Audio playing - Chromium")]).unwrap(), at("/f1"));
+        // Not a frame that only shares words, nor one that starts otherwise.
+        assert_eq!(bound(&one, 0, vec![frame("/f1", "Other - ri3 · Text - Chromium")]).unwrap_err().code, "ambiguous_window");
+        assert_eq!(bound(&one, 0, vec![frame("/f1", "ri3 · Text")]).unwrap_err().code, "ambiguous_window");
+        // Two such frames: refused.
+        let two = vec![frame("/f1", "ri3 · Text - Chromium (Incognito)"), frame("/f2", "ri3 · Text - Chromium (Guest)")];
+        assert_eq!(bound(&one, 0, two).unwrap_err().code, "ambiguous_window");
+        // An exact name comes first, also beside a frame named with more.
+        let both = vec![frame("/f1", "ri3 · Text - Chromium (Incognito)"), frame("/f2", "ri3 · Text - Chromium")];
+        assert_eq!(bound(&one, 0, both).unwrap(), at("/f2"));
+
+        // Two Incognito windows whose titles' words are in each other's names: each binds to its own.
+        let pair = [window(1, 100, "Text - Chromium", None), window(2, 100, "Text 2 - Chromium", None)];
+        let frames = || vec![frame("/f1", "Text - Chromium (Incognito)"), frame("/f2", "Text 2 - Chromium (Incognito)")];
+        assert_eq!(bound(&pair, 0, frames()).unwrap(), at("/f1"));
+        assert_eq!(bound(&pair, 1, frames()).unwrap(), at("/f2"));
+        // An Incognito window beside an ordinary one of the same browser.
+        let mixed = vec![frame("/f1", "Text - Chromium"), frame("/f2", "Text 2 - Chromium (Incognito)")];
+        assert_eq!(bound(&pair, 1, mixed.clone()).unwrap(), at("/f2"));
+        assert_eq!(bound(&pair, 0, mixed).unwrap(), at("/f1"));
+        // Only the other window's frame is there (its own is not yet): refused, not the other's taken.
+        assert_eq!(bound(&pair, 1, vec![frame("/f1", "Text - Chromium (Incognito)")]).unwrap_err().code, "ambiguous_window");
+        assert_eq!(bound(&pair, 0, vec![frame("/f2", "Text 2 - Chromium (Incognito)")]).unwrap_err().code, "ambiguous_window");
+        // Two windows that are named like the one frame left as closely: refused.
+        let close = [window(1, 100, "A - Chromium", None), window(2, 100, "A - Chromium (Incognito)", None)];
+        assert_eq!(bound(&close, 0, vec![frame("/f1", "A - Chromium (Incognito) (Guest)")]).unwrap_err().code, "ambiguous_window");
+
+        // Round 5 holds: a frame named like a window of the process is never another's, a dialog's included.
+        let editor = [
+            window(1, 100, "notes.txt - Editor", None),
+            window(2, 100, "untitled 2 - Editor", None),
+            window(3, 100, "Save As", Some(2)),
+        ];
+        let frames = vec![frame("/f2", "untitled 2 - Editor"), frame("/f3", "Save As")];
+        assert_eq!(bound(&editor, 0, frames).unwrap_err().code, "ambiguous_window");
+        let frames = vec![frame("/f2", "untitled 2 - Editor"), frame("/f3", "notes.txt - Editor"), frame("/f4", "Save As")];
+        assert_eq!(bound(&editor, 2, frames).unwrap(), at("/f4"));
+        assert!(!is_dialog_of(&editor, &editor[2], 1), "the Save As of another window of the process");
     }
 
     #[test]
