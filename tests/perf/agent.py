@@ -93,7 +93,8 @@ Gtk.main()
 
 PHASES = ("recv", "conn", "action", "settle", "capture", "encode", "base64", "ipc", "send")
 
-# Ten actions in the entry box, as an agent would send them in one batch.
+# Ten actions in the entry box, as an agent would send them in one batch. The click is at the GTK window's entry; in
+# Chromium (640, 20) is its tab strip, where the keys go nowhere: there `in_field` puts it on the page's field.
 TEN = [
     {"action": "left_click", "coordinate": [640, 20]},
     {"action": "key", "text": "ctrl+a"},
@@ -106,6 +107,17 @@ TEN = [
     {"action": "key", "text": "End"},
     {"action": "type", "text": "!"},
 ]
+
+
+def in_field(actions, field):
+    """`actions` with their clicks at `field`, the middle of the text field."""
+    return [dict(a, coordinate=list(field)) if a["action"] == "left_click" else a for a in actions]
+
+
+def middle(element):
+    """The middle of an element as AT-SPI tools give it (its rect in screenshot pixels)."""
+    x, y, w, h = element["rect"]
+    return [x + w // 2, y + h // 2]
 
 
 # The same in Chromium (--browser): a page with a text field at the top and dense colored text below.
@@ -302,6 +314,12 @@ def run_benchmark(args):
                 break
             time.sleep(0.05)
         time.sleep(1.0 if args.browser else 0.2)
+        # The entry box at the top of the GTK window; the page's field is below Chromium's tab strip and toolbar.
+        field = [640, 20]
+        if args.browser:
+            res, _, _ = mcp.call("wait_for_element", name="search", document=True, timeout=15)
+            field = middle(res["structuredContent"]["element"])
+        ten = in_field(TEN, field)
 
         shot_extra = {}
         if args.format:
@@ -348,13 +366,13 @@ def run_benchmark(args):
                 }
             return entry
 
-        # Focus the entry box at the top so typing/keys visibly update it.
-        mcp.call("left_click", coordinate=[640, 20])
+        # Focus the entry box so typing/keys visibly update it.
+        mcp.call("left_click", coordinate=field)
         time.sleep(0.05)
 
         cases = [
             ("windows", lambda: mcp.call("windows"), None),
-            ("left_click", lambda: mcp.call("left_click", coordinate=[640, 20]), None),
+            ("left_click", lambda: mcp.call("left_click", coordinate=field), None),
             ("key", lambda: mcp.call("key", text="Right"), None),
             (
                 "type",
@@ -365,14 +383,14 @@ def run_benchmark(args):
             ("screenshot", lambda: mcp.call("screenshot", **shot_extra), None),
             (
                 "batch(10+shot)",
-                lambda: mcp.call("batch", actions=TEN, screenshot=True, **shot_extra),
+                lambda: mcp.call("batch", actions=ten, screenshot=True, **shot_extra),
                 None,
             ),
         ]
 
         # The same batch with a picture that only waits for what the app drew for the input (older ri3-agents ignore
         # settle and wait for reactions as above).
-        cases.append(("batch(10+input)", lambda: mcp.call("batch", actions=TEN, screenshot=True, settle="input", **shot_extra), None))
+        cases.append(("batch(10+input)", lambda: mcp.call("batch", actions=ten, screenshot=True, settle="input", **shot_extra), None))
         if args.only:
             cases = [case for case in cases if case[0] in args.only.split(",")]
 
