@@ -292,14 +292,23 @@ def frames(command):
         return None
 
 
-def frames_difference(before, after):
+def asked(command):
+    """When the frames were asked for (the middle of the question), and the answer."""
+    started = time.monotonic()
+    answer = frames(command)
+    return (started + time.monotonic()) / 2, answer
+
+
+def frames_difference(before, after, share=1.0):
+    """What ri3 sent the monitors between two answers, times `share`: the part of that time the window had."""
     if not before or not after:
         return None
     outputs = {}
     for name, counts in after["outputs"].items():
         old = before["outputs"].get(name, {})
-        outputs[name] = {key: round(value - old.get(key, 0), 3) for key, value in counts.items()}
-    return {"pointer_motions": after["pointer_motions"] - before["pointer_motions"], "outputs": outputs}
+        outputs[name] = {key: round((value - old.get(key, 0)) * share, 3) for key, value in counts.items()}
+    return {"pointer_motions": round((after["pointer_motions"] - before["pointer_motions"]) * share, 3),
+            "outputs": outputs}
 
 
 def trace_start(pids, names):
@@ -416,8 +425,14 @@ def main():
         tracer = None
         if plan.get("trace"):
             tracer = trace_start([pid for pid, name in names.items() if name in plan["trace"]], names)
-        frames_before, system_before, before = frames(plan.get("frames")), system(), sample(names)
+        (frames_at, frames_before), system_before, before = asked(plan.get("frames")), system(), sample(names)
         began = time.monotonic()
+        # The windows follow each other without a gap (where nothing happens but the bar's clock, they stay in step
+        # with it), but what ri3 and the others did is counted from after the question for the frames between two
+        # windows: `ri3-msg -t frames` wakes ri3 twice (the connection and its end), which is the probe's doing, and i3
+        # is not asked anything (counted, it was 0.4 of ri3's wakeups a second where nothing happens). The frames come
+        # from one question to the next, a little longer: they are counted for the window's time.
+        ends = began
         # Windows in which the host took more than `steal` ms a second from the guest's processors are noisy: up to
         # `runs` more are measured, while the input goes on, until `runs` of them were quiet.
         for run in range(runs + plan.get("extra", 0)):
@@ -425,24 +440,24 @@ def main():
                 break
             wm = [pid for pid, name in names.items() if name in groups.get("wm", [])]
             counters = perf_start(wm) if plan.get("perf", True) else {}
-            time.sleep(max(0.0, began + plan["seconds"] - time.monotonic()))
+            ends += plan["seconds"]
+            time.sleep(max(0.0, ends - time.monotonic()))
             ended = time.monotonic()
             system_after = system()
             names.update(find(wanted))
             after = sample(names)
             counted = perf_stop(counters, names)
-            frames_after = frames(plan.get("frames"))
+            frames_at_end, frames_after = asked(plan.get("frames"))
             processes = difference(before, after, names, groups)
             for name, values in counted.items():
                 processes[name].update(values)
             took = system_difference(system_before, system_after)
+            share = (ended - began) / (frames_at_end - frames_at) if frames_at_end > frames_at else 1.0
             windows.append({"seconds": round(ended - began, 3), "system": took, "pmu": has_pmu(),
                             "quiet": took["steal_ms"] <= plan.get("steal", 1e9) * (ended - began),
-                            "processes": processes, "frames": frames_difference(frames_before, frames_after)})
-            # The next window starts where this one ended, but after the question for the frames: `ri3-msg -t frames`
-            # wakes ri3 twice (the connection and its end), which is the probe's doing, and i3 is not asked anything.
-            # Counted, it was 0.4 of ri3's wakeups a second where nothing happens.
-            began, frames_before, system_before, before = ended, frames_after, system_after, after
+                            "processes": processes,
+                            "frames": frames_difference(frames_before, frames_after, share)})
+            frames_at, frames_before, system_before, before, began = frames_at_end, frames_after, system_after, after, ended
             if plan.get("frames"):
                 system_before, before, began = system(), sample(names), time.monotonic()
 
