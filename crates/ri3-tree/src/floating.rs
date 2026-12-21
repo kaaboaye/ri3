@@ -172,9 +172,15 @@ impl Tree {
     /// that grows by itself like a dialog showing more options, keeps fitting it. Returns whether the layout
     /// changed.
     pub fn window_drew(&mut self, con: ConId, width: i32, height: i32) -> bool {
-        self.get_mut(con).drawn = true;
-        let natural = std::mem::take(&mut self.get_mut(con).natural_size);
-        let place = std::mem::take(&mut self.get_mut(con).natural_place);
+        // A window that draws all the time (a video) changes nothing here after its first picture: a mutable look
+        // counts as a change of the tree (`announce_focus` looks again).
+        let c = self.get(con);
+        let (natural, place) = (c.natural_size, c.natural_place);
+        if !c.drawn || natural || place {
+            let c = self.get_mut(con);
+            c.drawn = true;
+            (c.natural_size, c.natural_place) = (false, false);
+        }
         let Some(fc) = self.get(con).parent.filter(|&p| self.get(p).kind == ConKind::FloatingCon) else { return false };
         let Some(ws) = self.workspace_of(con) else { return false };
         if self.get(con).fullscreen != FullscreenMode::None || width <= 0 || height <= 0 {
@@ -196,8 +202,10 @@ impl Tree {
             let area = self.workspace_area_on_output(ws);
             size = (size.0.min(area.width), size.1.min(area.height));
         }
-        let r = &mut self.get_mut(fc).rect;
-        (r.width, r.height) = size;
+        if (before.width, before.height) != size {
+            let r = &mut self.get_mut(fc).rect;
+            (r.width, r.height) = size;
+        }
         self.floating_check_size(fc);
         if natural || place {
             let area = self.workspace_area_on_output(ws);
@@ -459,7 +467,10 @@ impl Tree {
         let (min_w, min_h) = self.settings.floating_minimum_size;
         let (max_w, max_h) = self.settings.floating_maximum_size;
 
-        let r = &mut self.get_mut(fc).rect;
+        // Changed only where it is not within the limits already: a mutable look counts as a change of the tree.
+        let before = self.get(fc).rect;
+        let mut rect = before;
+        let r = &mut rect;
         if let Some((min, max)) = limits {
             if let Some((w, h)) = min {
                 if w > 0 {
@@ -505,6 +516,9 @@ impl Tree {
                 .saturating_sub(bw)
                 .min(if max_w == 0 { total.0 } else { max_w })
                 .saturating_add(bw);
+        }
+        if rect != before {
+            self.get_mut(fc).rect = rect;
         }
     }
 
