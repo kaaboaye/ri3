@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use ri3_config::config::{Config, TitleAlign};
 use ri3_tree::snapshot::{Item, Role, Side, Snapshot, Title};
@@ -494,26 +495,73 @@ fn content_shift(window: &Window, rect: Rect, drawn: Size<i32, Logical>) -> (i32
 /// The background color of a `wl_shm` buffer a surface committed, sampled before ri3 gave the buffer back
 /// ([`note_background`]).
 #[derive(Default)]
-struct SampledBackground(Mutex<Option<[f32; 4]>>);
+struct SampledBackground(Mutex<Sampled>);
+
+/// A surface's sampled background color, and when it was sampled: a stream of pictures (a video, scrolling, an
+/// animation) is sampled only now and then, as each sample reads 81 pixels of the client's memory, a twentieth of what
+/// ri3 does for a picture of a video.
+#[derive(Default, Clone, Copy)]
+struct Sampled {
+    color: Option<[f32; 4]>,
+    /// The size of the picture it was sampled from.
+    size: Option<Size<i32, Logical>>,
+    sampled: Option<Instant>,
+    committed: Option<Instant>,
+    /// Commits of that size in a row so far, each soon after the one before.
+    stream: u8,
+}
+
+impl Sampled {
+    /// Pictures that come at least this often are a stream.
+    const STREAM_GAP: Duration = Duration::from_millis(100);
+    /// After this many of them, the stream is sampled at most every `STREAM_EVERY`: its color may be that old.
+    const STREAM_AFTER: u8 = 4;
+    const STREAM_EVERY: Duration = Duration::from_millis(500);
+
+    /// Whether to sample the picture of `size` a commit brings at `now`. A few pictures in a row are all sampled: the
+    /// last of a change (a new theme) is the one that counts.
+    fn wants(&mut self, size: Option<Size<i32, Logical>>, now: Instant) -> bool {
+        let streaming = self.color.is_some()
+            && self.size == size
+            && self.committed.is_some_and(|at| now.saturating_duration_since(at) < Self::STREAM_GAP);
+        self.stream = if streaming { self.stream.saturating_add(1) } else { 0 };
+        self.committed = Some(now);
+        self.stream < Self::STREAM_AFTER
+            || self.sampled.is_none_or(|at| now.saturating_duration_since(at) >= Self::STREAM_EVERY)
+    }
+
+    fn sampled(&mut self, color: Option<[f32; 4]>, size: Option<Size<i32, Logical>>, now: Instant) {
+        (self.color, self.size, self.sampled, self.committed) = (color, size, Some(now), Some(now));
+    }
+}
 
 /// Samples the background color of the `wl_shm` buffer `surface` just committed, while ri3 still holds it (it goes back
 /// to the client at once, see [`crate::backend::release_shm`]): the fill of a window that has not drawn a larger size
-/// yet takes it (see [`push_window`]). 81 pixels a commit. Returns the color.
+/// yet takes it (see [`push_window`]). 81 pixels a commit, in a stream of pictures only now and then ([`Sampled`]).
+/// Returns the color, if it sampled one.
 pub fn note_background(surface: &WlSurface) -> Option<[f32; 4]> {
+    let now = Instant::now();
+    let size = with_renderer_surface_state(surface, |state| state.surface_size()).flatten();
+    let wanted = with_states(surface, |states| {
+        states.data_map.get::<SampledBackground>().is_none_or(|sampled| sampled.0.lock().unwrap().wants(size, now))
+    });
+    if !wanted {
+        return None;
+    }
     let color = sample_shm_background(surface);
     with_states(surface, |states| {
         if color.is_some() {
             states.data_map.insert_if_missing_threadsafe(SampledBackground::default);
         }
         if let Some(sampled) = states.data_map.get::<SampledBackground>() {
-            *sampled.0.lock().unwrap() = color;
+            sampled.0.lock().unwrap().sampled(color, size, now);
         }
     });
     color
 }
 
 fn sampled_background(surface: &WlSurface) -> Option<[f32; 4]> {
-    with_states(surface, |states| *states.data_map.get::<SampledBackground>()?.0.lock().unwrap())
+    with_states(surface, |states| states.data_map.get::<SampledBackground>()?.0.lock().unwrap().color)
 }
 
 /// Reusable solid-color buffers for filling uncovered space of a `wl_shm` window while it has not drawn a larger size
@@ -827,6 +875,54 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Commits of a picture of `size` at these milliseconds: which of them `Sampled` samples.
+    fn samples(sampled: &mut Sampled, start: Instant, size: (i32, i32), at: impl IntoIterator<Item = u64>) -> Vec<u64> {
+        let size = Some(Size::from(size));
+        let mut taken = Vec::new();
+        for ms in at {
+            let now = start + Duration::from_millis(ms);
+            if sampled.wants(size, now) {
+                sampled.sampled(Some([1.0; 4]), size, now);
+                taken.push(ms);
+            }
+        }
+        taken
+    }
+
+    #[test]
+    fn a_stream_of_pictures_is_sampled_now_and_then() {
+        let (mut sampled, start) = (Sampled::default(), Instant::now());
+        // A video at 30 pictures a second: its first four, then one every half second.
+        let video = samples(&mut sampled, start, (640, 360), (0..40).map(|i| i * 33));
+        assert_eq!(video, [0, 33, 66, 99, 627, 1155]);
+        // After a pause the next picture counts, and the few after it.
+        assert_eq!(samples(&mut sampled, start, (640, 360), [1500, 1550, 1600]), [1500, 1550, 1600]);
+        // As does a picture of another size.
+        let mut stream = Sampled::default();
+        samples(&mut stream, start, (640, 360), (0..10).map(|i| i * 16));
+        assert_eq!(samples(&mut stream, start, (800, 600), [160, 176]), [160, 176]);
+    }
+
+    #[test]
+    fn a_few_pictures_in_a_row_are_all_sampled() {
+        // A change that takes a few pictures (a new theme): the last one is what stays.
+        let (mut sampled, start) = (Sampled::default(), Instant::now());
+        assert_eq!(samples(&mut sampled, start, (300, 200), [0, 10, 20, 30]), [0, 10, 20, 30]);
+        // Typing: a picture for each key.
+        assert_eq!(samples(&mut sampled, start, (300, 200), (1..10).map(|i| 1000 + i * 120)).len(), 9);
+    }
+
+    #[test]
+    fn a_stream_without_a_color_is_sampled_until_it_has_one() {
+        let (mut sampled, start) = (Sampled::default(), Instant::now());
+        let size = Some(Size::from((10, 10)));
+        for ms in (0..20).map(|i| i * 10) {
+            let now = start + Duration::from_millis(ms);
+            assert!(sampled.wants(size, now), "at {ms} ms");
+            sampled.sampled(None, size, now);
+        }
+    }
 
     fn rgba_approx(got: [f32; 4], want: [u8; 4]) {
         for (g, w) in got.into_iter().zip(want) {
