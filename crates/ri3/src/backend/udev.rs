@@ -50,7 +50,9 @@ use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay::reexports::drm::control::atomic::AtomicModeReq;
 use smithay::reexports::drm::{Device as _, DriverCapability, VblankWaitFlags, VblankWaitTarget};
-use smithay::reexports::drm::control::{AtomicCommitFlags, Device as _, Mode, ModeFlags, ModeTypeFlags, connector, crtc};
+use smithay::reexports::drm::control::{
+    AtomicCommitFlags, Device as _, Event, Mode, ModeFlags, ModeTypeFlags, connector, crtc,
+};
 use smithay::reexports::input::{self as libinput, DeviceCapability, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::DisplayHandle;
@@ -142,6 +144,11 @@ struct Device {
     untouched: bool,
     /// The kernel can flip this device's monitors without waiting for vblank (see [`super::tearing`]).
     async_flip: bool,
+    /// The kernel's notices of finished flips wake ri3 (the notifier is in the event loop). Not while every queued
+    /// frame is one nobody waits for (`Connector::unwatched`): ri3 reads those when it wakes up anyway.
+    watching: bool,
+    /// The kernel tells the time of a flip by its monotonic clock.
+    monotonic: bool,
 }
 
 /// A connected monitor.
@@ -187,6 +194,9 @@ struct Connector {
     locked_frame: bool,
     /// The CRTC's index, by which the kernel tells when it had its last vblank.
     pipe: Option<u32>,
+    /// The queued frame went to a quiet monitor, and nobody waits to hear when it is there (a bar's clock): its flip
+    /// does not wake ri3, which reads it the next time it wakes up for something else. When it was queued.
+    unwatched: Option<Duration>,
 }
 
 impl Connector {
@@ -451,6 +461,8 @@ impl Udev {
     /// Turns the monitor behind `output` on with the configured mode, or off. Returns whether it is on.
     pub fn apply_output_config(&mut self, output: &Output, config: &OutputConfig) -> bool {
         let Some(id) = output.user_data().get::<OutputId>().copied() else { return false };
+        // A flip that was not watched is read as before such a change.
+        self.watch_flips(id.node);
         let (primary_gpu, keep_pictures) = (self.gpus.primary, self.keep_pictures);
         let Some(device) = self.devices.get_mut(&id.node) else { return false };
         let Some(conn) = device.connectors.get_mut(&id.crtc) else { return false };
@@ -529,6 +541,7 @@ impl Udev {
     /// Sets up the display controller for a monitor. `picture` is what it shows first, black without one. Where the
     /// monitor runs in this mode already, only the picture changes.
     fn light_up(&mut self, id: OutputId, mode: Mode, picture: Option<Picture<'_, '_>>) -> bool {
+        self.watch_flips(id.node);
         let Udev { devices, gpus, cursor_status, cursor_theme, planes: plane_use, dh, .. } = self;
         let Some(device) = devices.get_mut(&id.node) else { return false };
         let Some(conn) = device.connectors.get_mut(&id.crtc) else { return false };
@@ -617,6 +630,7 @@ impl Udev {
     /// Returns whether the output still has to be set up, by [`Ri3::configure_outputs`].
     pub fn set_output_power(&mut self, output: &Output, on: bool) -> bool {
         let Some(id) = output.user_data().get::<OutputId>().copied() else { return false };
+        self.watch_flips(id.node);
         let active = self.session.is_active();
         let loop_handle = self.loop_handle.clone();
         let Some(conn) = self.connector(id) else { return false };
@@ -711,6 +725,56 @@ impl Udev {
 
     fn connector(&mut self, id: OutputId) -> Option<&mut Connector> {
         self.devices.get_mut(&id.node)?.connectors.get_mut(&id.crtc)
+    }
+
+    /// Every flip of `node`'s monitors wakes ri3 again once it is done, also those queued without being watched.
+    fn watch_flips(&mut self, node: DrmNode) {
+        let Some(device) = self.devices.get_mut(&node) else { return };
+        for conn in device.connectors.values_mut() {
+            conn.unwatched = None;
+        }
+        if !device.watching {
+            device.watching = true;
+            if let Err(err) = self.loop_handle.enable(&device.token) {
+                tracing::warn!(%node, ?err, "could not watch the monitors' flips");
+            }
+        }
+    }
+
+    /// A frame was queued for `id`; `unawaited`: nobody waits to hear when it is on the monitor. Then, if the monitor
+    /// was quiet, its flip need not wake ri3 (a change of the bar's clock costs one wakeup less): the next time ri3
+    /// wakes up, [`Ri3::read_unwatched_flips`] reads it, before anything looks at whether the monitor can take a frame.
+    /// Where frames follow each other, the next one would need it soon anyway. [`Udev::settle_flip_watching`] decides.
+    fn flip_queued(&mut self, id: OutputId, unawaited: bool) {
+        let Some(conn) = self.connector(id) else { return };
+        let now = frame_time();
+        let quiet = unawaited && !conn.asynchronous && conn.pace.quiet(now, timing(conn));
+        conn.unwatched = quiet.then_some(now);
+    }
+
+    /// Watches a GPU's flips where a queued frame needs its flip to wake ri3, and stops where every queued frame is
+    /// one that does not. Only after the event loop's sources were dispatched: calloop cannot register a source again
+    /// from its own callback, which is where a flip can make the next frame be queued.
+    fn settle_flip_watching(&mut self) {
+        let mut watch = Vec::new();
+        for (&node, device) in &mut self.devices {
+            let mut queued = device.connectors.values().filter(|c| c.frame.is_queued()).peekable();
+            if queued.peek().is_none() {
+                continue;
+            }
+            if queued.any(|c| c.unwatched.is_none()) {
+                watch.push(node);
+            } else if device.watching {
+                device.watching = false;
+                if let Err(err) = self.loop_handle.disable(&device.token) {
+                    tracing::warn!(%node, ?err, "could not stop watching the monitors' flips");
+                    watch.push(node);
+                }
+            }
+        }
+        for node in watch {
+            self.watch_flips(node);
+        }
     }
 
     /// Fast path: updates only the DRM cursor plane without building the scene or touching GLES.
@@ -1270,8 +1334,18 @@ impl Ri3 {
             })
             .map_err(|err| err.error.to_string())?;
         let async_flip = matches!(drm.device().get_driver_capability(DriverCapability::AtomicASyncPageFlip), Ok(1));
-        let device =
-            Device { drm, scanner: DrmScanner::new(), render_node, token, connectors: HashMap::new(), untouched: true, async_flip };
+        let monotonic = matches!(drm.device().get_driver_capability(DriverCapability::MonotonicTimestamp), Ok(1));
+        let device = Device {
+            drm,
+            scanner: DrmScanner::new(),
+            render_node,
+            token,
+            connectors: HashMap::new(),
+            untouched: true,
+            async_flip,
+            watching: true,
+            monotonic,
+        };
         udev.devices.insert(node, device);
         tracing::info!(%node, path = %path.display(), ?render_node, "GPU added");
         self.device_changed(node);
@@ -1471,6 +1545,7 @@ impl Ri3 {
             feedback: None,
             locked_frame: false,
             pipe: pipe.and_then(|pipe| u32::try_from(pipe).ok()),
+            unwatched: None,
         };
         device.connectors.insert(crtc, conn);
         udev.outputs.push(output.clone());
@@ -1636,6 +1711,9 @@ impl Ri3 {
 
     pub fn handle_session_event(&mut self, event: SessionEvent) {
         let Backend::Udev(udev) = &mut self.backend else { return };
+        for node in udev.devices.keys().copied().collect::<Vec<_>>() {
+            udev.watch_flips(node);
+        }
         match event {
             SessionEvent::PauseSession => {
                 tracing::info!("session paused (another VT is active)");
@@ -1711,6 +1789,8 @@ impl Ri3 {
             self.cursor_damaged_outputs.clear();
             return; // Resuming redraws everything.
         }
+        self.read_unwatched_flips();
+        let Backend::Udev(udev) = &mut self.backend else { return };
         let any_held = self.layouts.holds_frames();
         let (answers, layouts) = (&self.layouts.answer_outputs, &self.layouts.layout_outputs);
         let mut ready = Vec::new();
@@ -1740,6 +1820,10 @@ impl Ri3 {
                 if conn.needs_redraw() && conn.surface.is_some() && !conn.powered_off && conn.frame.is_idle() && !held {
                     ready.push(OutputId { node, crtc });
                 }
+                // The next frame waits for a flip that is not done yet: it has to wake ri3.
+                if conn.needs_redraw() {
+                    conn.unwatched = None;
+                }
             }
         }
         self.damaged_outputs.clear();
@@ -1748,6 +1832,9 @@ impl Ri3 {
         self.layouts.layout_outputs.clear();
         for id in ready {
             self.render_when_due(id, None);
+        }
+        if let Backend::Udev(udev) = &mut self.backend {
+            udev.settle_flip_watching();
         }
     }
 
@@ -1819,7 +1906,13 @@ impl Ri3 {
             let Backend::Udev(udev) = &mut self.backend else { return };
             if let Some(outcome) = udev.try_render_cursor_only(id, geometry, pointer) {
                 match outcome {
-                    RenderOutcome::CursorOnlyQueued => self.send_cursor_frame_callback(&output),
+                    RenderOutcome::CursorOnlyQueued => {
+                        self.send_cursor_frame_callback(&output);
+                        // The pointer moves on: the next frame follows soon.
+                        if let Backend::Udev(udev) = &mut self.backend {
+                            udev.flip_queued(id, false);
+                        }
+                    }
                     RenderOutcome::CursorNoDamage => {
                         // A client's cursor that committed nothing new hears of a frame a refresh later, as below.
                         if matches!(&self.backend, Backend::Udev(udev) if matches!(udev.cursor_status, CursorImageStatus::Surface(_))) {
@@ -1871,9 +1964,12 @@ impl Ri3 {
             RenderOutcome::Skipped | RenderOutcome::CursorOnlyQueued | RenderOutcome::CursorNoDamage => {}
             RenderOutcome::Queued { states } => {
                 self.timings.rendered(true);
-                let feedback = self.take_presentation_feedback(&output, &states);
+                let (feedback, asked) = self.take_presentation_feedback(&output, &states);
                 self.send_buffer_hints(id, &output, &states);
                 let locked = self.lock.locked;
+                // Who waits to hear when this frame is on the monitor: clients (`presentation-time`), the lock, a
+                // change that `ri3-msg -t timings` follows, the frames that answer a change.
+                let awaited = asked || locked || self.timings.awaits_presentation() || answer;
                 if let Backend::Udev(udev) = &mut self.backend
                     && let Some(conn) = udev.connector(id)
                 {
@@ -1882,6 +1978,7 @@ impl Ri3 {
                     }
                     conn.feedback = Some(feedback);
                     conn.locked_frame = locked;
+                    udev.flip_queued(id, !awaited);
                 }
                 self.screencopy_frame_done(&output);
                 self.send_frame_callbacks(&output);
@@ -1962,6 +2059,7 @@ impl Ri3 {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let Some(conn) = udev.connector(id) else { return };
         let cursor_only = std::mem::take(&mut conn.cursor_only_frame);
+        conn.unwatched = None;
         if let Some(surface) = conn.surface.as_mut()
             && let Err(err) = surface.frame_submitted()
         {
@@ -1978,8 +2076,8 @@ impl Ri3 {
         if !cursor_only {
             self.timings.presented(vblank.map_or(Duration::ZERO, |(time, _)| frame_time().saturating_sub(time)));
         }
+        let timing = timing(conn);
         if let Some((time, _)) = vblank {
-            let timing = timing(conn);
             conn.pace.presented(time, timing);
         }
         let (feedback, output, redraw) = (conn.feedback.take(), conn.output.clone(), conn.needs_redraw());
@@ -1991,7 +2089,43 @@ impl Ri3 {
             self.lock_frame_done(&output);
         }
         if redraw {
-            self.render_when_due(id, vblank.map(|(time, _)| time));
+            // A flip that was not watched may have been long ago: the kernel tells when the next vblank comes.
+            let recent = vblank.map(|(time, _)| time).filter(|&time| frame_time().saturating_sub(time) < timing.refresh);
+            self.render_when_due(id, recent);
+        }
+    }
+
+    /// Reads the flips of monitors that were done without waking ri3 (see [`Udev::flip_queued`]) and goes on as at
+    /// any flip. One read per device that has such a frame queued; nothing otherwise.
+    fn read_unwatched_flips(&mut self) {
+        let Backend::Udev(udev) = &mut self.backend else { return };
+        let mut flips = Vec::new();
+        for (&node, device) in &udev.devices {
+            if device.watching || device.connectors.values().all(|c| c.unwatched.is_none()) {
+                continue;
+            }
+            match device.drm.device().receive_events() {
+                Ok(events) => flips.extend(events.filter_map(|event| match event {
+                    Event::PageFlip(flip) => Some((node, device.monotonic, flip)),
+                    _ => None,
+                })),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => tracing::warn!(%node, ?err, "could not read the monitors' flips"),
+            }
+        }
+        for (node, _, flip) in &flips {
+            let output = udev.devices.get(node).and_then(|d| d.connectors.get(&flip.crtc)).map(|c| c.output.name());
+            if let Some(output) = output {
+                udev.counts.unwatched_flip(&output);
+            }
+        }
+        for (node, monotonic, flip) in flips {
+            let time = if monotonic {
+                DrmEventTime::Monotonic(flip.duration)
+            } else {
+                DrmEventTime::Realtime(std::time::SystemTime::UNIX_EPOCH + flip.duration)
+            };
+            self.on_vblank(OutputId { node, crtc: flip.crtc }, Some(DrmEventMetadata { time, sequence: flip.frame }));
         }
     }
 
@@ -2032,7 +2166,9 @@ impl Ri3 {
                     at_once = true;
                     continue;
                 }
-                let queued = conn.frame.is_queued();
+                // A flip that was not watched is done once the monitor had a vblank after its frame was queued.
+                let flipped = conn.unwatched.is_some_and(|at| last.is_some_and(|last| last > at));
+                let queued = conn.frame.is_queued() && !flipped;
                 let deadline = conn.pace.deadline(last, timing, now, queued)?;
                 earliest = Some(earliest.map_or(deadline, |e| e.min(deadline)));
             }

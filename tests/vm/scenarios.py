@@ -929,6 +929,46 @@ print(json.dumps({{"cpu_ms": cpu_ms, "wakeups": wakeups}}))
     run.sh(f"echo 0 >{gpu}/enabled", root=True)
 
 
+def quiet_frames(run):
+    """A frame on a quiet monitor that nobody waits for (a clock) does not wake ri3 at its flip; what comes next is shown
+    all the same."""
+    gpu = add_vkms(run)
+    run.start(config="output Virtual-1 disable\noutput Virtual-3 mode 1280x720\n")
+    run.eventually("vkms monitor is active", lambda: list(run.outputs()), ["Virtual-3"])
+    # A dot every 0.4 s, as a bar's clock changes now and then.
+    run.write("/tmp/ticks.sh", "#!/bin/sh\nwhile sleep 0.4; do printf .; done")
+    run.sh("chmod +x /tmp/ticks.sh")
+    run.color_window("ticks", "203040", command="/tmp/ticks.sh")
+    time.sleep(1)
+
+    def counts():
+        out = json.loads(run.msg("-t frames"))["outputs"]["Virtual-3"]
+        return out["frames"], out["unwatched_flips"]
+
+    (frames0, unwatched0), started = counts(), time.monotonic()
+    time.sleep(4)
+    (frames1, unwatched1), took = counts(), time.monotonic() - started
+    frames, unwatched = frames1 - frames0, unwatched1 - unwatched0
+    details = f"{frames} frames, {unwatched} flips not watched in {took:.1f} s"
+    run.check("every dot is shown", frames >= int(took / 0.4) - 2, details)
+    run.check("most of their flips did not wake ri3", unwatched >= frames // 2, details)
+    # Changes at any moment between the dots, also before the flip of a dot's frame, reach the monitor as at any time
+    # (vkms cannot be looked at: ri3 tells when).
+    run.color_window("other", "405060")
+    presented = []
+    for n in range(10):
+        time.sleep(0.11 + 0.037 * n)
+        run.msg(f"'focus {'left' if n % 2 else 'right'}'")
+        time.sleep(0.2)
+        change = next(c for c in reversed(json.loads(run.msg("-t timings"))) if c["cause"].startswith("focus"))
+        presented.append(change.get("presented"))
+    print(f"      quiet_frames: {details}; focus changes presented after {presented} ms", flush=True)
+    run.check("changes between the dots are on the monitor within 60 ms",
+              all(p is not None and p <= 60 for p in presented), str(presented))
+    run.stop()
+    run.sh(f"echo 0 >{gpu}/enabled", root=True)
+
+
 def gestures(run):
     """Swipes, pinches and holds on a touchpad reach the window under the pointer."""
     run.start()
@@ -1838,7 +1878,8 @@ def accessibility_bus(run):
 
 SCENARIOS = [xwayland_stuck, hung, hung_x11, desktop, monitors, drag, input_method, shortcuts, hotplug, monitors_restart,
              power, asleep,
-             vt_switch, lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, cursor_motion, gestures,
+             vt_switch, lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, cursor_motion, quiet_frames,
+             gestures,
              tablet, crash, restart, restart_late_bar, restart_apps, restart_apps_old, restart_input, restart_plain,
              restart_away,
              restart_never, app_shortcuts, screenshots, accessibility_bus, display_manager, display_manager_after_x11,

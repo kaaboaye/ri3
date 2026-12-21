@@ -24,6 +24,8 @@ const RECENT: usize = 8;
 /// How long the time of a vblank tells when the next ones come, where the kernel cannot be asked. The monitor's clock
 /// is not the processor's.
 const TRUSTED: Duration = Duration::from_secs(1);
+/// A monitor that showed no frame for this many refreshes is quiet (see [`Pace::quiet`]).
+const QUIET: u32 = 4;
 
 /// The rhythm of a monitor's mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +91,11 @@ impl Pace {
     /// Whether it is known when the monitor refreshes: by the kernel's `last` vblank or a recent one it reported.
     pub fn knows_rhythm(&self, last: Option<Duration>, now: Duration) -> bool {
         last.is_some() || self.last_vblank.is_some_and(|vblank| now.saturating_sub(vblank) < TRUSTED)
+    }
+
+    /// Whether the monitor showed no frame in its last few refreshes, as far as it was told.
+    pub fn quiet(&self, now: Duration, timing: Timing) -> bool {
+        self.last_vblank.is_none_or(|vblank| now.saturating_sub(vblank) > timing.refresh * QUIET)
     }
 
     /// Whether the last vblank reported by the kernel is recent enough that another `wait_vblank` ioctl is unnecessary.
@@ -164,6 +171,15 @@ mod tests {
         pace.presented(ms(1000) + HZ_60.refresh, HZ_60);
         let start = pace.start(None, HZ_60, ms(1017)).unwrap();
         assert_eq!(start, ms(1000) + HZ_60.refresh * 2 - RESERVE - ms(2), "drawing took 2 ms");
+    }
+
+    #[test]
+    fn a_monitor_without_frames_for_a_few_refreshes_is_quiet() {
+        let mut pace = Pace::default();
+        assert!(pace.quiet(ms(1000), HZ_60), "it never showed a frame");
+        pace.presented(ms(1000), HZ_60);
+        assert!(!pace.quiet(ms(1000) + HZ_60.refresh * 2, HZ_60), "frames follow each other");
+        assert!(pace.quiet(ms(1000) + HZ_60.refresh * 5, HZ_60));
     }
 
     #[test]

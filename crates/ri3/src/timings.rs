@@ -193,6 +193,11 @@ impl Timings {
         }
     }
 
+    /// A change waits to hear when its frame reached the monitor.
+    pub fn awaits_presentation(&self) -> bool {
+        self.changes.iter().any(|c| c.state == State::Rendered)
+    }
+
     /// The last frame was on the monitor `late` ago.
     pub fn presented(&mut self, late: Duration) {
         let at = Instant::now().checked_sub(late).unwrap_or_else(Instant::now);

@@ -162,7 +162,7 @@ impl Ri3 {
         self.timings.presented(Duration::ZERO);
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
             self.lock_frame_done(&output);
-            let feedback = self.take_presentation_feedback(&output, &RenderElementStates::default());
+            let (feedback, _) = self.take_presentation_feedback(&output, &RenderElementStates::default());
             self.presented(&output, feedback, None);
             self.screencopy_frame_done(&output);
             self.send_output_frames(&output);

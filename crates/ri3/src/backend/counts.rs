@@ -41,6 +41,9 @@ pub struct OutputCounts {
     pub overlay_planes: u64,
     /// Sent frames that did not wait for the vblank.
     pub torn: u64,
+    /// Flips that did not wake ri3, of frames on a quiet monitor that nobody waited for (the bar's clock): ri3 read
+    /// them when it woke up for something else.
+    pub unwatched_flips: u64,
     /// The primary plane's damage the last frame had seen.
     #[serde(skip)]
     primary: Option<CommitCounter>,
@@ -114,6 +117,11 @@ impl Counts {
             }
         };
         Planes { redrawn, cursor: result.cursor_element.is_some(), overlays: !result.overlay_elements.is_empty() }
+    }
+
+    /// A flip of `output` that did not wake ri3 was read.
+    pub fn unwatched_flip(&mut self, output: &str) {
+        self.output(output).unwatched_flips += 1;
     }
 
     /// The frame is on its way to the monitor.

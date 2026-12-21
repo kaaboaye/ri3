@@ -22,6 +22,7 @@
 //!
 //! Agent sessions are separate ri3 processes with their own globals, so nothing here reaches across sessions.
 
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -41,10 +42,10 @@ use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::pointer_constraints::{
     PointerConstraint, PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint,
 };
-use smithay::wayland::presentation::{PresentationState, Refresh};
+use smithay::wayland::presentation::{PresentationFeedbackCachedState, PresentationState, Refresh};
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::{ext_data_control, wlr_data_control};
-use smithay::wayland::compositor::with_states;
+use smithay::wayland::compositor::{SurfaceData, with_states};
 use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState};
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::xdg_activation::{
@@ -267,27 +268,36 @@ impl Ri3 {
         })
     }
 
-    /// Tells clients whose surfaces were just drawn on `output` when that happened (`presentation-time`).
-    pub fn take_presentation_feedback(&self, output: &Output, elements: &RenderElementStates) -> OutputPresentationFeedback {
+    /// Tells clients whose surfaces were just drawn on `output` when that happened (`presentation-time`), and whether
+    /// any of them asked to hear it.
+    pub fn take_presentation_feedback(
+        &self,
+        output: &Output,
+        elements: &RenderElementStates,
+    ) -> (OutputPresentationFeedback, bool) {
         let mut feedback = OutputPresentationFeedback::new(output);
-        let flags = |surface: &WlSurface, states: &_| surface_presentation_feedback_flags_from_states(surface, None, states);
+        let asked = Cell::new(false);
+        let flags = |surface: &WlSurface, states: &SurfaceData| {
+            asked.set(asked.get() || asks_for_presentation(states));
+            surface_presentation_feedback_flags_from_states(surface, None, elements)
+        };
         let primary = |_: &WlSurface, _: &_| Some(output.clone());
         for window in self.space.elements_on_output(output) {
-            window.take_presentation_feedback(&mut feedback, primary, |s, _| flags(s, elements));
+            window.take_presentation_feedback(&mut feedback, primary, |s, states| flags(s, states));
         }
         for layer in layer_map_for_output(output).layers() {
-            layer.take_presentation_feedback(&mut feedback, primary, |s, _| flags(s, elements));
+            layer.take_presentation_feedback(&mut feedback, primary, |s, states| flags(s, states));
         }
-        self.take_feedback_above(&mut feedback, output, |s| flags(s, elements));
+        self.take_feedback_above(&mut feedback, output, flags);
         if let Some(lock) = self.lock_surface(output) {
             smithay::desktop::utils::take_presentation_feedback_surface_tree(
                 lock.wl_surface(),
                 &mut feedback,
                 primary,
-                |s, _| flags(s, elements),
+                |s, states| flags(s, states),
             );
         }
-        feedback
+        (feedback, asked.get())
     }
 
     /// Reports a frame of `output` as presented: at the given vblank (time and sequence number) if the hardware
@@ -310,6 +320,13 @@ impl Ri3 {
         };
         feedback.presented(time, refresh, sequence as u64, flags);
     }
+}
+
+/// Whether the surface's last commit asked when it will be on the monitor (`wp_presentation.feedback`).
+fn asks_for_presentation(states: &SurfaceData) -> bool {
+    // `get` would give every surface such a state of its own.
+    states.cached_state.has::<PresentationFeedbackCachedState>()
+        && !states.cached_state.get::<PresentationFeedbackCachedState>().current().callbacks.is_empty()
 }
 
 /// How an active pointer constraint limits pointer motion.

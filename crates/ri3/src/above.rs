@@ -13,6 +13,7 @@ use smithay::output::Output;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle};
+use smithay::wayland::compositor::SurfaceData;
 
 use crate::drag::Drag;
 use crate::input_method::InputMethod;
@@ -79,9 +80,14 @@ impl Ri3 {
         }
     }
 
-    pub fn take_feedback_above(&self, feedback: &mut OutputPresentationFeedback, output: &Output, flags: impl Fn(&WlSurface) -> Kind) {
+    pub fn take_feedback_above(
+        &self,
+        feedback: &mut OutputPresentationFeedback,
+        output: &Output,
+        flags: impl Fn(&WlSurface, &SurfaceData) -> Kind,
+    ) {
         for (surface, _, _) in self.surfaces_above().into_iter().filter(|(_, _, main)| *main == output) {
-            take_presentation_feedback_surface_tree(surface, feedback, |_, _| Some(output.clone()), |s, _| flags(s));
+            take_presentation_feedback_surface_tree(surface, feedback, |_, _| Some(output.clone()), |s, states| flags(s, states));
         }
     }
 }
