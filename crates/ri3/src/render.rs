@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ri3_config::config::{Config, TitleAlign};
-use ri3_tree::snapshot::{Item, Role, Side, Snapshot, Title, TitleIcon};
+use ri3_tree::snapshot::{Item, OutputLayout, Role, Side, Snapshot, Title, TitleIcon};
 use ri3_tree::{ConId, Rect};
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
@@ -45,6 +45,7 @@ smithay::backend::renderer::element::render_elements! {
 }
 
 /// A decoration piece before it is turned into a renderer-specific element.
+#[derive(Clone)]
 pub enum Deco {
     Solid(SolidColorRenderElement),
     /// Text or an icon at an output-local physical position, covering a logical size.
@@ -76,7 +77,7 @@ impl Origin {
 }
 
 /// One i3 `client.*` color class.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorClass {
     pub border: [f32; 4],
     pub background: [f32; 4],
@@ -85,7 +86,7 @@ pub struct ColorClass {
     pub child_border: [f32; 4],
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Colors {
     /// `client.background`: fills a window's place while the window has nothing to show yet.
     pub background: [f32; 4],
@@ -116,6 +117,50 @@ const MAX_CACHED_DECOS: usize = 512;
 pub struct Decorations {
     buffers: HashMap<DecoKey, (SolidColorBuffer, u64), foldhash::fast::RandomState>,
     frame: u64,
+    /// The borders and titles of each output as its last frame had them.
+    drawn: HashMap<ConId, Drawn, foldhash::fast::RandomState>,
+    /// The buffers [`Decorations::rect`] used, while borders and titles are put together to be kept.
+    used: Option<Vec<DecoKey>>,
+}
+
+/// The borders and titles of an output, kept while what they are made of stays the same: a frame that only shows a new
+/// picture of a window (a key typed, a clock) takes them as they are instead of placing every rectangle, text and icon
+/// anew (a tenth of ri3's instructions for such a frame among 10 windows). `tests/e2e/decorations.sh`.
+struct Drawn {
+    /// The layout they show, held so that no other layout can have its address.
+    layout: Rc<Snapshot>,
+    /// Where the output is and its scale.
+    origin: (i32, i32, u64),
+    look: Look,
+    /// [`Icons::generation`].
+    icons: u64,
+    /// The pieces of each item of the output in `decos`, front to back.
+    items: Vec<std::ops::Range<usize>>,
+    decos: Vec<Deco>,
+    /// The buffers of the pieces, kept from eviction while they are drawn this way.
+    keys: Vec<DecoKey>,
+}
+
+/// What borders and titles look like besides the layout: the config's colors, font and title settings. Compared, not
+/// invalidated: a reload brings no new layout, and nothing has to remember to say what changed.
+struct Look {
+    colors: Colors,
+    font: Option<String>,
+    title_align: TitleAlign,
+    show_marks: bool,
+}
+
+impl Look {
+    fn new(colors: &Colors, config: &Config) -> Self {
+        Look { colors: *colors, font: config.font.clone(), title_align: config.title_align, show_marks: config.show_marks }
+    }
+
+    fn is(&self, colors: &Colors, config: &Config) -> bool {
+        self.colors == *colors
+            && self.font == config.font
+            && self.title_align == config.title_align
+            && self.show_marks == config.show_marks
+    }
 }
 
 /// One rectangle of a container's decoration on one output (a floating window can reach over two, with
@@ -155,6 +200,9 @@ impl Decorations {
             self.buffers.entry(key).or_insert_with(|| (SolidColorBuffer::new(size, color), frame));
         buffer.update(size, color);
         *last_used = frame;
+        if let Some(used) = &mut self.used {
+            used.push(key);
+        }
         out.push(Deco::Solid(SolidColorRenderElement::from_buffer(
             buffer,
             physical.loc,
@@ -168,6 +216,12 @@ impl Decorations {
     fn finish_frame(&mut self) {
         self.frame += 1;
         if self.buffers.len() > MAX_CACHED_DECOS {
+            // Those of kept borders and titles are in use, also where no rectangle was placed anew for a while.
+            for key in self.drawn.values().flat_map(|drawn| &drawn.keys) {
+                if let Some((_, last_used)) = self.buffers.get_mut(key) {
+                    *last_used = self.frame;
+                }
+            }
             let mut stamps: Vec<u64> = self.buffers.values().map(|(_, last)| *last).collect();
             stamps.sort_unstable();
             let cutoff = stamps[stamps.len() - MAX_CACHED_DECOS / 2];
@@ -283,6 +337,43 @@ impl Scene<'_> {
         }
     }
 
+    /// One side of a window's border.
+    fn border(&mut self, item: &Item, output: ConId, origin: Origin, out: &mut Vec<Deco>) {
+        let Item::Border { con, side, rect, role } = item else { return };
+        let colors = self.colors.of(*role);
+        let color = match side {
+            Side::IndicatorRight | Side::IndicatorBottom => colors.indicator,
+            _ => colors.child_border,
+        };
+        let key = DecoKey { output, con: *con, part: Part::Border(*side) };
+        self.decorations.rect(key, *rect, color, origin, out);
+    }
+
+    /// The borders and titles of `shown`, to be kept for the frames after this one (see [`Drawn`]).
+    fn place_decorations(
+        &mut self,
+        layout: &Rc<Snapshot>,
+        shown: &OutputLayout,
+        origin: Origin,
+        place: (i32, i32, u64),
+        icons: u64,
+    ) -> Drawn {
+        self.decorations.used = Some(Vec::new());
+        let mut decos = Vec::new();
+        let mut items = Vec::with_capacity(shown.items.len());
+        for item in &shown.items {
+            let start = decos.len();
+            match item {
+                Item::Window { .. } => {}
+                Item::Border { .. } => self.border(item, shown.output, origin, &mut decos),
+                Item::Title(title) => self.title(title, shown.output, origin, &mut decos),
+            }
+            items.push(start..decos.len());
+        }
+        let keys = self.decorations.used.take().unwrap_or_default();
+        Drawn { layout: layout.clone(), origin: place, look: Look::new(self.colors, self.config), icons, items, decos, keys }
+    }
+
     /// The elements of `output`, front to back.
     pub fn output_elements<R>(&mut self, renderer: &mut R, output: &Output) -> Vec<OutputElements<R>>
     where
@@ -325,14 +416,36 @@ impl Scene<'_> {
         let unmanaged = crate::xwayland::unmanaged_elements(self.windows, renderer, shown.rect, origin);
         elements.extend(unmanaged.into_iter().map(OutputElements::Surface));
 
+        // Borders and titles as the frame before had them where what they are made of is the same (the layout, the
+        // output's place and scale, colors, font and icons), else placed anew. Kept only while every window has drawn
+        // something: the places of those that have not (a fill, or nothing) change without a new layout.
+        let all_drawn = self.windows.all_have_content();
+        let place = (origin.x, origin.y, origin.scale.to_bits());
+        let icons = self.icons.generation();
+        let mut drawn = self.decorations.drawn.remove(&shown.output).filter(|drawn| {
+            Rc::ptr_eq(&drawn.layout, &layout)
+                && drawn.origin == place
+                && drawn.icons == icons
+                && drawn.look.is(self.colors, self.config)
+        });
+        if !all_drawn {
+            drawn = None;
+        } else if drawn.is_none() {
+            drawn = Some(self.place_decorations(&layout, shown, origin, place, icons));
+        }
+
         // Nobody knows yet how large these windows are.
-        let unborn: Vec<ConId> = layout.windows.iter().filter(|p| self.windows.is_unborn(p)).map(|p| p.con).collect();
-        for item in &shown.items {
+        let unborn: Vec<ConId> = if all_drawn {
+            Vec::new()
+        } else {
+            layout.windows.iter().filter(|p| self.windows.is_unborn(p)).map(|p| p.con).collect()
+        };
+        for (index, item) in shown.items.iter().enumerate() {
             if unborn.contains(&item.con()) {
                 continue;
             }
-            match item {
-                Item::Window { window, rect, .. } => {
+            match (item, &drawn) {
+                (Item::Window { window, rect, .. }, _) => {
                     if let Some(closed) = self.closing.get(*window) {
                         let at = origin.point(rect.x - closed.offset.x, rect.y - closed.offset.y);
                         let contents = closed.elements::<R>(at, origin.scale);
@@ -348,18 +461,22 @@ impl Scene<'_> {
                         }
                     }
                 }
-                Item::Border { con, side, rect, role } => {
-                    let colors = self.colors.of(*role);
-                    let color = match side {
-                        Side::IndicatorRight | Side::IndicatorBottom => colors.indicator,
-                        _ => colors.child_border,
-                    };
-                    let key = DecoKey { output: shown.output, con: *con, part: Part::Border(*side) };
-                    self.decorations.rect(key, *rect, color, origin, &mut decos);
+                (_, Some(drawn)) => {
+                    for deco in &drawn.decos[drawn.items[index].clone()] {
+                        push_deco(renderer, deco, &mut elements);
+                    }
                 }
-                Item::Title(title) => self.title(title, shown.output, origin, &mut decos),
+                (Item::Border { .. }, None) => self.border(item, shown.output, origin, &mut decos),
+                (Item::Title(title), None) => self.title(title, shown.output, origin, &mut decos),
             }
             push_decos(renderer, &mut decos, &mut elements);
+        }
+        if let Some(drawn) = drawn {
+            let decorations = &mut *self.decorations;
+            decorations.drawn.insert(shown.output, drawn);
+            if decorations.drawn.len() > layout.outputs.len() {
+                decorations.drawn.retain(|output, _| layout.outputs.iter().any(|o| o.output == *output));
+            }
         }
 
         // Layer surfaces behind the windows.
@@ -857,22 +974,34 @@ where
     for deco in decos.drain(..) {
         match deco {
             Deco::Solid(e) => elements.push(OutputElements::Solid(e)),
-            Deco::Text(text, loc, size) => {
-                // The whole buffer (physical pixels) drawn over the logical size.
-                let src = Rectangle::from_size((text.size.0 as f64, text.size.1 as f64).into());
-                let element = MemoryRenderBufferRenderElement::from_buffer(
-                    renderer,
-                    loc.to_f64(),
-                    &text.buffer,
-                    None,
-                    Some(src),
-                    Some(size.into()),
-                    Kind::Unspecified,
-                );
-                match element {
-                    Ok(e) => elements.push(OutputElements::Text(e)),
-                    Err(err) => tracing::warn!(?err, "failed to upload title text"),
-                }
+            text => push_deco(renderer, &text, elements),
+        }
+    }
+}
+
+/// A decoration piece, as an element of the renderer.
+fn push_deco<R>(renderer: &mut R, deco: &Deco, elements: &mut Vec<OutputElements<R>>)
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + Texture + 'static,
+{
+    match deco {
+        Deco::Solid(e) => elements.push(OutputElements::Solid(e.clone())),
+        Deco::Text(text, loc, size) => {
+            // The whole buffer (physical pixels) drawn over the logical size.
+            let src = Rectangle::from_size((text.size.0 as f64, text.size.1 as f64).into());
+            let element = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                loc.to_f64(),
+                &text.buffer,
+                None,
+                Some(src),
+                Some((*size).into()),
+                Kind::Unspecified,
+            );
+            match element {
+                Ok(e) => elements.push(OutputElements::Text(e)),
+                Err(err) => tracing::warn!(?err, "failed to upload title text"),
             }
         }
     }

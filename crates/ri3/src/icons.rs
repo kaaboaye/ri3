@@ -82,6 +82,8 @@ pub struct Icons {
     next_generation: u64,
     /// Decoded per-window `_NET_WM_ICON` buffer for the requested pixel size (never the raw property).
     window_cache: HashMap<(WindowId, u32), WindowIcon>,
+    /// Incremented whenever a cached icon is loaded, changed, or invalidated, so titlebar caches know to rebuild.
+    generation: u64,
 }
 
 fn buffer_of(image: ri3_icons::Image) -> TextBuffer {
@@ -126,8 +128,16 @@ impl WorkerX11 {
 }
 
 impl Icons {
+    /// Monotonic counter incremented whenever cached icons change.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Updates the X11 display the worker connects to for lazy `_NET_WM_ICON` fetches.
     pub fn set_x11_display(&mut self, display: Option<(u32, u64)>) {
+        if self.x11 != display {
+            self.generation = self.generation.wrapping_add(1);
+        }
         self.x11 = display;
         if display.is_none()
             && let Some(worker) = &self.worker
@@ -138,10 +148,12 @@ impl Icons {
 
     /// Marks any cached `_NET_WM_ICON` for `window` stale so it is re-fetched only if drawn again.
     pub fn invalidate_window(&mut self, window: WindowId) {
+        let mut changed = false;
         self.window_cache.retain(|&(id, _), entry| {
             if id != window {
                 return true;
             }
+            changed = true;
             match entry.state {
                 WindowIconState::Missing => false,
                 WindowIconState::Pending | WindowIconState::Refreshing(_) | WindowIconState::Ready(_) => {
@@ -150,11 +162,18 @@ impl Icons {
                 }
             }
         });
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     /// Drops cached icons for a closed window.
     pub fn forget_window(&mut self, window: WindowId) {
+        let before = self.window_cache.len();
         self.window_cache.retain(|&(id, _), _| id != window);
+        if self.window_cache.len() != before {
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     /// Icon for a titlebar: prefers the window's own `_NET_WM_ICON`, falling back to `.desktop` / icon theme lookup.
@@ -243,6 +262,7 @@ impl Icons {
                             Some(slot) => slot.2 = icon,
                             None => state.icons.cache.push((key.0, key.1, icon)),
                         }
+                        state.icons.generation = state.icons.generation.wrapping_add(1);
                         state.needs_redraw = true;
                     }
                 }
@@ -255,11 +275,13 @@ impl Icons {
                     match image {
                         Some(image) => {
                             entry.state = WindowIconState::Ready(buffer_of(image));
+                            state.icons.generation = state.icons.generation.wrapping_add(1);
                             state.needs_redraw = true;
                         }
                         None => {
                             entry.state = WindowIconState::Missing;
                             if had_icon || has_app {
+                                state.icons.generation = state.icons.generation.wrapping_add(1);
                                 state.needs_redraw = true;
                             }
                         }

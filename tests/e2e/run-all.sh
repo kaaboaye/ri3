@@ -60,6 +60,7 @@ run x11-sync 1280x720 test.config
 run ewmh 1280x720,1024x768 ewmh.config
 run moveresize 1280x720 test.config $(agent moveresize)
 run protocols 1280x720 test.config
+run decorations 1280x720 decorations.config
 run agent-origin 1280x720 test.config
 : >target/e2e/pacing-extra.config # included by pacing.config
 run pacing 1280x720 pacing.config
