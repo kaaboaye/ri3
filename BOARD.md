@@ -14,7 +14,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| A video in a window costs ri3 1.3–2.2 ms a frame, three times Xorg (suite `video-window`, `video-fullscreen` in `known`) | now (Opus reviews Neon's) | Neon: 20 % fewer instructions a frame (391 → 312 k with ri3-session), a wakeup less; ri3-session's fast paths need the closest look |
+| Scenarios that fail now and then in a whole run and pass alone (`agent-mcp5` `pace`, `waited-frames`, `drag` and others in Later) | now (Opus) | find each cause and remove it, without raising time limits |
 | Opening a window: gtk3-demo 22 ms (i3 21), xfce4-terminal's first picture at 54 ms (i3 shows its empty window at 20); the suite does not watch what opening costs | now (Neon) | split ri3's time from the request to the frame into waiting for the app and ri3's own work, cut the latter |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -146,6 +146,20 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 A picture of a video costs ri3 and ri3-session 17 % fewer instructions and a wakeup less (`frame_cost.sh`:
+  388 → 320 k a frame; ri3 252 → 222 k, ri3-session 32 → 9 k user and 48 → 36 k kernel). The buffer's release goes out
+  with the frame callback of the frame drawn in the same turn instead of in a message of its own; the next picture of a
+  window of the same size, geometry and bounding box no longer makes ri3 look for its outputs again; a stream of
+  pictures has its background color sampled four times, then at most every half second; smithay's damage tracker
+  keeps its elements' states when they stay where they were and draws with the geometry it found (fork: two commits,
+  see docs/smithay.md); ri3-session passes the messages of every picture without taking them apart and, after a turn
+  of a client's messages, waits for what epoll has (debug builds check that nothing changed unnoticed). In the VM,
+  paired with main twice: `video-window` 309 → 278 wakeups a second, ri3-session 7.6 → 3–4 ms a second; the mouse over
+  a terminal ri3-session 19 → 14–15 ms a second. Found by Gemini 4 Neon, reviewed and partly rewritten by Opus (a
+  subsurface whose role ended could have left a window's outputs stale). Left out what measured nothing (idle
+  inhibition only at refresh, `has_held_shm`, `send` without descriptors, foldhash for shm textures, GLES upload
+  state, small shortcuts). Neon's 33 ms a second for `pointer-terminal-1000` was the host: its build measured 60 and
+  46 next to main's 62 and 63.
 - 2026-12-21 X11 apps are measured by the efficiency suite and cost less: `pointer-x11-1000` (the mouse over xterm),
   `typing-x11` (into xterm) and `video-x11-window` (`mpv --vo=x11`), with Xwayland counted on ri3's side and profiled
   by `--profile`. The pointer's target no longer looks up its X11 window at every motion, only for a drag
