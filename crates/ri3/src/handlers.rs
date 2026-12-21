@@ -40,11 +40,14 @@ use crate::focus::KeyboardFocusTarget;
 use crate::pointer_focus::PointerFocusTarget;
 use crate::state::{ClientState, Ri3};
 
+/// What a commit can change of where a window is: the size of its surface, its geometry and its bounding box.
+type PlacedShape = (Size<i32, Logical>, [Rectangle<i32, Logical>; 2]);
+
 impl Ri3 {
     /// Of a window that is on an output, and has neither subsurfaces nor menus, what its commits can change of where it is
     /// (which outputs `space.refresh()` finds it on): the size of its surface, its geometry and its bounding box (which
     /// a subsurface that is no longer one leaves with the commit after). `None` for anything else.
-    fn placed_shape(&self, surface: &WlSurface, window: &Window) -> Option<(Size<i32, Logical>, [Rectangle<i32, Logical>; 2])> {
+    fn placed_shape(&self, surface: &WlSurface, window: &Window) -> Option<PlacedShape> {
         if window.wl_surface().is_none_or(|root| *root != *surface)
             || !self.active_popups.is_empty()
             || !get_children(surface).is_empty()
