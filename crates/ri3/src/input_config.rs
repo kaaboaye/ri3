@@ -41,6 +41,22 @@ impl Xkb {
             options: text(&s.xkb_options),
         }
     }
+
+    pub fn xkb_config(&self) -> XkbConfig<'_> {
+        XkbConfig {
+            rules: &self.rules,
+            model: &self.model,
+            layout: &self.layout,
+            variant: &self.variant,
+            options: (!self.options.is_empty()).then(|| self.options.clone()),
+        }
+    }
+}
+
+/// The seat's keyboard as the config has it: its layout, and how long a key is held before it repeats and how often.
+pub fn seat_keyboard(config: &ri3_config::config::Config) -> (Xkb, i32, i32) {
+    let keyboard = config.input_settings("", &["keyboard"]);
+    (Xkb::from_settings(&keyboard), keyboard.repeat_delay.unwrap_or(600), keyboard.repeat_rate.unwrap_or(25))
 }
 
 #[derive(Default)]
@@ -169,6 +185,11 @@ fn configure_libinput(device: &mut libinput::Device, settings: &InputSettings) {
 }
 
 impl InputState {
+    /// With the seat's keyboard made with this keymap already.
+    pub fn with_keymap(self, xkb: Xkb) -> InputState {
+        InputState { active_xkb: Some(xkb.clone()), seat_xkb: xkb, ..self }
+    }
+
     /// The virtual keyboard the last key came from, unless that was a real one.
     pub fn virtual_keyboard(&self) -> Option<&VirtualKeyboardDevice> {
         self.real_keymap.as_ref().map(|real| &real.device)
@@ -180,11 +201,10 @@ impl Ri3 {
     pub fn apply_input_config(&mut self) {
         let config = &self.config.config;
         let keyboard = config.input_settings("", &["keyboard"]);
-        self.input.seat_xkb = Xkb::from_settings(&keyboard);
+        let (seat_xkb, delay, rate) = seat_keyboard(config);
+        self.input.seat_xkb = seat_xkb;
         self.input.device_xkb.clear();
         self.input.scroll_factors.clear();
-        let delay = keyboard.repeat_delay.unwrap_or(600);
-        let rate = keyboard.repeat_rate.unwrap_or(25);
         self.seat.get_keyboard().unwrap().change_repeat_info(rate, delay);
         // A nested ri3 types with the parent's keymap (see the module docs).
         if !matches!(self.backend, Backend::Nested(_)) {
@@ -250,14 +270,7 @@ impl Ri3 {
         }
         let keyboard = self.seat.get_keyboard().unwrap();
         let before = keyboard.modifier_state();
-        let config = XkbConfig {
-            rules: &xkb.rules,
-            model: &xkb.model,
-            layout: &xkb.layout,
-            variant: &xkb.variant,
-            options: (!xkb.options.is_empty()).then(|| xkb.options.clone()),
-        };
-        match keyboard.set_xkb_config(self, config) {
+        match keyboard.set_xkb_config(self, xkb.xkb_config()) {
             Ok(()) => {
                 tracing::info!(?xkb, "keyboard layout");
                 self.input.active_xkb = Some(xkb.clone());

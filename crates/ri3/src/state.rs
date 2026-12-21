@@ -203,17 +203,44 @@ pub struct Ri3 {
     pub session_management: crate::session_management::SessionManagement,
 }
 
-impl Ri3 {
-    pub fn new(
-        event_loop: &mut EventLoop<'static, Ri3>,
-        display: Display<Ri3>,
-        options: &Options,
-        mut keeper: Option<crate::restart::Keeper>,
-        prepared: crate::prepare::Prepared,
-    ) -> Result<Ri3, Box<dyn std::error::Error>> {
-        let dh = display.handle();
-        let loop_handle = event_loop.handle();
+/// The Wayland globals, with the seat and its keymap, which ri3 makes before the previous ri3 is gone: compiling the
+/// keymap takes milliseconds that would otherwise be part of the restart.
+pub struct Globals {
+    compositor_state: CompositorState,
+    xdg_shell_state: XdgShellState,
+    xdg_decoration_state: XdgDecorationState,
+    layer_shell: crate::layer_shell::LayerShell,
+    shm_state: ShmState,
+    output_manager_state: OutputManagerState,
+    data_device_state: DataDeviceState,
+    primary_selection_shown: Arc<AtomicBool>,
+    primary_selection_state: PrimarySelectionState,
+    xwayland: crate::xwayland::XwaylandState,
+    dmabuf_state: DmabufState,
+    viewporter_state: ViewporterState,
+    fractional_scale_state: FractionalScaleManagerState,
+    output_management: crate::output_management::OutputManagementState,
+    lock: crate::lock::Lock,
+    protocols: crate::protocols::Protocols,
+    pacing: crate::pacing::Pacing,
+    foreign_toplevels: crate::foreign_toplevel::ForeignToplevels,
+    screencopy: crate::screencopy::Screencopy,
+    output_power: crate::output_power::OutputPower,
+    shortcuts: crate::shortcuts::Shortcuts,
+    seat_state: SeatState<Ri3>,
+    seat: Seat<Ri3>,
+    input: crate::input_config::InputState,
+}
 
+impl Globals {
+    pub fn new(
+        display: &Display<Ri3>,
+        loop_handle: &LoopHandle<'static, Ri3>,
+        options: &Options,
+        keeper: Option<&crate::restart::Keeper>,
+        config: &ri3_config::config::Config,
+    ) -> Result<Globals, Box<dyn std::error::Error>> {
+        let dh = display.handle();
         let compositor_state = CompositorState::new::<Ri3>(&dh);
         let xdg_shell_state = XdgShellState::new::<Ri3>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Ri3>(&dh);
@@ -223,28 +250,22 @@ impl Ri3 {
         let data_device_state = DataDeviceState::new::<Ri3>(&dh);
         // Like sway, `primary_selection disabled` keeps the protocol from apps that start from then on. Taking a selection
         // away after an app made it instead makes GTK 3 drop it, so text cannot even be selected to copy it.
-        let primary_selection_shown = Arc::new(AtomicBool::new(true));
+        let primary_selection_shown = Arc::new(AtomicBool::new(config.primary_selection));
         let shown = primary_selection_shown.clone();
         let primary_selection_state =
             PrimarySelectionState::new_with_filter::<Ri3, _>(&dh, move |_| shown.load(Ordering::Relaxed));
         let xwayland = crate::xwayland::XwaylandState::new(&dh, options.xwayland);
-        let mut dmabuf_state = DmabufState::new();
+        let dmabuf_state = DmabufState::new();
         let viewporter_state = ViewporterState::new::<Ri3>(&dh);
         let fractional_scale_state = FractionalScaleManagerState::new::<Ri3>(&dh);
         let output_management = crate::output_management::OutputManagementState::new(&dh);
         let lock = crate::lock::Lock::new(&dh, loop_handle.clone());
-        let advertise_tablet = keeper.as_ref().is_none_or(|k| k.tablet_farewells);
+        let advertise_tablet = keeper.is_none_or(|k| k.tablet_farewells);
         let protocols = crate::protocols::Protocols::new(&dh, &primary_selection_state, advertise_tablet);
-        let pacing = crate::pacing::Pacing::new(&dh, &loop_handle);
+        let pacing = crate::pacing::Pacing::new(&dh, loop_handle);
         crate::ext_workspace::create_global(&dh);
         crate::tearing_control::create_global(&dh);
         crate::toplevel_drag::create_global(&dh);
-        let session_store_path = if options.agent.is_some() || matches!(options.backend, BackendKind::Nested | BackendKind::Winit) {
-            None
-        } else {
-            Some(crate::session_management::SessionStore::path())
-        };
-        let session_management = crate::session_management::SessionManagement::load(session_store_path);
         let foreign_toplevels = crate::foreign_toplevel::ForeignToplevels::new(&dh);
         let screencopy = crate::screencopy::Screencopy::new(&dh);
         let output_power = crate::output_power::OutputPower::new(&dh);
@@ -260,8 +281,100 @@ impl Ri3 {
         crate::text_input::create_global(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
-        seat.add_keyboard(Default::default(), 600, 25)?;
+        // A nested ri3 types with the parent's keymap (see `crate::input_config`).
+        let nested = options.backend == BackendKind::Nested;
+        let input = crate::input_config::InputState::default();
+        let input = match crate::input_config::seat_keyboard(config) {
+            (xkb, delay, rate) if !nested => match seat.add_keyboard(xkb.xkb_config(), delay, rate) {
+                Ok(_) => {
+                    tracing::info!(?xkb, "keyboard layout");
+                    input.with_keymap(xkb)
+                }
+                Err(err) => {
+                    tracing::error!(?xkb, ?err, "invalid keyboard layout, keeping the previous one");
+                    seat.add_keyboard(Default::default(), delay, rate)?;
+                    input
+                }
+            },
+            (_, delay, rate) => {
+                seat.add_keyboard(Default::default(), delay, rate)?;
+                input
+            }
+        };
         seat.add_pointer();
+        Ok(Globals {
+            compositor_state,
+            xdg_shell_state,
+            xdg_decoration_state,
+            layer_shell,
+            shm_state,
+            output_manager_state,
+            data_device_state,
+            primary_selection_shown,
+            primary_selection_state,
+            xwayland,
+            dmabuf_state,
+            viewporter_state,
+            fractional_scale_state,
+            output_management,
+            lock,
+            protocols,
+            pacing,
+            foreign_toplevels,
+            screencopy,
+            output_power,
+            shortcuts,
+            seat_state,
+            seat,
+            input,
+        })
+    }
+}
+
+impl Ri3 {
+    pub fn new(
+        event_loop: &mut EventLoop<'static, Ri3>,
+        display: Display<Ri3>,
+        globals: Globals,
+        options: &Options,
+        mut keeper: Option<crate::restart::Keeper>,
+        prepared: crate::prepare::Prepared,
+    ) -> Result<Ri3, Box<dyn std::error::Error>> {
+        let dh = display.handle();
+        let loop_handle = event_loop.handle();
+        let Globals {
+            compositor_state,
+            xdg_shell_state,
+            xdg_decoration_state,
+            layer_shell,
+            shm_state,
+            output_manager_state,
+            data_device_state,
+            primary_selection_shown,
+            primary_selection_state,
+            xwayland,
+            mut dmabuf_state,
+            viewporter_state,
+            fractional_scale_state,
+            output_management,
+            lock,
+            protocols,
+            pacing,
+            foreign_toplevels,
+            screencopy,
+            output_power,
+            shortcuts,
+            seat_state,
+            seat,
+            input,
+        } = globals;
+        // What the previous ri3 saved as it left.
+        let session_store_path = if options.agent.is_some() || matches!(options.backend, BackendKind::Nested | BackendKind::Winit) {
+            None
+        } else {
+            Some(crate::session_management::SessionStore::path())
+        };
+        let session_management = crate::session_management::SessionManagement::load(session_store_path);
 
         let display_name = options.supervisor.map(crate::agent::display_name);
         let socket_name = Self::listen_wayland(display, &loop_handle, keeper.as_ref(), display_name.as_deref())?;
@@ -298,7 +411,6 @@ impl Ri3 {
         };
 
         let crate::prepare::Prepared { config, text, .. } = prepared;
-        primary_selection_shown.store(config.config.primary_selection, Ordering::Relaxed);
         let settings = Settings::from_config(&config.config, text.deco_height(config.config.font.as_deref()));
         let colors = crate::config::colors(&config.config);
 
@@ -413,7 +525,7 @@ impl Ri3 {
             foreign_toplevels,
             screencopy,
             output_power,
-            input: Default::default(),
+            input,
             local_mods: Default::default(),
             mouse: Default::default(),
             tablet: Default::default(),

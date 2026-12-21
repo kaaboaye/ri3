@@ -269,13 +269,14 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     }
     let waits = keeper.as_ref().is_some_and(|k| k.waits);
     let prepared = prepare::Prepared::new(options, waits);
+    let mut event_loop: EventLoop<Ri3> = EventLoop::try_new()?;
+    let display: Display<Ri3> = Display::new()?;
+    let globals = state::Globals::new(&display, &event_loop.handle(), options, keeper.as_ref(), &prepared.config.config)?;
     if let Some(keeper) = keeper.as_ref().filter(|_| waits) {
         keeper.wait_for_turn()?;
     }
-    let mut event_loop: EventLoop<Ri3> = EventLoop::try_new()?;
-    let display: Display<Ri3> = Display::new()?;
     let xwayland = options.xwayland;
-    let mut state = Ri3::new(&mut event_loop, display, options, keeper, prepared)?;
+    let mut state = Ri3::new(&mut event_loop, display, globals, options, keeper, prepared)?;
     let restored = state.restore();
     state.apply_input_config();
     state.wait_for_session(&mut event_loop)?;
