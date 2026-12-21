@@ -15,6 +15,8 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | what | where | notes |
 | --- | --- | --- |
 | Idle costs more wakeups than i3: 1.4–1.6 a second where i3 has 0.2 (suite `idle`; `many-idle` and `dual-idle` are in `known`), from the bar's clock: per change ri3 wakes 4 times and ri3-session twice | now (Opus) | account for each wakeup and remove what is not needed; drawing at once on an idle monitor would save one, but changes frame timing |
+| Typing into a terminal redraws 2 megapixels a key (suite `typing`, `cast-typing` in `known`) | now (Neon) | what changed is two cells: whose damage is that, the terminal's or ri3's |
+| Switching workspaces or the focus costs ri3 5–10 ms of its own work (suite `switch-workspaces`, `many-switch`, `switch-focus` in `known`), and the second frame draws the whole screen again (two buffers) | now (Neon) | the two frames stay (Next 1); less work in each |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
