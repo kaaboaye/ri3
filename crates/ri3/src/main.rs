@@ -302,6 +302,9 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.clean_up_sessions();
 
     state.apply_layout();
+    if state.handover.is_some() {
+        state.load_title_icons();
+    }
     // Before the config's commands, which may start the portal service: it asks ri3 only once what it can do.
     state.start_portals();
     state.run_startup_execs(!restored);

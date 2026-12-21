@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ri3_config::config::{Config, TitleAlign};
-use ri3_tree::snapshot::{Item, Role, Side, Snapshot, Title};
+use ri3_tree::snapshot::{Item, Role, Side, Snapshot, Title, TitleIcon};
 use ri3_tree::{ConId, Rect};
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
@@ -203,6 +203,13 @@ pub struct Scene<'a> {
 /// Horizontal space at both ends of a titlebar, like in i3.
 const TITLE_PADDING: i32 = 2;
 
+/// The icon a titlebar or tab shows, where it has room for one, and its size in pixels on a monitor of `scale`.
+pub fn title_icon(t: &Title, scale: f64) -> Option<(&TitleIcon, u32)> {
+    let size = (t.rect.height - 2).max(0);
+    let icon = t.icon.as_ref().filter(|i| size + 2 * i.padding < t.rect.width)?;
+    Some((icon, (f64::from(size) * scale).round() as u32))
+}
+
 impl Scene<'_> {
     /// A titlebar or tab: background, a 1px border, icon, title and marks, placed like i3 does.
     fn title(&mut self, t: &Title, output: ConId, origin: Origin, out: &mut Vec<Deco>) {
@@ -224,8 +231,7 @@ impl Scene<'_> {
         }
 
         let icon_size = (r.height - 2).max(0);
-        let icon = t.icon.as_ref().filter(|i| icon_size + 2 * i.padding < r.width).and_then(|i| {
-            let pixels = (f64::from(icon_size) * origin.scale).round() as u32;
+        let icon = title_icon(t, origin.scale).and_then(|(i, pixels)| {
             self.icons.get_for(i.window, i.x11_id, i.app.as_deref(), pixels).map(|icon| (icon, i.padding))
         });
         let icon_space = icon.as_ref().map_or(0, |(_, padding)| icon_size + 2 * padding);

@@ -308,3 +308,21 @@ impl Icons {
         }
     }
 }
+
+impl Ri3 {
+    /// Asks for the icons of all titlebars and tabs now, while the apps come back after a restart: the first picture
+    /// waits for them (see `crate::handover`), and would otherwise only ask for them once every window is back.
+    pub fn load_title_icons(&mut self) {
+        let layout = self.layouts.current();
+        for shown in &layout.outputs {
+            let Some(output) = self.space.outputs().find(|o| crate::outputs::output_name(o) == shown.name) else { continue };
+            let scale = output.current_scale().fractional_scale();
+            for item in &shown.items {
+                let ri3_tree::snapshot::Item::Title(title) = item else { continue };
+                if let Some((icon, pixels)) = crate::render::title_icon(title, scale) {
+                    let _ = self.icons.get_for(icon.window, icon.x11_id, icon.app.as_deref(), pixels);
+                }
+            }
+        }
+    }
+}

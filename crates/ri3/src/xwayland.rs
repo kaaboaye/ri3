@@ -495,6 +495,10 @@ impl Ri3 {
                 self.icons.set_x11_display(Some((display_number, conn.generation)));
                 self.xwayland.conn = Some(conn);
                 self.update_ewmh();
+                // X11 windows have icons of their own, which come through this connection.
+                if self.handover.is_some() {
+                    self.load_title_icons();
+                }
             }
             Err(err) => tracing::warn!(?err, "no second X11 connection: no window_role, machine, `kill client`"),
         }
