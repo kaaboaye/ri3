@@ -29,8 +29,9 @@
 //!                                                  prints `reused`, or `held` and takes a new one
 //!     protocols_client video TITLE FPS N           a window that plays N pictures at FPS as mpv does with `wlshm`: each
 //!                                                  a gradient that moves, in a free buffer of its own
-//!                                                  (`wl_buffer.release`), all damaged, with a
-//!                                                  frame callback (the next waits for it) and presentation feedback, and
+//!                                                  (`wl_buffer.release`), all damaged, with a frame callback (the next
+//!                                                  waits for it, and asks for the one after it at once, as mpv does)
+//!                                                  and presentation feedback, and
 //!                                                  says it shows video (`content-type`); prints `played N in MS ms`
 //!     protocols_client gamma OUTPUT warm|linear|bad   takes the gamma control of an output (`wlr-gamma-control`),
 //!                                                  prints `size N` and sets a warm, linear or wrongly sized table
@@ -180,6 +181,8 @@ struct Video {
     buffers: Vec<smithay_client_toolkit::shm::slot::Buffer>,
     /// A frame callback is outstanding; a picture that is due meanwhile waits for it.
     waiting: bool,
+    /// The next frame callback was asked for already (with no commit yet), as mpv does as soon as it has the last.
+    asked: bool,
     due: bool,
     began: Option<std::time::Instant>,
 }
@@ -379,6 +382,7 @@ fn main() {
                 size: (0, 0),
                 buffers: Vec::new(),
                 waiting: false,
+                asked: false,
                 due: false,
                 began: None,
             });
@@ -592,7 +596,9 @@ impl App {
         }
         buffer.attach_to(&surface).expect("attach");
         surface.damage_buffer(0, 0, w, h);
-        surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
+        if !std::mem::take(&mut video.asked) {
+            surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
+        }
         video.presentation.feedback(&surface, qh, Noop);
         surface.commit();
         video.waiting = true;
@@ -1164,6 +1170,10 @@ impl CompositorHandler for App {
             video.waiting = false;
             if video.due {
                 self.play(qh);
+            } else if video.left > 0 {
+                // The next one at once, in a message of its own: mpv's wayland code does so.
+                surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
+                video.asked = true;
             }
             return;
         }
