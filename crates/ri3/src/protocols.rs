@@ -92,6 +92,9 @@ pub struct Protocols {
     _cursor_shape: CursorShapeManagerState,
     _relative_pointer: RelativePointerManagerState,
     _pointer_constraints: PointerConstraintsState,
+    /// A client asked for a pointer lock or confinement since ri3 started: before that, no surface can have one, and a
+    /// motion of the pointer does not look.
+    pub any_constraints: bool,
     _single_pixel_buffer: SinglePixelBufferState,
     _toplevel_icon: XdgToplevelIconManager,
     _dialog: XdgDialogState,
@@ -126,6 +129,7 @@ impl Protocols {
             _cursor_shape: CursorShapeManagerState::new::<Ri3>(dh),
             _relative_pointer: RelativePointerManagerState::new::<Ri3>(dh),
             _pointer_constraints: PointerConstraintsState::new::<Ri3>(dh),
+            any_constraints: false,
             _single_pixel_buffer: SinglePixelBufferState::new::<Ri3>(dh),
             _toplevel_icon: XdgToplevelIconManager::new::<Ri3>(dh),
             _dialog: XdgDialogState::new::<Ri3>(dh),
@@ -238,7 +242,7 @@ impl Ri3 {
 
     /// Whether `surface` has any pointer constraint registered for `pointer`.
     pub fn has_pointer_constraint(&self, surface: &WlSurface, pointer: &PointerHandle<Ri3>) -> bool {
-        with_pointer_constraint(surface, pointer, |c| c.is_some())
+        self.protocols.any_constraints && with_pointer_constraint(surface, pointer, |c| c.is_some())
     }
 
     /// Activates the pointer constraint of the surface under the pointer once the pointer is inside its region
@@ -340,6 +344,7 @@ pub enum ActiveConstraint {
 
 impl PointerConstraintsHandler for Ri3 {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        self.protocols.any_constraints = true;
         if pointer.current_focus().is_some_and(|f| f.surface == *surface) {
             let under = self.surface_under(pointer.current_location());
             let _ = self.pointer_constraint(pointer, under.as_ref());

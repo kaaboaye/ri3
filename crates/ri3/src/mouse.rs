@@ -17,7 +17,9 @@ use ri3_tree::{ConId, Owner, Rect};
 use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime};
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::layer_map_for_output;
-use smithay::input::pointer::{AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, RelativeMotionEvent};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, PointerHandle, RelativeMotionEvent,
+};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
 use smithay::wayland::compositor::{RectangleKind, SurfaceAttributes, get_children, get_parent, with_states};
@@ -53,6 +55,8 @@ pub struct Mouse {
     hover_changes: u64,
     /// Where the surface under the pointer stays the same, see [`UnderPointer`].
     under: Option<UnderPointer>,
+    /// The output the pointer was last on, while [`Ri3::output_gen`] is the first.
+    output_rect: Option<(u64, Rectangle<f64, Logical>)>,
     /// Continuous scrolling not yet turned into wheel clicks, per axis.
     scroll: [f64; 2],
     /// Global pointer cursor image (kept separate from stylus tool cursors).
@@ -71,6 +75,7 @@ impl Default for Mouse {
             hover_rect: None,
             hover_changes: 0,
             under: None,
+            output_rect: None,
             scroll: [0.0; 2],
             pointer_cursor: CursorImageStatus::default_named(),
             local_buttons: Vec::new(),
@@ -221,19 +226,18 @@ impl Ri3 {
         if !self.remote_desktop.injecting && self.input_capture_check_barrier(current, current + delta) {
             return;
         }
-        let target = self.clamp_to_outputs(current, current + delta);
+        let target = self.clamp_to_outputs_motion(current, current + delta);
         if self.mouse.drag.is_some() || self.lock.locked {
             return self.pointer_moved(target, time);
         }
         // Only look up the surface at `current` when the focused surface actually has a pointer constraint;
         // otherwise compute `surface_under(target)` once for both relative and absolute motion.
-        let has_constraint = pointer
-            .current_focus()
-            .is_some_and(|focus| self.has_pointer_constraint(&focus.surface, &pointer));
+        let has_constraint = self.protocols.any_constraints
+            && pointer.current_focus().is_some_and(|focus| self.has_pointer_constraint(&focus.surface, &pointer));
         if !has_constraint {
             let under = self.pointer_target_under_motion(target);
             pointer.relative_motion(self, under.clone(), &RelativeMotionEvent { delta, delta_unaccel, time });
-            return self.pointer_moved_with_under(target, under, time);
+            return self.pointer_moved_with_under(&pointer, target, under, time);
         }
         let under = self.surface_under(current);
         let constraint = self.pointer_constraint(&pointer, under.as_ref());
@@ -286,12 +290,29 @@ impl Ri3 {
     }
 
     fn pointer_moved(&mut self, location: Point<f64, Logical>, time: InputTime) {
+        let pointer = self.seat.get_pointer().unwrap();
         if self.mouse.drag.is_some() {
-            self.pointer_moved_with_under(location, None, time);
+            self.pointer_moved_with_under(&pointer, location, None, time);
             return;
         }
         let under = self.pointer_target_under_motion(location);
-        self.pointer_moved_with_under(location, under, time);
+        self.pointer_moved_with_under(&pointer, location, under, time);
+    }
+
+    /// [`Ri3::clamp_to_outputs`] for a motion of the pointer: on the output it was last found on, while the outputs
+    /// stay as they are, without a look at the others.
+    fn clamp_to_outputs_motion(&mut self, from: Point<f64, Logical>, to: Point<f64, Logical>) -> Point<f64, Logical> {
+        if let Some((generation, rect)) = self.mouse.output_rect
+            && generation == self.output_gen
+            && rect.contains(to)
+        {
+            debug_assert_eq!(to, self.clamp_to_outputs(from, to), "the remembered output of {to:?} is wrong");
+            return to;
+        }
+        let geometry = |o| self.space.output_geometry(o).map(|g| g.to_f64());
+        let on = self.space.outputs().find_map(|o| geometry(o).filter(|g| g.contains(to)));
+        self.mouse.output_rect = on.map(|rect| (self.output_gen, rect));
+        if on.is_some() { to } else { self.clamp_to_outputs(from, to) }
     }
 
     /// [`Ri3::pointer_target_under`] for a motion of the pointer: from [`UnderPointer`] where it holds, else looked up
@@ -393,11 +414,11 @@ impl Ri3 {
 
     fn pointer_moved_with_under(
         &mut self,
+        pointer: &PointerHandle<Ri3>,
         location: Point<f64, Logical>,
         under: Option<(crate::pointer_focus::PointerFocusTarget, Point<f64, Logical>)>,
         time: InputTime,
     ) {
-        let pointer = self.seat.get_pointer().unwrap();
         let previous = pointer.current_location();
         let serial = SERIAL_COUNTER.next_serial();
         if self.drag.has_icon() {

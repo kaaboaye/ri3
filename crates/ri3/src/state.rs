@@ -797,6 +797,10 @@ impl Ri3 {
     /// (allowing the udev backend to update the hardware cursor plane without redrawing the scene).
     pub fn damage_cursor_near(&mut self, pos: Point<f64, Logical>, margin: f64) {
         for output in self.space.outputs() {
+            // Already to be drawn: a mouse of 1000 Hz moves the cursor about 16 times a frame.
+            if self.cursor_damaged_outputs.contains(output) {
+                continue;
+            }
             let near = self.space.output_geometry(output).is_some_and(|g| {
                 let g = g.to_f64();
                 pos.x >= g.loc.x - margin
@@ -804,7 +808,7 @@ impl Ri3 {
                     && pos.y >= g.loc.y - margin
                     && pos.y <= g.loc.y + g.size.h + margin
             });
-            if near && !self.cursor_damaged_outputs.contains(output) {
+            if near {
                 self.cursor_damaged_outputs.push(output.clone());
             }
         }
