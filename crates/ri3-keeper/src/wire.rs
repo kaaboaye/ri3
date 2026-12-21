@@ -102,6 +102,11 @@ pub fn parse(desc: &MessageDesc, bytes: &[u8], fds: &mut VecDeque<OwnedFd>) -> R
     desc.signature.iter().map(argument).collect()
 }
 
+/// The arguments of a message with only numbers (int, uint, fixed) in `bytes`, as [`parse`] takes them.
+pub fn numbers<'a>(desc: &MessageDesc, bytes: &'a [u8]) -> Result<&'a [u8], Malformed> {
+    bytes.get(..4 * desc.signature.len()).ok_or(Malformed::Argument)
+}
+
 /// Appends a message to `out` and its file descriptors to `fds`.
 pub fn write(object: u32, opcode: u16, args: &[Arg], out: &mut Vec<u8>, fds: &mut VecDeque<Rc<OwnedFd>>) {
     let start = out.len();
@@ -148,6 +153,18 @@ mod tests {
         assert_eq!(parsed[1].string(), Some("wl_seat"));
         assert_eq!(parsed[2].number(), Some(5));
         assert!(matches!(parsed[3], Arg::NewId(9)));
+    }
+
+    #[test]
+    fn numbers_are_taken_as_parse_takes_them() {
+        let motion = &wayland_client::protocol::wl_pointer::WlPointer::interface().events[2];
+        let bytes: Vec<u8> = [7u32, 256, 512, 9].iter().flat_map(|n| n.to_ne_bytes()).collect();
+        assert_eq!(numbers(motion, &bytes), Ok(&bytes[..12]));
+        assert_eq!(numbers(motion, &bytes[..8]), Err(Malformed::Argument));
+        let parsed = parse(motion, &bytes, &mut VecDeque::new()).unwrap();
+        let (mut out, mut fds) = (Vec::new(), VecDeque::new());
+        write(3, 2, &parsed, &mut out, &mut fds);
+        assert_eq!(&out[HEADER..], &bytes[..12]);
     }
 
     #[test]

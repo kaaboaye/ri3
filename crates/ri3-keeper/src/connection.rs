@@ -23,6 +23,7 @@ use std::rc::Rc;
 use wayland_client::Proxy;
 use wayland_client::backend::protocol::{AllowNull, ArgumentType, Interface, MessageDesc};
 use wayland_client::protocol::wl_display::WlDisplay;
+use wayland_client::protocol::wl_pointer::WlPointer;
 
 use crate::object::{Detail, Ids, Kept, Object, Request, SERVER_IDS, Shell, Surface, Value};
 use crate::protocols::{Keep, farewell, global, keep};
@@ -44,6 +45,14 @@ impl Outbox {
         let position = self.sent + self.bytes.len() as u64;
         wire::write(object, opcode, args, &mut self.bytes, &mut self.fds);
         self.fd_positions.resize(self.fds.len(), position);
+    }
+
+    /// A message whose arguments are only numbers, as it came (`body` without its header).
+    fn write_numbers(&mut self, object: u32, opcode: u16, body: &[u8]) {
+        let size = ((wire::HEADER + body.len()) as u32) << 16 | u32::from(opcode);
+        self.bytes.extend(object.to_ne_bytes());
+        self.bytes.extend(size.to_ne_bytes());
+        self.bytes.extend(body);
     }
 }
 
@@ -517,6 +526,18 @@ impl Connection {
         let Some(target) = self.server.get(header.object).cloned() else { return Ok(()) };
         let desc = target.interface.events.get(header.opcode as usize);
         let desc = desc.ok_or_else(|| format!("{target:?} has no event {}", header.opcode))?;
+        // The pointer moving, scrolling or clicking (all but enter and leave): nothing to remember and nothing to
+        // translate but the object, at every motion of the mouse.
+        let numbers = |a: &ArgumentType| matches!(a, ArgumentType::Int | ArgumentType::Uint | ArgumentType::Fixed);
+        if std::ptr::eq(target.interface, WlPointer::interface())
+            && self.phase == Phase::Live
+            && target.client_id.get() != 0
+            && desc.signature.iter().all(numbers)
+        {
+            let body = wire::numbers(desc, body).map_err(|err| format!("{target:?}.{}: {err:?}", desc.name))?;
+            self.to_client.write_numbers(target.client_id.get(), header.opcode, body);
+            return Ok(());
+        }
         let context = |err| format!("{target:?}.{}: {err}", desc.name);
         let mut args = wire::parse(desc, body, fds).map_err(|err| context(format!("{err:?}")))?;
 
