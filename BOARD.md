@@ -14,7 +14,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| Idle costs more wakeups than i3: 1.4–1.6 a second where i3 has 0.2 (suite `idle`; `many-idle` and `dual-idle` are in `known`), from the bar's clock: per change ri3 wakes 4 times and ri3-session twice | now (Opus) | account for each wakeup and remove what is not needed; drawing at once on an idle monitor would save one, but changes frame timing |
 | Switching workspaces or the focus costs ri3 5–10 ms of its own work (suite `switch-workspaces`, `many-switch`, `switch-focus` in `known`) | now (Opus reviews Neon's rest) | Neon's layout cache, surface-scale cache, popup and keysym shortcuts and smithay's opaque-region fast path: each measured alone, taken only above noise and with small risk |
 | A video in a window costs ri3 1.3–2.2 ms a frame, three times Xorg (suite `video-window`, `video-fullscreen` in `known`) | now (Opus reviews Neon's) | Neon: 20 % fewer instructions a frame (391 → 312 k with ri3-session), a wakeup less; ri3-session's fast paths need the closest look |
 
@@ -46,6 +45,13 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
+- Idle still costs about 1 wakeup a second where i3 has 0.2, all from the bar's clock: per change ri3 once for the
+  bar's commit and, where there is time, once more just before the vblank (drawing at once on a quiet monitor would
+  save it, but a key pressed between that frame and the vblank would wait a refresh longer), ri3-session twice (the
+  commit and `wl_buffer.release` go through its proxy, by which the bar survives a restart of ri3); Xorg once.
+  `dual-idle` stays in `known` for llvmpipe's waits, which only the VM has.
+- `eis_server_read_is_bounded_while_client_floods` failed once in a full `check.sh` ("the client did not keep the socket
+  full"): its writer thread gets 50 ms to fill the socket, too little on a busy machine.
 - A key that switches the workspace or the focus still gives 2 frames in the VM: ri3's own part at once, the windows'
   answer 3–11 ms later; waiting for them would cost a refresh there, as llvmpipe takes 2–14 ms a frame. Whether a real GPU
   makes it one: `ri3-msg -t frames` on the developer's monitor. A playing video costs ri3 3 times Xorg's CPU a frame
@@ -142,6 +148,14 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 Idle costs ri3 one wakeup less per change of the bar's clock: a frame on a monitor that showed none in its
+  last four refreshes, that nobody waits to hear about (no presentation-time feedback, lock, followed change or
+  answer), no longer wakes ri3 when it is flipped; ri3 reads the flip when it wakes up anyway and watches flips again
+  as soon as a frame has to wait for one (`unwatched_flips` in `ri3-msg -t frames`, VM scenario `quiet_frames`). The
+  suite counted its own `ri3-msg -t frames` between two windows as ri3's (two wakeups, 0.4 a second at idle), which i3
+  never had; `suite.sh --trace WORKLOAD` shows what woke each thread. Paired with main 6 times (ri3 and ri3-session):
+  idle 1.27 → 1.02 wakeups a second, many-idle 1.25 → 1.12 (out of `known`), dual-idle 1.80 → 1.38 (stays: llvmpipe's
+  waits, VM only). monitor.sh unchanged (foot 20.4 | 22.9 → 20.4 | 22.7 ms). New baseline.
 - 2026-12-21 Saving the state for the next ri3 (after every change of the layout, at most every so often) looked up
   each window's place among the windows of its app by going through all toplevels for every window, and each lookup
   by surface through all windows: with fifty windows 14.5 % of ri3's main thread in `many-switch`. Now windows are
