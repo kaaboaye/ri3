@@ -110,21 +110,27 @@ impl<K: Ord + Copy, S: Copy> Poller<K, S> {
             self.epoll = epoll;
             self.watched.clear();
         }
-        self.wanted.sort_unstable_by_key(|w| w.key);
+        // Both by key, and mostly the same: each is looked up in the other by walking both once.
+        if !self.wanted.is_sorted_by_key(|w| w.key) {
+            self.wanted.sort_unstable_by_key(|w| w.key);
+        }
         // What went away first: a new descriptor may have the number of one that was closed.
+        let mut at = 0;
         for old in &self.watched {
-            if old.number != 0 && find(&self.wanted, old.key).is_none_or(|new| new.fd != old.fd) {
+            let new = same_key(&self.wanted, &mut at, old.key);
+            if old.number != 0 && new.is_none_or(|new| new.fd != old.fd) {
                 // The descriptor may be closed already, which took it out of epoll.
                 // Safety: only a number for the kernel, which checks it.
                 unsafe { libc::epoll_ctl(self.epoll.as_raw_fd(), libc::EPOLL_CTL_DEL, old.fd, std::ptr::null_mut()) };
             }
         }
         let mut refused = false;
+        let mut at = 0;
         for new in &mut self.wanted {
             let flags = interest(new.read, new.write);
             // Safety: the caller keeps it open until the wait.
             let fd = unsafe { BorrowedFd::borrow_raw(new.fd) };
-            match find(&self.watched, new.key).filter(|old| old.fd == new.fd && old.number != 0) {
+            match same_key(&self.watched, &mut at, new.key).filter(|old| old.fd == new.fd && old.number != 0) {
                 Some(old) => {
                     new.number = old.number;
                     if (old.read, old.write) != (new.read, new.write) && epoll::modify(&self.epoll, fd, EventData::new_u64(new.number), flags).is_err() {
@@ -155,8 +161,13 @@ impl<K: Ord + Copy, S: Copy> Poller<K, S> {
     }
 }
 
-fn find<K: Ord + Copy, S>(list: &[Watched<K, S>], key: K) -> Option<&Watched<K, S>> {
-    list.binary_search_by_key(&key, |w| w.key).ok().map(|i| &list[i])
+/// The entry of `list` (sorted by key) with `key`, looking from `at` on, where the search for a smaller key ended; for
+/// keys in order.
+fn same_key<'a, K: Ord + Copy, S>(list: &'a [Watched<K, S>], at: &mut usize, key: K) -> Option<&'a Watched<K, S>> {
+    while list.get(*at).is_some_and(|w| w.key < key) {
+        *at += 1;
+    }
+    list.get(*at).filter(|w| w.key == key)
 }
 
 fn interest(read: bool, write: bool) -> EventFlags {
@@ -216,15 +227,15 @@ mod tests {
     fn a_new_socket_with_the_number_of_a_closed_one_is_watched() {
         let mut poller = Poller::new().unwrap();
         let (a, _a_peer) = UnixStream::pair().unwrap();
-        let number = a.as_raw_fd();
         assert!(wait(&mut poller, &[(0, &a, true, false)]).is_empty());
-        drop(a);
-        // One of them gets the lowest free number, that of `a`.
-        let (x, y) = UnixStream::pair().unwrap();
-        let (b, mut writer) = if x.as_raw_fd() == number { (x, y) } else { (y, x) };
-        assert_eq!(b.as_raw_fd(), number);
+        // `a` closed and another socket with its number, without a moment in which another thread could take it.
+        let (b, mut writer) = UnixStream::pair().unwrap();
+        let mut number: OwnedFd = a.into();
+        rustix::io::dup2(&b, &mut number).unwrap();
+        let b_there = UnixStream::from(number);
         writer.write_all(b"x").unwrap();
-        assert_eq!(wait(&mut poller, &[(1, &b, true, false)]), ["b"]);
+        assert_eq!(wait(&mut poller, &[(1, &b_there, true, false)]), ["b"]);
+        drop(b);
     }
 
     #[test]

@@ -6,7 +6,7 @@ mod poller;
 mod seat;
 mod supervisor;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::process::ExitCode;
@@ -56,7 +56,8 @@ struct Session {
     supervisor: Supervisor,
     /// The seat, once a ri3 asked for it.
     seat: Option<SeatHolder>,
-    clients: HashMap<u64, Client>,
+    /// By id, so that their sockets come to the poller in order.
+    clients: BTreeMap<u64, Client>,
     last_id: u64,
     /// ri3 takes clients.
     ready: bool,
@@ -116,7 +117,7 @@ fn run(arguments: Vec<OsString>) -> Result<ExitCode, String> {
     let mut supervisor = Supervisor::new(arguments, &listener.name, x11.as_ref().map(|x| x.display))?;
     let child_events = child_events().inspect_err(|err| log(&format!("using periodic pings: {err}"))).ok();
     supervisor.start()?;
-    let clients = HashMap::new();
+    let clients = BTreeMap::new();
     let poller = Poller::new().map_err(|err| format!("epoll: {err}"))?;
     let mut session = Session {
         child_events,
@@ -172,26 +173,31 @@ enum Source {
     SandboxClosed(u64),
 }
 
-/// One file descriptor the keeper watches, for as long as it is open (see [`poller`]).
+/// One file descriptor the keeper watches, for as long as it is open (see [`poller`]). In the order
+/// [`Session::watch`] goes through them, which spares the poller sorting them.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
     Listener,
     Child,
-    Sandbox(u64),
-    SandboxClosed(u64),
+    /// A sandbox's socket (`false`) and what closes it (`true`), by the sandbox.
+    Sandbox(u64, bool),
     /// Of a ri3 process, by its serial.
-    Control(u64),
-    SeatRequest(u64),
-    Ended(u64),
+    Compositor(u64, Part),
     Seat,
     StandIn,
-    X11App(usize),
     /// Of an Xwayland, by its client.
-    XwaylandStarted(u64),
     XwaylandEnded(u64),
-    App(u64),
-    /// A client's connection to ri3, by the client and the number of the connection.
-    Server(u64, u64),
+    XwaylandStarted(u64),
+    X11App(usize),
+    /// A client's socket (0) and its connection to ri3 (by the number of the connection, from 1), by the client.
+    Client(u64, u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    Control,
+    SeatRequest,
+    Ended,
 }
 
 impl Session {
@@ -210,56 +216,58 @@ impl Session {
     /// Tells the poller what to wait for in this turn.
     fn watch(&mut self) {
         let poller = &mut self.poller;
-        let mut watch = |key, fd, source| poller.watch(key, fd, true, false, (source, None));
-        watch(Key::Listener, self.listener.socket.as_fd(), Source::Listener);
+        poller.watch(Key::Listener, self.listener.socket.as_fd(), true, false, (Source::Listener, None));
         if let Some(fd) = &self.child_events {
-            watch(Key::Child, fd.as_fd(), Source::Child);
+            poller.watch(Key::Child, fd.as_fd(), true, false, (Source::Child, None));
         }
         for sandboxed in &self.sandboxes {
-            watch(Key::Sandbox(sandboxed.id), sandboxed.socket.as_fd(), Source::Sandbox(sandboxed.id));
-            watch(Key::SandboxClosed(sandboxed.id), sandboxed.close.as_fd(), Source::SandboxClosed(sandboxed.id));
+            let id = sandboxed.id;
+            poller.watch(Key::Sandbox(id, false), sandboxed.socket.as_fd(), true, false, (Source::Sandbox(id), None));
+            poller.watch(Key::Sandbox(id, true), sandboxed.close.as_fd(), true, false, (Source::SandboxClosed(id), None));
         }
-        if let Some(running) = &self.supervisor.running {
-            running.seat.iter().for_each(|socket| watch(Key::SeatRequest(running.serial), socket.as_fd(), Source::SeatRequest));
-            watch(Key::Ended(running.serial), running.ended.as_fd(), Source::Ended);
-        }
-        if let Some(next) = &self.supervisor.next {
-            watch(Key::Ended(next.serial), next.ended.as_fd(), Source::NextEnded);
+        // ri3's messages and room for those that wait for it, what it asks of the seat, its end.
+        let compositors = [
+            (&self.supervisor.running, true, Source::Control, Source::ControlRoom, Source::Ended),
+            (&self.supervisor.next, false, Source::NextControl, Source::NextControlRoom, Source::NextEnded),
+        ];
+        for (compositor, is_running, messages, room, ended) in compositors {
+            let Some(compositor) = compositor else { continue };
+            let serial = compositor.serial;
+            if let Some(control) = &compositor.control {
+                let waiting = compositor.has_outbox();
+                poller.watch(Key::Compositor(serial, Part::Control), control.as_fd(), true, waiting, (messages, waiting.then_some(room)));
+            }
+            if let Some(seat) = compositor.seat.as_ref().filter(|_| is_running) {
+                poller.watch(Key::Compositor(serial, Part::SeatRequest), seat.as_fd(), true, false, (Source::SeatRequest, None));
+            }
+            poller.watch(Key::Compositor(serial, Part::Ended), compositor.ended.as_fd(), true, false, (ended, None));
         }
         if let Some(seat) = self.seat.as_mut().and_then(SeatHolder::fd) {
-            watch(Key::Seat, seat, Source::Seat);
+            poller.watch(Key::Seat, seat, true, false, (Source::Seat, None));
         }
         if let Some(x11) = &self.x11 {
-            watch(Key::StandIn, x11.stand_ins.as_fd(), Source::StandIn);
+            poller.watch(Key::StandIn, x11.stand_ins.as_fd(), true, false, (Source::StandIn, None));
             match &x11.server {
                 Some(server) => {
-                    watch(Key::XwaylandEnded(server.client), server.ended.as_fd(), Source::XwaylandEnded);
+                    let client = server.client;
+                    poller.watch(Key::XwaylandEnded(client), server.ended.as_fd(), true, false, (Source::XwaylandEnded, None));
                     if let Some(pipe) = &server.starting {
-                        watch(Key::XwaylandStarted(server.client), pipe.as_fd(), Source::XwaylandStarted);
+                        poller.watch(Key::XwaylandStarted(client), pipe.as_fd(), true, false, (Source::XwaylandStarted, None));
                     }
                 }
                 None if self.ready => {
                     for (i, listener) in x11.listeners.iter().enumerate() {
-                        watch(Key::X11App(i), listener.as_fd(), Source::X11App);
+                        poller.watch(Key::X11App(i), listener.as_fd(), true, false, (Source::X11App, None));
                     }
                 }
                 None => {}
             }
         }
-        // ri3's messages, and room for those that wait for it.
-        let compositors = [(&self.supervisor.running, Source::Control, Source::ControlRoom), (&self.supervisor.next, Source::NextControl, Source::NextControlRoom)];
-        for (compositor, messages, room) in compositors {
-            let Some(compositor) = compositor else { continue };
-            if let Some(control) = &compositor.control {
-                let waiting = compositor.has_outbox();
-                poller.watch(Key::Control(compositor.serial), control.as_fd(), true, waiting, (messages, waiting.then_some(room)));
-            }
-        }
         for client in self.clients.values() {
             let [(read, write), (read_server, write_server)] = client.interest();
-            poller.watch(Key::App(client.id), client.socket.as_fd(), read, write, (Source::App(client.id), None));
+            poller.watch(Key::Client(client.id, 0), client.socket.as_fd(), read, write, (Source::App(client.id), None));
             if let Some(server) = &client.server {
-                let key = Key::Server(client.id, client.links);
+                let key = Key::Client(client.id, client.links);
                 poller.watch(key, server.as_fd(), read_server, write_server, (Source::Server(client.id), None));
             }
         }
