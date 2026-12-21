@@ -22,7 +22,7 @@
 //!
 //! Agent sessions are separate ri3 processes with their own globals, so nothing here reaches across sessions.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_k
     Mode as KdeMode, OrgKdeKwinServerDecoration,
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{DisplayHandle, WEnum};
+use smithay::reexports::wayland_server::{DisplayHandle, Resource, WEnum, Weak};
 use smithay::utils::{Clock, Logical, Monotonic, Point, Time};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::pointer_constraints::{
@@ -88,6 +88,9 @@ pub struct Protocols {
     pub kde_decoration: KdeDecorationState,
     /// The clock presentation feedback is reported in (`CLOCK_MONOTONIC`).
     pub clock: Clock<Monotonic>,
+    /// The surfaces whose last commit asked when it will be on the monitor and have not been told yet (see
+    /// [`Ri3::take_presentation_feedback`]).
+    asking: RefCell<Vec<Weak<WlSurface>>>,
     _presentation: PresentationState,
     _cursor_shape: CursorShapeManagerState,
     _relative_pointer: RelativePointerManagerState,
@@ -126,6 +129,7 @@ impl Protocols {
             ),
             _presentation: PresentationState::new::<Ri3>(dh, clock.id() as u32),
             clock,
+            asking: RefCell::default(),
             _cursor_shape: CursorShapeManagerState::new::<Ri3>(dh),
             _relative_pointer: RelativePointerManagerState::new::<Ri3>(dh),
             _pointer_constraints: PointerConstraintsState::new::<Ri3>(dh),
@@ -272,14 +276,32 @@ impl Ri3 {
         })
     }
 
+    /// Notes a surface whose commit asks when it will be on the monitor (`wp_presentation.feedback`). Every commit that
+    /// takes effect comes here, also that of a synchronized subsurface with its parent's and one that waited for its
+    /// buffer, so a surface with feedback to take is always among them.
+    pub fn note_presentation_asked(&self, surface: &WlSurface) {
+        if !with_states(surface, asks_for_presentation) {
+            return;
+        }
+        let mut asking = self.protocols.asking.borrow_mut();
+        if !asking.iter().any(|known| known.id() == surface.id()) {
+            asking.push(surface.downgrade());
+        }
+    }
+
     /// Tells clients whose surfaces were just drawn on `output` when that happened (`presentation-time`), and whether
-    /// any of them asked to hear it.
+    /// any of them asked to hear it. Looks through the surfaces on `output` only while one asks, which most apps do not
+    /// (a terminal, a toolkit without it): each frame of one that draws among 10 windows otherwise went through all of
+    /// them, 6 % of ri3's instructions. One missed would only hear `discarded` with its next such commit.
     pub fn take_presentation_feedback(
         &self,
         output: &Output,
         elements: &RenderElementStates,
     ) -> (OutputPresentationFeedback, bool) {
         let mut feedback = OutputPresentationFeedback::new(output);
+        if self.protocols.asking.borrow().is_empty() {
+            return (feedback, false);
+        }
         let asked = Cell::new(false);
         let flags = |surface: &WlSurface, states: &SurfaceData| {
             asked.set(asked.get() || asks_for_presentation(states));
@@ -301,6 +323,11 @@ impl Ri3 {
                 |s, states| flags(s, states),
             );
         }
+        // Those not on this output, or not shown, still ask.
+        self.protocols
+            .asking
+            .borrow_mut()
+            .retain(|surface| surface.upgrade().is_ok_and(|surface| with_states(&surface, asks_for_presentation)));
         (feedback, asked.get())
     }
 

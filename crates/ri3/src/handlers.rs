@@ -130,6 +130,7 @@ impl CompositorHandler for Ri3 {
         let shape = window.as_ref().and_then(|window| self.placed_shape(surface, window));
         self.backend.early_import(surface);
         on_commit_buffer_handler::<Self>(surface);
+        self.note_presentation_asked(surface);
         // Before a commit that takes a window off the screen is handled: only the one after it announces it again.
         self.toplevel_announced(surface);
         if let Some(window) = &window {
