@@ -16,7 +16,7 @@ use smithay::backend::renderer::element::surface::{WaylandSurfaceRenderElement, 
 use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::element::utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement};
 use smithay::backend::renderer::element::{Element, Kind};
-use smithay::backend::renderer::utils::{RendererSurfaceStateUserData, with_renderer_surface_state};
+use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData, with_renderer_surface_state};
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture};
 use smithay::desktop::{PopupManager, Window};
 use smithay::output::Output;
@@ -622,7 +622,7 @@ struct SampledBackground(Mutex<Sampled>);
 
 /// A surface's sampled background color, and when it was sampled: a stream of pictures (a video, scrolling, an
 /// animation) is sampled only now and then, as each sample reads 81 pixels of the client's memory, a twentieth of what
-/// ri3 does for a picture of a video.
+/// ri3 does for a picture of a video; a picture of which little changed since the sample not at all.
 #[derive(Default, Clone, Copy)]
 struct Sampled {
     color: Option<[f32; 4]>,
@@ -632,6 +632,10 @@ struct Sampled {
     committed: Option<Instant>,
     /// Commits of that size in a row so far, each soon after the one before.
     stream: u8,
+    /// The commit of the last picture it saw, and how many of its buffer's pixels the commits since the sample
+    /// changed (counted once for each commit that changed them).
+    seen: Option<CommitCounter>,
+    changed: u64,
 }
 
 impl Sampled {
@@ -641,20 +645,34 @@ impl Sampled {
     const STREAM_AFTER: u8 = 4;
     const STREAM_EVERY: Duration = Duration::from_millis(500);
 
-    /// Whether to sample the picture of `size` a commit brings at `now`. A few pictures in a row are all sampled: the
-    /// last of a change (a new theme) is the one that counts.
-    fn wants(&mut self, size: Option<Size<i32, Logical>>, now: Instant) -> bool {
+    /// Notes what the commit of a picture changed (`damage`, in buffer pixels) since the last one seen.
+    fn saw(&mut self, commit: CommitCounter, damage: impl FnOnce(Option<CommitCounter>) -> u64) {
+        if self.seen != Some(commit) {
+            self.changed = self.changed.saturating_add(damage(self.seen));
+            self.seen = Some(commit);
+        }
+    }
+
+    /// Whether to sample the picture of `size` (`area` pixels in its buffer) a commit brings at `now`. A few pictures
+    /// in a row are all sampled: the last of a change (a new theme) is the one that counts. Not one of which less than
+    /// a tenth changed since the sample (a key typed, a blinking cursor, a clock): that keeps its background.
+    fn wants(&mut self, size: Option<Size<i32, Logical>>, area: Option<u64>, now: Instant) -> bool {
         let streaming = self.color.is_some()
             && self.size == size
             && self.committed.is_some_and(|at| now.saturating_duration_since(at) < Self::STREAM_GAP);
         self.stream = if streaming { self.stream.saturating_add(1) } else { 0 };
         self.committed = Some(now);
+        if self.color.is_some() && self.size == size && area.is_some_and(|area| self.changed.saturating_mul(10) < area) {
+            return false;
+        }
         self.stream < Self::STREAM_AFTER
             || self.sampled.is_none_or(|at| now.saturating_duration_since(at) >= Self::STREAM_EVERY)
     }
 
-    fn sampled(&mut self, color: Option<[f32; 4]>, size: Option<Size<i32, Logical>>, now: Instant) {
+    /// `commit` is the commit of the picture sampled.
+    fn sampled(&mut self, color: Option<[f32; 4]>, size: Option<Size<i32, Logical>>, commit: Option<CommitCounter>, now: Instant) {
         (self.color, self.size, self.sampled, self.committed) = (color, size, Some(now), Some(now));
+        (self.seen, self.changed) = (commit, 0);
     }
 }
 
@@ -664,9 +682,23 @@ impl Sampled {
 /// Returns the color, if it sampled one.
 pub fn note_background(surface: &WlSurface) -> Option<[f32; 4]> {
     let now = Instant::now();
-    let size = with_renderer_surface_state(surface, |state| state.surface_size()).flatten();
-    let wanted = with_states(surface, |states| {
-        states.data_map.get::<SampledBackground>().is_none_or(|sampled| sampled.0.lock().unwrap().wants(size, now))
+    let (size, commit, wanted) = with_states(surface, |states| {
+        let state = states.data_map.get::<RendererSurfaceStateUserData>().map(|data| data.lock().unwrap());
+        let size = state.as_ref().and_then(|state| state.surface_size());
+        let commit = state.as_ref().map(|state| state.current_commit());
+        let Some(sampled) = states.data_map.get::<SampledBackground>() else { return (size, commit, true) };
+        let mut sampled = sampled.0.lock().unwrap();
+        let area = state.as_ref().and_then(|state| {
+            let scale = u64::from(state.buffer_scale().max(1).unsigned_abs());
+            state.buffer_size().map(|s| u64::from(s.w.max(0).unsigned_abs()) * u64::from(s.h.max(0).unsigned_abs()) * scale * scale)
+        });
+        if let (Some(state), Some(commit)) = (&state, commit) {
+            sampled.saw(commit, |seen| {
+                let pixels = |r: &Rectangle<i32, _>| u64::from(r.size.w.max(0).unsigned_abs()) * u64::from(r.size.h.max(0).unsigned_abs());
+                state.damage_since(seen).iter().map(pixels).sum()
+            });
+        }
+        (size, commit, sampled.wants(size, area, now))
     });
     if !wanted {
         return None;
@@ -677,7 +709,7 @@ pub fn note_background(surface: &WlSurface) -> Option<[f32; 4]> {
             states.data_map.insert_if_missing_threadsafe(SampledBackground::default);
         }
         if let Some(sampled) = states.data_map.get::<SampledBackground>() {
-            sampled.0.lock().unwrap().sampled(color, size, now);
+            sampled.0.lock().unwrap().sampled(color, size, commit, now);
         }
     });
     color
@@ -1017,12 +1049,39 @@ mod tests {
         let mut taken = Vec::new();
         for ms in at {
             let now = start + Duration::from_millis(ms);
-            if sampled.wants(size, now) {
-                sampled.sampled(Some([1.0; 4]), size, now);
+            if sampled.wants(size, None, now) {
+                sampled.sampled(Some([1.0; 4]), size, None, now);
                 taken.push(ms);
             }
         }
         taken
+    }
+
+    /// A commit at `ms` of a picture of `size` that changed `pixels` of it: whether `Sampled` samples it.
+    fn commit(sampled: &mut Sampled, counter: &mut CommitCounter, start: Instant, ms: u64, size: (i32, i32), pixels: u64) -> bool {
+        counter.increment();
+        let now = start + Duration::from_millis(ms);
+        let (area, size) = (u64::from((size.0 * size.1).unsigned_abs()), Some(Size::from(size)));
+        sampled.saw(*counter, |_| pixels);
+        let wanted = sampled.wants(size, Some(area), now);
+        if wanted {
+            sampled.sampled(Some([1.0; 4]), size, Some(*counter), now);
+        }
+        wanted
+    }
+
+    #[test]
+    fn a_picture_of_which_little_changed_since_the_sample_is_not_sampled() {
+        let (mut sampled, mut counter, start) = (Sampled::default(), CommitCounter::default(), Instant::now());
+        let mut at = |ms, size, pixels| commit(&mut sampled, &mut counter, start, ms, size, pixels);
+        assert!(at(0, (300, 200), 60_000), "the first picture");
+        // Typing: each key changes 200 of its 60 000 pixels, a key every 150 ms (no stream).
+        let keys: Vec<bool> = (1..30).map(|i| at(i * 150, (300, 200), 200)).collect();
+        assert_eq!(keys.iter().filter(|&&s| s).count(), 0, "keys that changed less than a tenth in all");
+        assert!(at(30 * 150, (300, 200), 200), "a tenth of the picture changed since the sample");
+        assert!(!at(31 * 150, (300, 200), 200), "and counted anew from there");
+        assert!(at(32 * 150, (300, 200), 60_000), "a picture drawn anew");
+        assert!(at(33 * 150, (400, 200), 200), "another size");
     }
 
     #[test]
@@ -1054,8 +1113,8 @@ mod tests {
         let size = Some(Size::from((10, 10)));
         for ms in (0..20).map(|i| i * 10) {
             let now = start + Duration::from_millis(ms);
-            assert!(sampled.wants(size, now), "at {ms} ms");
-            sampled.sampled(None, size, now);
+            assert!(sampled.wants(size, Some(100), now), "at {ms} ms");
+            sampled.sampled(None, size, None, now);
         }
     }
 
