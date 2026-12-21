@@ -110,7 +110,12 @@ impl Client {
     /// Moves everything that can be moved now, after the client's socket (`client`), ri3's (`server`) or both said
     /// that there is something to read, room to write or that they hung up.
     pub fn transfer(&mut self, client: bool, server: bool) -> Result<(), Closed> {
-        let [(from_client, _), (from_server, _)] = self.interest();
+        let [(from_client, to_client), (from_server, _)] = self.interest();
+        if client && !from_client && !to_client {
+            // Watched for neither, so it hung up or failed. Otherwise each wait would say so again at once, a turn of the
+            // keeper for nothing, until ri3 takes the client back (during a restart: up to a second at full speed).
+            return Err(Closed(None));
+        }
         if from_server && server {
             self.read_server()?;
         }
@@ -314,5 +319,19 @@ mod tests {
         client.attach(server_2, Instant::now()).unwrap();
         assert!(client.connection.is_live());
         assert!(client.restoring.is_none());
+    }
+
+    #[test]
+    fn a_client_that_hangs_up_while_there_is_no_ri3_is_let_go() {
+        let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+        let (client_end, client_peer) = socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).unwrap();
+        let mut client = Client::new(1, 0, client_end);
+        // Between two ri3s nothing is read from the client, so only a hang-up wakes the keeper for it.
+        assert_eq!(client.interest()[0], (false, false));
+        drop(client_peer);
+        let mut polled = [rustix::event::PollFd::new(&client.socket, rustix::event::PollFlags::empty())];
+        rustix::event::poll(&mut polled, Some(&rustix::event::Timespec::default())).unwrap();
+        assert!(polled[0].revents().contains(rustix::event::PollFlags::HUP));
+        assert!(matches!(client.transfer(true, false), Err(Closed(None))));
     }
 }
