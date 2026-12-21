@@ -4,6 +4,10 @@
 M=/src/target/debug/ri3-msg
 RI3=$PPID
 SESSION=$(ps -o ppid= -p $RI3 | tr -d ' ')
+# ri3 starts this script before it tells ri3-session that it is ready (right before its event loop runs, which answers
+# IPC), and ri3-session ends the session when ri3 ends before that: it did not start. On a busy machine the kill came
+# that early now and then, and there was no next ri3.
+for _ in $(seq 100); do $M -t get_version >/dev/null 2>&1 && break; sleep 0.05; done
 kill -9 $RI3
 fails=0
 check() { # description got want
