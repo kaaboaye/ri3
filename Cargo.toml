@@ -23,9 +23,3 @@ opt-level = 2
 [patch.crates-io]
 reis = { path = "vendor/reis" }
 polling = { path = "vendor/polling" }
-
-# The smithay fork's commit that is not on `ri3` of the fork yet (docs/smithay.md): `refs/smithay`, branch
-# `fix-flaky-e2e-scenarios`. Goes once the commit is there and crates/ri3/Cargo.toml names it.
-[patch."https://github.com/kaaboaye/smithay"]
-smithay = { path = "refs/smithay" }
-smithay-drm-extras = { path = "refs/smithay/smithay-drm-extras" }
