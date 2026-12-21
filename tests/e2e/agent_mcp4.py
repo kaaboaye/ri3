@@ -217,9 +217,12 @@ FORM_PAGE = """<!doctype html><meta charset=utf-8><title>form-test</title>
 <div style="height:3000px"></div>
 <button id="far">Far away</button>
 <script>
-const ctx = document.getElementById('bits').getContext('2d');
+const bits = document.getElementById('bits'), ctx = bits.getContext('2d');
 const area = document.getElementById('area');
-function drawBits(n) { for (let i = 0; i < 16; i++) { ctx.fillStyle = ((n >> i) & 1) ? '#00ffff' : '#ff00ff'; ctx.fillRect(i * 20, 0, 20, 20); } }
+let shown = 0;
+function drawBits(n) { shown = n; for (let i = 0; i < 16; i++) { ctx.fillStyle = ((n >> i) & 1) ? '#00ffff' : '#ff00ff'; ctx.fillRect(i * 20, 0, 20, 20); } }
+// Chromium empties the canvas of a page it hid for a moment (agent_mcp5.py, PACE_PAGE): draw it again.
+bits.addEventListener('contextrestored', () => drawBits(shown));
 drawBits(0);
 let keys = 0, heavy = 0;
 document.getElementById('fruit').addEventListener('change', (e) => { document.title = 'fruit:' + e.target.value; });

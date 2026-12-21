@@ -397,6 +397,9 @@ def everyday(mcp):
 # A long page of rows that each look different, so that a picture tells how far it is scrolled, with a search field at
 # its top: what is typed there draws its length at the top left as 16 cyan (1) and magenta (0) squares (decode_bits),
 # and 120 ms after the last key, as a search box asks for them after a pause, its suggestions and 0x8000 with how many.
+# Chromium now and then empties a canvas that a page drew before Chromium showed its new window: the page is hidden for
+# a moment (visibilitychange to hidden and back within a millisecond, while ri3 tells the window nothing), and the
+# canvas comes back empty half a second later (contextlost, contextrestored). The page draws it again then.
 PACE_ROWS = "".join(f'<div style="height:24px;background:hsl({i * 37 % 360},60%,75%)">row {i}</div>' for i in range(1000))
 PACE_PAGE = """<!doctype html><meta charset=utf-8><title>pace-test</title>
 <body style="margin:0;font:16px sans-serif;background:#fff">
@@ -405,8 +408,10 @@ PACE_PAGE = """<!doctype html><meta charset=utf-8><title>pace-test</title>
 <ul id="suggestions" role="listbox" aria-label="suggestions"></ul>
 """ + PACE_ROWS + """
 <script>
-const ctx = document.getElementById('bits').getContext('2d');
-function drawBits(n) { for (let i = 0; i < 16; i++) { ctx.fillStyle = ((n >> i) & 1) ? '#00ffff' : '#ff00ff'; ctx.fillRect(i * 20, 0, 20, 20); } }
+const bits = document.getElementById('bits'), ctx = bits.getContext('2d');
+let shown = 0;
+function drawBits(n) { shown = n; for (let i = 0; i < 16; i++) { ctx.fillStyle = ((n >> i) & 1) ? '#00ffff' : '#ff00ff'; ctx.fillRect(i * 20, 0, 20, 20); } }
+bits.addEventListener('contextrestored', () => drawBits(shown));
 drawBits(0);
 const query = document.getElementById('query'), list = document.getElementById('suggestions');
 let timer = 0;
@@ -459,9 +464,17 @@ def pace(mcp):
 
     focused = mcp.call("focus_element", name="query", document=True)
     seen = []
-    drawn = wait_for(lambda: seen.append(decode_bits(mcp.call_raw("screenshot", settle="input"))) or seen[-1] == 0, 5)
+
+    def number():
+        seen[:] = [mcp.call_raw("screenshot", settle="input")]
+        return decode_bits(seen[-1]) == 0
+
+    drawn = wait_for(number, 5)
     if not drawn:
-        print(f"     focus_element: {focused}; the number shown last: {seen[-1] if seen else None}")
+        print(f"     focus_element: {focused}; the number shown last: {decode_bits(seen[-1]) if seen else None}"
+              " (picture: target/e2e/agent-mcp5-number.png)")
+        if seen and picture(seen[-1]):
+            picture(seen[-1]).save("/src/target/e2e/agent-mcp5-number.png")
     check("the page draws its number", drawn, True)
     for mode, words in (("reaction", "red green blue"), ("input", "one two"), ("reaction", "alpha beta gamma delta"),
                         ("input", "x y z")):
