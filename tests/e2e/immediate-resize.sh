@@ -24,11 +24,13 @@ pixel() { # X Y, after `split`
     python3 /src/tests/e2e/png.py $SHOT "$1" "$2"
 }
 
+# A new window is waited for, up to the 4 s: on a busy machine foot took longer than the second this paused. The left
+# one, which is stopped below, has to be there before the right one starts.
 foot -T left sh -c 'exec sleep 60' &
 LEFT=$!
-sleep 1
+for _ in $(seq 40); do [ "$(split)" = 1 ] && break; sleep 0.2; done
 foot -T right sh -c 'exec sleep 60' &
-sleep 1
+for _ in $(seq 40); do [ "$(split)" = 641 ] && break; sleep 0.2; done
 check "two windows side by side" "$(split)" 641
 
 kill -STOP $LEFT
