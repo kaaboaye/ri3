@@ -14,7 +14,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| The `agent-mcp*` scenarios fail now and then in full runs (Chromium opened no window, a picture that waited too long): Chromium aborted at its start (`SingletonLock: File exists`). All of them use Chromium's default profile, so side by side one Chromium meets the lock of another scenario's, and within one a new one meets that of the last, still closing; a Chromium that finds another running asks that one to open its page, in the other scenario's session (`ambiguous_window` of `agent-mcp5` below fits) | now (Opus) | a profile of each scenario's own, and waiting for Chromium to have gone |
+| An agent's first steps in a fresh Chromium wait 3.8 s for its picture to settle (e2e `agent-mcp5`, "ten everyday steps in under a second", with runs side by side; the steps after it about 50 ms) | now (Opus) | whose wait it is: ri3's settling (renderer confirmation, idle) or Chromium's first frames |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -61,8 +61,8 @@ tell the developer what to try, remove the worktree.
 - Seen once each in full runs: a panic in `screencast-client.log` (the log was overwritten), `agent-mcp4` (a picture
   taken as settled while a busy page showed 0 of 10 keys: the 5 ms a key for its renderer lost under load),
   `waited-frames` (an answer in 4.35 and 4.95 ms where it allows 4). All pass alone.
-- e2e `agent-mcp5` failed once each with runs side by side: `ambiguous_window` in `conditions`, and a screenshot of a
-  fresh Chromium that waited 3.8 s to settle. Not seen again.
+- e2e `agent-mcp5` failed once with runs side by side with `ambiguous_window` in `conditions`; not seen in four full
+  runs since each scenario has its own Chromium profile.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
   `display_manager` watches for it.
 - `Failed to render texture …, import for wrong devices` in the log now and then: a window's contents were not drawn for a
@@ -98,7 +98,6 @@ tell the developer what to try, remove the worktree.
 - Seen in recordings, the apps' own: GTK 3 looks unfocused for one frame after a workspace switch (the focus wait of
   the speed fixes should cover it); Chromium's scroll bar vanishes for a frame when it is resized, and a new Chromium
   window is white in its first frame.
-- e2e `fullscreen-video` now and then gets a Chromium window "Profile error occurred" in a busy full run.
 - A new Chromium surface (the "press Esc" notice) asks for its fractional scale before it is a subsurface of its window,
   and gets the first monitor's (1.0 instead of 1.5) until the next layout, about 220 ms later: blurry for that time.
   Only with a scaled monitor; needs a test client with fractional scale.
@@ -140,6 +139,20 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 The agent-mcp scenarios no longer lose a Chromium window in full runs. Not one default profile for all:
+  ri3 gives an agent session's Chromium a profile by the session's name, and all scenarios had one `$XDG_STATE_HOME`,
+  so only `agent-mcp4` and `agent-mcp4-scaled` (agent_mcp4.py's session in both) shared one, and a Chromium of one
+  opened its page as a tab in the other's window. Within a scenario a section closed its last Chromium window and the
+  next started a new one at once, while the old browser still held its `SingletonLock` (10 of the new ones even in a
+  run alone). Stopped as its window closed, the old one took the page and dropped it (no window: `page A opens`);
+  10 ms later it said it was shutting down and the new one gave up (`SingletonLock: File exists`, exit status 21);
+  stuck in its cleanup, it made the new one wait Chromium's 20 s. run-all.sh gives each scenario its own
+  `$XDG_STATE_HOME` (/tmp/ri3-e2e/state/NAME), `launch_chromium` (agent_mcp4.py) waits, when the session has no
+  Chromium window, until the one that holds its profile has ended, and app-shortcuts-chromium.sh waits for its
+  Chromium's process before it starts it again. `fullscreen-video`'s "Profile error occurred" was a full /dev/shm: its
+  profile is there, and the scenarios side by side fill 67 MB, more than Docker's 64 before 2026-12-19 (with 1 MB it
+  shows every time). `restart-input` sent its keys to the X11 app half a second after the focus, which grabs the
+  keyboard 100 ms after it, later under load: now once the app said it has the grab.
 - 2026-12-21 A new window whose first picture waits for its layout gets that picture's shared memory buffer back
   before it draws ahead. ri3 lets such a window draw its next picture at once (`draw_ahead`: its frame callback before
   the layout is shown), but gave the buffer of the first picture back only when the layout was shown, so the window
