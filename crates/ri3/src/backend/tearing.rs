@@ -9,6 +9,9 @@
 //! animation), stays in step with the monitor, as does everything on a monitor that keeps its own pace. Only shortly
 //! after the action, and only a few frames.
 //!
+//! A window that opens on a workspace that is shown counts as an action of its own (`Ri3::note_window_opened`), unless
+//! frames already answer one: an app that takes longer than `RESPONSE` to open its window after the key that started it.
+//!
 //! Each of those frames would be a tear of its own. So a frame with what one window drew waits for the others that were
 //! told something by the same change and have not drawn it yet, but not longer than it would have waited for the
 //! monitor anyway (`Layouts::answers_owed`).
