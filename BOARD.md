@@ -15,7 +15,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | what | where | notes |
 | --- | --- | --- |
 | Scenarios that fail now and then in a whole run and pass alone (`agent-mcp5` `pace`, `waited-frames`, `drag` and others in Later) | now (Opus) | find each cause and remove it, without raising time limits |
-| A small change of the picture (a key typed into xterm: 0.0 megapixels) costs ri3 about 1.1 ms of its own work, Xorg 0.3 (suite `typing-x11`) | now (Neon) | split one small frame's cost from the client's commit to the atomic commit, cut what does not depend on how much changed |
+| A small change of the picture (a key typed into xterm: 0.0 megapixels) costs ri3 about 1.1 ms of its own work, Xorg 0.3 (suite `typing-x11`) | now (Opus reviews Neon's) | Neon: a small frame 13 % fewer instructions with one window, 36 % with 5, 50 % with 10 (caches of borders and titles, of the surfaces that wait for a frame callback or still hold a buffer, smithay's damage tracker skipping unchanged layouts); each cache needs the closest look |
 | The mouse crossing windows costs ri3 95–135 ms a second of its own work (suite `pointer-across-1000`, budget 86) | now (Opus reviews Neon's) | Neon: a motion event a third fewer instructions, a crossing 8–17 % fewer (caches of the surface under the pointer and of the focus-only snapshot, steps skipped at a change of focus); each cache and skipped step needs the closest look |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
