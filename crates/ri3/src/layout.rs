@@ -935,6 +935,7 @@ impl Ri3 {
             || !self.closing.is_empty()
             || self.space.elements().count() != next_shown.len();
         if geometry_changed {
+            self.hidden_frames_dirty = true;
             for &(id, rect, seen) in &next_shown {
                 if let Some(window) = self.windows.get(id).cloned() {
                     let old = self.layouts.last_shown_windows.iter().find(|(shown, ..)| *shown == id);

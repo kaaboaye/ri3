@@ -114,6 +114,10 @@ pub struct Ri3 {
     pub cursor_image_dirty: bool,
     /// A new layout is to be drawn: this does not wait for the pace of clients that draw nothing new.
     pub layout_changed: bool,
+    /// A layout shown moved, showed or hid windows: which windows nobody sees is looked at again once `space.refresh()`
+    /// knows where they are ([`Ri3::arm_hidden_frames`]). Not after a layout that only changed the focus, which with 45
+    /// windows elsewhere cost a change of focus 3 % of its work.
+    pub hidden_frames_dirty: bool,
     /// Rectangles drawn above everything (drop target and resize indicators while dragging), absolute logical.
     pub overlays: Vec<(Rect, [f32; 4])>,
     pub frame_clock: FrameClock,
@@ -490,6 +494,7 @@ impl Ri3 {
             cursor_damaged_outputs: Vec::new(),
             cursor_image_dirty: false,
             layout_changed: false,
+            hidden_frames_dirty: true,
             overlays: Vec::new(),
             frame_clock,
             loop_turns: 0,
@@ -597,10 +602,10 @@ impl Ri3 {
         self.continue_handover();
         self.lock_sync_outputs();
         self.update_idle_inhibit();
-        if std::mem::take(&mut self.needs_refresh) || self.needs_redraw || self.layout_changed {
+        if std::mem::take(&mut self.needs_refresh) || self.needs_redraw || self.layout_changed || self.hidden_frames_dirty {
             self.space.refresh();
             // Only now does smithay know whether a moved window is on a dark output.
-            if self.layout_changed {
+            if std::mem::take(&mut self.hidden_frames_dirty) {
                 self.arm_hidden_frames();
             }
             if !self.active_popups.is_empty() {
