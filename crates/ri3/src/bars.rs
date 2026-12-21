@@ -44,6 +44,8 @@ pub struct Bars {
     shown_by_modifier: Vec<String>,
     /// When bars that were not stopped by ri3 ended, by their id.
     ends: Vec<(String, Instant)>,
+    /// Bars of this ri3's socket that it does not know of are looked for once the desktop is back after a restart.
+    unknown_unchecked: bool,
 }
 
 impl Bars {
@@ -280,6 +282,7 @@ impl Ri3 {
         let mut inherited = std::mem::take(&mut self.bars.inherited);
         inherited.retain(|bar| Pid::from_raw(bar.pid).is_some_and(is_ri3_bar));
         let program = find_program("ri3-bar").map_or("ri3-bar".into(), |p| shell_quote(&p.display().to_string()));
+        let mut spawned = false;
         for bar in &self.config.config.bars.clone() {
             let config = config_text(bar);
             let same = inherited.iter().position(|b| b.config == config && Pid::from_raw(b.pid).is_some_and(runs_ri3_bar));
@@ -289,9 +292,22 @@ impl Ri3 {
                 self.watch_bar(Bar { id, pid, since: Instant::now(), child: None, config, is_ri3_bar: true });
                 continue;
             }
+            spawned = true;
             self.spawn_bar(bar, &program);
         }
-        let mut strays: Vec<Pid> = inherited.iter().filter_map(|bar| Pid::from_raw(bar.pid)).collect();
+        let strays: Vec<Pid> = inherited.iter().filter_map(|bar| Pid::from_raw(bar.pid)).collect();
+        // The previous ri3 saved its bars as it left, so there are none it did not know of. Looking for them goes through
+        // every process (17 ms with 600 of them), which waits until the desktop is back.
+        let planned = self.keeper.as_ref().is_some_and(|k| k.waits);
+        if planned && self.handover.is_some() && !spawned && strays.is_empty() {
+            self.bars.unknown_unchecked = true;
+            return;
+        }
+        self.end_stray_bars(strays);
+    }
+
+    /// Ends bars of this ri3's socket that it does not run, and saves the ones it does.
+    fn end_stray_bars(&mut self, mut strays: Vec<Pid>) {
         if self.keeper.is_some() {
             // After several crashes ri3 starts without knowing anything, and a ri3 that crashed right after starting a bar
             // may not have saved it.
@@ -303,6 +319,13 @@ impl Ri3 {
         }
         // So the next ri3 knows about them in any case.
         self.save();
+    }
+
+    /// After a restart, once the desktop is back: see [`Ri3::start_bars`].
+    pub fn look_for_stray_bars(&mut self) {
+        if std::mem::take(&mut self.bars.unknown_unchecked) {
+            self.end_stray_bars(Vec::new());
+        }
     }
 
     /// Starts the process of one `bar {}` block.

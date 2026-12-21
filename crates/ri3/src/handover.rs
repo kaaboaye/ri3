@@ -162,6 +162,7 @@ impl Ri3 {
             tracing::info!(after = ?handover.started.elapsed(), "the desktop is back on the monitors");
         }
         self.settle();
+        self.look_for_stray_bars();
     }
 
     /// Nothing of the previous ri3 is needed anymore.
