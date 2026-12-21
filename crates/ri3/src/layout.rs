@@ -766,10 +766,13 @@ impl Ri3 {
     fn window_answered(&mut self, window: WindowId) {
         self.timings.drew(window);
         if let Some(asked) = self.layouts.asked.remove(&window) {
-            if asked.elapsed() > self.layouts.timeout {
-                self.layouts.slow.insert(window);
-            } else {
-                self.layouts.slow.remove(&window);
+            let took = asked.elapsed();
+            if took > self.layouts.timeout {
+                if self.layouts.slow.insert(window) {
+                    tracing::debug!(?window, ?took, "slow: the next layouts do not wait for it");
+                }
+            } else if self.layouts.slow.remove(&window) {
+                tracing::debug!(?window, ?took, "quick again: the next layouts wait for it");
             }
             if self.layouts.hidden_pending && !self.visible_still_drawing() {
                 self.configure_hidden_now();
