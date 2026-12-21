@@ -14,7 +14,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| An agent's first steps in a fresh Chromium wait 3.8 s for its picture to settle (e2e `agent-mcp5`, "ten everyday steps in under a second", with runs side by side; the steps after it about 50 ms) | now (Opus) | whose wait it is: ri3's settling (renderer confirmation, idle) or Chromium's first frames |
+| An agent's steps into Chromium wait 250 ms for their picture to settle (a `batch` of ten steps and a picture: ~370 ms), where docs/for-agents.md says ~50 + 40 ms for `settle: "input"`: the window for a browser that drew several frames during the input, now brought by the typed text's own frames | now (Opus) | whether it is needed besides the 5 ms a key; mind `agent-mcp4`'s busy page that showed 0 of 10 keys |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -139,6 +139,15 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 An agent's first steps in a fresh Chromium no longer wait 3.6–6 s for their picture (e2e `agent-mcp5`
+  in full runs; alone about 0.4 s). A new Chromium window draws its tab's loading spinner at 60 Hz for a few hundred
+  milliseconds, and three frames during the input made ri3 take the browser for a renderer working through a backlog,
+  which waits for a frame after the last key. The steps' keys drew nothing (they clicked at (640, 20), Chromium's tab
+  strip), so where the spinner stopped before the last key, as under load, the picture waited until Chromium redrew
+  its page on its own (about 3.2 s later) or 6 s (`renderer_busy`); `wait_for_idle` too. Now only an app whose answers
+  came late is waited for so; keys still in the renderer are covered by the 5 ms a key as before. With pauses between
+  the steps: 3446/3506 ms → 250 ms; a scroll and then Shift (new check): 2.6–6 s → 250 ms. The ten steps (e2e and
+  `tests/perf/agent.py --browser`) now type into the page's field.
 - 2026-12-21 The agent-mcp scenarios no longer lose a Chromium window in full runs. Not one default profile for all:
   ri3 gives an agent session's Chromium a profile by the session's name, and all scenarios had one `$XDG_STATE_HOME`,
   so only `agent-mcp4` and `agent-mcp4-scaled` (agent_mcp4.py's session in both) shared one, and a Chromium of one
