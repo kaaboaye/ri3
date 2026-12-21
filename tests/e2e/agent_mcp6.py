@@ -104,8 +104,10 @@ def focus(mcp):
     # What may take the focus still does, and says so only once it has it.
     r = mcp.call("focus_element", name="Readonly input")
     check("focus_element on the read-only input (not disabled)", r.get("success"), True)
+    # focus_element confirmed it; the wait only reads it back, and a busy machine took longer than half a second to find
+    # the element by name (focus_element on the heading before it took 1.1 s).
     check("which has the focus then",
-          mcp.call("wait_for_state", name="Readonly input", state="focused", timeout=0.5).get("success"), True)
+          mcp.call("wait_for_state", name="Readonly input", state="focused", timeout=5).get("success"), True)
     r = mcp.call("batch", screenshot=False, actions=[
         {"action": "focus_element", "name": "Text input"},
         {"action": "key", "text": "End"},
