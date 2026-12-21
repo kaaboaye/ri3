@@ -46,6 +46,13 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
+- The daily suite (2026-12-21, `main` at 0aefb15) failed only `idle`: `redrawn_mpx` 0.11 a second, budget 0.05. Not a
+  regression: every window is as on 2026-12-20, before the baseline, and `--only idle --repeat 6` passed (0.011). The
+  first window after a session's setup holds one frame of 0.83 Mpx, about Chromium's two windows of workspace 3 (likely
+  the setup's last picture drawn again into the other buffer), later changes of the bar's clock 0.044 Mpx. When the
+  clock changes in the first window of all three sessions, the median of six is 0.11: in 2 of the last 6 full runs; the
+  baseline's (a0174b5) had no change in three windows (0.006). Wants the windows to start after a change of the clock,
+  or `idle` back in `known`.
 - A key that switches the workspace or the focus still gives 2 frames in the VM: ri3's own part at once, the windows'
   answer 3–11 ms later; waiting for them would cost a refresh there, as llvmpipe takes 2–14 ms a frame. Whether a real GPU
   makes it one: `ri3-msg -t frames` on the developer's monitor. A playing video costs ri3 3 times Xorg's CPU a frame
