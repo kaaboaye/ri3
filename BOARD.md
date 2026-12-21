@@ -14,7 +14,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| The mouse cheaper than on i3 with Xorg: pointer-terminal 77 against Xorg's 76 ms/s (budget 62); a third of ri3-session's part is `poll` over all its sockets at each event; also the unexplained idle message every 10 s | now (Opus) | paired runs against main; old and new ri3-session with each other |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
 | Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Also forged `XdndEnter/Position/Leave/Drop`, drop targets that vanish and stalled INCR (2026-12-20); not covered: a forged `XdndFinished` after the drop, Xwayland's own memory. The tests that failed in full runs are fixed (see Done); the agent's taking over of control too (2026-12-20); left in Later: three seen once | done | next to it the hourly `./health` |
 
@@ -51,10 +50,10 @@ tell the developer what to try, remove the worktree.
   makes it one: `ri3-msg -t frames` on the developer's monitor. A playing video costs ri3 3 times Xorg's CPU a frame
   (64.5 against 18.9 ms/s): one copy into a texture, the rest protocol; shm buffers cannot be scanned out. A pointer
   crossing windows redraws what the clients redraw on a change of focus (whole windows, as under i3).
-- Moving the mouse costs ri3 and ri3-session about what it costs Xorg (pointer-terminal-1000: 77 against 76 ms a
-  second, the suite's budget is 62): every motion wakes each of them once, and a third of ri3-session's part is its
-  `ppoll` over all its sockets at each event (epoll would mean rewriting its loop). Idle: 2.0 wakeups a second where i3
-  has 0.2; one message of 8 bytes to some client every 10 s or so is not explained yet.
+- Moving the mouse over a terminal costs ri3 and ri3-session 62–64 ms a second (Xorg 76, the suite's budget 62): what
+  is left is one wakeup of each per event and the system calls it needs. Idle: 2.0 wakeups a second where i3 has 0.2,
+  all from the bar's clock (per change ri3 wakes 4 times, ri3-session twice); drawing at once on an idle monitor would
+  save one, but changes frame timing. `idle` in `--quick` goes over its budget of 2 now and then, on main too.
 - A new window that takes longer than 30 ms with its first picture (gtk3-demo in 3–4 % of opens) is shown for a frame
   with an empty tile: since 2026-12-20 in the background color of that app's last picture (white for gtk3-demo), but an
   app's first window gets `client.background`, black by default as in i3.
@@ -135,6 +134,17 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 Moving the mouse costs less than on Xorg: pointer-terminal-1000 77 → 64 ms a second (paired with main 3
+  times by the lead and 4 by the agent; Xorg 76), pointer-desktop 36 → 31, at 125 Hz within its limits now (17.4, Xorg
+  18.8). ri3-session waits with epoll instead of ppoll over all its sockets at each event, reads only the socket that
+  has something and passes the pointer's motion on as it came (its part 30 → 20); ri3 makes six system calls fewer per
+  turn of its event loop: calloop's polling waits with epoll_pwait2 (vendor/polling, back to the timerfd where the
+  kernel or a seccomp filter does not know it), and the watchdog no longer sets and stops its timer at every turn.
+  ri3-session also lets go at once of a client that hung up between two ri3s, instead of turning at full speed until
+  the new one is there. The 8 bytes to the bar every few seconds are wl_buffer.release after each change of its clock:
+  needed. New suite baseline; --profile also samples ri3-session. Works with the ri3-session of the last login and the
+  other way round (e2e restart-windows-old, and the restart scenarios with RI3_PROGRAM set to main's ri3). The
+  ri3-session part takes effect at the next login.
 - 2026-12-20 Dragging and the mouse: a floating window dragged with the mouse is laid out once per picture instead of
   at every mouse event, and the window under it no longer gets an enter and a leave at every event (i3 grabs the
   pointer meanwhile); one resized with the mouse waits for the size before. The tree looks containers up without
