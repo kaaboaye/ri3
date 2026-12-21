@@ -14,7 +14,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| Switching workspaces or the focus costs ri3 5–10 ms of its own work (suite `switch-workspaces`, `many-switch`, `switch-focus` in `known`) | now (Opus reviews Neon's rest) | Neon's layout cache, surface-scale cache, popup and keysym shortcuts and smithay's opaque-region fast path: each measured alone, taken only above noise and with small risk |
 | A video in a window costs ri3 1.3–2.2 ms a frame, three times Xorg (suite `video-window`, `video-fullscreen` in `known`) | now (Opus reviews Neon's) | Neon: 20 % fewer instructions a frame (391 → 312 k with ri3-session), a wakeup less; ri3-session's fast paths need the closest look |
 | X11 apps (through Xwayland) are not measured by the suite at all: typing, the mouse, video in an X11 window, ri3 with Xwayland against i3 with Xorg | now (Neon) | new workloads, then cut what ri3 does more per event |
 | Opening a window: gtk3-demo 22 ms (i3 21), xfce4-terminal's first picture at 54 ms (i3 shows its empty window at 20); the suite does not watch what opening costs | now (Neon) | split ri3's time from the request to the frame into waiting for the app and ri3's own work, cut the latter |
@@ -148,6 +147,19 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 Switching workspaces and focus among many windows costs ri3 a tenth less: with 50 windows (headless,
+  drawing with the GPU) a workspace switch 5.74 → 5.11 M instructions of ri3's main thread, a change of focus 2.93 →
+  2.63 M; a video frame 253 → 247 k. The tree no longer lays out every workspace again when only the focus or the
+  workspace shown changed (debug builds, so all tests, check every skipped layout against a full one), finds windows
+  by an index and searches for fullscreen containers only while there are any; surfaces are told their output's scale
+  only where it may have changed; and smithay's damage tracker skips subtracting opaque regions that did not change
+  and checks elements against them more cheaply (the same rectangles, tested on 200 000 random cases). From Gemini 4
+  Neon's work, reviewed by Opus, who fixed two bugs in it: a tab brought to the front kept the borders and gaps of the
+  one before with `hide_edge_borders smart`/`smart_no_gaps` or `smart_gaps on`, and a subsurface that joined its
+  window after a layout could keep another output's fractional scale (unit test, e2e `scales`). The rest of Neon's
+  commit (hash maps for titlebar texts and icons, keysyms resolved at config load, shortcuts in the layout's walks and
+  in foreign-toplevel updates) cost more than it saved. The suite's CPU times in the VM move more than this between
+  runs of the same build.
 - 2026-12-21 Idle costs ri3 one wakeup less per change of the bar's clock: a frame on a monitor that showed none in its
   last four refreshes, that nobody waits to hear about (no presentation-time feedback, lock, followed change or
   answer), no longer wakes ri3 when it is flipped; ri3 reads the flip when it wakes up anyway and watches flips again
