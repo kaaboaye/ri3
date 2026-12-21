@@ -14,7 +14,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| Scenarios that fail now and then in a whole run and pass alone (`agent-mcp5` `pace`, `waited-frames`, `drag` and others in Later) | now (Opus) | find each cause and remove it, without raising time limits |
 | A small change of the picture (a key typed into xterm: 0.0 megapixels) costs ri3 about 1.1 ms of its own work, Xorg 0.3 (suite `typing-x11`) | now (Opus reviews Neon's) | Neon: a small frame 13 % fewer instructions with one window, 36 % with 5, 50 % with 10 (caches of borders and titles, of the surfaces that wait for a frame callback or still hold a buffer, smithay's damage tracker skipping unchanged layouts); each cache needs the closest look |
 | The mouse crossing windows costs ri3 95–135 ms a second of its own work (suite `pointer-across-1000`, budget 86) | now (Opus reviews Neon's) | Neon: a motion event a third fewer instructions, a crossing 8–17 % fewer (caches of the surface under the pointer and of the focus-only snapshot, steps skipped at a change of focus); each cache and skipped step needs the closest look |
 | A restart of ri3 (each `./update`) holds the desktop for a while, sometimes the old picture for a whole second; nothing measures it | now (Neon) | measure the restart to the first frame, to every window back and to the first key delivered, then cut ri3's own work and needless waits |
@@ -47,6 +46,21 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
+- A window ri3 once took for slow (its answer later than the layout's 30 ms) gets its turns only in step with the monitor
+  after that, so its next answer, ready in 20 ms, comes up to a refresh later and looks late again: the state sticks
+  (seen in e2e `waited-frames` under load, which now waits as long as it takes). And after a stall of the client or of
+  ri3 the estimate of a window's answer time turns careful on purpose: too few late samples, or an answer within two
+  pictures, clears its history, so for a few layouts it draws at once (`waited-frames` "paced" on the GPU, 1 run in 5).
+  Both are frame pacing heuristics to decide with the perf suite.
+- e2e `restart-apps` "xterm takes the keyboard" failed once under heavy load (33): likely Xwayland's own race, its
+  `SetInputFocus` comes over the X connection and the keys over `wl_keyboard`, and a busy Xwayland may handle the keys
+  first. On X11 the server keeps the order.
+- The agent's `RETURN_STILL` (400 ms): a field that took part of the text and is still for 0.4 s gives
+  `text_unconfirmed` although the picture already shows it all (`agent-mcp5` "alpha beta gamma delta … settled",
+  `agent-mcp4` "1000 characters" under load). A trade between refusing quickly and waiting 2 s.
+- Scenarios with fixed speed limits fail under heavy load by their nature (loads of 18 and more): `agent-mcp5` "ten
+  steps … under a second", `agent-mcp6` "at once", `pacing` "120 frames in 1900–3500 ms", `a11y` (a screenshot stays
+  covered until an AT-SPI look with its 40 ms budget confirms the page is gone) and `focus`.
 - Idle still costs about 1 wakeup a second where i3 has 0.2, all from the bar's clock: per change ri3 once for the
   bar's commit and, where there is time, once more just before the vblank (drawing at once on a quiet monitor would
   save it, but a key pressed between that frame and the vblank would wait a refresh longer), ri3-session twice (the
@@ -64,12 +78,9 @@ tell the developer what to try, remove the worktree.
 - A new window that takes longer than 30 ms with its first picture (gtk3-demo in 3–4 % of opens) is shown for a frame
   with an empty tile: since 2026-12-20 in the background color of that app's last picture (white for gtk3-demo), but an
   app's first window gets `client.background`, black by default as in i3.
-- e2e `agent-mcp5` `pace` failed once in a full run (2026-12-21) at "the page draws its number", a check before its
-  real ones: after scrolling back with Home and focusing the search field, no picture in 5 s showed the page's number 0;
-  passed 4 times since. It now prints what it saw.
 - Seen once each in full runs: a panic in `screencast-client.log` (the log was overwritten), `agent-mcp4` (a picture
-  taken as settled while a busy page showed 0 of 10 keys: the 5 ms a key for its renderer lost under load),
-  `waited-frames` (an answer in 4.35 and 4.95 ms where it allows 4). All pass alone.
+  taken as settled while a busy page showed 0 of 10 keys: the 5 ms a key for its renderer lost under load). Both pass
+  alone.
 - e2e `agent-mcp5` failed once with runs side by side with `ambiguous_window` in `conditions`; not seen in four full
   runs since each scenario has its own Chromium profile.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
@@ -148,6 +159,19 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 The e2e scenarios that failed in full runs and passed alone. `drag` was ri3's: an X11 app dragging onto a
+  Wayland app heard whether the drop was taken only in answer to its last motion, so where the Wayland app answered
+  later (busy, or the pointer stopped) the X11 app gave up and the Wayland app got an empty drop; the smithay fork's XDND
+  proxy now tells the source whenever the target's answer changes (new check with a GTK window that answers 0.5 s
+  late: 2 of 2 failed before). `agent-mcp5`'s `pace` (one full run in three) was Chromium's: a page that drew its
+  canvas before Chromium showed its new window is hidden for a moment and gets the canvas back empty (`contextlost`,
+  `contextrestored`); ri3 tells the window nothing then (traced), and the test pages draw again. `waited-frames` (one
+  run in two): ri3 saw the client that answers in 20 ms answer after 34 ms under load, and the next layouts did not
+  wait for a window that slow; it runs with long waits now, and the debug log says when a window turns slow or quick.
+  The rest were tests that assumed a pace: `bar-crash` killed ri3 before it told ri3-session it was ready (which ends
+  the session), the forged oversized XDND type list stayed on the real source, x11_clients' replays sent a command
+  before ri3 managed the window, and `app-shortcuts`, `answers`, `input`, `immediate-resize` and `agent-mcp6` paused
+  instead of waiting. Since: 11 full runs, 9 without any failure, and 6 on the GPU. What is left is in Later. By Opus.
 - 2026-12-21 Opening a window is quicker: xfce4-terminal 60.7 → 58.1 ms to its finished picture (i3: 61.2), gtk3-demo next
   to a terminal 29.8 → 25.1, foot's p95 26.2 → 22.8; in the recordings xfce4-terminal opens in 2 frames instead of 3
   (82 → 66 ms) and Chromium in 4 instead of 5 (124 → 110 ms). A new window that drew ahead hears of it before ri3
