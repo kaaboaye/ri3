@@ -112,6 +112,7 @@ impl Ri3 {
         // Monitors that are gone or disabled leave the tree; their workspaces move to the remaining ones. The
         // tree keeps its last output until another one appears, so this also retries earlier removals.
         self.tree.set_outputs(&rects, &Owner::User);
+        self.scales_dirty = true;
         self.apply_layout();
         self.keep_pointer_on_screen();
         // Setting up one monitor can blank the others for a moment.
@@ -183,14 +184,44 @@ impl Ri3 {
     /// drawing their first frame: from ri3 until they have drawn it, also while a layout that stopped waiting for them
     /// shows them without it (the space puts a window without a buffer on no output), then from the space, which
     /// enters the same output. So a window late with its first picture keeps its output instead of leaving it.
-    pub fn update_surface_scales(&self) {
+    ///
+    /// Called for every layout, it tells only what may have changed (`scales_dirty`, a window on an output of another
+    /// scale or transform), not every surface of every window each time.
+    pub fn update_surface_scales(&mut self) {
+        let scale_key = |output: &Output| {
+            ((output.current_scale().fractional_scale() * 120.0).round() as u32, output.current_transform())
+        };
+        let single_output = {
+            let mut outputs = self.space.outputs();
+            match (outputs.next(), outputs.next()) {
+                (Some(single), None) => Some(scale_key(single)),
+                _ => None,
+            }
+        };
+        let all_have_content = self.windows.all_have_content();
+        if let Some(key) = single_output
+            && !self.scales_dirty
+            && self.last_single_output_scale == Some(key)
+            && all_have_content
+        {
+            return;
+        }
+        /// What a window's surfaces were told last.
+        struct LastWindowScale(std::cell::Cell<Option<(u32, Transform)>>);
+        let dirty = self.scales_dirty;
         self.tree.for_each_window(|con| {
             let c = self.tree.get(con);
             let Some(id) = c.window.as_ref().and_then(|w| w.id) else { return };
             let Some(window) = self.windows.get(id) else { return };
             let Some(output) = self.output_of_con(con) else { return };
+            let key = scale_key(&output);
             let pre_enter = !self.windows.has_content(id)
                 && !self.space.outputs().any(|on| self.space.is_element_on_output(window, on));
+            window.user_data().insert_if_missing(|| LastWindowScale(std::cell::Cell::new(None)));
+            let last = window.user_data().get::<LastWindowScale>().unwrap();
+            if !dirty && !pre_enter && last.0.get() == Some(key) {
+                return;
+            }
             let visible = pre_enter
                 && self
                     .tree
@@ -209,11 +240,18 @@ impl Ri3 {
                     }
                 }
             });
+            last.0.set(Some(key));
         });
-        for output in self.space.outputs() {
-            for layer in layer_map_for_output(output).layers() {
-                layer.with_surfaces(|surface, states| tell_scale(output, surface, states));
+        if dirty || single_output.is_some_and(|key| self.last_single_output_scale != Some(key)) {
+            for output in self.space.outputs() {
+                for layer in layer_map_for_output(output).layers() {
+                    layer.with_surfaces(|surface, states| tell_scale(output, surface, states));
+                }
             }
+        }
+        self.last_single_output_scale = if all_have_content { single_output } else { None };
+        if all_have_content {
+            self.scales_dirty = false;
         }
     }
 

@@ -56,6 +56,13 @@ pub struct Ri3 {
     pub popups: PopupManager,
     /// Live popup surfaces tracked by `popups`, so hit-testing skips `PopupManager::popups_for_surface` when empty.
     pub active_popups: Vec<WlSurface>,
+    /// A surface may not know its output's scale yet: a new surface, subsurface, popup, window or layer surface, or the
+    /// outputs changed. [`Ri3::update_surface_scales`] then tells all of them; otherwise only windows whose output has
+    /// another scale or transform than they were told, and those that have not drawn yet.
+    pub scales_dirty: bool,
+    /// The scale (in 120ths) and transform of the only output, once every window was told it and has drawn: with
+    /// `scales_dirty` unset, [`Ri3::update_surface_scales`] has nothing to tell.
+    pub last_single_output_scale: Option<(u32, smithay::utils::Transform)>,
     /// Whether `space.refresh()` and `popups.cleanup()` should run in `after_dispatch`: after a commit, a surface or
     /// menu that ended, an IPC request, and with every new layout or picture (`layout_changed`, `needs_redraw`). Not for
     /// pointer motion, a vblank or a client's request that changes nothing until it commits (mpv asks for its next frame
@@ -335,6 +342,8 @@ impl Ri3 {
             space,
             popups: PopupManager::default(),
             active_popups: Vec::new(),
+            scales_dirty: true,
+            last_single_output_scale: None,
             needs_refresh: true,
             popup_grab: Default::default(),
             backend,

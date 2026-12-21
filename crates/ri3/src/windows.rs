@@ -327,6 +327,7 @@ impl Ri3 {
         let id = WindowId(self.windows.next_id);
         window.user_data().insert_if_missing(|| WindowIdData(id));
         self.windows.insert_managed(id, window);
+        self.scales_dirty = true;
 
         self.timings.cause(format!("{} opens", info.class.as_deref().unwrap_or("a window")));
         info.id = Some(id);
@@ -351,6 +352,7 @@ impl Ri3 {
     fn take_back_window(&mut self, window: Window, info: WindowInfo, id: WindowId, con: ConId) {
         window.user_data().insert_if_missing(|| WindowIdData(id));
         self.windows.insert_managed(id, window);
+        self.scales_dirty = true;
         let title = self.title_for_tree(id, info.title);
         self.tree.update_window(con, |w| {
             w.title = title;

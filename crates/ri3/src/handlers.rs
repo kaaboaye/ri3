@@ -52,7 +52,13 @@ impl CompositorHandler for Ri3 {
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
+    /// Part of its window from now on: told the scale with it (`update_surface_scales`).
+    fn new_subsurface(&mut self, _surface: &WlSurface, _parent: &WlSurface) {
+        self.scales_dirty = true;
+    }
+
     fn new_surface(&mut self, surface: &WlSurface) {
+        self.scales_dirty = true;
         add_pre_commit_hook::<Ri3, _>(surface, |state, _, surface| state.wait_for_buffer(surface));
         // Before smithay's own hook of commit-timing, which takes the time.
         add_pre_commit_hook::<Ri3, _>(surface, |state, _, surface| state.commit_timing(surface));
@@ -317,6 +323,8 @@ impl XdgShellHandler for Ri3 {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+        // Part of its window from now on: told the scale with it (`update_surface_scales`).
+        self.scales_dirty = true;
         self.unconstrain_popup(&surface);
         if self.popups.track_popup(PopupKind::Xdg(surface.clone())).is_ok() {
             self.active_popups.push(surface.wl_surface().clone());

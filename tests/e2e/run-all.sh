@@ -70,6 +70,7 @@ run sandbox-plain 1280x720 sandbox.config
 run bar 1280x720 bar.config
 run bar-ends 1280x720 bar.config
 run outputs 1920x1080,1280x720 outputs.config
+run scales 1920x1080,1280x720 outputs.config
 run lock 1280x720 test.config $(agent lock)
 run idle 1280x720 test.config $(agent idle)
 run screencopy 1280x720 test.config $(agent screencopy)

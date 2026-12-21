@@ -52,6 +52,11 @@
 //!                                                  `path DX DY STEPS MS` (the left button held along STEPS motions
 //!                                                  of DX,DY in all, MS apart, as a hand drags); prints `done` or
 //!                                                  `refused`
+//!     protocols_client scale TITLE                 a window that prints the scale each of its surfaces is told
+//!                                                  (`wp-fractional-scale`, in 120ths): `fraction window|subsurface N`;
+//!                                                  on stdin `surface` makes the surface of a subsurface (on no window
+//!                                                  yet) and `subsurface` makes it one, with a picture; prints `done`
+//!                                                  after each
 
 use std::time::Duration;
 
@@ -69,9 +74,10 @@ use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::window::{Window, WindowConfigure, WindowDecorations, WindowHandler};
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::subcompositor::SubcompositorState;
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::{GlobalList, registry_queue_init};
-use wayland_client::protocol::{wl_fixes::WlFixes, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_fixes::WlFixes, wl_output, wl_pointer, wl_seat, wl_shm, wl_subsurface, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
@@ -99,6 +105,10 @@ use wayland_protocols::wp::content_type::v1::client::{
     wp_content_type_manager_v1::WpContentTypeManagerV1, wp_content_type_v1,
 };
 use wayland_protocols::wp::fifo::v1::client::{wp_fifo_manager_v1::WpFifoManagerV1, wp_fifo_v1::WpFifoV1};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gesture_hold_v1::{self, ZwpPointerGestureHoldV1},
     zwp_pointer_gesture_pinch_v1::{self, ZwpPointerGesturePinchV1},
@@ -169,6 +179,26 @@ struct App {
     workspaces: Workspaces,
     record: Record,
     video: Option<Video>,
+    scale: Option<Scale>,
+}
+
+/// What `scale` made: the surface of the subsurface, and the subsurface once it is one.
+struct Scale {
+    subcompositor: SubcompositorState,
+    fractions: WpFractionalScaleManagerV1,
+    surface: Option<wl_surface::WlSurface>,
+    subsurface: Option<wl_subsurface::WlSubsurface>,
+}
+
+/// `scale`: which surface a `wp_fractional_scale_v1` is for.
+struct Fraction(&'static str);
+
+impl Dispatch2<WpFractionalScaleV1, App> for Fraction {
+    fn event(&self, _: &mut App, _: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            say(&format!("fraction {} {scale}", self.0));
+        }
+    }
 }
 
 /// What `video` plays.
@@ -246,6 +276,7 @@ fn main() {
         workspaces: Workspaces::default(),
         record: Record::default(),
         video: None,
+        scale: None,
     };
     event_loop.dispatch(Duration::from_millis(200), &mut app).expect("dispatch");
     conn.roundtrip().expect("roundtrip");
@@ -395,6 +426,26 @@ fn main() {
             let manager: ZwlrGammaControlManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("zwlr_gamma_control_manager_v1");
             manager.get_gamma_control(&output, &qh, GammaTable(arg(2)));
         }
+        Some("scale") => {
+            let compositor = app.compositor.wl_compositor().clone();
+            let subcompositor = SubcompositorState::bind(compositor, &globals, &qh).expect("wl_subcompositor");
+            let fractions: WpFractionalScaleManagerV1 =
+                globals.bind(&qh, 1..=1, Noop).expect("wp_fractional_scale_manager_v1");
+            let window = app.new_window(&globals, &qh, &arg(1));
+            fractions.get_fractional_scale(window.wl_surface(), &qh, Fraction("window"));
+            app.scale = Some(Scale { subcompositor, fractions, surface: None, subsurface: None });
+            app.show(window);
+            let (sender, lines) = smithay_client_toolkit::reexports::calloop::channel::channel();
+            std::thread::spawn(move || std::io::stdin().lines().map_while(Result::ok).try_for_each(|line| sender.send(line)));
+            let handle = qh.clone();
+            app.loop_handle
+                .insert_source(lines, move |event, _, app| {
+                    use smithay_client_toolkit::reexports::calloop::channel::Event;
+                    let Event::Msg(line) = event else { return app.exit = true };
+                    app.scale_action(&line, &handle);
+                })
+                .expect("stdin");
+        }
         Some("workspaces") => {
             app.workspaces.manager = Some(globals.bind(&qh, 1..=1, WorkspaceEvents).expect("ext_workspace_manager_v1"));
             let (sender, lines) = smithay_client_toolkit::reexports::calloop::channel::channel();
@@ -478,6 +529,28 @@ impl App {
         window.set_app_id("protocols_client");
         std::mem::forget(xdg);
         window
+    }
+
+    /// `scale`: `surface` makes the surface of a subsurface of the window, `subsurface` makes it one, with a picture.
+    fn scale_action(&mut self, line: &str, qh: &QueueHandle<App>) {
+        let Some(parent) = self.window.as_ref().map(|w| w.wl_surface().clone()) else { return };
+        match line {
+            "surface" => {
+                let surface = self.compositor.create_surface_with_data(qh, Some(parent), 1, ());
+                let Some(scale) = self.scale.as_mut() else { return };
+                scale.fractions.get_fractional_scale(&surface, qh, Fraction("subsurface"));
+                scale.surface = Some(surface);
+            }
+            "subsurface" => {
+                let Some(scale) = self.scale.as_mut() else { return };
+                let Some(surface) = scale.surface.clone() else { return };
+                scale.subsurface = scale.subcompositor.subsurface_from_surface(&surface, qh);
+                self.fill(&surface, 20, 20);
+                parent.commit();
+            }
+            _ => return,
+        }
+        say("done");
     }
 
     fn show(&mut self, window: Window) {

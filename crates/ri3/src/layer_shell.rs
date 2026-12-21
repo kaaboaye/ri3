@@ -197,6 +197,7 @@ impl Ri3 {
         if !initial_configure_sent {
             match self.layer_shell.configure_delay {
                 None => {
+                    self.scales_dirty = true;
                     self.update_surface_scales();
                     layer.layer_surface().send_configure();
                 }
@@ -234,6 +235,7 @@ impl Ri3 {
                 })
             };
             if surface.alive() && !sent() {
+                state.scales_dirty = true;
                 state.update_surface_scales();
                 surface.send_configure();
             }
