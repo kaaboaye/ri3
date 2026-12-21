@@ -16,12 +16,13 @@
 //!     test_client fullscreen TITLE   a window that enters and leaves fullscreen as told on stdin (`enter`,
 //!                                    `enter OUTPUT`, `leave`) and prints every size it is given, `<w>x<h>` and
 //!                                    `fullscreen`
-//!     test_client shadow TITLE       a window with a margin of 10 px around its geometry, as Chromium has for its
+//!     test_client shadow TITLE [MS]  a window with a margin of 10 px around its geometry, as Chromium has for its
 //!                                    shadow, in opaque magenta so that a picture shows where it is drawn (no margin
 //!                                    while it is told it is fullscreen, as Chromium); prints every size like
 //!                                    `fullscreen` and `enter OUTPUT` and `leave OUTPUT` of its surface, obeys
 //!                                    `fullscreen`'s lines and `slow MS`: from then on it draws each answer MS ms after
-//!                                    the configure, as Chromium does on a busy desktop
+//!                                    the configure, as Chromium does on a busy desktop; with MS it is that slow from
+//!                                    the start, also with its first picture (Chromium as it starts)
 //!     test_client activated TITLE    a window that prints `activated` or `inactive` on every configure
 //!     test_client spin TITLE         a window that commits again, with nothing new, at every frame callback and prints
 //!                                    `frame` for each, like a toolkit that keeps its own pace with them
@@ -83,7 +84,7 @@ fn key_name(key: Keysym) -> String {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | keys TITLE | inhibit TITLE | shortcuts TITLE | activate TITLE | fullscreen TITLE | shadow TITLE | activated TITLE | spin TITLE | wlr-shot N");
+    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | keys TITLE | inhibit TITLE | shortcuts TITLE | activate TITLE | fullscreen TITLE | shadow TITLE [MS] | activated TITLE | spin TITLE | wlr-shot N");
     std::process::exit(2);
 }
 
@@ -260,7 +261,8 @@ fn main() {
         }
         (Some("shadow"), Some(title)) => {
             app.says_sizes = true;
-            app.shadow = Some(Shadow::default());
+            let slow = args.get(2).map(|ms| Duration::from_millis(ms.parse().unwrap_or_else(|_| usage())));
+            app.shadow = Some(Shadow { slow: slow.unwrap_or_default(), ..Shadow::default() });
             app.start_window(&globals, &qh, title);
             app.obey_stdin();
         }
