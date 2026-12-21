@@ -5,25 +5,33 @@
 //! time limit, and a stopped or hung Xwayland stopped all of ri3 with it: the keyboard, the screen, every Wayland app.
 //!
 //! A timer runs while the event loop is busy and is stopped before it sleeps, so it costs nothing at rest. A thread waits
-//! for it. When the loop has been busy for 3 seconds, waiting for a file (as x11rb does for Xwayland), and Xwayland does
-//! not answer a connection of the thread's own either, the thread ends Xwayland. ri3 goes on then; X11 apps lose their
-//! windows, the session and its Wayland apps stay. Under ri3-session the next X11 app starts a new Xwayland.
+//! for it. When a turn of the loop has gone on for 3 seconds, waiting for a file (as x11rb does for Xwayland), and
+//! Xwayland does not answer a connection of the thread's own either, the thread ends Xwayland. ri3 goes on then; X11 apps
+//! lose their windows, the session and its Wayland apps stay. Under ri3-session the next X11 app starts a new Xwayland.
+//!
+//! While the loop turns quickly (a mouse of 1000 Hz makes 1000 turns a second), the timer stays set across its short
+//! sleeps instead of being set and stopped at each turn, two system calls each; when it fires, the thread looks at when
+//! the turn going on began, sets it for that turn, or lets it be if the loop sleeps.
 
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ri3_keeper::control::{ToKeeper, send, send_now};
 use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create, timerfd_settime};
 use smithay::reexports::calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
 use smithay::reexports::x11rb::protocol::xproto::ConnectionExt;
 
-/// How long the event loop may be busy before the thread looks at what it waits for…
+/// How long a turn of the event loop may take before the thread looks at what it waits for…
 const BUSY: Duration = Duration::from_secs(3);
 /// … and again after this, while it still is: it may have waited for something else first.
 const AGAIN: Duration = Duration::from_secs(1);
 const NO_DISPLAY: u32 = u32::MAX;
+/// Sleeps shorter than this…
+const QUICK: Duration = Duration::from_millis(50);
+/// … this many times in a row leave the timer set (a change of the bar's clock takes three or four turns).
+const QUICK_TURNS: u32 = 16;
 
 /// The thread itself announces both transitions, so even an early exit or panic restores pings.
 struct Reporting(OwnedFd);
@@ -51,11 +59,57 @@ fn watchdog_exit_restores_pings() {
     assert_eq!(ToKeeper::decode(&message()), Some(ToKeeper::Unwatched));
 }
 
+#[test]
+fn the_timer_follows_the_turn_going_on() {
+    let timer = timerfd_create(TimerfdClockId::Monotonic, TimerfdFlags::CLOEXEC).unwrap();
+    let watchdog = Watchdog {
+        timer,
+        set: Mutex::new(false),
+        turn: AtomicU64::new(0),
+        busy: AtomicBool::new(false),
+        began: AtomicU64::new(0),
+        epoch: Instant::now() - 2 * BUSY,
+        display: AtomicU32::new(NO_DISPLAY),
+        ended: AtomicBool::new(false),
+    };
+    let is_set = || {
+        let set = *watchdog.set.lock().unwrap();
+        let spec = rustix::time::timerfd_gettime(&watchdog.timer).unwrap();
+        assert_eq!(set, spec.it_value.tv_sec != 0 || spec.it_value.tv_nsec != 0);
+        set
+    };
+    watchdog.begin(Instant::now());
+    assert!(is_set());
+    // Turning quickly: it stays set while the loop sleeps, and stopped when it fires then.
+    watchdog.end(false);
+    assert!(is_set());
+    assert!(!watchdog.is_stuck());
+    assert!(!is_set());
+    // A turn that began just now is not stuck yet: set for when it would be.
+    watchdog.begin(Instant::now());
+    assert!(!watchdog.is_stuck());
+    assert!(is_set());
+    // One that began long enough ago is, and is looked at again.
+    watchdog.begin(Instant::now() - BUSY);
+    assert!(watchdog.is_stuck());
+    assert!(is_set());
+    // Sleeping after slow turns stops it.
+    watchdog.end(true);
+    assert!(!is_set());
+}
+
 /// What the event loop and the watching thread share.
 pub struct Watchdog {
+    /// Fires once, when the turn going on may have taken [`BUSY`].
     timer: OwnedFd,
+    /// Whether it is set: changed by either thread, with the lock held.
+    set: Mutex<bool>,
     /// Counts the turns of the event loop.
     turn: AtomicU64,
+    /// The loop is in a turn, which began this long after `epoch`.
+    busy: AtomicBool,
+    began: AtomicU64,
+    epoch: Instant,
     /// The X11 display to look after.
     display: AtomicU32,
     /// Xwayland was ended and the user does not know yet.
@@ -70,8 +124,16 @@ impl Watchdog {
             .ok()?;
         // Even if there is no spare descriptor for the keeper, still watch Xwayland.
         let control = keeper.and_then(|k| k.watchdog_socket().inspect_err(|err| tracing::warn!(?err, "no watchdog socket")).ok());
-        let watchdog =
-            Arc::new(Watchdog { timer, turn: AtomicU64::new(0), display: AtomicU32::new(NO_DISPLAY), ended: AtomicBool::new(false) });
+        let watchdog = Arc::new(Watchdog {
+            timer,
+            set: Mutex::new(false),
+            turn: AtomicU64::new(0),
+            busy: AtomicBool::new(false),
+            began: AtomicU64::new(0),
+            epoch: Instant::now(),
+            display: AtomicU32::new(NO_DISPLAY),
+            ended: AtomicBool::new(false),
+        });
         let watching = watchdog.clone();
         let thread = std::thread::Builder::new().name("ri3-watchdog".into()).spawn(move || watching.watch(control));
         thread.inspect_err(|err| tracing::warn!(?err, "no event loop watchdog")).ok()?;
@@ -80,7 +142,7 @@ impl Watchdog {
 
     /// The source to put into the event loop: it sets the timer when the loop wakes up and stops it when it sleeps.
     pub fn heartbeat(self: &Arc<Self>) -> Heartbeat {
-        Heartbeat(self.clone())
+        Heartbeat { watchdog: self.clone(), slept: None, quick: 0 }
     }
 
     /// Looks after the Xwayland of this display from now on.
@@ -93,17 +155,59 @@ impl Watchdog {
         self.ended.swap(false, Ordering::SeqCst)
     }
 
-    /// Sets the timer to fire after `after` and then every [`AGAIN`], or stops it with zero.
-    fn set_timer(&self, after: Duration) {
+    /// Sets the timer to fire once at `at` (at once if that has passed), or stops it.
+    fn set_timer(&self, set: &mut bool, at: Option<Instant>) {
         let time = |d: Duration| Timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ };
-        let interval = if after.is_zero() { Duration::ZERO } else { AGAIN };
-        let spec = Itimerspec { it_interval: time(interval), it_value: time(after) };
+        // Zero would stop it.
+        let after = at.map_or(Duration::ZERO, |at| at.saturating_duration_since(Instant::now()).max(Duration::from_nanos(1)));
+        let spec = Itimerspec { it_interval: time(Duration::ZERO), it_value: time(after) };
         let _ = timerfd_settime(&self.timer, TimerfdTimerFlags::empty(), &spec);
+        *set = at.is_some();
     }
 
+    /// The event loop begins a turn.
     pub fn start_turn(&self) {
+        self.begin(Instant::now());
+    }
+
+    fn begin(&self, now: Instant) {
         self.turn.fetch_add(1, Ordering::Relaxed);
-        self.set_timer(BUSY);
+        self.began.store(now.saturating_duration_since(self.epoch).as_nanos() as u64, Ordering::Relaxed);
+        self.busy.store(true, Ordering::SeqCst);
+        let mut set = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        if !*set {
+            self.set_timer(&mut set, Some(now + BUSY));
+        }
+    }
+
+    /// The event loop is about to sleep; `stop`: the timer too.
+    fn end(&self, stop: bool) {
+        self.busy.store(false, Ordering::SeqCst);
+        if stop {
+            let mut set = self.set.lock().unwrap_or_else(|e| e.into_inner());
+            if *set {
+                self.set_timer(&mut set, None);
+            }
+        }
+    }
+
+    /// Whether the turn going on has taken [`BUSY`], after the timer fired. If not, sets it for when it would have, or
+    /// for nothing while the loop sleeps; if so, for another look after [`AGAIN`].
+    fn is_stuck(&self) -> bool {
+        let mut set = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.busy.load(Ordering::SeqCst) {
+            // It fired once, so it is stopped already, unless that read was of an earlier setting.
+            self.set_timer(&mut set, None);
+            return false;
+        }
+        let now = Instant::now();
+        let due = self.epoch + Duration::from_nanos(self.began.load(Ordering::Relaxed)) + BUSY;
+        if now < due {
+            self.set_timer(&mut set, Some(due));
+            return false;
+        }
+        self.set_timer(&mut set, Some(now + AGAIN));
+        true
     }
 
     fn watch(&self, control: Option<OwnedFd>) {
@@ -114,6 +218,9 @@ impl Watchdog {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(_) => return,
+            }
+            if !self.is_stuck() {
+                continue;
             }
             if let Some(socket) = &control {
                 // A full control socket must not stall the Xwayland watchdog. AGAIN retries.
@@ -184,7 +291,13 @@ fn xwayland_processes(display: u32) -> Vec<i32> {
 }
 
 /// See [`Watchdog::heartbeat`].
-pub struct Heartbeat(Arc<Watchdog>);
+pub struct Heartbeat {
+    watchdog: Arc<Watchdog>,
+    /// When the loop last went to sleep.
+    slept: Option<Instant>,
+    /// How many of its last sleeps in a row were short.
+    quick: u32,
+}
 
 impl EventSource for Heartbeat {
     type Event = ();
@@ -207,16 +320,20 @@ impl EventSource for Heartbeat {
     }
 
     fn unregister(&mut self, _: &mut Poll) -> calloop::Result<()> {
-        self.0.set_timer(Duration::ZERO);
+        self.watchdog.end(true);
         Ok(())
     }
 
     fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
-        self.0.set_timer(Duration::ZERO);
+        self.slept = Some(Instant::now());
+        self.watchdog.end(self.quick < QUICK_TURNS);
         Ok(None)
     }
 
     fn before_handle_events(&mut self, _: calloop::EventIterator<'_>) {
-        self.0.start_turn();
+        let now = Instant::now();
+        let quick = self.slept.is_some_and(|slept| now.saturating_duration_since(slept) < QUICK);
+        self.quick = if quick { self.quick.saturating_add(1) } else { 0 };
+        self.watchdog.begin(now);
     }
 }
