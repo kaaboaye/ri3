@@ -23,3 +23,8 @@ opt-level = 2
 [patch.crates-io]
 reis = { path = "vendor/reis" }
 polling = { path = "vendor/polling" }
+
+# While the smithay fork's changes of this branch are worked on (refs/smithay); taken out once they are on the fork.
+[patch."https://github.com/kaaboaye/smithay"]
+smithay = { path = "refs/smithay" }
+smithay-drm-extras = { path = "refs/smithay/smithay-drm-extras" }
