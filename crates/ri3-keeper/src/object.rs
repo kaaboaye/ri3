@@ -73,8 +73,10 @@ pub enum Detail {
         /// The client is waiting for the compositor to release it.
         busy: bool,
     },
-    /// A pointer, keyboard or touch device: the surface that has it, and since which serial.
+    /// A pointer or touch device: the surface that has it, and since which serial.
     Focus(Option<(Rc<Object>, u32)>),
+    /// `wl_keyboard`.
+    Keyboard(Keyboard),
     /// `wl_data_device`: something is being dragged over the client.
     DraggedOver(bool),
     /// `zwp_keyboard_shortcuts_inhibitor_v1`: the client gets all keys while it has the focus.
@@ -126,6 +128,22 @@ pub struct SyncPoints {
     pub committed: Vec<(u16, Vec<Value>)>,
 }
 
+/// `wl_keyboard`: the surface that has it, and since which serial, and the keymap the client has.
+#[derive(Default)]
+pub struct Keyboard {
+    pub focus: Option<(Rc<Object>, u32)>,
+    pub keymap: Option<Keymap>,
+}
+
+/// What `wl_keyboard.keymap` said last. The next compositor sends the same keymap again, which the client is not told.
+pub struct Keymap {
+    pub format: u32,
+    pub file: Rc<std::os::fd::OwnedFd>,
+    pub size: u32,
+    /// The compositor's, see `Connection::epoch`.
+    pub epoch: u32,
+}
+
 /// `zwp_text_input_v3`. The compositor names the number of commits it has seen, which the client compares with its own.
 #[derive(Default)]
 pub struct TextInput {
@@ -165,7 +183,8 @@ impl Object {
             "wl_surface" => Detail::Surface(Surface::default()),
             "xdg_surface" | "zwlr_layer_surface_v1" | "ext_session_lock_surface_v1" => Detail::Shell(Shell::default()),
             "wl_buffer" => Detail::Buffer { busy: false },
-            "wl_pointer" | "wl_keyboard" | "wl_touch" => Detail::Focus(None),
+            "wl_pointer" | "wl_touch" => Detail::Focus(None),
+            "wl_keyboard" => Detail::Keyboard(Keyboard::default()),
             "wl_data_device" => Detail::DraggedOver(false),
             "zwp_keyboard_shortcuts_inhibitor_v1" => Detail::HasShortcuts(false),
             "zwp_text_input_v3" => Detail::TextInput(TextInput::default()),

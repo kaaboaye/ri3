@@ -30,7 +30,7 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation;
 use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::WpPresentationFeedback;
 
-use crate::object::{Detail, Ids, Kept, Object, Request, SERVER_IDS, Shell, Surface, Value};
+use crate::object::{Detail, Ids, Kept, Keymap, Object, Request, SERVER_IDS, Shell, Surface, Value};
 use crate::protocols::{Keep, farewell, global, keep};
 use crate::wire::{self, Arg, Header};
 
@@ -704,10 +704,29 @@ impl Connection {
             ("wl_pointer" | "wl_keyboard", "enter") | ("wl_touch", "down") => {
                 let surface = args.iter().find_map(|a| if let Arg::Object(id) = a { self.server.get(*id) } else { None });
                 let serial = args.first().and_then(Arg::number).unwrap_or_default();
-                *target.detail.borrow_mut() = Detail::Focus(surface.cloned().map(|surface| (surface, serial)));
+                let focus = surface.cloned().map(|surface| (surface, serial));
+                match &mut *target.detail.borrow_mut() {
+                    Detail::Keyboard(keyboard) => keyboard.focus = focus,
+                    detail => *detail = Detail::Focus(focus),
+                }
             }
-            ("wl_pointer" | "wl_keyboard", "leave") | ("wl_touch", "up" | "cancel") => {
-                *target.detail.borrow_mut() = Detail::Focus(None);
+            ("wl_pointer" | "wl_keyboard", "leave") | ("wl_touch", "up" | "cancel") => match &mut *target.detail.borrow_mut() {
+                Detail::Keyboard(keyboard) => keyboard.focus = None,
+                detail => *detail = Detail::Focus(None),
+            },
+            ("wl_keyboard", "keymap") => {
+                // The next compositor sends the keymap the client has: parsing it again costs an app milliseconds before
+                // it can draw its window after a restart, and Xwayland compiles it and has every X11 app read the
+                // keyboard anew. Only then are keymaps compared: one compositor sends a new one only when it changed.
+                if let [Arg::Number(format), Arg::Fd(file), Arg::Number(size)] = args.as_slice()
+                    && let Detail::Keyboard(keyboard) = &mut *target.detail.borrow_mut()
+                {
+                    let had = keyboard.keymap.replace(Keymap { format: *format, file: file.clone(), size: *size, epoch: self.epoch });
+                    let is_same = |had: &Keymap| had.format == *format && had.size == *size && same_contents(&had.file, file, *size);
+                    if had.is_some_and(|had| had.epoch != self.epoch && is_same(&had)) {
+                        return Ok(());
+                    }
+                }
             }
             ("wl_data_device", event @ ("enter" | "leave")) => *target.detail.borrow_mut() = Detail::DraggedOver(event == "enter"),
             ("zwp_text_input_v3", "enter" | "leave" | "done") => {
@@ -1007,6 +1026,7 @@ impl Connection {
         }
         let focus = match &mut *object.detail.borrow_mut() {
             Detail::Focus(focus) => focus.take(),
+            Detail::Keyboard(keyboard) => keyboard.focus.take(),
             Detail::TextInput(text_input) => {
                 text_input.before = text_input.commits;
                 text_input.surface.take().map(|surface| (surface, 0))
@@ -1406,6 +1426,25 @@ fn timeline_fd(args: &[Value]) -> Option<(Rc<OwnedFd>, u64)> {
     let creation = timeline.creation.borrow();
     let fd = creation.iter().flat_map(|c| &c.args).find_map(|v| if let Value::Plain(Arg::Fd(fd)) = v { Some(fd.clone()) } else { None })?;
     Some((fd, point))
+}
+
+/// Whether two files of a compositor, like keymaps, begin with the same `size` bytes. `false` where one cannot be read.
+fn same_contents(a: &OwnedFd, b: &OwnedFd, size: u32) -> bool {
+    // Keymaps are 50 to 100 KB.
+    let Some(size) = usize::try_from(size).ok().filter(|size| *size <= 4 << 20) else { return false };
+    let read = |file: &OwnedFd| {
+        let mut text = vec![0; size];
+        let mut done = 0;
+        while done < size {
+            // At an offset: the file's own position stays where the client expects it.
+            match rustix::io::retry_on_intr(|| rustix::io::pread(file, &mut text[done..], done as u64)) {
+                Ok(0) | Err(_) => return None,
+                Ok(read) => done += read,
+            }
+        }
+        Some(text)
+    };
+    read(a).is_some_and(|a| read(b).is_some_and(|b| a == b))
 }
 
 #[cfg(test)]

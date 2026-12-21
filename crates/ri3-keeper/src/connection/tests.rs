@@ -478,6 +478,49 @@ fn focus_and_buffers_are_given_back() {
     );
 }
 
+fn keymap(text: &str) -> Arg {
+    use std::io::Write;
+    let fd = rustix::fs::memfd_create("keymap", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+    let mut file = std::fs::File::from(fd);
+    file.write_all(text.as_bytes()).unwrap();
+    Arg::Fd(Rc::new(file.into()))
+}
+
+#[test]
+fn the_same_keymap_is_not_sent_again() {
+    let mut w = World::new();
+    w.request(6, "get_keyboard", &[new(9)]);
+    w.server();
+    let us = "xkb_keymap { xkb_symbols { include \"us\" }; };";
+    let pl = "xkb_keymap { xkb_symbols { include \"pl\" }; };";
+    let size = us.len() as u32;
+    w.event(9, "keymap", &[n(1), keymap(us), n(size)]);
+    assert_eq!(w.client(), ["wl_keyboard@9.keymap(1, fd, 45)"]);
+    w.restart();
+    let keyboard = w.on_server(9);
+    w.event(keyboard, "keymap", &[n(1), keymap(us), n(size)]);
+    w.event(keyboard, "repeat_info", &[n(25), n(600)]);
+    assert_eq!(w.client(), ["wl_keyboard@9.repeat_info(25, 600)"], "the client has it");
+    // What one compositor sends is new.
+    w.event(keyboard, "keymap", &[n(1), keymap(pl), n(size)]);
+    w.event(keyboard, "keymap", &[n(1), keymap(us), n(size)]);
+    assert_eq!(w.client().len(), 2);
+
+    w.restart();
+    let keyboard = w.on_server(9);
+    w.event(keyboard, "keymap", &[n(1), keymap(pl), n(size)]);
+    assert_eq!(w.client().len(), 1, "another one");
+    w.restart();
+    let keyboard = w.on_server(9);
+    w.event(keyboard, "keymap", &[n(1), keymap(pl), n(size + 1)]);
+    assert_eq!(w.client().len(), 1, "one that cannot be read whole");
+
+    w.request(6, "get_keyboard", &[new(10)]);
+    w.server();
+    w.event(w.on_server(10), "keymap", &[n(1), keymap(us), n(size)]);
+    assert_eq!(w.client(), ["wl_keyboard@10.keymap(1, fd, 45)"], "a new keyboard");
+}
+
 #[test]
 fn a_destroyed_surface_is_not_mentioned_again() {
     let mut w = World::new();
