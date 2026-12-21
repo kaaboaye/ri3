@@ -376,6 +376,11 @@ enum RenderOutcome {
 type BoxError = Box<dyn std::error::Error>;
 
 impl Udev {
+    /// Whether any output has already queued a frame answering `action`.
+    pub fn is_answering_action(&self, action: Duration) -> bool {
+        self.devices.values().any(|d| d.connectors.values().any(|c| c.changes.is_answering(action)))
+    }
+
     /// Opens the seat session and starts listening to udev, libinput and session events. GPUs are opened by
     /// [`Ri3::start_udev`] once the compositor state exists.
     /// `keeper`: where `ri3-session` gives access to the seat.

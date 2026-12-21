@@ -357,11 +357,14 @@ impl Answers {
     fn drew(&mut self, window: WindowId, now: Instant) -> Option<&str> {
         let told = self.told.get_mut(&window)?;
         told.drew = true;
-        told.pictures = told.pictures.saturating_add(1);
         if told.held > 0 {
             told.held -= 1;
+            // All commits held back for the layout appear in the layout's own frame, so together
+            // they count as one picture, keeping the one immediate follow-up picture after it.
+            told.pictures = told.pictures.max(1);
             return None;
         }
+        told.pictures = told.pictures.saturating_add(1);
         if told.pictures > ANSWER_PICTURES || now.saturating_duration_since(told.since) > RESPONSE {
             return None;
         }
@@ -667,6 +670,11 @@ impl Ri3 {
             // Its buffer goes back before its turn to draw the next picture, which can then go into the same one.
             self.backend.release_held_shm_buffer(surface);
             draw_ahead(surface);
+            // Send the buffer release and draw-ahead frame callback before finishing and rendering the layout,
+            // so the new window can start drawing its content frame in parallel.
+            if let Err(err) = self.display_handle.flush_clients() {
+                tracing::debug!(?err, "could not flush clients after draw_ahead");
+            }
         }
         self.window_ready(window);
         true
@@ -1395,6 +1403,16 @@ mod tests {
         assert!(!answers.owed(Some("DP-2"), now), "a commit held for the layout is an answer");
         assert_eq!(answers.drew(B, now), None, "which is in the layout's own frame");
         assert_eq!(answers.drew(B, now), Some("DP-2"), "the picture after it may follow at once");
+        assert_eq!(answers.drew(B, now), None);
+
+        // Multiple commits held back for one layout (e.g. a new window that drew ahead) are merged into
+        // the layout's own frame and still leave the one immediate follow-up picture after it.
+        answers.tell(B, Some("DP-2"), now);
+        answers.held(B);
+        answers.held(B);
+        assert_eq!(answers.drew(B, now), None, "first held commit");
+        assert_eq!(answers.drew(B, now), None, "second held commit, merged into the same layout frame");
+        assert_eq!(answers.drew(B, now), Some("DP-2"), "follow-up picture after the layout");
         assert_eq!(answers.drew(B, now), None);
         assert_eq!(answers.drew(WindowId(3), now), None, "nobody told it anything");
 

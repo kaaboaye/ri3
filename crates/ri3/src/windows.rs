@@ -345,6 +345,9 @@ impl Ri3 {
         if !self.map_x11_in_place(id, con, true) {
             return;
         }
+        if self.tree.workspace_of(con).is_some_and(|ws| self.tree.is_visible_workspace(ws)) {
+            self.note_window_opened();
+        }
         self.apply_layout();
     }
 

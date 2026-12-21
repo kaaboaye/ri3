@@ -57,6 +57,11 @@ impl Changes {
         }
     }
 
+    /// Whether frames have already been queued as answers to `action`.
+    pub fn is_answering(&self, action: Duration) -> bool {
+        self.answered.is_some_and(|(answered, _)| answered == action)
+    }
+
     fn count(&mut self, action: Option<Duration>) {
         self.answered = action.map(|action| match self.answered {
             Some((answered, frames)) if answered == action => (action, frames.saturating_add(1)),
@@ -126,5 +131,16 @@ mod tests {
         assert!(changes.isolated(action, D::from_millis(503), true), "but its answer may still come at once");
         changes.unchanged(None);
         assert!(changes.isolated(action, D::from_millis(504), true), "a frame that answered nothing changes nothing");
+    }
+
+    #[test]
+    fn is_answering_tracks_whether_action_already_produced_a_frame() {
+        let mut changes = Changes::default();
+        changes.queued(D::ZERO, None);
+        let action = D::from_millis(500);
+        assert!(!changes.is_answering(action));
+        assert!(frame(&mut changes, Some(action), D::from_millis(505), true));
+        assert!(changes.is_answering(action));
+        assert!(!changes.is_answering(D::from_millis(600)));
     }
 }

@@ -128,6 +128,27 @@ impl Ri3 {
         }
     }
 
+    /// Treats a newly managed visible window as a fresh action unless a recent action is already being answered
+    /// (for example `workspace 2; exec foot`, whose workspace switch already started an answer burst). Slow-starting
+    /// apps (GTK, Chromium) often announce their window near or past `tearing::RESPONSE` after `exec`, so without
+    /// this their first picture and follow-up frames would be throttled as if nothing prompted them.
+    pub fn note_window_opened(&mut self) {
+        let now = frame_time();
+        let active = self.frame_clock.last_action.is_some_and(|prev| {
+            now.saturating_sub(prev) <= crate::backend::tearing::RESPONSE && self.is_answering_action(prev)
+        });
+        if !active {
+            self.frame_clock.last_action = Some(now);
+        }
+    }
+
+    fn is_answering_action(&self, action: Duration) -> bool {
+        match &self.backend {
+            Backend::Udev(udev) => udev.is_answering_action(action),
+            _ => self.frame_clock.changes.is_answering(action),
+        }
+    }
+
     /// The action that a frame drawn now would answer, if it may be shown at once (see [`crate::backend::tearing`]):
     /// `answer` says whether it has a new layout or what a window told something drew in it.
     fn answers_action(&self, answer: bool) -> Option<Duration> {
