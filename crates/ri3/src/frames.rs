@@ -275,5 +275,6 @@ impl Ri3 {
 
 fn waiting_for_frame(states: &SurfaceData) -> bool {
     !states.cached_state.get::<SurfaceAttributes>().current().frame_callbacks.is_empty()
-        || states.cached_state.get::<FifoBarrierCachedState>().current().barrier.is_some()
+        || (states.cached_state.has::<FifoBarrierCachedState>()
+            && states.cached_state.get::<FifoBarrierCachedState>().current().barrier.is_some())
 }

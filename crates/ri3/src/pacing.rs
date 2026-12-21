@@ -25,7 +25,7 @@ use smithay::wayland::commit_timing::{
     CommitTimerBarrierStateUserData, CommitTimerStateUserData, CommitTimingManagerState,
 };
 use smithay::wayland::compositor::{CompositorHandler, SurfaceData, with_states};
-use smithay::wayland::fifo::{FifoBarrierCachedState, FifoManagerState};
+use smithay::wayland::fifo::{FifoBarrierCachedState, FifoCachedState, FifoManagerState};
 
 use crate::state::Ri3;
 use crate::timer::Alarm;
@@ -38,6 +38,9 @@ pub struct Pacing {
     _commit_timing: CommitTimingManagerState,
     /// Clients whose barriers have been signalled since the last dispatch.
     ready: RefCell<Vec<Client>>,
+    /// A surface asked for fifo (`wp_fifo_v1`) since ri3 started: only then are the surfaces shown in a frame looked
+    /// through for barriers to let go. Most desktops never have one (Mesa's Vulkan and SDL 3 do).
+    fifo_used: bool,
     /// Surfaces with pictures that wait for their time.
     timed: Vec<Weak<WlSurface>>,
     /// The timer for the earliest of those, and when it fires on the monotonic clock.
@@ -51,6 +54,7 @@ impl Pacing {
             _fifo: FifoManagerState::new::<Ri3>(dh),
             _commit_timing: CommitTimingManagerState::new::<Ri3>(dh),
             ready: RefCell::default(),
+            fifo_used: false,
             timed: Vec::new(),
             wake: Alarm::new(loop_handle, |state| {
                 state.pacing.wake_at = None;
@@ -63,6 +67,10 @@ impl Pacing {
 
 /// Lets go of the barrier the surface's last shown picture set. Returns whether there was one.
 fn release_fifo(states: &SurfaceData) -> bool {
+    // `get` would give every surface a barrier state of its own, which every commit then goes through.
+    if !states.cached_state.has::<FifoBarrierCachedState>() {
+        return false;
+    }
     let barrier = states.cached_state.get::<FifoBarrierCachedState>().current().barrier.take();
     barrier.inspect(|b| b.signal()).is_some()
 }
@@ -70,6 +78,9 @@ fn release_fifo(states: &SurfaceData) -> bool {
 impl Ri3 {
     /// The pictures shown on `output` are on the monitor: the next ones of their surfaces may come (fifo).
     pub fn release_fifo_on(&self, output: &Output) {
+        if !self.pacing.fifo_used {
+            return;
+        }
         let mut clients = self.pacing.ready.borrow_mut();
         let mut each = |surface: &WlSurface, states: &SurfaceData| {
             if release_fifo(states) {
@@ -92,6 +103,9 @@ impl Ri3 {
 
     /// The same for what nobody can see, once in a while (see [`crate::frames`]).
     pub fn release_hidden_fifo(&self) {
+        if !self.pacing.fifo_used {
+            return;
+        }
         let mut clients = self.pacing.ready.borrow_mut();
         self.with_hidden_surfaces(|surface, states| {
             if release_fifo(states) {
@@ -122,11 +136,13 @@ impl Ri3 {
     }
 
     /// Runs before every commit, ahead of smithay's own hook that holds a picture with a time back: arms the timer for
-    /// that time.
+    /// that time, and notes a surface that uses fifo.
     pub fn commit_timing(&mut self, surface: &WlSurface) {
-        let timestamp = with_states(surface, |states| {
-            states.data_map.get::<CommitTimerStateUserData>().and_then(|state| state.borrow().timestamp)
+        let (timestamp, fifo) = with_states(surface, |states| {
+            let timestamp = states.data_map.get::<CommitTimerStateUserData>().and_then(|state| state.borrow().timestamp);
+            (timestamp, states.cached_state.has::<FifoCachedState>())
         });
+        self.pacing.fifo_used |= fifo;
         let Some(timestamp) = timestamp else { return };
         if !self.pacing.timed.iter().any(|s| s.upgrade().is_ok_and(|s| s == *surface)) {
             self.pacing.timed.push(surface.downgrade());
