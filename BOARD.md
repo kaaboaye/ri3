@@ -15,7 +15,8 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | what | where | notes |
 | --- | --- | --- |
 | Scenarios that fail now and then in a whole run and pass alone (`agent-mcp5` `pace`, `waited-frames`, `drag` and others in Later) | now (Opus) | find each cause and remove it, without raising time limits |
-| Opening a window: gtk3-demo 22 ms (i3 21), xfce4-terminal's first picture at 54 ms (i3 shows its empty window at 20); the suite does not watch what opening costs | now (Neon) | split ri3's time from the request to the frame into waiting for the app and ri3's own work, cut the latter |
+| A small change of the picture (a key typed into xterm: 0.0 megapixels) costs ri3 about 1.1 ms of its own work, Xorg 0.3 (suite `typing-x11`) | now (Neon) | split one small frame's cost from the client's commit to the atomic commit, cut what does not depend on how much changed |
+| The mouse crossing windows costs ri3 95–135 ms a second of its own work (suite `pointer-across-1000`, budget 86) | now (Neon) | what one crossing costs (focus, layout, borders and titles, messages, frames), cut what is more than the two windows need |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -146,6 +147,18 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 Opening a window is quicker: xfce4-terminal 60.7 → 58.1 ms to its finished picture (i3: 61.2), gtk3-demo next
+  to a terminal 29.8 → 25.1, foot's p95 26.2 → 22.8; in the recordings xfce4-terminal opens in 2 frames instead of 3
+  (82 → 66 ms) and Chromium in 4 instead of 5 (124 → 110 ms). A new window that drew ahead hears of it before ri3
+  copies the other windows' buffers for the layout; the commits a layout held back count as one picture, so the window's
+  next one may still come at once; and a window that opens on a shown workspace counts as an action of its own unless
+  frames already answer one, so an app that opens its window more than 100 ms after the key (GTK, Chromium) shows it at
+  once too (docs/development.md). `exec` alone no longer lays out the tree and saves the state, a new client is not
+  traced back to an agent session while there is none, and a window's first picture no longer copies its title. WM
+  instructions per open 3–9.5 % fewer. The suite has `open-close` (a terminal opened and closed 5 times a second: ri3
+  about 42 ms a second and 220 wakeups, i3 with Xorg 114 and 1970). Still behind i3: the first change of
+  xfce4-terminal (56 against 20 ms, where i3 shows its empty window) and gtk3-demo alone (129 against 94), both
+  GTK's own start before it asks for a window. By Gemini 4 Neon.
 - 2026-12-21 A picture of a video costs ri3 and ri3-session 17 % fewer instructions and a wakeup less (`frame_cost.sh`:
   388 → 320 k a frame; ri3 252 → 222 k, ri3-session 32 → 9 k user and 48 → 36 k kernel). The buffer's release goes out
   with the frame callback of the frame drawn in the same turn instead of in a message of its own; the next picture of a
