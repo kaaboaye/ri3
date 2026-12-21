@@ -295,6 +295,7 @@ capture (`capt`), image encoding (`enc`), base64 (`b64`), IPC transfer (`ipc`) a
     RI3_PERF=1 ./dev tests/perf/frame_cost.sh                       this build
     RI3_PERF=1 ./dev tests/perf/frame_cost.sh --before target/old   and an older one, for the difference
     RI3_PERF=1 ./dev tests/perf/frame_cost.sh --record              where ri3's instructions go
+    RI3_PERF=1 ./dev tests/perf/frame_cost.sh --small --windows 5   a small change among 5 windows
 
 The work ri3 does for each picture of an app, counted by the processor (instructions of ri3's main thread and of
 ri3-session, user and kernel, per frame, and turns of the event loop per frame), not timed: the same build gives the
@@ -308,6 +309,13 @@ every app that draws costs, also scrolling and typing. `--record` samples ri3's 
 processor's last-branch records for call graphs where it has them (Rust keeps no frame pointers, and DWARF unwinding
 stops in ri3's frames). Instruction sampling without precise events lands a little after loads that miss the caches,
 so a function that reads cold memory (a client's buffer) looks dearer than it is: compare the counts.
+
+`--small` plays `protocols_client small` instead: each picture changes a cell of 16x16 pixels of a buffer the app draws
+into again (its frame callback in the same commit, no presentation feedback), as a key typed into a terminal, a
+blinking cursor or a clock does, so that what ri3 does for every frame whatever it shows is not hidden behind the copy
+of a whole picture. `--windows N` shows it among N windows (N-1 still ones beside it; 1: alone, filling the output),
+where a cost that grows with the windows shows (borders, titles, the windows' frame callbacks); `--fps` and
+`--frames` change the pace and the count.
 
 What it does not see: the `udev` backend (the atomic commit, the plane assignment of smithay's DrmCompositor, the
 vblank's turn of the event loop), llvmpipe's share and the VM's monitors, which the efficiency suite has. On a processor

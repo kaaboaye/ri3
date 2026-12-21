@@ -33,6 +33,10 @@
 //!                                                  waits for it, and asks for the one after it at once, as mpv does)
 //!                                                  and presentation feedback, and
 //!                                                  says it shows video (`content-type`); prints `played N in MS ms`
+//!     protocols_client small TITLE FPS N           a window that draws N small updates (a 16x16 cell) at FPS into a
+//!                                                  reused `wl_shm` buffer, with its frame callback in the same commit
+//!                                                  and no presentation feedback or video content-type; prints
+//!                                                  `played N in MS ms`
 //!     protocols_client gamma OUTPUT warm|linear|bad   takes the gamma control of an output (`wlr-gamma-control`),
 //!                                                  prints `size N` and sets a warm, linear or wrongly sized table
 //!                                                  (`set`), or prints `failed`; stays until killed
@@ -201,9 +205,11 @@ impl Dispatch2<WpFractionalScaleV1, App> for Fraction {
     }
 }
 
-/// What `video` plays.
+/// What `video` or `small` plays.
 struct Video {
-    presentation: WpPresentation,
+    presentation: Option<WpPresentation>,
+    /// When true, only a 16x16 cell changes per frame and the frame callback goes in the same commit.
+    small: bool,
     interval: Duration,
     left: u32,
     played: u32,
@@ -406,7 +412,27 @@ fn main() {
             let manager: WpContentTypeManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("wp_content_type_manager_v1");
             manager.get_surface_content_type(window.wl_surface(), &qh, Noop).set_content_type(wp_content_type_v1::Type::Video);
             app.video = Some(Video {
-                presentation: globals.bind(&qh, 1..=2, Noop).expect("wp_presentation"),
+                presentation: Some(globals.bind(&qh, 1..=2, Noop).expect("wp_presentation")),
+                small: false,
+                interval: Duration::from_secs_f64(1.0 / fps),
+                left: pictures,
+                played: 0,
+                size: (0, 0),
+                buffers: Vec::new(),
+                waiting: false,
+                asked: false,
+                due: false,
+                began: None,
+            });
+            app.show(window);
+        }
+        Some("small") => {
+            let window = app.new_window(&globals, &qh, &arg(1));
+            let fps: f64 = arg(2).parse().unwrap_or_else(|_| usage());
+            let pictures = arg(3).parse().unwrap_or_else(|_| usage());
+            app.video = Some(Video {
+                presentation: None,
+                small: true,
                 interval: Duration::from_secs_f64(1.0 / fps),
                 left: pictures,
                 played: 0,
@@ -661,18 +687,45 @@ impl App {
         self.color = self.color.wrapping_add(0x00_03_05_07);
         let buffer = &video.buffers[index];
         let canvas = buffer.canvas(pool).expect("a free buffer");
-        for (y, row) in canvas.chunks_exact_mut(w as usize * 4).enumerate() {
-            let shade = self.color.wrapping_add((y as u32) << 8);
-            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                pixel.copy_from_slice(&(shade.wrapping_add(x as u32 * 0x01_00_01) | 0xff_00_00_00).to_le_bytes());
+        if video.small {
+            let first = video.played == 0;
+            if first {
+                for pixel in canvas.as_chunks_mut::<4>().0 {
+                    pixel.copy_from_slice(&0xff_10_10_10u32.to_le_bytes());
+                }
             }
+            let (cw, ch) = (16.min(w), 16.min(h));
+            let (cx, cy) = (16.min(w - cw), 16.min(h - ch));
+            let cell = (self.color | 0xff_00_00_00).to_le_bytes();
+            for y in cy..cy + ch {
+                let row = &mut canvas[y as usize * w as usize * 4..(y as usize + 1) * w as usize * 4];
+                for x in cx..cx + cw {
+                    let i = x as usize * 4;
+                    row[i..i + 4].copy_from_slice(&cell);
+                }
+            }
+            buffer.attach_to(&surface).expect("attach");
+            if first {
+                surface.damage_buffer(0, 0, w, h);
+            } else {
+                surface.damage_buffer(cx, cy, cw, ch);
+            }
+        } else {
+            for (y, row) in canvas.chunks_exact_mut(w as usize * 4).enumerate() {
+                let shade = self.color.wrapping_add((y as u32) << 8);
+                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    pixel.copy_from_slice(&(shade.wrapping_add(x as u32 * 0x01_00_01) | 0xff_00_00_00).to_le_bytes());
+                }
+            }
+            buffer.attach_to(&surface).expect("attach");
+            surface.damage_buffer(0, 0, w, h);
         }
-        buffer.attach_to(&surface).expect("attach");
-        surface.damage_buffer(0, 0, w, h);
         if !std::mem::take(&mut video.asked) {
             surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
         }
-        video.presentation.feedback(&surface, qh, Noop);
+        if let Some(presentation) = &video.presentation {
+            presentation.feedback(&surface, qh, Noop);
+        }
         surface.commit();
         video.waiting = true;
         video.due = false;
@@ -1243,7 +1296,7 @@ impl CompositorHandler for App {
             video.waiting = false;
             if video.due {
                 self.play(qh);
-            } else if video.left > 0 {
+            } else if video.left > 0 && !video.small {
                 // The next one at once, in a message of its own: mpv's wayland code does so.
                 surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
                 video.asked = true;

@@ -2,6 +2,8 @@
 # What one frame of an app costs ri3 and ri3-session: the processor's instructions, counted, not timed, so that a change
 # of a few percent shows in one run (the efficiency suite's CPU times move by twice that between runs). See README.md.
 #   RI3_PERF=1 ./dev tests/perf/frame_cost.sh                       this build (target/release)
+#   RI3_PERF=1 ./dev tests/perf/frame_cost.sh --small               small 16x16 cell updates (typing / cursor / clock)
+#   RI3_PERF=1 ./dev tests/perf/frame_cost.sh --small --windows 5   the same with 4 still windows beside it
 #   RI3_PERF=1 ./dev tests/perf/frame_cost.sh --before target/old   and another one, the same way, for the difference
 #   RI3_PERF=1 ./dev tests/perf/frame_cost.sh --record              where ri3's instructions go (perf record, LBR call
 #                                                                   graphs where the processor has them)
@@ -16,23 +18,31 @@ if [ "${1:-}" = "--inner" ]; then
     # Inside the ri3 being measured (`--exec`).
     out=$2
     client=/src/target/release/examples/protocols_client
+    mode=${RI3_FRAME_COST_MODE:-video}
+    fps=${RI3_FRAME_COST_FPS:-30}
+    count=${RI3_FRAME_COST_COUNT:-300}
+    still=${RI3_FRAME_COST_STILL:-1}
     ri3=$(pgrep -o -x ri3)
     session=$(pgrep -o -x ri3-session)
     sleep 0.5
-    "$client" alpha still 100 >/dev/null 2>&1 &
+    i=1
+    while [ "$i" -le "$still" ]; do
+        "$client" alpha "still-$i" 100 >/dev/null 2>&1 &
+        i=$((i + 1))
+    done
     sleep 0.5
-    "$client" video warm 30 30 >/dev/null
+    "$client" "$mode" warm "$fps" 30 >/dev/null
     turns() { "$RI3_FRAME_COST_BIN/ri3-msg" -t frames | sed 's/.*"turns":\([0-9]*\).*/\1/'; }
     before=$(turns)
     if [ -n "${RI3_FRAME_COST_RECORD:-}" ]; then
         graph=dwarf,32768
         perf record -e "$RI3_FRAME_COST_INSTRUCTIONS" -c 10000 --call-graph lbr -o /dev/null -- true 2>/dev/null && graph=lbr
         perf record -q -e "$RI3_FRAME_COST_INSTRUCTIONS" -c 5000 --call-graph "$graph" -t "$ri3" -o "$out.data" \
-            -- "$client" video played 30 300 >"$out.played" 2>&1
+            -- "$client" "$mode" played "$fps" "$count" >"$out.played" 2>&1
     else
         events="$RI3_FRAME_COST_INSTRUCTIONS,$(echo "$RI3_FRAME_COST_INSTRUCTIONS" | sed 's,/u$,/k,; s,:u$,:k,'),context-switches"
         perf stat -x, --per-thread -e "$events" -t "$ri3,$session" -o "$out.stat" \
-            -- "$client" video played 30 300 >"$out.played" 2>&1
+            -- "$client" "$mode" played "$fps" "$count" >"$out.played" 2>&1
     fi
     echo "turns $(( $(turns) - before ))" >>"$out.played"
     "$RI3_FRAME_COST_BIN/ri3-msg" exit >/dev/null 2>&1
@@ -41,11 +51,19 @@ fi
 
 before_dir=
 record=
+mode=video
+fps=30
+count=300
+still=1
 while [ $# -gt 0 ]; do
     case $1 in
         --before) before_dir=$2; shift 2 ;;
         --record) record=1; shift ;;
-        *) sed -n '2,8p' "$0"; exit 2 ;;
+        --small) mode=small; shift ;;
+        --fps) fps=$2; shift 2 ;;
+        --frames) count=$2; shift 2 ;;
+        --windows) still=$(( $2 > 1 ? $2 - 1 : 0 )); shift 2 ;;
+        *) sed -n '2,10p' "$0"; exit 2 ;;
     esac
 done
 cargo build -q --release --workspace --bins --examples || exit 1
@@ -59,6 +77,7 @@ else
     cpus=$(cat /sys/devices/system/cpu/online)
 fi
 export RI3_FRAME_COST_INSTRUCTIONS RI3_FRAME_COST_RECORD=$record
+export RI3_FRAME_COST_MODE=$mode RI3_FRAME_COST_FPS=$fps RI3_FRAME_COST_COUNT=$count RI3_FRAME_COST_STILL=$still
 backend=headless
 [ -e /dev/dri/renderD128 ] && backend=headless-gpu
 mkdir -p target/perf
