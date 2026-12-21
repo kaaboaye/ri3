@@ -75,6 +75,12 @@ pub const RENDERER_WAIT: Duration = STILL_AT_MOST;
 /// Adaptive `(window, quiet, deadline_extra, require_update)` driven by observed renderer drawing cadence
 /// and real input backpressure (`had_backlog`) in multi-process browsers, never by raw event count alone (many keys
 /// are waited for by [`RENDERER_PER_KEY`]).
+///
+/// `require_update`, a frame after the last input, only where the app's answers came late: frames alone do not say
+/// that the renderer is behind with the keys. A new Chromium window draws its tab's loading spinner at 60 Hz for a few
+/// hundred milliseconds; where it stopped before the last key and the keys drew nothing, a picture waited for a frame
+/// that did not come, until Chromium happened to redraw its page (the picture waited 3.4–3.9 s) or the deadline (6 s,
+/// e2e `agent-mcp5` in full runs). Keys still in the renderer are waited for by [`RENDERER_PER_KEY`] anyway.
 fn adaptive_settle_params(
     mode: SettleMode,
     had_backlog: bool,
@@ -99,7 +105,7 @@ fn adaptive_settle_params(
             base_window.max(BACKLOG_BROWSER_WINDOW),
             base_quiet.max(cadence_quiet).max(BACKLOG_BROWSER_QUIET),
             BACKLOG_BROWSER_DEADLINE_EXTRA,
-            true,
+            had_backlog,
         );
     }
     if updates_after_input >= 2 {
@@ -968,10 +974,11 @@ impl Ri3 {
         if busy {
             wait.quiet_since = now;
         }
-        // Asked twice since its last input: it also went through what it queued for itself.
+        // Asked twice since its last input: it also went through what it queued for itself. A browser whose answers
+        // came late draws once more after it (not one that only drew a lot: see `adaptive_settle_params`).
         let waiting_for_renderer = !wait.submit
             && self.focused_is_browser()
-            && (self.agent.burst.had_backlog || self.agent.burst.updates_in_burst >= 3)
+            && self.agent.burst.had_backlog
             && self.agent.burst.updates_after_input == 0;
         let answered = !busy && !waiting_for_renderer && self.agent_probe(2);
         let waited_ms = now.saturating_duration_since(wait.started).as_millis() as u64;
@@ -1459,18 +1466,40 @@ mod tests {
         assert_eq!(quiet, ADAPTIVE_QUIET_CAP);
         assert_eq!(extra, BACKLOG_BROWSER_DEADLINE_EXTRA);
         assert!(req);
-        // Multi-frame draining browser even without ack backlog (e.g. 2000 arrows) also guards against premature settle.
+        // Multi-frame draining browser even without ack backlog (e.g. 2000 arrows) also guards against premature
+        // settle, by its quiet and deadline; it does not wait for a frame after the last input (see the test below).
         let (win2, quiet2, extra2, req2) =
             adaptive_settle_params(SettleMode::Input, false, 4, 1, Duration::from_millis(80), true, false);
         assert!(win2 >= BACKLOG_BROWSER_WINDOW);
         assert!(quiet2 >= BACKLOG_BROWSER_QUIET);
         assert_eq!(extra2, BACKLOG_BROWSER_DEADLINE_EXTRA);
-        assert!(req2);
+        assert!(!req2);
         // Once AT-SPI confirmed the browser renderer caught up, no artificial backlog floor or require_update.
         assert_eq!(
             adaptive_settle_params(SettleMode::Input, true, 5, 1, Duration::from_millis(200), true, true),
             (INPUT_WINDOW, QUIET_AFTER_INPUT, Duration::ZERO, false)
         );
+    }
+
+    #[test]
+    fn keys_that_draw_nothing_while_a_browser_animated_settle_without_a_frame_after_them() {
+        // A new Chromium window: its tab's loading spinner drew 11 frames while the keys went in and stopped before the
+        // last one, the keys drew nothing, and the renderer surely took them. Waited for a frame after the keys until
+        // Chromium happened to redraw (3.4–3.9 s) or the deadline (6 s, renderer_busy).
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let (window, quiet, extra, require_update) =
+            adaptive_settle_params(SettleMode::Input, false, 11, 0, Duration::from_millis(17), true, false);
+        let waiting_for_renderer = require_update; // no frame after the last input
+        let decide = |now| {
+            settle_decision(now, t0 + STILL_AT_MOST + extra, false, t0, Some(ms(100)), window, quiet, true, false,
+                            waiting_for_renderer, None)
+        };
+        assert!(matches!(decide(ms(110)), Decision::Until(at) if at == ms(100) + window));
+        assert!(matches!(decide(ms(100) + window), Decision::Done(o) if o.settled));
+        // A browser whose answers came late still draws once more first.
+        let late = adaptive_settle_params(SettleMode::Input, true, 11, 0, Duration::from_millis(17), true, false).3;
+        assert!(late);
     }
 
     #[test]

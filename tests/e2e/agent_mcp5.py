@@ -353,7 +353,11 @@ def everyday(mcp):
     """tests/perf/agent.py --browser: ten everyday steps (20 key presses into a text field) and a picture. Round 4 took
     3 s for the first and 6 s (its deadline, renderer_busy) for each after it: more than 16 keys took the path for a
     renderer that answers late, which waits for a frame after the last input. The steps click into the page's field:
-    at (640, 20), the GTK benchmark window's entry, they clicked Chromium's tab strip, and their keys went nowhere."""
+    at (640, 20), the GTK benchmark window's entry, they clicked Chromium's tab strip, and their keys went nowhere.
+
+    Then keys that draw nothing right after the browser drew a few frames. So went the keys of those steps in a new
+    window while its tab's loading spinner drew, and in full runs the first picture waited for a frame after them until
+    Chromium happened to redraw its page (waited 3.6–3.9 s), or 6 s (renderer_busy). A scroll draws such frames at will."""
     print("== everyday: ten steps into a browser and a picture")
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "perf"))
     import agent as bench  # tests/perf/agent.py
@@ -371,6 +375,20 @@ def everyday(mcp):
               (r.get("success"), r.get("settled"), took < 1000), (True, True, True))
     check("they typed into the page's field",
           mcp.call("wait_for_value", name="search", equals="search term!", timeout=5).get("success"), True)
+
+    # Off the field, so that no caret blinks: Shift then draws nothing.
+    mcp.call("left_click", coordinate=[640, 500])
+    for i, direction in enumerate(("down", "up", "down")):
+        r = mcp.call("batch", screenshot=True, settle="input", actions=[
+            {"action": "scroll", "coordinate": [640, 400], "scroll_direction": direction, "scroll_amount": 5},
+            {"action": "wait", "duration": 0.15},
+            {"action": "key", "text": "shift"},
+            {"action": "wait", "duration": 0.15},
+            {"action": "key", "text": "shift"},
+        ])
+        print(f"     scroll, Shift: settled={r.get('settled')} reason={r.get('settle_reason')} waited={r.get('waited_ms')}")
+        check(f"keys that draw nothing after a scroll ({i + 1}): the picture settled in under a second",
+              (r.get("success"), r.get("settled"), (r.get("waited_ms") or 0) < 1000), (True, True, True))
     mcp.call("i3_command", command=f"[con_id={win}] kill")
     wait_for(lambda: find_win(mcp, contains="Agent Benchmark Page") is None, 10)
 
