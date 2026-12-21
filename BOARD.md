@@ -16,7 +16,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | Scenarios that fail now and then in a whole run and pass alone (`agent-mcp5` `pace`, `waited-frames`, `drag` and others in Later) | now (Opus) | find each cause and remove it, without raising time limits |
 | A small change of the picture (a key typed into xterm: 0.0 megapixels) costs ri3 about 1.1 ms of its own work, Xorg 0.3 (suite `typing-x11`) | now (Neon) | split one small frame's cost from the client's commit to the atomic commit, cut what does not depend on how much changed |
-| The mouse crossing windows costs ri3 95–135 ms a second of its own work (suite `pointer-across-1000`, budget 86) | now (Neon) | what one crossing costs (focus, layout, borders and titles, messages, frames), cut what is more than the two windows need |
+| The mouse crossing windows costs ri3 95–135 ms a second of its own work (suite `pointer-across-1000`, budget 86) | now (Opus reviews Neon's) | Neon: a motion event a third fewer instructions, a crossing 8–17 % fewer (caches of the surface under the pointer and of the focus-only snapshot, steps skipped at a change of focus); each cache and skipped step needs the closest look |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
