@@ -445,40 +445,42 @@ redraws and redrawn pixels within 5 %, wakeups within 10 % (not while idle: a ha
   `wm.render_cpu_ms` only where ri3's own work is about the same.
 - Ten `--quick --check` runs of an unchanged ri3 (`main` at 6811481) against its baseline passed, with other agents'
   builds and benchmarks running meanwhile.
+- `idle` in `--quick` (three windows of 3 s) breaks its budget of 2 wakeups a second whenever two of its windows have a
+  change of the bar's clock (every 5 s, about 7 wakeups of ri3 and ri3-session together): `main` at 4156eb1 did in 2
+  of 3 runs on 2026-12-21. The whole suite's windows of 4 s do not. Run it again before looking for a cause.
 
 ### Where ri3 stands
 
-The baseline (2026-12-20, the branch perf-drag-and-pointer-cpu on `main` at 861d791, three rounds of two 4 s windows; ms
-of CPU time and wakeups a second; what ri3 sent the monitors; the clients' CPU time on both sides). Against the one
-before (2026-12-19, db7eb25): a floating window dragged with the mouse is laid out once per picture instead of at every
-mouse event and no longer gets the pointer meanwhile (drag-floating: ri3's own work 171 → 83, its clients' 59 → 1), the
-tree's look-ups and fullscreen searches cost a fraction (pointer-desktop 53 → 35, pointer-terminal 87 → 77,
-resize-floating 324 → 233), and the bar draws into the buffer it had (idle 2.2 → 2.0 wakeups a second). switch-workspaces
-is from a run of its own (in the whole run it had 25 frames a second, which neither main nor this build had again):
+The baseline (2026-12-21, the branch perf-pointer-epoll-session-wakeups on `main` at 4156eb1, three rounds of two 4 s
+windows; ms of CPU time and wakeups a second; what ri3 sent the monitors; the clients' CPU time on both sides). Against
+the one before (2026-12-20, 861d791): ri3-session waits with epoll instead of `ppoll` over all its sockets and passes
+the pointer's motion on as it came, and ri3's event loop makes six system calls fewer at each turn (calloop's polling
+and ri3's watchdog): pointer-terminal 76.5 → 63.4 (Xorg 76.2), at 125 Hz 19.5 → 17.4 (within its limits now),
+pointer-chromium 81.8 → 73.2, pointer-desktop 35.3 → 30.6, dual-pointer 83.8 → 76.7; the rest within the noise:
 
 | workload | ri3 own CPU | ri3 render | ri3 wakeups | i3+Xorg CPU | i3+Xorg wakeups | frames | redraws | Mpx | clients ri3 \| i3 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| idle | 0.4 | 0.6 | 2.0 | 0.1 | 0.4 | 0.2 | 0.2 | 0.0 | 1.9 \| 2.2 |
-| pointer-terminal-1000 | 76.5 | 0.5 | 2120 | 75.5 | 3008 | 60.5 | 0.2 | 0.0 | 87.0 \| 118 |
-| pointer-terminal-125 | 19.5 | 0.6 | 369 | 15.5 | 376 | 60.5 | 0.2 | 0.0 | 29.0 \| 29.9 |
-| pointer-chromium-1000 | 81.8 | 106 | 2138 | 93.5 | 2015 | 60.5 | 4.6 | 9.5 | 235 \| 298 |
-| pointer-desktop-1000 | 35.3 | 0.6 | 1124 | 75.3 | 3008 | 60.4 | 0.2 | 0.0 | 1.5 \| 1.4 |
-| pointer-across-1000 | 116 | 329 | 2120 | 170 | 2553 | 60.4 | 20.4 | 17.1 | 318 \| 349 |
-| pointer-across-125 | 73.9 | 389 | 588 | 117 | 480 | 60.5 | 18.0 | 15.7 | 260 \| 243 |
-| typing | 28.3 | 336 | 104 | 74.7 | 71.0 | 10.5 | 10.5 | 20.1 | 37.8 \| 14.8 |
-| cast-typing | 50.4 | 553 | 120 | 129 | 161 | 10.5 | 10.5 | 20.1 | 47.1 \| 24.7 |
-| terminal-flood | 47.8 | 668 | 830 | 141 | 415 | 58.8 | 58.8 | 112 | 1188 \| 1444 |
-| scroll-chromium | 24.1 | 206 | 356 | 53.7 | 191 | 20.2 | 20.2 | 36.7 | 1059 \| 1012 |
-| drag-floating | 83.0 | 672 | 1040 | 418 | 7010 | 60.4 | 60.4 | 25.9 | 1.0 \| 20.1 |
-| resize-floating | 233 | 254 | 7064 | 346 | 7030 | 60.4 | 60.1 | 21.8 | 207 \| 132 |
-| switch-workspaces | 46.7 | 733 | 151 | 179 | 323 | 20.2 | 20.2 | 42.0 | 86.5 \| 189 |
-| switch-focus | 50.3 | 383 | 244 | 74.9 | 218 | 20.2 | 20.2 | 16.6 | 155 \| 139 |
-| video-window | 63.7 | 514 | 310 | 26.5 | 60.8 | 30.5 | 30.5 | 30.1 | 235 \| 241 |
-| video-fullscreen | 84.8 | 970 | 318 | 51.2 | 62.5 | 30.2 | 30.2 | 62.7 | 332 \| 570 |
-| many-idle | 0.5 | 1.5 | 2.1 | 0.1 | 0.2 | 0.2 | 0.2 | 0.0 | 0.5 \| 0.7 |
-| many-switch | 77.9 | 751 | 165 | 232 | 986 | 21.2 | 21.2 | 41.9 | 67.7 \| 119 |
-| dual-idle | 0.6 | 1.2 | 2.5 | 0.1 | 0.2 | 0.5 | 0.5 | 0.1 | 2.9 \| 2.8 |
-| dual-pointer | 83.8 | 219 | 1609 | 119 | 2520 | 63.1 | 15.2 | 10.1 | 160 \| 207 |
+| idle | 0.2 | 0.3 | 1.1 | 0.1 | 0.4 | 0.1 | 0.1 | 0.0 | 2.1 \| 2.4 |
+| pointer-terminal-1000 | 63.4 | 0.4 | 2101 | 76.2 | 3006 | 60.5 | 0.2 | 0.0 | 91.4 \| 120 |
+| pointer-terminal-125 | 17.4 | 0.6 | 362 | 18.8 | 376 | 60.4 | 0.2 | 0.0 | 31.2 \| 40.5 |
+| pointer-chromium-1000 | 73.2 | 97.8 | 2138 | 88.2 | 2021 | 60.5 | 4.2 | 8.7 | 257 \| 274 |
+| pointer-desktop-1000 | 30.6 | 0.5 | 1108 | 77.4 | 3009 | 60.4 | 0.2 | 0.0 | 1.0 \| 1.3 |
+| pointer-across-1000 | 109 | 363 | 2104 | 161 | 2558 | 60.4 | 21.1 | 17.2 | 337 \| 319 |
+| pointer-across-125 | 69.1 | 387 | 589 | 116 | 483 | 60.2 | 17.9 | 15.9 | 261 \| 241 |
+| typing | 27.7 | 368 | 105 | 75.1 | 71.0 | 10.4 | 10.4 | 19.9 | 38.6 \| 14.5 |
+| cast-typing | 49.3 | 540 | 124 | 128 | 162 | 10.5 | 10.5 | 20.1 | 46.9 \| 24.3 |
+| terminal-flood | 47.0 | 669 | 812 | 141 | 484 | 59.0 | 59.0 | 113 | 1192 \| 1441 |
+| scroll-chromium | 23.0 | 205 | 339 | 54.2 | 245 | 20.2 | 20.2 | 36.7 | 1068 \| 998 |
+| drag-floating | 80.4 | 692 | 1033 | 427 | 7013 | 60.5 | 60.5 | 26.0 | 1.0 \| 22.8 |
+| resize-floating | 230 | 262 | 7064 | 462 | 7062 | 60.5 | 60.4 | 21.9 | 233 \| 173 |
+| switch-workspaces | 43.2 | 671 | 151 | 172 | 326 | 20.2 | 20.2 | 41.6 | 85.0 \| 207 |
+| switch-focus | 49.2 | 391 | 242 | 76.0 | 218 | 20.2 | 20.2 | 16.7 | 151 \| 139 |
+| video-window | 62.1 | 519 | 310 | 27.1 | 60.5 | 30.5 | 30.5 | 30.1 | 234 \| 250 |
+| video-fullscreen | 82.5 | 967 | 318 | 51.1 | 63.4 | 30.2 | 30.2 | 62.7 | 331 \| 561 |
+| many-idle | 0.5 | 1.5 | 2.1 | 0.1 | 0.2 | 0.2 | 0.2 | 0.0 | 0.4 \| 0.8 |
+| many-switch | 77.7 | 726 | 171 | 219 | 991 | 20.9 | 20.8 | 41.7 | 69.4 \| 110 |
+| dual-idle | 0.6 | 2.2 | 2.9 | 0.1 | 0.2 | 0.5 | 0.5 | 0.1 | 2.3 \| 3.0 |
+| dual-pointer | 76.7 | 208 | 1631 | 144 | 2506 | 62.6 | 14.9 | 10.0 | 161 \| 265 |
 
 Where ri3 does more than it should (the baseline's `known`):
 
@@ -489,8 +491,8 @@ Where ri3 does more than it should (the baseline's `known`):
   waits, reads it and passes it on. Until 2026-12-21 (paired with main 4 times: 78 → 63 ms a second, ri3-session 30 →
   20, pointer-desktop 35 → 31) ri3-session waited with `ppoll` over all its sockets at each event, a third of its
   part, and ri3 made six system calls an event besides: calloop's polling set a timerfd and armed it and its notifier
-  again, and ri3's watchdog set and stopped its timer at every turn. The 125 Hz mouse showed no regression between
-  fabee27 and 6811481: the same wakeups, while the CPU time of one build moves from 10 to 40 ms a second between runs.
+  again, and ri3's watchdog set and stopped its timer at every turn. The 125 Hz mouse is within its limits since then
+  (17.4 ms a second, Xorg 18.8).
 - Crossing windows (12 changes of focus a second): 95 to 135 ms a second of ri3's own work, and 20 redraws a second of
   0.8 megapixels. ri3's own part of a change of focus, the borders and titles, is 30 kilopixels; the rest is
   xfce4-terminal and Chromium drawing their whole window again for their new focus (GTK 3 and Chromium damage all of
