@@ -129,6 +129,9 @@ run fullscreen 1280x720,1920x1080 fullscreen.config $(agent fullscreen)
 # Under ri3-session, which keeps the apps while ri3 restarts.
 RI3_E2E_PROGRAM=ri3-session run fullscreen-video 1280x720,1920x1080 fullscreen.config $(agent fullscreen-video)
 RI3_E2E_PROGRAM=ri3-session run fullscreen-state 1280x720,1920x1080 fullscreen.config
+# Every frame of both monitors, from a fresh recording: nothing of a window on one may show on the other.
+wanted shadow && rm -rf target/e2e/shadow
+RI3_HEADLESS_RECORD=/src/target/e2e/shadow run shadow 1280x720,1920x1080 fullscreen.config
 RI3_E2E_PROGRAM=ri3-session run restart 1280x720 test.config
 RI3_E2E_PROGRAM=ri3-session run hung 1280x720 test.config
 if wanted busy; then

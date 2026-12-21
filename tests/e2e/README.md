@@ -65,6 +65,11 @@ next picture: while a layout waits for it, it draws at its monitor's pace and an
 `fullscreen-state.sh` what a Wayland window is told: the `fullscreen` command leaves it tiled, only a window that asks
 itself is told it is fullscreen, also after ri3 restarted under `ri3-session`.
 
+`shadow.sh` has a window with Chromium's margin of 10 px around it (`test_client shadow`, opaque magenta there) on the
+monitor right of another one: it enters only the monitor its place is on, also tiled at the edge, in the `fullscreen`
+command's fullscreen and while a layout that stopped waiting for it shows its buffer from before going fullscreen, and
+the frames of the other monitor (all recorded) never show it.
+
 `outputs.sh` (monitor setup: scale, rotation, wlr-output-management) needs two outputs and its own config:
 
     ./dev sh -c 'target/debug/ri3 --backend headless --headless-outputs 1920x1080,1280x720 \

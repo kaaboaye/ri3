@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use ri3_tree::WindowId;
+use ri3_tree::{Rect, WindowId};
 use ri3_tree::snapshot::{Item, Placement, Snapshot};
 use ri3_tree::transaction::{Expect, Transactions};
 use smithay::desktop::Window;
@@ -47,7 +47,7 @@ use smithay::wayland::shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
-use smithay::utils::Serial;
+use smithay::utils::{Rectangle, Serial};
 
 use crate::backend::tearing::RESPONSE;
 use crate::state::Ri3;
@@ -106,8 +106,9 @@ pub struct Layouts {
     /// The tree changed in a way that only moves windows: it is laid out before the next picture, see
     /// [`Ri3::apply_layout_before_drawing`].
     put_off: bool,
-    /// Visible windows and their rects in stacking order as last mapped into `space`.
-    last_shown_windows: Vec<(WindowId, ri3_tree::Rect)>,
+    /// Visible windows in stacking order as last mapped into `space`: their rects, and the rect around the outputs that
+    /// show them.
+    last_shown_windows: Vec<(WindowId, Rect, Rect)>,
     /// X11 windows without `_NET_WM_SYNC_REQUEST` whose commits are held back (`_XWAYLAND_ALLOW_COMMITS = 0`) while
     /// they redraw a resize or initial map, and the timer that releases them.
     x11_held_commits: Vec<WindowId>,
@@ -873,15 +874,22 @@ impl Ri3 {
         // Back to front, floating windows above the tiling ones of every output.
         let mut shown = std::mem::take(&mut self.layouts.shown_scratch);
         shown.clear();
-        let mut next_shown = Vec::with_capacity(layout.windows.len());
+        let mut next_shown: Vec<(WindowId, Rect, Rect)> = Vec::with_capacity(layout.windows.len());
         for floating in [false, true] {
-            for item in layout.outputs.iter().flat_map(|o| o.items.iter().rev()) {
-                let Item::Window { window: id, rect, .. } = item else { continue };
-                if layout.placement(*id).is_none_or(|p| p.floating != floating) || !shown.insert(*id) {
-                    continue;
-                }
-                if self.windows.get(*id).is_some() {
-                    next_shown.push((*id, *rect));
+            for output in &layout.outputs {
+                for item in output.items.iter().rev() {
+                    let Item::Window { window: id, rect, .. } = item else { continue };
+                    if layout.placement(*id).is_none_or(|p| p.floating != floating) {
+                        continue;
+                    }
+                    if shown.insert(*id) {
+                        if self.windows.get(*id).is_some() {
+                            next_shown.push((*id, *rect, output.rect));
+                        }
+                    } else if let Some((.., seen)) = next_shown.iter_mut().find(|(shown, ..)| shown == id) {
+                        // On this output too: a floating window reaching over to it, a global fullscreen one.
+                        *seen = around(*seen, output.rect);
+                    }
                 }
             }
         }
@@ -889,14 +897,18 @@ impl Ri3 {
             || !self.closing.is_empty()
             || self.space.elements().count() != next_shown.len();
         if geometry_changed {
-            for &(id, rect) in &next_shown {
+            for &(id, rect, seen) in &next_shown {
                 if let Some(window) = self.windows.get(id).cloned() {
-                    let old = self.layouts.last_shown_windows.iter().find(|(shown, _)| *shown == id);
-                    if let Some(&(_, old)) = old.filter(|(_, old)| *old != rect) {
+                    let old = self.layouts.last_shown_windows.iter().find(|(shown, ..)| *shown == id);
+                    if let Some(&(_, old, _)) = old.filter(|(_, old, _)| *old != rect) {
                         crate::render::content_moved(&window, old, rect);
                     }
                     // Where the window itself starts. The space knows that a margin for its shadow is around it.
-                    self.space.map_element(window, (rect.x, rect.y), false);
+                    self.space.map_element(window.clone(), (rect.x, rect.y), false);
+                    // It is drawn only on the outputs that show it: what it has beyond them (that margin, its buffer
+                    // from before a resize in its new place) does not make it enter the output next to its own.
+                    let seen = Rectangle::new((seen.x, seen.y).into(), (seen.width, seen.height).into());
+                    self.space.set_element_output_clip(&window, Some(seen));
                 }
             }
             for p in &layout.windows {
@@ -1313,6 +1325,12 @@ fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<(Seri
         Some(toplevel.send_configure())
     };
     serial.map(|serial| (serial, focus))
+}
+
+/// The smallest rectangle around `a` and `b`.
+fn around(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect::new(x, y, (a.x + a.width).max(b.x + b.width) - x, (a.y + a.height).max(b.y + b.height) - y)
 }
 
 /// How long a refresh of the monitor that shows `window` takes.
