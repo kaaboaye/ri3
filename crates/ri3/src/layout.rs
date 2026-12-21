@@ -43,7 +43,7 @@ use smithay::reexports::calloop::LoopHandle;
 use smithay::wayland::compositor::{
     Barrier, BufferAssignment, CompositorHandler, SurfaceAttributes, add_blocker, with_states,
 };
-use smithay::wayland::shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData};
+use smithay::wayland::shell::xdg::{ToplevelState, ToplevelSurface, XdgToplevelSurfaceData};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
@@ -907,6 +907,7 @@ impl Ri3 {
                 self.layouts.layout_outputs.push(output.name.clone());
             }
         }
+        let hidden_unchanged = hidden_unchanged(&self.layouts.shown, &layout);
         self.layouts.shown = layout.clone();
         // Back to front, floating windows above the tiling ones of every output.
         let mut shown = std::mem::take(&mut self.layouts.shown_scratch);
@@ -972,7 +973,19 @@ impl Ri3 {
         if layout.outputs.iter().any(|o| o.items.iter().any(wants_icons)) {
             self.icons.start(&self.loop_handle);
         }
-        self.configure_hidden_soon();
+        // The windows nobody sees were told the layout before (unless that is still to come): one that changes nothing for
+        // them (a new focus among the visible ones) has nothing to tell them, and going through them (each window's state
+        // and its workspace) cost a change of focus with 45 windows elsewhere a twentieth of its work.
+        if self.layouts.hidden_pending || !hidden_unchanged {
+            self.configure_hidden_soon();
+        } else {
+            #[cfg(debug_assertions)]
+            for p in layout.windows.iter().filter(|p| !layout.is_seen(p)) {
+                if let Some(toplevel) = self.windows.get(p.window).and_then(|w| w.toplevel().cloned()) {
+                    debug_assert!(!would_configure(&toplevel, p), "a hidden window was not told its place: {p:?}");
+                }
+            }
+        }
         self.layouts.changes += 1;
         self.needs_redraw = true;
         self.layout_changed = true;
@@ -1356,29 +1369,13 @@ fn has_drawn(window: &Window, toplevel: &ToplevelSurface, p: &Placement) -> bool
 /// Sends a toplevel its size and state if they changed. Returns the configure's serial, and whether it gains or loses
 /// the focus with it.
 fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<(Serial, bool)> {
-    use xdg_toplevel::State;
-    let focused = |states: &smithay::wayland::shell::xdg::ToplevelState| states.states.contains(State::Activated);
+    let focused = |states: &ToplevelState| states.states.contains(xdg_toplevel::State::Activated);
     let mut focus = toplevel.with_committed_state(|state| state.map(focused)) != Some(p.focused);
     toplevel.with_pending_state(|state| {
         if focused(state) != p.focused {
             focus = true;
         }
-        if p.natural_size {
-            state.size = None;
-        } else if p.rect.width > 0 && p.rect.height > 0 {
-            state.size = Some((p.rect.width, p.rect.height).into());
-        }
-        // Only a window that asked for fullscreen is told so; one a command made fullscreen fills the output like a
-        // tile, floating or not, and keeps its tabs and toolbars.
-        let tiled = !p.floating || p.fullscreen;
-        let tiled = [State::TiledLeft, State::TiledRight, State::TiledTop, State::TiledBottom].map(|s| (s, tiled));
-        for (flag, on) in tiled.into_iter().chain([(State::Fullscreen, p.app_fullscreen), (State::Activated, p.focused)]) {
-            if on {
-                state.states.set(flag);
-            } else {
-                state.states.unset(flag);
-            }
-        }
+        place_toplevel(state, p);
     });
     let serial = if toplevel.is_initial_configure_sent() {
         toplevel.send_pending_configure()
@@ -1386,6 +1383,51 @@ fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<(Seri
         Some(toplevel.send_configure())
     };
     serial.map(|serial| (serial, focus))
+}
+
+/// What a window is told of `p`: its size and state.
+fn place_toplevel(state: &mut ToplevelState, p: &Placement) {
+    use xdg_toplevel::State;
+    if p.natural_size {
+        state.size = None;
+    } else if p.rect.width > 0 && p.rect.height > 0 {
+        state.size = Some((p.rect.width, p.rect.height).into());
+    }
+    // Only a window that asked for fullscreen is told so; one a command made fullscreen fills the output like a tile,
+    // floating or not, and keeps its tabs and toolbars.
+    let tiled = !p.floating || p.fullscreen;
+    let tiled = [State::TiledLeft, State::TiledRight, State::TiledTop, State::TiledBottom].map(|s| (s, tiled));
+    for (flag, on) in tiled.into_iter().chain([(State::Fullscreen, p.app_fullscreen), (State::Activated, p.focused)]) {
+        if on {
+            state.states.set(flag);
+        } else {
+            state.states.unset(flag);
+        }
+    }
+}
+
+/// Whether `layout` tells the windows nobody sees something that `previous`, the layout on screen before, did not: each
+/// of them was hidden there as well, in the same place and state. The windows are mostly in the same order in both.
+fn hidden_unchanged(previous: &Snapshot, layout: &Snapshot) -> bool {
+    layout.windows.iter().enumerate().all(|(i, p)| {
+        layout.is_seen(p) || {
+            let old = previous.windows.get(i).filter(|o| o.window == p.window).or_else(|| previous.placement(p.window));
+            old.is_some_and(|old| old == p && !previous.is_seen(old))
+        }
+    })
+}
+
+/// Whether [`configure_toplevel`] would tell `toplevel` anything for `p`, without telling it.
+#[cfg(debug_assertions)]
+fn would_configure(toplevel: &ToplevelSurface, p: &Placement) -> bool {
+    if !toplevel.is_initial_configure_sent() || toplevel.has_pending_changes() {
+        return true;
+    }
+    toplevel.with_pending_state(|state| {
+        let mut placed = state.clone();
+        place_toplevel(&mut placed, p);
+        placed != *state
+    })
 }
 
 /// The smallest rectangle around `a` and `b`.
