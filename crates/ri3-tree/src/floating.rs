@@ -650,13 +650,30 @@ impl Tree {
     /// Moves floating containers holding sticky windows to the visible workspace of their output (i3's
     /// `output_push_sticky_windows`). A sticky window that was focused (`old_focus`) keeps the focus.
     pub(crate) fn push_sticky_windows(&mut self, old_focus: Option<ConId>, owner: &Owner) {
-        let outputs: Vec<ConId> =
-            self.get(self.root).focus.iter().copied().filter(|&o| self.outputs_of(owner).contains(&o)).collect();
+        let has_sticky = self.get(self.root).nodes.iter().any(|&o| {
+            !self.is_internal_output(o)
+                && &self.get(o).owner == owner
+                && self
+                    .get(self.output_content(o))
+                    .nodes
+                    .iter()
+                    .any(|&ws| self.get(ws).floating_nodes.iter().any(|&f| self.is_sticky(f)))
+        });
+        if !has_sticky {
+            return;
+        }
+        let outputs: Vec<ConId> = self
+            .get(self.root)
+            .focus
+            .iter()
+            .copied()
+            .filter(|&o| !self.is_internal_output(o) && &self.get(o).owner == owner)
+            .collect();
         for output in outputs {
             let Some(visible) = self.visible_workspace(output) else { continue };
             let workspaces = self.get(self.output_content(output)).focus.clone();
             for ws in workspaces {
-                if !self.exists(ws) {
+                if !self.exists(ws) || !self.get(ws).floating_nodes.iter().any(|&f| self.is_sticky(f)) {
                     continue;
                 }
                 for child in self.get(ws).focus.clone() {

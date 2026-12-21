@@ -138,20 +138,21 @@ impl Tree {
     pub fn snapshot(&self, groups: &[ConId]) -> Snapshot {
         let outputs = self.outputs();
         let global = self.fullscreen_con(self.root, FullscreenMode::Global);
-        let mut windows = Vec::with_capacity(8);
+        let focused = self.focused(&Owner::User);
+        let mut windows = Vec::with_capacity(self.window_index.len().max(8));
         self.for_each_window(|con| {
-            if let Some(p) = self.placement_of(con) {
+            if let Some(p) = self.placement_of(con, focused) {
                 windows.push(p);
             }
         });
         Snapshot {
             windows,
-            outputs: outputs.iter().map(|&o| self.output_layout(o, &outputs, global)).collect(),
+            outputs: outputs.iter().map(|&o| self.output_layout(o, &outputs, global, focused)).collect(),
             groups: groups.iter().filter(|&&con| self.exists(con)).filter_map(|&con| self.group(con)).collect(),
         }
     }
 
-    fn placement_of(&self, con: ConId) -> Option<Placement> {
+    fn placement_of(&self, con: ConId, focused: Option<ConId>) -> Option<Placement> {
         let c = self.get(con);
         Some(Placement {
             con,
@@ -163,7 +164,7 @@ impl Tree {
             floating: self.is_floating(con),
             fullscreen: c.fullscreen != FullscreenMode::None,
             app_fullscreen: c.tells_fullscreen(),
-            focused: self.focused(&Owner::User) == Some(con),
+            focused: focused == Some(con),
         })
     }
 
@@ -172,32 +173,39 @@ impl Tree {
         Rect::new(c.rect.x + c.window_rect.x, c.rect.y + c.window_rect.y, c.window_rect.width, c.window_rect.height)
     }
 
-    fn output_layout(&self, output: ConId, outputs: &[ConId], global: Option<ConId>) -> OutputLayout {
+    fn output_layout(
+        &self,
+        output: ConId,
+        outputs: &[ConId],
+        global: Option<ConId>,
+        focused: Option<ConId>,
+    ) -> OutputLayout {
         let rect = self.get(output).rect;
         let ws = self.visible_workspace(output);
         let fullscreen = global.or_else(|| ws.and_then(|ws| self.fullscreen_con(ws, FullscreenMode::Output)));
 
-        let mut items = Vec::new();
+        let cap = ws.map_or(8, |ws| self.get(ws).nodes.len().saturating_mul(6) + 8);
+        let mut items = Vec::with_capacity(cap);
         // Floating windows first (they are on top), including those reaching over from other outputs.
         let others = outputs.iter().copied().filter(|&o| o != output).filter_map(|o| self.visible_workspace(o));
         for (own, ws) in ws.into_iter().map(|ws| (true, ws)).chain(others.map(|ws| (false, ws))) {
             for &floating in self.get(ws).floating_nodes.iter().rev() {
                 let c = self.get(floating);
                 if c.mapped && (own || c.rect.intersects(&rect)) {
-                    self.push_items(floating, &mut items);
+                    self.push_items(floating, focused, &mut items);
                 }
             }
         }
         // Like i3, which raises it above everything: a fullscreen container shows wherever it is in the tree, also
         // when it is floating. Across all outputs, each one shows its part of it.
         if let Some(con) = fullscreen.or(ws) {
-            self.push_items(con, &mut items);
+            self.push_items(con, focused, &mut items);
         }
         if fullscreen.is_none() {
             for &child in &self.get(output).nodes {
                 let c = self.get(child);
                 if c.kind == ConKind::Dockarea && c.mapped {
-                    self.push_items(child, &mut items);
+                    self.push_items(child, focused, &mut items);
                 }
             }
         }
@@ -206,17 +214,17 @@ impl Tree {
     }
 
     /// The mapped tiling containers from `con` down, front to back.
-    fn push_items(&self, con: ConId, items: &mut Vec<Item>) {
+    fn push_items(&self, con: ConId, focused: Option<ConId>, items: &mut Vec<Item>) {
         let c = self.get(con);
         if c.window.is_some() {
             if let Some(window) = c.window.as_ref().and_then(|w| w.id)
                 && self.is_window_visible(con)
             {
                 items.push(Item::Window { con, window, rect: self.content_rect(con) });
-                self.push_border(con, items);
+                self.push_border(con, focused, items);
                 if self.draws_deco_into_frame(con) {
                     let d = c.deco_rect;
-                    self.push_title(con, Rect::new(c.rect.x, c.rect.y, d.width, d.height), items);
+                    self.push_title(con, Rect::new(c.rect.x, c.rect.y, d.width, d.height), focused, items);
                 }
             }
             return;
@@ -225,19 +233,20 @@ impl Tree {
             for &child in &c.nodes {
                 let d = self.get(child).deco_rect;
                 if self.effective_border_style(child) == BorderStyle::Normal {
-                    self.push_title(child, Rect::new(c.rect.x + d.x, c.rect.y + d.y, d.width, d.height), items);
+                    let rect = Rect::new(c.rect.x + d.x, c.rect.y + d.y, d.width, d.height);
+                    self.push_title(child, rect, focused, items);
                 }
             }
         }
         for &child in &c.nodes {
             if self.get(child).mapped {
-                self.push_items(child, items);
+                self.push_items(child, focused, items);
             }
         }
     }
 
     /// The border around a window, side by side with it (i3's `x_get_border_rectangles`).
-    fn push_border(&self, con: ConId, items: &mut Vec<Item>) {
+    fn push_border(&self, con: ConId, focused: Option<ConId>, items: &mut Vec<Item>) {
         if self.effective_border_style(con) == BorderStyle::None {
             return;
         }
@@ -254,7 +263,7 @@ impl Tree {
             Some(Layout::SplitV) => Some(Side::IndicatorBottom),
             _ => None,
         };
-        let role = self.role(con);
+        let role = self.role(con, focused);
         let mut side = |side: Side, x: i32, y: i32, width: i32, height: i32| {
             if width > 0 && height > 0 {
                 items.push(Item::Border { con, side, rect: Rect::new(r.x + x, r.y + y, width, height), role });
@@ -272,7 +281,7 @@ impl Tree {
         side(Side::Top, w.x, titlebar, w.width, w.y - titlebar);
     }
 
-    fn push_title(&self, con: ConId, rect: Rect, items: &mut Vec<Item>) {
+    fn push_title(&self, con: ConId, rect: Rect, focused: Option<ConId>, items: &mut Vec<Item>) {
         if rect.width <= 0 || rect.height <= 0 {
             return;
         }
@@ -294,7 +303,7 @@ impl Tree {
         items.push(Item::Title(Title {
             con,
             rect,
-            role: self.role(con),
+            role: self.role(con, focused),
             text: self.title(con),
             marks,
             icon,
@@ -302,9 +311,9 @@ impl Tree {
     }
 
     /// The color class of a container (i3's `x_draw_decoration`).
-    fn role(&self, con: ConId) -> Role {
+    fn role(&self, con: ConId, focused: Option<ConId>) -> Role {
         let c = self.get(con);
-        let Some(focused) = self.focused(&Owner::User) else { return Role::Unfocused };
+        let Some(focused) = focused else { return Role::Unfocused };
         if c.urgent {
             Role::Urgent
         } else if con == focused || self.has_ancestor(con, focused) {

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::con::{Con, ConId, ConKind, Owner, WindowId};
+use crate::con::{Con, ConId, ConKind, FullscreenMode, Owner, WindowId};
 use crate::tree::Tree;
 
 #[derive(Serialize, Deserialize)]
@@ -92,6 +92,19 @@ impl Tree {
             return Err("the containers do not fit together".into());
         }
         self.cons = saved.cons.into_iter().map(|c| (c.id, c)).collect();
+        self.window_index.clear();
+        self.fullscreen_output = 0;
+        self.fullscreen_global = 0;
+        for c in self.cons.values() {
+            if let Some(id) = c.window.as_ref().and_then(|w| w.id) {
+                self.window_index.insert(id, c.id);
+            }
+            match c.fullscreen {
+                FullscreenMode::Output => self.fullscreen_output += 1,
+                FullscreenMode::Global => self.fullscreen_global += 1,
+                FullscreenMode::None => {}
+            }
+        }
         self.next_id = saved.next_id;
         self.root = saved.root;
         self.scratch_workspace = saved.scratch_workspace;
@@ -99,6 +112,9 @@ impl Tree {
         self.previous_workspace = saved.previous_workspace.into_iter().collect();
         self.urgency_clock = saved.urgency_clock;
         self.generation += 1;
+        self.layout_dirty = true;
+        self.mapped_dirty = true;
+        self.last_layout_settings = None;
         for window in self.all_windows() {
             self.skip_matching_rules(window);
         }

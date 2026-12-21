@@ -104,6 +104,27 @@ impl Tree {
 
     /// Breadth-first search below `con` for a container in fullscreen `mode` (i3's `con_get_fullscreen_con`).
     pub fn fullscreen_con(&self, con: ConId, mode: FullscreenMode) -> Option<ConId> {
+        debug_assert_eq!(
+            (self.fullscreen_output, self.fullscreen_global),
+            (
+                self.cons.values().filter(|c| c.fullscreen == FullscreenMode::Output).count(),
+                self.cons.values().filter(|c| c.fullscreen == FullscreenMode::Global).count()
+            ),
+            "fullscreen counts out of step"
+        );
+        // Nothing is fullscreen: only the visible workspaces, which count as output fullscreen, can be found.
+        match mode {
+            FullscreenMode::Global if self.fullscreen_global == 0 => return None,
+            FullscreenMode::Output if self.fullscreen_output == 0 => {
+                let c = self.get(con);
+                let may_contain_ws = matches!(c.kind, ConKind::Root | ConKind::Output)
+                    || c.parent.is_some_and(|p| self.get(p).kind == ConKind::Output);
+                if !may_contain_ws {
+                    return None;
+                }
+            }
+            _ => {}
+        }
         let root = self.get(con);
         if root.nodes.is_empty() && root.floating_nodes.is_empty() {
             return None;
@@ -394,10 +415,90 @@ impl Tree {
     ///
     /// Workspaces that are not visible are laid out as if they were shown on their output, but stay unmapped:
     /// their windows get their real sizes, and a hidden container can be screen cast as it would look.
+    ///
+    /// Where nothing it reads changed since the last time (`layout_dirty`, the usable areas, the settings), it only
+    /// maps the workspaces shown now: a change of focus or workspace lays out nothing. Not while anything is
+    /// fullscreen, where the focus decides what is shown above what.
     pub fn render(&mut self, usable: &[(ConId, Rect)]) {
-        if self.last_usable != usable {
+        let usable_changed = self.last_usable != usable;
+        let settings_key = self.settings.layout_key();
+        let settings_changed = self.last_layout_settings != Some(settings_key);
+        if !self.layout_dirty
+            && !usable_changed
+            && !settings_changed
+            && self.fullscreen_global == 0
+            && self.fullscreen_output == 0
+        {
+            if self.mapped_dirty {
+                self.update_workspace_visibility();
+                self.mapped_dirty = false;
+            }
+            #[cfg(debug_assertions)]
+            self.check_skipped_render(usable);
+            return;
+        }
+        if usable_changed {
             self.last_usable = usable.to_vec();
         }
+        self.render_full(usable);
+        self.last_layout_settings = Some(settings_key);
+        self.layout_dirty = false;
+        self.mapped_dirty = false;
+    }
+
+    /// Lays the tree out in full after [`Tree::render`] skipped it and panics if anything came out differently.
+    #[cfg(debug_assertions)]
+    fn check_skipped_render(&mut self, usable: &[(ConId, Rect)]) {
+        let state = |tree: &Tree| {
+            let mut rows: Vec<_> = tree
+                .cons
+                .values()
+                .map(|c| (c.id, c.rect, c.window_rect, c.deco_rect, c.mapped, c.shown_with_window))
+                .collect();
+            rows.sort_by_key(|row| row.0);
+            rows
+        };
+        let skipped = state(self);
+        let generation = self.generation;
+        self.render_full(usable);
+        self.generation = generation;
+        self.layout_dirty = false;
+        let full = state(self);
+        if skipped != full {
+            let differ: Vec<_> = skipped.iter().zip(&full).filter(|(a, b)| a != b).collect();
+            panic!("a skipped layout differs from a full one (skipped, full): {differ:?}");
+        }
+    }
+
+    /// Maps the workspaces that are shown now and unmaps the others, where the rest of the layout stays as it is.
+    fn update_workspace_visibility(&mut self) {
+        let outputs = self.outputs();
+        for &o in &outputs {
+            let visible = self.visible_workspace(o);
+            let content = self.output_content(o);
+            let ws_count = self.get(content).nodes.len();
+            for i in 0..ws_count {
+                let ws = self.get(content).nodes[i];
+                let want = Some(ws) == visible;
+                if self.get(ws).mapped != want {
+                    self.set_subtree_mapped(ws, want);
+                }
+            }
+        }
+    }
+
+    /// What a full layout gives a workspace and everything in it when it is shown or hidden, nothing being fullscreen.
+    fn set_subtree_mapped(&mut self, ws: ConId, mapped: bool) {
+        let mut stack = vec![ws];
+        while let Some(id) = stack.pop() {
+            let c = self.get_mut_focus_only(id);
+            c.mapped = mapped;
+            c.shown_with_window = mapped && c.window.is_some();
+            stack.extend(c.nodes.iter().chain(&c.floating_nodes));
+        }
+    }
+
+    fn render_full(&mut self, usable: &[(ConId, Rect)]) {
         // Like i3's mark_unmapped(croot): a container being moved (not in the tree in the middle of a command) keeps
         // what it had, see `announce_focus`.
         let mut stack = vec![self.root];

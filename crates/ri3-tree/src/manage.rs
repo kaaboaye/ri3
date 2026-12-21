@@ -75,7 +75,7 @@ impl Tree {
             let parent = self.parent_for_new_con(at);
             self.open_con_in(parent, Some(info.clone()))
         } else if self.get(focused).kind == ConKind::Con && self.accepts_window(focused) && !opens_unfocused {
-            self.get_mut(focused).window = Some(info.clone());
+            self.set_window_info(focused, Some(info.clone()));
             focused
         } else {
             let parent = self.parent_for_new_con(focused);
@@ -370,8 +370,8 @@ impl Tree {
             let c = self.get_mut(nc);
             c.layout = Layout::SplitH;
             c.owner = owner;
-            c.window = window;
         }
+        self.set_window_info(nc, window);
         self.attach(nc, parent, false);
         let actual_parent = self.get(nc).parent.unwrap();
         if self.get(actual_parent).kind != ConKind::Dockarea {
@@ -505,6 +505,14 @@ impl Tree {
         let old = window.clone();
         update(window);
         let new = window.clone();
+        if old.id != new.id {
+            if let Some(old_id) = old.id {
+                self.window_index.remove(&old_id);
+            }
+            if let Some(new_id) = new.id {
+                self.window_index.insert(new_id, con);
+            }
+        }
         if new.urgent != old.urgent {
             self.set_urgent(con, new.urgent);
         }

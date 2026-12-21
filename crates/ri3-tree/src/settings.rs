@@ -97,6 +97,32 @@ pub struct Settings {
     pub modes: Vec<(String, bool)>,
 }
 
+/// What [`crate::tree::Tree::render`] reads of the [`Settings`]: a change of any of them lays the tree out again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LayoutSettingsKey {
+    deco_height: i32,
+    default_border_width: i32,
+    default_floating_border_width: i32,
+    hide_edge_borders: HideEdgeBorders,
+    smart_gaps: SmartGaps,
+    gaps: Gaps,
+    popup_during_fullscreen: PopupDuringFullscreen,
+}
+
+impl Settings {
+    pub(crate) fn layout_key(&self) -> LayoutSettingsKey {
+        LayoutSettingsKey {
+            deco_height: self.deco_height,
+            default_border_width: self.default_border_width,
+            default_floating_border_width: self.default_floating_border_width,
+            hide_edge_borders: self.hide_edge_borders,
+            smart_gaps: self.smart_gaps,
+            gaps: self.gaps,
+            popup_during_fullscreen: self.popup_during_fullscreen,
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Settings {
         Settings {

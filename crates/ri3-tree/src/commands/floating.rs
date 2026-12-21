@@ -110,9 +110,8 @@ impl Tree {
 
     /// Its window has not asked for the new mode (see [`AppFullscreen`]).
     fn set_fullscreen_mode(&mut self, con: ConId, mode: FullscreenMode) {
-        let c = self.get_mut(con);
-        c.fullscreen = mode;
-        c.app_fullscreen = AppFullscreen::No;
+        self.set_con_fullscreen(con, mode);
+        self.get_mut(con).app_fullscreen = AppFullscreen::No;
         self.push_event(Event::window("fullscreen_mode", con));
     }
 

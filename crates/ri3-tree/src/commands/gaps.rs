@@ -111,6 +111,7 @@ impl Tree {
                     }
                 }
                 *side.of(&mut self.settings.gaps) = value;
+                self.layout_dirty = true;
             }
             GapsScope::All => {
                 // Like a change of the global value: set or shift every workspace of the agent.

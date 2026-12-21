@@ -1713,3 +1713,304 @@ fn a_command_that_sizes_and_places_a_window_that_has_not_drawn_yet_is_not_undone
     let (width, height) = (300 - border.width, 200 - border.height);
     assert_eq!(rect(&tree, w), ((1000 - width) / 2, (600 - height) / 2, width, height));
 }
+
+fn layout_state(tree: &Tree) -> Vec<(ConId, Rect, Rect, Rect, bool, bool)> {
+    let mut rows: Vec<_> = tree
+        .all()
+        .map(|c| (c.id, c.rect, c.window_rect, c.deco_rect, c.mapped, c.shown_with_window))
+        .collect();
+    rows.sort_by_key(|r| r.0);
+    rows
+}
+
+fn assert_render_matches_full(tree: &mut Tree, usable: &[(ConId, Rect)]) {
+    tree.render(usable);
+    let cached_state = layout_state(tree);
+    let cached_snap = tree.snapshot(&[]);
+    tree.layout_dirty = true;
+    tree.mapped_dirty = true;
+    tree.render(usable);
+    let full_state = layout_state(tree);
+    let full_snap = tree.snapshot(&[]);
+    assert_eq!(cached_state, full_state, "cached render diverged from full render");
+    assert_eq!(cached_snap, full_snap, "cached snapshot diverged from full snapshot");
+}
+
+#[test]
+fn incremental_render_matches_full_on_focus_and_workspace_switches() {
+    let mut tree = Tree::new(Settings::default());
+    let o1 = tree.add_output("OUT-1", Rect::new(0, 0, 1000, 600), Owner::User);
+    let o2 = tree.add_output("OUT-2", Rect::new(1000, 0, 800, 600), Owner::User);
+    let usable = [(o1, Rect::new(0, 0, 1000, 576)), (o2, Rect::new(1000, 0, 800, 576))];
+
+    // Populate ws 1 with splits + tabbed + stacked + floating.
+    let w1 = tree.manage(window(1));
+    let w2 = tree.manage(window(2));
+    tree.run_command_str("split v", &Owner::User);
+    let w3 = tree.manage(window(3));
+    tree.run_command_str("layout tabbed", &Owner::User);
+    let w4 = tree.manage(window(4));
+    let mut f_info = window(5);
+    f_info.window_type = Some("dialog".into());
+    f_info.requested_size = Some((250, 180));
+    let wf = tree.manage(f_info);
+    assert!(tree.is_floating(wf));
+
+    // Populate ws 3 on OUT-1 with stacked windows (OUT-2 automatically got ws 2).
+    tree.run_command_str("workspace 3", &Owner::User);
+    let w6 = tree.manage(window(6));
+    tree.run_command_str("layout stacking", &Owner::User);
+    let w7 = tree.manage(window(7));
+    let w8 = tree.manage(window(8));
+
+    // Populate ws 2 on OUT-2.
+    tree.run_command_str("focus output OUT-2", &Owner::User);
+    let w9 = tree.manage(window(9));
+    let w10 = tree.manage(window(10));
+    tree.render(&usable);
+    assert!(!tree.layout_dirty && !tree.mapped_dirty);
+
+    // Focus switches match a full render; those within splits lay nothing out.
+    for cmd in [
+        "focus left",
+        "focus right",
+        "focus output OUT-1",
+        "focus down",
+        "focus up",
+        "focus down",
+        "focus output OUT-2",
+        "focus left",
+    ] {
+        tree.run_command_str(cmd, &Owner::User);
+        assert_render_matches_full(&mut tree, &usable);
+    }
+    tree.run_command_str("focus output OUT-2", &Owner::User);
+    tree.render(&usable);
+    tree.focus(w9, &Owner::User);
+    tree.render(&usable);
+    tree.focus(w10, &Owner::User);
+    assert!(!tree.layout_dirty, "a focus change within a split laid the tree out");
+    assert_render_matches_full(&mut tree, &usable);
+
+    // Pure workspace switches between populated workspaces on OUT-1 must take the mapped-only fast path.
+    for cmd in ["workspace 1", "workspace 3", "workspace 1", "workspace 3", "workspace 2", "workspace 1"] {
+        tree.run_command_str(cmd, &Owner::User);
+        assert!(!tree.layout_dirty, "command `{cmd}` unexpectedly dirtied layout");
+        assert_render_matches_full(&mut tree, &usable);
+    }
+
+    // Floating focus toggle raises the floating container (conservative dirty) and matches full render.
+    tree.run_command_str("workspace 1", &Owner::User);
+    for cmd in ["focus mode_toggle", "focus mode_toggle"] {
+        tree.run_command_str(cmd, &Owner::User);
+        assert_render_matches_full(&mut tree, &usable);
+    }
+
+    // Direct Tree::focus across windows in tabbed/stacked/floating containers.
+    tree.run_command_str("workspace 1", &Owner::User);
+    for target in [w1, w2, w3, w4, wf, w1, w9, w10] {
+        tree.focus(target, &Owner::User);
+        assert_render_matches_full(&mut tree, &usable);
+    }
+
+    // Sticky floating window moves across workspaces on the same output and must dirty layout.
+    tree.focus(wf, &Owner::User);
+    tree.run_command_str("sticky enable", &Owner::User);
+    assert!(tree.get(wf).sticky);
+    tree.render(&usable);
+    tree.run_command_str("workspace 3", &Owner::User);
+    assert!(tree.layout_dirty, "sticky window transfer must invalidate layout");
+    assert_eq!(tree.workspace_of(wf), tree.workspace_named(&Owner::User, "3"));
+    assert_render_matches_full(&mut tree, &usable);
+
+    // Keep unused locals live for clarity.
+    let _ = (w6, w7, w8);
+}
+
+#[test]
+fn layout_cache_invalidates_on_every_layout_affecting_change() {
+    let (mut tree, o1) = tree_with_output();
+    let usable = [(o1, Rect::new(0, 0, 1000, 576))];
+    let w1 = tree.manage(window(1));
+    let w2 = tree.manage(window(2));
+    let mut f_info = window(3);
+    f_info.window_type = Some("dialog".into());
+    f_info.requested_size = Some((300, 200));
+    let wf = tree.manage(f_info);
+    tree.render(&usable);
+
+    // 1. Client-driven window size / hints / title changes.
+    tree.window_drew(wf, 360, 240);
+    assert_render_matches_full(&mut tree, &usable);
+
+    tree.update_window(wf, |w| {
+        w.title = Some("longer title".into());
+        w.min_size = Some((420, 260));
+        w.max_size = Some((500, 350));
+    });
+    assert_render_matches_full(&mut tree, &usable);
+
+    let fc = tree.floating_con_of(wf).unwrap();
+    tree.floating_check_size(fc);
+    assert_render_matches_full(&mut tree, &usable);
+
+    tree.floating_resize_window(wf, 460, 300);
+    assert_render_matches_full(&mut tree, &usable);
+
+    // 2. Titlebar height & border changes (both via commands, apply_settings, and direct settings edits).
+    tree.settings.deco_height = 28;
+    assert_render_matches_full(&mut tree, &usable);
+
+    tree.focus(w1, &Owner::User);
+    for cmd in ["border pixel 4", "border none", "border normal 3"] {
+        tree.run_command_str(cmd, &Owner::User);
+        assert_render_matches_full(&mut tree, &usable);
+    }
+    tree.settings.default_border_width = 5;
+    assert_render_matches_full(&mut tree, &usable);
+    tree.settings.hide_edge_borders = crate::settings::HideEdgeBorders::Both;
+    assert_render_matches_full(&mut tree, &usable);
+
+    // 3. Gaps (commands + direct settings edit + apply_settings).
+    for cmd in ["gaps inner all set 12", "gaps outer current set 6", "gaps inner current plus 4"] {
+        tree.run_command_str(cmd, &Owner::User);
+        assert_render_matches_full(&mut tree, &usable);
+    }
+    tree.settings.gaps.inner = 2;
+    tree.settings.smart_gaps = crate::settings::SmartGaps::On;
+    assert_render_matches_full(&mut tree, &usable);
+    let mut reloaded = tree.settings.clone();
+    reloaded.deco_height = 20;
+    tree.apply_settings(reloaded);
+    assert_render_matches_full(&mut tree, &usable);
+
+    // 4. Moves (tiling, cross-workspace, floating).
+    tree.focus(w1, &Owner::User);
+    for cmd in ["move right", "move container to workspace 2", "workspace 2", "workspace 1"] {
+        tree.run_command_str(cmd, &Owner::User);
+        assert_render_matches_full(&mut tree, &usable);
+    }
+    tree.focus(wf, &Owner::User);
+    tree.run_command_str("move position 10 20", &Owner::User);
+    assert_render_matches_full(&mut tree, &usable);
+
+    // 5. Direct get_mut changes (as compositor / callers may do).
+    tree.get_mut(w2).percent = 0.7;
+    assert_render_matches_full(&mut tree, &usable);
+
+    // 6. Fullscreen (output & global) + popup_during_fullscreen = Smart focus switch inside floating container.
+    tree.focus(w2, &Owner::User);
+    tree.run_command_str("fullscreen enable", &Owner::User);
+    assert_render_matches_full(&mut tree, &usable);
+    tree.focus(wf, &Owner::User);
+    assert_render_matches_full(&mut tree, &usable);
+    tree.focus(w2, &Owner::User);
+    tree.run_command_str("fullscreen enable global", &Owner::User);
+    assert_render_matches_full(&mut tree, &usable);
+    tree.run_command_str("fullscreen disable", &Owner::User);
+    assert_render_matches_full(&mut tree, &usable);
+
+    // 7. Output changes & usable area changes.
+    let o2 = tree.add_output("OUT-2", Rect::new(1000, 0, 800, 600), Owner::User);
+    let usable2 = [(o1, Rect::new(0, 24, 1000, 552)), (o2, Rect::new(1000, 0, 800, 600))];
+    assert_render_matches_full(&mut tree, &usable2);
+    tree.add_output("OUT-1", Rect::new(0, 0, 1280, 720), Owner::User);
+    let usable3 = [(o1, Rect::new(0, 24, 1280, 696)), (o2, Rect::new(1280, 0, 800, 600))];
+    assert_render_matches_full(&mut tree, &usable3);
+    tree.remove_output(o2);
+    assert_render_matches_full(&mut tree, &[(o1, Rect::new(0, 24, 1280, 696))]);
+
+    // 8. Save & restore after restart.
+    tree.focus(w2, &Owner::User);
+    tree.run_command_str("fullscreen enable", &Owner::User);
+    let saved = tree.save();
+    let mut restored = Tree::new(tree.settings.clone());
+    restored.restore(saved).unwrap();
+    assert_eq!(restored.find_window(WindowId(1)), Some(w1));
+    assert_eq!(restored.find_window(WindowId(2)), Some(w2));
+    assert_eq!(restored.find_window(WindowId(3)), Some(wf));
+    assert_eq!(restored.fullscreen_con(restored.workspace_of(w2).unwrap(), FullscreenMode::Output), Some(w2));
+    assert_render_matches_full(&mut restored, &[(o1, Rect::new(0, 24, 1280, 696))]);
+}
+
+#[test]
+fn window_index_and_fullscreen_counts_stay_in_sync() {
+    let (mut tree, _) = tree_with_output();
+    let w1 = tree.manage(window(1));
+    let w2 = tree.manage(window(2));
+    assert_eq!(tree.find_window(WindowId(1)), Some(w1));
+    assert_eq!(tree.find_window(WindowId(2)), Some(w2));
+    assert_eq!(tree.find_window(WindowId(99)), None);
+
+    // Output fullscreen count tracks enable, switch to global, disable, and close.
+    tree.focus(w1, &Owner::User);
+    let ws = tree.workspace_of(w1).unwrap();
+    assert_eq!(tree.fullscreen_con(ws, FullscreenMode::Output), None);
+    assert_eq!(tree.fullscreen_con(tree.root, FullscreenMode::Global), None);
+
+    tree.run_command_str("fullscreen enable", &Owner::User);
+    assert_eq!(tree.fullscreen_con(ws, FullscreenMode::Output), Some(w1));
+    assert_eq!(tree.fullscreen_con(tree.root, FullscreenMode::Global), None);
+
+    tree.run_command_str("fullscreen enable global", &Owner::User);
+    assert_eq!(tree.fullscreen_con(ws, FullscreenMode::Output), None);
+    assert_eq!(tree.fullscreen_con(tree.root, FullscreenMode::Global), Some(w1));
+
+    // Closing a global-fullscreen window decrements the counter and clears window_index.
+    tree.close(w1);
+    assert_eq!(tree.find_window(WindowId(1)), None);
+    assert_eq!(tree.fullscreen_con(tree.root, FullscreenMode::Global), None);
+    assert_eq!(tree.find_window(WindowId(2)), Some(w2));
+}
+
+/// The tab in front decides how many windows a workspace shows, and so smart borders and gaps: a tab holding a split
+/// with two windows has borders and gaps, one with a single window none. Bringing a tab to the front is a change of
+/// focus, which lays out nothing else.
+#[test]
+fn switching_tabs_lays_out_smart_borders_and_gaps_again() {
+    use crate::settings::{HideEdgeBorders, SmartGaps};
+    for (hide, smart_gaps) in [
+        (HideEdgeBorders::Smart, SmartGaps::Off),
+        (HideEdgeBorders::SmartNoGaps, SmartGaps::Off),
+        (HideEdgeBorders::None, SmartGaps::On),
+    ] {
+        let (mut tree, o1) = tree_with_output();
+        tree.settings.hide_edge_borders = hide;
+        tree.settings.smart_gaps = smart_gaps;
+        tree.settings.gaps.inner = 10;
+        let usable = [(o1, Rect::new(0, 0, 1000, 576))];
+        // workspace [split v [tabbed [a, split v [d, e]]]]: smart gaps treat tabs right below the workspace as one
+        // window whatever is in front, so they are one level further down.
+        let a = tree.manage(window(1));
+        let b = tree.manage(window(2));
+        tree.focus(a, &Owner::User);
+        tree.run_command_str("split v", &Owner::User);
+        let c = tree.manage(window(3));
+        tree.focus(a, &Owner::User);
+        tree.run_command_str("split h", &Owner::User);
+        tree.run_command_str("layout tabbed", &Owner::User);
+        let d = tree.manage(window(4));
+        tree.run_command_str("split v", &Owner::User);
+        let e = tree.manage(window(5));
+        tree.close(b);
+        tree.close(c);
+        let ws = tree.workspace_of(a).unwrap();
+        assert_eq!(tree.get(ws).nodes.len(), 1, "{hide:?} {smart_gaps:?}");
+        assert_eq!(tree.get(tree.get(tree.get(a).parent.unwrap()).parent.unwrap()).parent, Some(ws));
+        assert_eq!(tree.get(d).parent, tree.get(e).parent);
+
+        tree.focus(a, &Owner::User);
+        assert_render_matches_full(&mut tree, &usable);
+        let alone = tree.get(a).window_rect;
+        tree.focus(d, &Owner::User);
+        assert_render_matches_full(&mut tree, &usable);
+        let split = (tree.get(d).rect, tree.get(d).window_rect);
+        tree.run_command_str("focus parent, focus left", &Owner::User);
+        assert_eq!(tree.focused(&Owner::User), Some(a), "{hide:?} {smart_gaps:?}");
+        assert_render_matches_full(&mut tree, &usable);
+        assert_eq!(tree.get(a).window_rect, alone, "{hide:?} {smart_gaps:?}");
+        tree.run_command_str("focus right", &Owner::User);
+        assert_render_matches_full(&mut tree, &usable);
+        assert_eq!((tree.get(d).rect, tree.get(d).window_rect), split, "{hide:?} {smart_gaps:?}");
+    }
+}

@@ -126,7 +126,7 @@ impl Fixture {
                 name => {
                     let con = self.tree.new_con(ConKind::Con);
                     let info = self.window_info(&name.to_string());
-                    self.tree.get_mut(con).window = Some(info);
+                    self.tree.set_window_info(con, Some(info));
                     self.tree.attach(con, parent, true);
                     windows.push(con);
                     last = Some(con);

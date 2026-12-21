@@ -8,7 +8,7 @@ use crate::con::*;
 use crate::event::{Event, IpcEvent};
 use crate::id_map::IdMap;
 use crate::rect::Rect;
-use crate::settings::Settings;
+use crate::settings::{LayoutSettingsKey, Settings};
 
 /// Name of i3's internal output and of the scratchpad workspace on it.
 pub const INTERNAL_OUTPUT: &str = "__i3";
@@ -43,6 +43,20 @@ pub struct Tree {
     pub scratch_workspace: ConId,
     /// The usable areas of the outputs the last [`Tree::render`] had, to lay out again in the middle of a command.
     pub(crate) last_usable: Vec<(ConId, Rect)>,
+    /// The container of each window, so that [`Tree::find_window`] does not go through all containers.
+    pub(crate) window_index: IdMap<WindowId, ConId>,
+    /// How many containers have `fullscreen` set to `Output` and to `Global` (the field, not
+    /// [`Tree::fullscreen_mode`]): with none, [`Tree::fullscreen_con`] has nothing to search for.
+    pub(crate) fullscreen_output: usize,
+    pub(crate) fullscreen_global: usize,
+    /// Whether anything changed since the last [`Tree::render`] that it has to lay out: every change through
+    /// [`Tree::get_mut`] counts.
+    pub(crate) layout_dirty: bool,
+    /// Whether an output shows another workspace since the last [`Tree::render`].
+    pub(crate) mapped_dirty: bool,
+    /// What [`Tree::render`] reads of the settings, as it last laid the tree out: compared every time, so that
+    /// `tree.settings` changed directly counts too.
+    pub(crate) last_layout_settings: Option<LayoutSettingsKey>,
 }
 
 impl Tree {
@@ -65,6 +79,12 @@ impl Tree {
             urgency_clock: 0,
             scratch_workspace: ConId(0),
             last_usable: Vec::new(),
+            window_index: IdMap::default(),
+            fullscreen_output: 0,
+            fullscreen_global: 0,
+            layout_dirty: true,
+            mapped_dirty: true,
+            last_layout_settings: None,
         };
         let root = tree.new_con(ConKind::Root);
         tree.get_mut(root).name = Some("root".into());
@@ -92,7 +112,47 @@ impl Tree {
 
     pub fn get_mut(&mut self, id: ConId) -> &mut Con {
         self.generation += 1;
+        self.layout_dirty = true;
         self.cons.get_mut(&id).unwrap_or_else(|| panic!("no container {id:?}"))
+    }
+
+    /// Mutable access that leaves the layout as it is ([`Tree::render`] skips laying out an unchanged tree): only for
+    /// focus stacks, and only where they cannot change any container's geometry. The visible workspace of an output
+    /// sets `mapped_dirty` instead, the front child of a tabbed or stacked container `layout_dirty`. Debug builds
+    /// check every skipped layout against a full one.
+    pub(crate) fn get_mut_focus_only(&mut self, id: ConId) -> &mut Con {
+        self.generation += 1;
+        self.cons.get_mut(&id).unwrap_or_else(|| panic!("no container {id:?}"))
+    }
+
+    /// Sets `con`'s window info and keeps `window_index` in sync.
+    pub(crate) fn set_window_info(&mut self, con: ConId, window: Option<WindowInfo>) {
+        if let Some(old_id) = self.get(con).window.as_ref().and_then(|w| w.id) {
+            self.window_index.remove(&old_id);
+        }
+        if let Some(new_id) = window.as_ref().and_then(|w| w.id) {
+            self.window_index.insert(new_id, con);
+        }
+        self.get_mut(con).window = window;
+    }
+
+    /// Sets `con`'s fullscreen mode and keeps `fullscreen_output`/`fullscreen_global` counts in sync.
+    pub(crate) fn set_con_fullscreen(&mut self, con: ConId, mode: FullscreenMode) {
+        let old = self.get(con).fullscreen;
+        if old == mode {
+            return;
+        }
+        match old {
+            FullscreenMode::Output => self.fullscreen_output = self.fullscreen_output.saturating_sub(1),
+            FullscreenMode::Global => self.fullscreen_global = self.fullscreen_global.saturating_sub(1),
+            FullscreenMode::None => {}
+        }
+        match mode {
+            FullscreenMode::Output => self.fullscreen_output += 1,
+            FullscreenMode::Global => self.fullscreen_global += 1,
+            FullscreenMode::None => {}
+        }
+        self.get_mut(con).fullscreen = mode;
     }
 
     pub fn try_get(&self, id: ConId) -> Option<&Con> {
@@ -111,13 +171,26 @@ impl Tree {
         let mut con = Con::new(id, kind);
         con.border_style = self.settings.default_border;
         self.generation += 1;
+        self.layout_dirty = true;
         self.cons.insert(id, con);
         id
     }
 
     pub(crate) fn free(&mut self, id: ConId) {
         self.generation += 1;
-        self.cons.remove(&id);
+        self.layout_dirty = true;
+        if let Some(removed) = self.cons.remove(&id) {
+            if let Some(win_id) = removed.window.as_ref().and_then(|w| w.id)
+                && self.window_index.get(&win_id) == Some(&id)
+            {
+                self.window_index.remove(&win_id);
+            }
+            match removed.fullscreen {
+                FullscreenMode::Output => self.fullscreen_output = self.fullscreen_output.saturating_sub(1),
+                FullscreenMode::Global => self.fullscreen_global = self.fullscreen_global.saturating_sub(1),
+                FullscreenMode::None => {}
+            }
+        }
     }
 
     pub fn all(&self) -> impl Iterator<Item = &Con> {
@@ -414,9 +487,15 @@ impl Tree {
         let mut child = con;
         while let Some(parent) = self.get(child).parent {
             if self.get(child).kind != ConKind::Workspace {
-                let focus = &mut self.get_mut(parent).focus;
-                focus.retain(|&c| c != child);
-                focus.insert(0, child);
+                // The child in front of a tabbed or stacked container counts for smart borders and gaps
+                // (`num_visible_children`), so bringing another one to the front lays the tree out again.
+                let selects_tab = matches!(self.get(parent).layout, Layout::Tabbed | Layout::Stacked);
+                let focus = &mut self.get_mut_focus_only(parent).focus;
+                if focus.first() != Some(&child) {
+                    focus.retain(|&c| c != child);
+                    focus.insert(0, child);
+                    self.layout_dirty |= selects_tab;
+                }
             }
             child = parent;
         }
@@ -916,6 +995,7 @@ impl Tree {
     /// commands are gone, like in i3.
     pub fn apply_settings(&mut self, settings: Settings) {
         self.settings = settings;
+        self.layout_dirty = true;
         for ws in self.workspaces().into_iter().chain([self.scratch_workspace]).collect::<Vec<_>>() {
             let w = self.get(ws);
             let gaps = self.settings.gaps_for_workspace(w.name(), w.num);
@@ -938,19 +1018,26 @@ impl Tree {
     /// Makes `ws` the visible workspace of its output without changing focus.
     pub(crate) fn show_workspace_on_output(&mut self, ws: ConId) {
         let content = self.get(ws).parent.unwrap();
-        let focus = &mut self.get_mut(content).focus;
-        focus.retain(|&c| c != ws);
-        focus.insert(0, ws);
+        let focus = &mut self.get_mut_focus_only(content).focus;
+        if focus.first() != Some(&ws) {
+            focus.retain(|&c| c != ws);
+            focus.insert(0, ws);
+            self.mapped_dirty = true;
+        }
     }
 
     /// Makes `ws` the one its output shows once the visible one goes elsewhere: something happened there last. (In i3 the
     /// focus is there for a moment.)
     pub(crate) fn show_workspace_next(&mut self, ws: ConId) {
         let content = self.get(ws).parent.unwrap();
-        let shown = &mut self.get_mut(content).focus;
+        let shown = &mut self.get_mut_focus_only(content).focus;
         if shown.first() != Some(&ws) {
             shown.retain(|&w| w != ws);
-            shown.insert(1.min(shown.len()), ws);
+            let idx = 1.min(shown.len());
+            shown.insert(idx, ws);
+            if idx == 0 {
+                self.mapped_dirty = true;
+            }
         }
     }
 
@@ -967,10 +1054,15 @@ impl Tree {
 
     /// The first matching workspace of an output, where a later output's match wins like in i3.
     fn find_workspace(&self, owner: &Owner, matches: impl Fn(&Con) -> bool) -> Option<ConId> {
-        self.outputs_of(owner)
-            .into_iter()
-            .rev()
-            .find_map(|o| self.get(self.output_content(o)).nodes.iter().copied().find(|&w| matches(self.get(w))))
+        for &o in self.get(self.root).nodes.iter().rev() {
+            if self.is_internal_output(o) || &self.get(o).owner != owner {
+                continue;
+            }
+            if let Some(&ws) = self.get(self.output_content(o)).nodes.iter().find(|&&w| matches(self.get(w))) {
+                return Some(ws);
+            }
+        }
+        None
     }
 
     /// The workspace called `name`, created on the owner's focused output (or its assigned output) if missing
@@ -1306,6 +1398,12 @@ impl Tree {
     }
 
     pub fn find_window(&self, id: WindowId) -> Option<ConId> {
-        self.cons.values().find(|c| c.window.as_ref().is_some_and(|w| w.id == Some(id))).map(|c| c.id)
+        let found = self.window_index.get(&id).copied().filter(|&con| self.exists(con));
+        debug_assert_eq!(
+            found,
+            self.cons.values().find(|c| c.window.as_ref().is_some_and(|w| w.id == Some(id))).map(|c| c.id),
+            "window_index out of step for {id:?}"
+        );
+        found
     }
 }
