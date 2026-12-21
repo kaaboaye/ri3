@@ -275,13 +275,17 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(keeper) = keeper.as_ref().filter(|_| waits) {
         keeper.wait_for_turn()?;
     }
+    let mut steps = Steps::new();
     let xwayland = options.xwayland;
     let mut state = Ri3::new(&mut event_loop, display, globals, options, keeper, prepared)?;
     let restored = state.restore();
     state.apply_input_config();
+    steps.done("state");
     state.wait_for_session(&mut event_loop)?;
+    steps.done("session");
     state.start_backend()?;
     state.configure_outputs();
+    steps.done("monitors");
     // In a thread of its own, while ri3 gets ready and the apps come back.
     state.start_input()?;
     if !restored {
@@ -307,20 +311,27 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     if state.handover.is_some() {
         state.load_title_icons();
     }
+    steps.done("layout");
     // Before the config's commands, which may start the portal service: it asks ri3 only once what it can do.
     state.start_portals();
     state.run_startup_execs(!restored);
+    steps.done("execs");
     state.start_bars();
     state.show_config_errors();
     state.show_notice();
     if let Some(command) = options.startup_command.as_ref().filter(|_| !restored) {
         state.spawn(command);
     }
+    steps.done("bars");
     // ri3-session gives the apps back once ri3 says it is ready, and waits a second for their windows' sizes. So ri3 says
     // so only right before its event loop answers them: once 0.8 to 1.3 s passed in between on the developer's desktop,
     // and a window whose size did not come in time was shown without it. A panel that drew meanwhile was ended for that
     // (ri3-bar on 2026-12-20, see `ri3_keeper::connection`).
     state.listen_to_keeper()?;
+    steps.done("ready");
+    if state.keeper.is_some() {
+        steps.log_if_slow();
+    }
     state.start_handover();
 
     event_loop.run(None, &mut state, |state| state.after_dispatch())?;
@@ -345,6 +356,40 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         environment::restore_session_env(std::mem::take(&mut state.env_before), &state.socket_name);
     }
     Ok(())
+}
+
+/// How long each step of a start took. After a restart nothing answers meanwhile: on the developer's desktop a second
+/// passed before the event loop, every time, and the log did not say where.
+struct Steps {
+    since: std::time::Instant,
+    steps: Vec<(&'static str, std::time::Duration)>,
+}
+
+impl Steps {
+    fn new() -> Steps {
+        Steps { since: std::time::Instant::now(), steps: Vec::new() }
+    }
+
+    fn done(&mut self, step: &'static str) {
+        let elapsed = self.since.elapsed();
+        self.steps.push((step, elapsed));
+    }
+
+    /// Writes them to the log if all of them took more than 200 ms.
+    fn log_if_slow(&self) {
+        let Some(&(_, total)) = self.steps.last().filter(|(_, total)| total.as_millis() > 200) else { return };
+        let mut before = std::time::Duration::ZERO;
+        let took: Vec<String> = self
+            .steps
+            .iter()
+            .map(|&(step, at)| {
+                let took = format!("{step} {:.1?}", at - before);
+                before = at;
+                took
+            })
+            .collect();
+        tracing::info!(?total, steps = %took.join(", "), "ri3 took long to get ready");
+    }
 }
 
 #[cfg(test)]
