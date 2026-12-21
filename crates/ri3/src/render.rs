@@ -698,39 +698,100 @@ fn sample_grid(bytes: &[u8], w: usize, h: usize, stride: usize, order: PixelOrde
 }
 
 /// The most frequent non-transparent color in `samples`, or the average of the most frequent coarse bucket if every
-/// sample differs (e.g. a gradient or photo).
+/// sample differs (e.g. a gradient or photo). Of several as frequent, the one that came first last.
 fn dominant_color(samples: &[[u8; 4]]) -> Option<[f32; 4]> {
-    let mut counts: Vec<([u8; 4], u16)> = Vec::new();
+    let mut counts: Vec<([u8; 4], u16)> = Vec::with_capacity(samples.len());
+    let mut found = Finder::default();
     for &c in samples {
         if c[3] == 0 {
             continue;
         }
-        if let Some((_, n)) = counts.iter_mut().find(|(k, _)| *k == c) {
-            *n += 1;
-        } else {
-            counts.push((c, 1));
+        match found.find(&counts, c, |(k, _)| *k == c) {
+            Ok(i) => counts[i].1 += 1,
+            Err(slot) => {
+                counts.push((c, 1));
+                found.added(&counts, slot, |(k, _)| *k);
+            }
         }
     }
     let &(best, max) = counts.iter().max_by_key(|(_, n)| *n)?;
     let chosen = if max >= 2 {
         best
     } else {
-        let mut buckets: Vec<([u8; 4], [u32; 4], u32)> = Vec::new();
+        let mut buckets: Vec<([u8; 4], [u32; 4], u32)> = Vec::with_capacity(counts.len());
+        let mut found = Finder::default();
         for &(c, _) in &counts {
             let key = c.map(|v| v >> 4);
-            if let Some((_, sum, n)) = buckets.iter_mut().find(|(k, _, _)| *k == key) {
-                for i in 0..4 {
-                    sum[i] += u32::from(c[i]);
+            match found.find(&buckets, key, |(k, _, _)| *k == key) {
+                Ok(i) => {
+                    let (_, sum, n) = &mut buckets[i];
+                    for i in 0..4 {
+                        sum[i] += u32::from(c[i]);
+                    }
+                    *n += 1;
                 }
-                *n += 1;
-            } else {
-                buckets.push((key, c.map(u32::from), 1));
+                Err(slot) => {
+                    buckets.push((key, c.map(u32::from), 1));
+                    found.added(&buckets, slot, |(k, _, _)| *k);
+                }
             }
         }
         let &(_, sum, n) = buckets.iter().max_by_key(|(_, _, n)| *n)?;
         sum.map(|v| (v / n) as u8)
     };
     Some(chosen.map(|v| f32::from(v) / 255.0))
+}
+
+/// Finds an entry of a list by its color key for [`dominant_color`]: by walking the list while it is short, through a
+/// table on the stack once it has more entries (a frame of a video has 81 different colors: 3240 comparisons walking).
+#[derive(Default)]
+struct Finder {
+    /// Index + 1 of the entry in each slot, 0 for none; `None` while the list is short.
+    slots: Option<[u8; 256]>,
+}
+
+impl Finder {
+    /// Entries walked before the table is used; at most as many as the table takes at half full.
+    const WALKED: usize = 16;
+    const MOST: usize = 128;
+
+    fn slot(key: [u8; 4]) -> usize {
+        (u32::from_ne_bytes(key).wrapping_mul(0x9e37_79b9) >> 24) as usize
+    }
+
+    /// The index of the entry `is` confirms, or (with the table) the free slot for `key`.
+    fn find<T>(&self, list: &[T], key: [u8; 4], is: impl Fn(&T) -> bool) -> Result<usize, usize> {
+        let Some(slots) = &self.slots else { return list.iter().position(is).ok_or(usize::MAX) };
+        let mut slot = Self::slot(key);
+        loop {
+            match slots[slot] {
+                0 => return Err(slot),
+                index if is(&list[usize::from(index) - 1]) => return Ok(usize::from(index) - 1),
+                _ => slot = (slot + 1) & 255,
+            }
+        }
+    }
+
+    /// The last entry of `list` was added (in `slot`, if the table found it free).
+    fn added<T>(&mut self, list: &[T], slot: usize, key: impl Fn(&T) -> [u8; 4]) {
+        match &mut self.slots {
+            Some(slots) if list.len() <= Self::MOST => slots[slot] = list.len() as u8,
+            // Too many for the table: walking again, as for few.
+            Some(_) => self.slots = None,
+            None if list.len() == Self::WALKED => {
+                let mut slots = [0; 256];
+                for (i, entry) in list.iter().enumerate() {
+                    let mut slot = Self::slot(key(entry));
+                    while slots[slot] != 0 {
+                        slot = (slot + 1) & 255;
+                    }
+                    slots[slot] = i as u8 + 1;
+                }
+                self.slots = Some(slots);
+            }
+            None => {}
+        }
+    }
 }
 
 /// Moves finished decorations over to `elements`.
@@ -794,6 +855,66 @@ mod tests {
         }
         let color = sample_grid(&buf, w, h, w * 4, PixelOrder::Bgrx).unwrap();
         rgba_approx(color, [0x1d, 0x3a, 0x2a, 0xff]);
+    }
+
+    /// What [`dominant_color`] did before it had a table: the same answer for any samples.
+    fn dominant_color_by_walking(samples: &[[u8; 4]]) -> Option<[f32; 4]> {
+        let mut counts: Vec<([u8; 4], u16)> = Vec::new();
+        for &c in samples {
+            if c[3] == 0 {
+                continue;
+            }
+            if let Some((_, n)) = counts.iter_mut().find(|(k, _)| *k == c) {
+                *n += 1;
+            } else {
+                counts.push((c, 1));
+            }
+        }
+        let &(best, max) = counts.iter().max_by_key(|(_, n)| *n)?;
+        let chosen = if max >= 2 {
+            best
+        } else {
+            let mut buckets: Vec<([u8; 4], [u32; 4], u32)> = Vec::new();
+            for &(c, _) in &counts {
+                let key = c.map(|v| v >> 4);
+                if let Some((_, sum, n)) = buckets.iter_mut().find(|(k, _, _)| *k == key) {
+                    for i in 0..4 {
+                        sum[i] += u32::from(c[i]);
+                    }
+                    *n += 1;
+                } else {
+                    buckets.push((key, c.map(u32::from), 1));
+                }
+            }
+            let &(_, sum, n) = buckets.iter().max_by_key(|(_, _, n)| *n)?;
+            sum.map(|v| (v / n) as u8)
+        };
+        Some(chosen.map(|v| f32::from(v) / 255.0))
+    }
+
+    #[test]
+    fn dominant_color_answers_as_walking_all_colors_did() {
+        // A small xorshift, so that the samples are the same at every run: few colors (ties), many (all different,
+        // buckets), some transparent, and the 81 of a frame.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..3000 {
+            let len = [0, 1, 2, 5, 16, 17, 81, 300][round % 8];
+            let palette = [1u64, 2, 3, 8, 40, 256][(round / 8) % 6];
+            let samples: Vec<[u8; 4]> = (0..len)
+                .map(|_| {
+                    let v = next() % palette * 0x0101_0103 + next() % 2;
+                    let alpha = if next() % 9 == 0 { 0 } else { 255 };
+                    [(v >> 3) as u8, (v >> 9) as u8, (v >> 17) as u8, alpha]
+                })
+                .collect();
+            assert_eq!(dominant_color(&samples), dominant_color_by_walking(&samples), "{samples:?}");
+        }
     }
 
     #[test]
