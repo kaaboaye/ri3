@@ -16,7 +16,7 @@
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ri3_keeper::control::{ToKeeper, send, send_now};
 use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create, timerfd_settime};
@@ -32,6 +32,15 @@ const NO_DISPLAY: u32 = u32::MAX;
 const QUICK: Duration = Duration::from_millis(50);
 /// … this many times in a row leave the timer set (a change of the bar's clock takes three or four turns).
 const QUICK_TURNS: u32 = 16;
+
+/// The monotonic clock to a few milliseconds, which the kernel gives without reading the hardware clock: read twice at
+/// every turn of the event loop.
+fn now() -> Duration {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // Safety: a plain system call (in the vDSO) that writes `time`.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
 
 /// The thread itself announces both transitions, so even an early exit or panic restores pings.
 struct Reporting(OwnedFd);
@@ -68,7 +77,6 @@ fn the_timer_follows_the_turn_going_on() {
         turn: AtomicU64::new(0),
         busy: AtomicBool::new(false),
         began: AtomicU64::new(0),
-        epoch: Instant::now() - 2 * BUSY,
         display: AtomicU32::new(NO_DISPLAY),
         ended: AtomicBool::new(false),
     };
@@ -78,7 +86,7 @@ fn the_timer_follows_the_turn_going_on() {
         assert_eq!(set, spec.it_value.tv_sec != 0 || spec.it_value.tv_nsec != 0);
         set
     };
-    watchdog.begin(Instant::now());
+    watchdog.begin(now());
     assert!(is_set());
     // Turning quickly: it stays set while the loop sleeps, and stopped when it fires then.
     watchdog.end(false);
@@ -86,11 +94,11 @@ fn the_timer_follows_the_turn_going_on() {
     assert!(!watchdog.is_stuck());
     assert!(!is_set());
     // A turn that began just now is not stuck yet: set for when it would be.
-    watchdog.begin(Instant::now());
+    watchdog.begin(now());
     assert!(!watchdog.is_stuck());
     assert!(is_set());
     // One that began long enough ago is, and is looked at again.
-    watchdog.begin(Instant::now() - BUSY);
+    watchdog.begin(now() - BUSY);
     assert!(watchdog.is_stuck());
     assert!(is_set());
     // Sleeping after slow turns stops it.
@@ -106,10 +114,9 @@ pub struct Watchdog {
     set: Mutex<bool>,
     /// Counts the turns of the event loop.
     turn: AtomicU64,
-    /// The loop is in a turn, which began this long after `epoch`.
+    /// The loop is in a turn, which began at this [`now`], in nanoseconds.
     busy: AtomicBool,
     began: AtomicU64,
-    epoch: Instant,
     /// The X11 display to look after.
     display: AtomicU32,
     /// Xwayland was ended and the user does not know yet.
@@ -130,7 +137,6 @@ impl Watchdog {
             turn: AtomicU64::new(0),
             busy: AtomicBool::new(false),
             began: AtomicU64::new(0),
-            epoch: Instant::now(),
             display: AtomicU32::new(NO_DISPLAY),
             ended: AtomicBool::new(false),
         });
@@ -155,11 +161,11 @@ impl Watchdog {
         self.ended.swap(false, Ordering::SeqCst)
     }
 
-    /// Sets the timer to fire once at `at` (at once if that has passed), or stops it.
-    fn set_timer(&self, set: &mut bool, at: Option<Instant>) {
+    /// Sets the timer to fire once at `at` (a [`now`]; at once if that has passed), or stops it.
+    fn set_timer(&self, set: &mut bool, at: Option<Duration>) {
         let time = |d: Duration| Timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ };
         // Zero would stop it.
-        let after = at.map_or(Duration::ZERO, |at| at.saturating_duration_since(Instant::now()).max(Duration::from_nanos(1)));
+        let after = at.map_or(Duration::ZERO, |at| at.saturating_sub(now()).max(Duration::from_nanos(1)));
         let spec = Itimerspec { it_interval: time(Duration::ZERO), it_value: time(after) };
         let _ = timerfd_settime(&self.timer, TimerfdTimerFlags::empty(), &spec);
         *set = at.is_some();
@@ -167,12 +173,12 @@ impl Watchdog {
 
     /// The event loop begins a turn.
     pub fn start_turn(&self) {
-        self.begin(Instant::now());
+        self.begin(now());
     }
 
-    fn begin(&self, now: Instant) {
+    fn begin(&self, now: Duration) {
         self.turn.fetch_add(1, Ordering::Relaxed);
-        self.began.store(now.saturating_duration_since(self.epoch).as_nanos() as u64, Ordering::Relaxed);
+        self.began.store(now.as_nanos() as u64, Ordering::Relaxed);
         self.busy.store(true, Ordering::SeqCst);
         let mut set = self.set.lock().unwrap_or_else(|e| e.into_inner());
         if !*set {
@@ -200,8 +206,8 @@ impl Watchdog {
             self.set_timer(&mut set, None);
             return false;
         }
-        let now = Instant::now();
-        let due = self.epoch + Duration::from_nanos(self.began.load(Ordering::Relaxed)) + BUSY;
+        let now = now();
+        let due = Duration::from_nanos(self.began.load(Ordering::Relaxed)) + BUSY;
         if now < due {
             self.set_timer(&mut set, Some(due));
             return false;
@@ -293,8 +299,8 @@ fn xwayland_processes(display: u32) -> Vec<i32> {
 /// See [`Watchdog::heartbeat`].
 pub struct Heartbeat {
     watchdog: Arc<Watchdog>,
-    /// When the loop last went to sleep.
-    slept: Option<Instant>,
+    /// When the loop last went to sleep (a [`now`]).
+    slept: Option<Duration>,
     /// How many of its last sleeps in a row were short.
     quick: u32,
 }
@@ -325,14 +331,14 @@ impl EventSource for Heartbeat {
     }
 
     fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
-        self.slept = Some(Instant::now());
+        self.slept = Some(now());
         self.watchdog.end(self.quick < QUICK_TURNS);
         Ok(None)
     }
 
     fn before_handle_events(&mut self, _: calloop::EventIterator<'_>) {
-        let now = Instant::now();
-        let quick = self.slept.is_some_and(|slept| now.saturating_duration_since(slept) < QUICK);
+        let now = now();
+        let quick = self.slept.is_some_and(|slept| now.saturating_sub(slept) < QUICK);
         self.quick = if quick { self.quick.saturating_add(1) } else { 0 };
         self.watchdog.begin(now);
     }
