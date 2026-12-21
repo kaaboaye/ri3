@@ -54,7 +54,8 @@ pub enum Malformed {
     MissingFd,
 }
 
-fn word(bytes: &[u8], at: usize) -> Option<u32> {
+/// The word (an id or number) at `at` in a message's arguments, if they are that long.
+pub fn word(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 

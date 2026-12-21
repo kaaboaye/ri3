@@ -1089,3 +1089,119 @@ fn pictures_replaced_while_the_size_is_late_are_given_back() {
     w.configure(1);
     assert_eq!(w.server(), shown_late(&w, 10, 1, 9, 15));
 }
+
+/// A window (see [`World::window`]) that plays a video: presentation feedback (14) and an output (15).
+fn video() -> World {
+    let mut w = World::new();
+    w.window();
+    w.bind(14, "wp_presentation");
+    w.bind(15, "wl_output");
+    w
+}
+
+/// The client's next picture: buffer 13 again, its frame callback `callback` and its feedback `feedback`.
+fn picture(w: &mut World, callback: u32, feedback: u32) {
+    w.request(9, "attach", &[o(13), n(0), n(0)]);
+    w.request(9, "damage_buffer", &[n(0), n(0), n(100), n(100)]);
+    w.request(9, "frame", &[new(callback)]);
+    w.request(14, "feedback", &[o(9), new(feedback)]);
+    w.request(9, "commit", &[]);
+}
+
+#[test]
+fn the_messages_of_a_picture_pass_with_their_ids() {
+    let mut w = video();
+    picture(&mut w, 16, 17);
+    assert_eq!(
+        w.server(),
+        [
+            "wl_surface@9.attach(@13, 0, 0)",
+            "wl_surface@9.damage_buffer(0, 0, 100, 100)",
+            "wl_surface@9.frame(new @16)",
+            "wp_presentation@14.feedback(@9, new @17)",
+            "wl_surface@9.commit()",
+        ]
+    );
+    w.event(13, "release", &[]);
+    w.event(16, "done", &[n(42)]);
+    w.event(17, "sync_output", &[o(15)]);
+    w.event(17, "presented", &[n(0), n(1), n(2), n(3), n(4), n(5), n(6)]);
+    assert_eq!(
+        w.client(),
+        [
+            "wl_buffer@13.release()",
+            "wl_callback@16.done(42)",
+            "wp_presentation_feedback@17.sync_output(@15)",
+            "wp_presentation_feedback@17.presented(0, 1, 2, 3, 4, 5, 6)",
+        ]
+    );
+    // A second release of the same picture (after a restart the compositor may release what the client has back) is
+    // not passed on.
+    w.event(13, "release", &[]);
+    assert!(w.client().is_empty());
+    // The ids are free on both sides once the compositor says so.
+    w.event(1, "delete_id", &[n(16)]);
+    w.event(1, "delete_id", &[n(17)]);
+    assert!(w.connection.client.get(16).is_none() && w.connection.client.get(17).is_none());
+    let mut freed = Vec::new();
+    read(&std::mem::take(&mut w.connection.to_client), |id, opcode, body, _| freed.push((id, opcode, body.to_vec())));
+    assert_eq!(freed, [(1, DELETE_ID, 16u32.to_ne_bytes().to_vec()), (1, DELETE_ID, 17u32.to_ne_bytes().to_vec())]);
+    assert_eq!(WlDisplay::interface().events[usize::from(DELETE_ID)].name, "delete_id");
+    // And can be taken again.
+    picture(&mut w, 16, 17);
+    assert_eq!(w.server().len(), 5);
+}
+
+#[test]
+fn a_video_goes_on_after_a_restart() {
+    let mut w = video();
+    picture(&mut w, 16, 17);
+    w.server();
+    let restarted = w.restart();
+    // The frame callback the client waits for is made again; its feedback is discarded, as the compositor that was to
+    // show the picture is gone.
+    assert_eq!(restarted[restarted.len() - 3..], ["wl_registry@2.bind(135, \"wl_output\", 1, new @16)", "wl_surface@10.frame(new @17)", "wl_surface@10.commit()"]);
+    assert_eq!(w.client(), ["event 2 for the former @17"]);
+    w.configure(1);
+    let shown = ["wl_surface@10.attach(@14, 0, 0)", "wl_surface@10.damage_buffer(0, 0, 2147483647, 2147483647)", "wl_surface@10.commit()"];
+    assert_eq!(w.server()[1..], shown);
+    w.client();
+    // Once the new compositor drew it, the client hears of it under its own id.
+    w.event(17, "done", &[n(7)]);
+    assert_eq!(w.client(), ["wl_callback@16.done(7)"]);
+    w.event(1, "delete_id", &[n(17)]);
+    // The next picture is translated to the new compositor's ids, the client's ids being free there or not.
+    picture(&mut w, 16, 18);
+    assert_eq!(
+        w.server(),
+        [
+            "wl_surface@10.attach(@14, 0, 0)",
+            "wl_surface@10.damage_buffer(0, 0, 100, 100)",
+            "wl_surface@10.frame(new @3)",
+            "wp_presentation@15.feedback(@10, new @18)",
+            "wl_surface@10.commit()",
+        ]
+    );
+    w.event(3, "done", &[n(8)]);
+    w.event(18, "presented", &[n(0), n(1), n(2), n(3), n(4), n(5), n(6)]);
+    assert_eq!(w.client(), ["wl_callback@16.done(8)", "wp_presentation_feedback@18.presented(0, 1, 2, 3, 4, 5, 6)"]);
+}
+
+#[test]
+fn a_picture_with_what_the_client_does_not_have_is_refused() {
+    let mut w = video();
+    let refused = |w: &mut World, id: u32, name: &str, args: &[Arg]| {
+        let interface = w.connection.client.get(id).unwrap().interface;
+        let opcode = interface.requests.iter().position(|r| r.name == name).unwrap() as u16;
+        let (header, body, mut fds) = message(id, opcode, args);
+        w.connection.request(header, &body, &mut fds).unwrap_err()
+    };
+    assert_eq!(refused(&mut w, 9, "attach", &[o(99), n(0), n(0)]), "wl_surface#9.attach: no object 99");
+    assert_eq!(refused(&mut w, 14, "feedback", &[o(99), new(17)]), "wp_presentation#14.feedback: no object 99");
+    assert_eq!(refused(&mut w, 9, "frame", &[new(13)]), "wl_surface#9.frame: id 13 is not free");
+    assert_eq!(refused(&mut w, 14, "feedback", &[o(9), new(13)]), "wp_presentation#14.feedback: id 13 is not free");
+    // Too short: the message ends before its arguments do.
+    let (header, body, mut fds) = message(9, 1, &[o(13), n(0)]);
+    assert_eq!(w.connection.request(header, &body, &mut fds).unwrap_err(), "wl_surface#9.attach: Argument");
+    assert!(w.server().is_empty());
+}

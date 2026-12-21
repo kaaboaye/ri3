@@ -22,12 +22,20 @@ use std::rc::Rc;
 
 use wayland_client::Proxy;
 use wayland_client::backend::protocol::{AllowNull, ArgumentType, Interface, MessageDesc};
+use wayland_client::protocol::wl_buffer::WlBuffer;
+use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_display::WlDisplay;
 use wayland_client::protocol::wl_pointer::WlPointer;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation;
+use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::WpPresentationFeedback;
 
 use crate::object::{Detail, Ids, Kept, Object, Request, SERVER_IDS, Shell, Surface, Value};
 use crate::protocols::{Keep, farewell, global, keep};
 use crate::wire::{self, Arg, Header};
+
+/// `wl_display.delete_id`, the opcode of the event that frees a client's id.
+const DELETE_ID: u16 = 1;
 
 /// Messages on their way out, with the file descriptors they carry.
 #[derive(Default)]
@@ -50,9 +58,21 @@ impl Outbox {
     /// A message whose arguments are only numbers, as it came (`body` without its header).
     fn write_numbers(&mut self, object: u32, opcode: u16, body: &[u8]) {
         let size = ((wire::HEADER + body.len()) as u32) << 16 | u32::from(opcode);
-        self.bytes.extend(object.to_ne_bytes());
-        self.bytes.extend(size.to_ne_bytes());
-        self.bytes.extend(body);
+        self.bytes.reserve(wire::HEADER + body.len());
+        self.bytes.extend_from_slice(&object.to_ne_bytes());
+        self.bytes.extend_from_slice(&size.to_ne_bytes());
+        self.bytes.extend_from_slice(body);
+    }
+
+    /// A message whose arguments are these words: ids and numbers.
+    fn write_words(&mut self, object: u32, opcode: u16, words: &[u32]) {
+        let size = ((wire::HEADER + 4 * words.len()) as u32) << 16 | u32::from(opcode);
+        self.bytes.reserve(wire::HEADER + 4 * words.len());
+        self.bytes.extend_from_slice(&object.to_ne_bytes());
+        self.bytes.extend_from_slice(&size.to_ne_bytes());
+        for word in words {
+            self.bytes.extend_from_slice(&word.to_ne_bytes());
+        }
     }
 }
 
@@ -161,6 +181,9 @@ impl Connection {
         let target = self.client.get(header.object).cloned().ok_or_else(|| format!("no object {}", header.object))?;
         let desc = target.interface.requests.get(header.opcode as usize);
         let desc = desc.ok_or_else(|| format!("{target:?} has no request {}", header.opcode))?;
+        if let Some(outcome) = self.frame_request(&target, header.opcode, desc, body) {
+            return outcome;
+        }
         let context = |err| format!("{target:?}.{}: {err}", desc.name);
         let args = wire::parse(desc, body, fds).map_err(|err| context(format!("{err:?}")))?;
 
@@ -188,6 +211,105 @@ impl Connection {
                 Ok(())
             }
         }
+    }
+
+    /// The requests of every picture, passed on as they are instead of taken apart into values first: a surface's
+    /// contents, damage and commit, its frame callback and presentation feedback. What `change` and `create` would do
+    /// with them, which handle all else (`None`).
+    fn frame_request(&mut self, target: &Rc<Object>, opcode: u16, desc: &MessageDesc, body: &[u8]) -> Option<Outcome> {
+        let malformed = || Err(format!("{target:?}.{}: {:?}", desc.name, wire::Malformed::Argument));
+        if std::ptr::eq(target.interface, WpPresentation::interface()) && desc.name == "feedback" {
+            let (Some(surface), Some(id)) = (wire::word(body, 0), wire::word(body, 4)) else { return Some(malformed()) };
+            let surface = self.client.get(surface).cloned().filter(|_| surface != 0)?;
+            let creation = Request { target: target.clone(), opcode, args: vec![Value::Object(Some(surface.clone())), Value::Itself] };
+            return Some(self.made(id, desc, creation).map(|object| {
+                let (target_id, surface_id) = (target.server_id.get(), surface.server_id.get());
+                if target_id != 0 && surface_id != 0 {
+                    let id = self.on_server(&object);
+                    self.to_server.write_words(target_id, opcode, &[surface_id, id]);
+                } else {
+                    object.lost.set(true);
+                }
+            }));
+        }
+        if !std::ptr::eq(target.interface, WlSurface::interface()) {
+            return None;
+        }
+        let server_id = target.server_id.get();
+        match desc.name {
+            // Numbers only, damage is everything after a restart (see `keep`).
+            "damage" | "damage_buffer" | "offset" => {
+                let Ok(body) = wire::numbers(desc, body) else { return Some(malformed()) };
+                if server_id != 0 {
+                    self.to_server.write_numbers(server_id, opcode, body);
+                }
+            }
+            "attach" => {
+                let (Some(buffer), Some(x), Some(y)) = (wire::word(body, 0), wire::word(body, 4), wire::word(body, 8)) else {
+                    return Some(malformed());
+                };
+                let buffer = match buffer {
+                    0 => None,
+                    id => match self.client.get(id) {
+                        Some(buffer) => Some(buffer.clone()),
+                        None => return Some(Err(format!("{target:?}.attach: no object {id}"))),
+                    },
+                };
+                // Without the buffer on the compositor (or the surface) nothing goes there, as `send` does.
+                let buffer_id = buffer.as_ref().map_or(Some(0), |b| Some(b.server_id.get()).filter(|id| *id != 0));
+                target.surface(|s| s.pending = Some(buffer));
+                if let (1.., Some(buffer_id)) = (server_id, buffer_id)
+                    && (!self.any_late || waits_for_size(target).is_none())
+                {
+                    self.to_server.write_words(server_id, opcode, &[buffer_id, x, y]);
+                }
+            }
+            "commit" => {
+                self.committed(target);
+                // Without its contents a window or panel may commit, a lock screen not even that.
+                let locked = self.any_late && waits_for_size(target).is_some_and(|shell| shell.is("ext_session_lock_surface_v1"));
+                if server_id != 0 && !locked {
+                    self.to_server.write_numbers(server_id, opcode, &[]);
+                }
+            }
+            "frame" => {
+                let Some(id) = wire::word(body, 0) else { return Some(malformed()) };
+                let creation = Request { target: target.clone(), opcode, args: vec![Value::Itself] };
+                return Some(self.made(id, desc, creation).map(|object| {
+                    if server_id != 0 {
+                        let id = self.on_server(&object);
+                        self.to_server.write_words(server_id, opcode, &[id]);
+                    } else {
+                        object.lost.set(true);
+                    }
+                }));
+            }
+            _ => return None,
+        }
+        Some(Ok(()))
+    }
+
+    /// An object that `creation` makes, with the client's `id`, for [`Connection::frame_request`]: as `create` does,
+    /// without the message to the compositor.
+    fn made(&mut self, id: u32, desc: &MessageDesc, creation: Request) -> Result<Rc<Object>, String> {
+        let interface = desc.child_interface.expect("a request that makes an object of a known interface");
+        self.made += 1;
+        let object = Rc::new(Object::new(interface, creation.target.version, self.made, self.epoch));
+        object.client_id.set(id);
+        if !self.client.insert(id, object.clone()) {
+            return Err(format!("{:?}.{}: id {id} is not free", creation.target, desc.name));
+        }
+        *object.creation.borrow_mut() = Some(creation);
+        Ok(object)
+    }
+
+    /// Gives an object made by [`Connection::made`] its id on the compositor, the one it has for the client if that is
+    /// free there. Returns it.
+    fn on_server(&mut self, object: &Rc<Object>) -> u32 {
+        let id = self.server.free(object.client_id.get());
+        object.server_id.set(id);
+        self.server.insert(id, object.clone());
+        id
     }
 
     /// A request that makes an object.
@@ -440,8 +562,8 @@ impl Connection {
         let id = object.client_id.replace(0);
         if id != 0 && id < SERVER_IDS {
             self.client.remove(id);
-            let display = self.display.clone();
-            self.event(&display, "delete_id", &[Arg::Number(id)]);
+            // `wl_display.delete_id`, without looking for it by name.
+            self.to_client.write_words(1, DELETE_ID, &[id]);
         }
     }
 
@@ -466,7 +588,7 @@ impl Connection {
         // What waits for a late size never reaches the compositor, nor does the picture from before the restart: what
         // it replaces is given back here, or the client would wait for that in vain (with explicit sync, for its
         // release point).
-        let late = waits_for_size(surface).is_some();
+        let late = self.any_late && waits_for_size(surface).is_some();
         if let Some(sync) = &sync
             && let Detail::Sync(points) = &mut *sync.detail.borrow_mut()
         {
@@ -484,17 +606,20 @@ impl Connection {
                 points.committed.clear();
             }
         }
-        let (old, unmapped, shell) = surface
+        let (old, shell) = surface
             .surface(|s| {
                 let old = std::mem::replace(&mut s.buffer, buffer);
                 let unmapped = old.is_some() && s.buffer.is_none();
-                if unmapped {
+                let shell = if unmapped {
                     s.committed = false;
-                }
-                (old, unmapped, s.shell.upgrade())
+                    s.shell.upgrade()
+                } else {
+                    None
+                };
+                (old, shell)
             })
-            .unwrap_or((None, false, None));
-        if unmapped && let Some(shell) = shell {
+            .unwrap_or((None, None));
+        if let Some(shell) = shell {
             shell.kept.borrow_mut().retain(|k| k.key != Some("set_window_geometry"));
             // Taken off the screen, it asks for a size anew, which the client knows.
             shell.shell(|s| s.late = false);
@@ -504,7 +629,9 @@ impl Connection {
             *old.detail.borrow_mut() = Detail::Buffer { busy: false };
             self.event(&old, "release", &[]);
         }
-        self.drop_leftovers();
+        if !self.leftovers.is_empty() {
+            self.drop_leftovers();
+        }
     }
 
     /// Whether a buffer is what the client shows, or is about to, where that waits for a late size.
@@ -526,17 +653,8 @@ impl Connection {
         let Some(target) = self.server.get(header.object).cloned() else { return Ok(()) };
         let desc = target.interface.events.get(header.opcode as usize);
         let desc = desc.ok_or_else(|| format!("{target:?} has no event {}", header.opcode))?;
-        // The pointer moving, scrolling or clicking (all but enter and leave): nothing to remember and nothing to
-        // translate but the object, at every motion of the mouse.
-        let numbers = |a: &ArgumentType| matches!(a, ArgumentType::Int | ArgumentType::Uint | ArgumentType::Fixed);
-        if std::ptr::eq(target.interface, WlPointer::interface())
-            && self.phase == Phase::Live
-            && target.client_id.get() != 0
-            && desc.signature.iter().all(numbers)
-        {
-            let body = wire::numbers(desc, body).map_err(|err| format!("{target:?}.{}: {err:?}", desc.name))?;
-            self.to_client.write_numbers(target.client_id.get(), header.opcode, body);
-            return Ok(());
+        if let Some(outcome) = self.frame_event(&target, header.opcode, desc, body) {
+            return outcome;
         }
         let context = |err| format!("{target:?}.{}: {err}", desc.name);
         let mut args = wire::parse(desc, body, fds).map_err(|err| context(format!("{err:?}")))?;
@@ -655,6 +773,57 @@ impl Connection {
             self.late_size(&target);
         }
         Ok(())
+    }
+
+    /// The events of every picture and every motion of the pointer, passed on as they are: a buffer given back, the
+    /// frame callback, presentation feedback, ids that are free again, and the pointer moving, scrolling or clicking
+    /// (all but enter and leave). What the rest of `server_event` would do with them, which handles all else (`None`).
+    fn frame_event(&mut self, target: &Rc<Object>, opcode: u16, desc: &MessageDesc, body: &[u8]) -> Option<Outcome> {
+        let malformed = || Err(format!("{target:?}.{}: {:?}", desc.name, wire::Malformed::Argument));
+        let interface = target.interface;
+        let client_id = target.client_id.get();
+        if std::ptr::eq(interface, WlDisplay::interface()) && desc.name == "delete_id" {
+            let Some(id) = wire::word(body, 0) else { return Some(malformed()) };
+            if let Some(object) = self.server.remove(id) {
+                object.server_id.set(0);
+                self.confirm_end(&object);
+            }
+        } else if std::ptr::eq(interface, WlBuffer::interface()) && desc.name == "release" {
+            // After a restart the compositor may release contents the client has back already.
+            let was = target.detail.replace(Detail::Buffer { busy: false });
+            if !matches!(was, Detail::Buffer { busy: false }) && client_id != 0 {
+                self.to_client.write_words(client_id, opcode, &[]);
+            }
+        } else if std::ptr::eq(interface, WpPresentationFeedback::interface()) && desc.name == "sync_output" {
+            let Some(output) = wire::word(body, 0) else { return Some(malformed()) };
+            let output = match output {
+                0 => 0,
+                // Not null: about an output the client does not know anymore, it hears nothing.
+                id => match self.server.get(id).map(|o| o.client_id.get()).filter(|id| *id != 0) {
+                    Some(id) => id,
+                    None => return Some(Ok(())),
+                },
+            };
+            if client_id != 0 {
+                self.to_client.write_words(client_id, opcode, &[output]);
+            }
+        } else {
+            // Nothing to remember and nothing to translate but the object. While a restart goes on, the rest of
+            // `server_event` sees every event (the keeper's own `wl_display.sync` is a callback too).
+            let numbers = |a: &ArgumentType| matches!(a, ArgumentType::Int | ArgumentType::Uint | ArgumentType::Fixed);
+            let passed = std::ptr::eq(interface, WlPointer::interface())
+                || std::ptr::eq(interface, WlCallback::interface())
+                || std::ptr::eq(interface, WpPresentationFeedback::interface());
+            let barrier = self.barrier.as_ref().is_some_and(|b| Rc::ptr_eq(b, target));
+            if !passed || self.phase != Phase::Live || barrier || !desc.signature.iter().all(numbers) {
+                return None;
+            }
+            let Ok(body) = wire::numbers(desc, body) else { return Some(malformed()) };
+            if client_id != 0 {
+                self.to_client.write_numbers(client_id, opcode, body);
+            }
+        }
+        Some(Ok(()))
     }
 
     /// An object made by the compositor in an event of `parent`. Returns its id for the client.
