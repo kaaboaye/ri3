@@ -61,8 +61,8 @@ compositor, in that virtual machine (about 15 minutes with the defaults):
 - vkms and virtio-gpu take no asynchronous page flips (`DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP`), so tearing on purpose cannot
   be tried in this machine.
 
-Where ri3 stands (`latency.py` 2026-12-21, three clean runs of `--rounds 10`, and `monitor.sh` 2026-12-21, `--rounds 5 --repeat 2`; ms until the first change | the
-finished picture, medians):
+Where ri3 stands (`latency.py` 2026-12-21, three clean runs of `--rounds 10`, and `monitor.sh` 2026-12-21, `--rounds 5
+--repeat 2`; ms until the first change | the finished picture, medians):
 
 | operation | `latency.py` i3 | `latency.py` ri3 | `monitor.sh` i3 | `monitor.sh` ri3 |
 | --- | --- | --- | --- | --- |
@@ -168,7 +168,8 @@ or the processor (glamor or not). `--backend headless-gpu` counts ri3 drawing th
 ri3's own account.
 
 Where ri3 stands (2026-12-21, `main` at `31d511d`, three clean runs of `--rounds 10`, medians;
-millions of instructions, user and kernel mode; in brackets the 2026-12-19 baseline after `release_shm`, before SRC opaque copies and the 2026-12-21 speedups):
+millions of instructions, user and kernel mode; in brackets the 2026-12-19 baseline after `release_shm`, before SRC
+opaque copies and the 2026-12-21 speedups):
 
 | operation | `fast` i3 + Xvfb | ri3 + ri3-session | `xfce4` i3 + Xvfb | ri3 + ri3-session | `xfce4`, whole desktop: i3 | ri3 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -238,11 +239,16 @@ which slows both, does not count. Times count only from rounds in which other pr
 processors (`foreign`); an operation with fewer than four such rounds has its times left out, and the check says so.
 The limits were set so that ten runs of `main` next to other agents' work all passed, each against a baseline of the
 other nine; they notice ri3 doing a fifth more work for an operation or taking a third longer plus 2 ms (2026-12-18).
-The baseline now comes from three clean runs on `main` at `31d511d` (2026-12-21; `wm.allocs` kept from the earlier baseline): `fast/swap`, `fast/switch tab` and `fast/switch workspace` are now under their 4 M instruction budgets (2.4–2.7 M), `fast/open` finished picture fell from 35.0 to 20.5 ms, and `xfce4` resizes/closes/splits fell from 24–28 ms to 9–12 ms because follow-up frames after a layout change are shown immediately instead of a refresh later. Only `fast/resize` (10.5 M) stays over its 4 M budget. `TWO_FRAMES` in `baseline.py` still allows `xfce4/switch tab` and `xfce4/switch workspace` a second frame on a busy machine when xfce4-terminal misses the focus wait.
-For `fast` and `xfce4`, the idle wakeup budget applies even to older baselines that exceeded it. The default ten
-seconds allow three switches for late client activity. Even the old watchdog alone (six switches in ten
-seconds) would exceed the 0.3 switches/s limit.
-Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from what it needs: a budget the baseline kept has to be kept; `baseline.py budgets RUN.json` lists the rest.
+The baseline now comes from three clean runs on `main` at `31d511d` (2026-12-21; `wm.allocs` kept from the earlier
+baseline): `fast/swap`, `fast/switch tab` and `fast/switch workspace` are now under their 4 M instruction budgets
+(2.4–2.7 M), `fast/open` finished picture fell from 35.0 to 20.5 ms, and `xfce4` resizes/closes/splits fell from 24–28
+ms to 9–12 ms because follow-up frames after a layout change are shown immediately instead of a refresh later. Only
+`fast/resize` (10.5 M) stays over its 4 M budget. `TWO_FRAMES` in `baseline.py` still allows `xfce4/switch tab` and
+`xfce4/switch workspace` a second frame on a busy machine when xfce4-terminal misses the focus wait. For `fast` and
+`xfce4`, the idle wakeup budget applies even to older baselines that exceeded it. The default ten seconds allow three
+switches for late client activity. Even the old watchdog alone (six switches in ten seconds) would exceed the 0.3
+switches/s limit. Budgets (`BUDGETS`) are what an operation has to cost at most whatever i3 does, from what it needs: a
+budget the baseline kept has to be kept; `baseline.py budgets RUN.json` lists the rest.
 
 The budgets go by what pixman needs on this machine's performance cores for a 1920x1080 picture: 1.6 M instructions
 to copy it (SRC, 0.8 a pixel), 8.9 M to put it over another one when it is opaque (OVER, 4.3 a pixel), 22.8 M when it
