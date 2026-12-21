@@ -16,6 +16,12 @@
 //!     test_client fullscreen TITLE   a window that enters and leaves fullscreen as told on stdin (`enter`,
 //!                                    `enter OUTPUT`, `leave`) and prints every size it is given, `<w>x<h>` and
 //!                                    `fullscreen`
+//!     test_client shadow TITLE       a window with a margin of 10 px around its geometry, as Chromium has for its
+//!                                    shadow, in opaque magenta so that a picture shows where it is drawn (no margin
+//!                                    while it is told it is fullscreen, as Chromium); prints every size like
+//!                                    `fullscreen` and `enter OUTPUT` and `leave OUTPUT` of its surface, obeys
+//!                                    `fullscreen`'s lines and `slow MS`: from then on it draws each answer MS ms after
+//!                                    the configure, as Chromium does on a busy desktop
 //!     test_client activated TITLE    a window that prints `activated` or `inactive` on every configure
 //!     test_client spin TITLE         a window that commits again, with nothing new, at every frame callback and prints
 //!                                    `frame` for each, like a toolkit that keeps its own pace with them
@@ -39,7 +45,7 @@ use smithay_client_toolkit::session_lock::{
     SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface, SessionLockSurfaceConfigure,
 };
 use smithay_client_toolkit::shell::WaylandSurface;
-use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::shell::xdg::{XdgShell, XdgSurface};
 use smithay_client_toolkit::shell::xdg::window::{Window, WindowConfigure, WindowDecorations, WindowHandler};
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
@@ -77,7 +83,7 @@ fn key_name(key: Keysym) -> String {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | keys TITLE | inhibit TITLE | shortcuts TITLE | activate TITLE | fullscreen TITLE | activated TITLE | spin TITLE | wlr-shot N");
+    eprintln!("usage: test_client lock UNLOCK_FILE | power on|off|get | keys TITLE | inhibit TITLE | shortcuts TITLE | activate TITLE | fullscreen TITLE | shadow TITLE | activated TITLE | spin TITLE | wlr-shot N");
     std::process::exit(2);
 }
 
@@ -108,11 +114,24 @@ struct App {
     spins: bool,
     /// The one size it can have, told with its first picture like GTK 4 does.
     fixed: Option<(u32, u32)>,
+    /// `shadow`: the margin around its geometry, how late it answers, and the configure it has not drawn yet.
+    shadow: Option<Shadow>,
     // power
     power: Vec<(ZwlrOutputPowerV1, String)>,
     // wlr-shot
     shot: Option<Shot>,
 }
+
+/// What `shadow` draws: Chromium's 10 px around its geometry.
+#[derive(Default)]
+struct Shadow {
+    slow: Duration,
+    /// Width, height and whether it is told it is fullscreen.
+    pending: Option<(u32, u32, bool)>,
+}
+
+/// The margin Chromium leaves around its window for its shadow, also when it is tiled.
+const SHADOW: u32 = 10;
 
 struct Shot {
     manager: ZwlrScreencopyManagerV1,
@@ -155,6 +174,7 @@ fn main() {
         says_activated: false,
         spins: false,
         fixed: None,
+        shadow: None,
         power: Vec::new(),
         shot: None,
     };
@@ -235,6 +255,12 @@ fn main() {
         }
         (Some("fullscreen"), Some(title)) => {
             app.says_sizes = true;
+            app.start_window(&globals, &qh, title);
+            app.obey_stdin();
+        }
+        (Some("shadow"), Some(title)) => {
+            app.says_sizes = true;
+            app.shadow = Some(Shadow::default());
             app.start_window(&globals, &qh, title);
             app.obey_stdin();
         }
@@ -334,6 +360,10 @@ impl App {
                     window.set_fullscreen(Some(&app.outputs.outputs().find(named).expect("an output with that name")));
                 }
                 ("leave", "") => window.unset_fullscreen(),
+                ("slow", ms) if app.shadow.is_some() => {
+                    let ms = ms.parse().unwrap_or_else(|_| panic!("cannot {line}"));
+                    app.shadow.as_mut().unwrap().slow = Duration::from_millis(ms);
+                }
                 _ => panic!("cannot {line}"),
             }
         };
@@ -342,15 +372,32 @@ impl App {
 
     /// Fills `surface` with one ARGB color.
     fn fill(&mut self, surface: &wl_surface::WlSurface, width: u32, height: u32, argb: u32) {
-        let (w, h) = (width.max(1) as i32, height.max(1) as i32);
+        self.fill_framed(surface, (width, height), 0, argb, argb);
+    }
+
+    /// Fills `surface` with `argb`, and a frame of `margin` pixels around it with `margin_argb`.
+    fn fill_framed(&mut self, surface: &wl_surface::WlSurface, size: (u32, u32), margin: u32, argb: u32, margin_argb: u32) {
+        let (w, h) = (size.0.max(1) as i32, size.1.max(1) as i32);
         let pool = self.pool.get_or_insert_with(|| SlotPool::new((w * h * 4) as usize, &self.shm).expect("pool"));
         let (buffer, canvas) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888).expect("buffer");
-        for pixel in canvas.as_chunks_mut::<4>().0 {
-            pixel.copy_from_slice(&argb.to_le_bytes());
+        let m = margin as i32;
+        for (i, pixel) in canvas.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i as i32 % w, i as i32 / w);
+            let inside = x >= m && y >= m && x < w - m && y < h - m;
+            pixel.copy_from_slice(&if inside { argb } else { margin_argb }.to_le_bytes());
         }
         buffer.attach_to(surface).expect("attach");
         surface.damage_buffer(0, 0, w, h);
         surface.commit();
+    }
+
+    /// `shadow` draws the configure it has not drawn yet, with its margin unless it is fullscreen.
+    fn draw_shadowed(&mut self) {
+        let pending = self.shadow.as_mut().and_then(|s| s.pending.take());
+        let (Some((w, h, fullscreen)), Some(window)) = (pending, self.window.clone()) else { return };
+        let margin = if fullscreen { 0 } else { SHADOW };
+        window.set_window_geometry(margin, margin, w, h);
+        self.fill_framed(window.wl_surface(), (w + 2 * margin, h + 2 * margin), margin, 0xff_20_80_20, 0xff_ff_00_ff);
     }
 }
 
@@ -458,6 +505,21 @@ impl WindowHandler for App {
         }
         if self.says_activated {
             say(if configure.is_activated() { "activated" } else { "inactive" });
+        }
+        if let Some(shadow) = &mut self.shadow {
+            shadow.pending = Some((w, h, configure.is_fullscreen()));
+            if shadow.slow.is_zero() {
+                self.draw_shadowed();
+            } else {
+                let late = Timer::from_duration(shadow.slow);
+                self.loop_handle
+                    .insert_source(late, |_, _, app| {
+                        app.draw_shadowed();
+                        TimeoutAction::Drop
+                    })
+                    .expect("timer");
+            }
+            return;
         }
         let surface = window.wl_surface().clone();
         if self.spins {
@@ -603,8 +665,22 @@ impl CompositorHandler for App {
             surface.commit();
         }
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        self.say_output("enter", output);
+    }
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        self.say_output("leave", output);
+    }
+}
+
+impl App {
+    /// `shadow` prints which outputs its surface enters and leaves.
+    fn say_output(&self, what: &str, output: &wl_output::WlOutput) {
+        if self.shadow.is_some() {
+            let name = self.outputs.info(output).and_then(|i| i.name).unwrap_or_default();
+            say(&format!("{what} {name}"));
+        }
+    }
 }
 
 impl OutputHandler for App {
