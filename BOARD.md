@@ -16,6 +16,8 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | Switching workspaces or the focus costs ri3 5–10 ms of its own work (suite `switch-workspaces`, `many-switch`, `switch-focus` in `known`) | now (Opus reviews Neon's rest) | Neon's layout cache, surface-scale cache, popup and keysym shortcuts and smithay's opaque-region fast path: each measured alone, taken only above noise and with small risk |
 | A video in a window costs ri3 1.3–2.2 ms a frame, three times Xorg (suite `video-window`, `video-fullscreen` in `known`) | now (Opus reviews Neon's) | Neon: 20 % fewer instructions a frame (391 → 312 k with ri3-session), a wakeup less; ri3-session's fast paths need the closest look |
+| X11 apps (through Xwayland) are not measured by the suite at all: typing, the mouse, video in an X11 window, ri3 with Xwayland against i3 with Xorg | now (Neon) | new workloads, then cut what ri3 does more per event |
+| Opening a window: gtk3-demo 22 ms (i3 21), xfce4-terminal's first picture at 54 ms (i3 shows its empty window at 20); the suite does not watch what opening costs | now (Neon) | split ri3's time from the request to the frame into waiting for the app and ri3's own work, cut the latter |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
