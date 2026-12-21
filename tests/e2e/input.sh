@@ -10,7 +10,9 @@ rm -f $E/input-typed.txt
 foot -T typing sh -c "cat > $E/input-typed.txt" &
 sleep 1.5
 $A key altgr+a >/dev/null; $A key altgr+l >/dev/null; $A key Return >/dev/null
-sleep 0.3
+# Waits until COMMAND succeeds, at most 5 s: the apps act on their own time (on a busy machine after fixed pauses).
+until_ok() { i=0; while ! eval "$1" >/dev/null 2>&1 && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done; }
+until_ok "[ -s $E/input-typed.txt ]"
 echo "AltGr+a AltGr+l typed: $(cat $E/input-typed.txt)"
 
 tree() { $M -t get_tree | python3 -c "
@@ -21,16 +23,18 @@ def walk(n):
     for c in n['nodes']+n['floating_nodes']: walk(c)
 walk(json.load(sys.stdin)); print()"; }
 $M 'workspace 2' >/dev/null
+# The client asks to be activated a second after it started.
 $T activate activate-me >/dev/null &
 FIRST=$!
-sleep 0.5
+until_ok "tree | grep -q activate-me"
 $M 'workspace 1' >/dev/null
-sleep 1.5
+until_ok "tree | grep -q 'activate-me urgent'"
 echo "activation from a hidden workspace: $(tree)"
 kill $FIRST
+until_ok "! tree | grep -q activate-me"
 $T activate activate-me >/dev/null &
-sleep 0.5
+until_ok "tree | grep -q activate-me"
 $M '[title="typing"] focus' >/dev/null
-sleep 1.5
+until_ok "tree | grep -q 'activate-me\*'"
 echo "activation on the visible workspace: $(tree)"
 $M exit >/dev/null
