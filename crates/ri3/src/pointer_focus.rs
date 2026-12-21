@@ -161,9 +161,7 @@ impl DndFocus<Ri3> for PointerFocusTarget {
         }
         if let Some(x11) = self.x11_surface(data) {
             // smithay asks for the window manager, which is gone if Xwayland just ended.
-            if data.xwayland.wm.is_none() {
-                return None;
-            }
+            data.xwayland.wm.as_ref()?;
             DndFocus::enter(&x11, data, dh, source, seat, location, serial)
                 .map(|offer| Offer::X11(Box::new(x11), offer))
         } else {
