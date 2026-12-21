@@ -15,7 +15,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | what | where | notes |
 | --- | --- | --- |
 | Idle costs more wakeups than i3: 1.4–1.6 a second where i3 has 0.2 (suite `idle`; `many-idle` and `dual-idle` are in `known`), from the bar's clock: per change ri3 wakes 4 times and ri3-session twice | now (Opus) | account for each wakeup and remove what is not needed; drawing at once on an idle monitor would save one, but changes frame timing |
-| Typing into a terminal redraws 2 megapixels a key (suite `typing`, `cast-typing` in `known`) | now (Neon) | what changed is two cells: whose damage is that, the terminal's or ri3's |
 | Switching workspaces or the focus costs ri3 5–10 ms of its own work (suite `switch-workspaces`, `many-switch`, `switch-focus` in `known`), and the second frame draws the whole screen again (two buffers) | now (Neon) | the two frames stay (Next 1); less work in each |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -142,6 +141,12 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 Typing into xfce4-terminal redraws 2 megapixels a key (suite `typing`, `cast-typing`) because the terminal
+  says so: VTE (0.84) invalidates its whole widget for every character, on Wayland (`wl_surface.damage(0, 27, 1901,
+  1029)` for each key) as on X11 (the same under Xvfb alone, cursor blinking off; Xorg spends 74.5 ms a second on it
+  too). ri3 redraws exactly what a client damages: foot gives 413 pixels a key in the same VM (llvmpipe 192 → 4.9 ms a
+  second, `cast-typing` 352 → 6.5), and partial shm uploads and damage hold with scale 1.5 and rotation. Nothing to
+  change in ri3; `typing` stays in `known` as the app's own (checked by Gemini 4 Neon).
 - 2026-12-21 An agent's step into Chromium no longer waits 250 ms for its picture where `settle: "input"` says 50 (+40
   quiet): three frames in a burst gave a browser the window, the quiet of 220 ms and 4 s more of a renderer behind with
   its keys, and text typed into a page draws its own frames, so most steps paid it by chance (two frames: 50 ms, three:
