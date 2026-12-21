@@ -14,8 +14,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
-| Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Also forged `XdndEnter/Position/Leave/Drop`, drop targets that vanish and stalled INCR (2026-12-20); not covered: a forged `XdndFinished` after the drop, Xwayland's own memory. The tests that failed in full runs are fixed (see Done); the agent's taking over of control too (2026-12-20); left in Later: three seen once | done | next to it the hourly `./health` |
+| Going fullscreen on two monitors: the old buffer with Chromium's shadow margins reaches 10 px onto the next monitor for a frame, and the window gets an `enter` and `leave` of that monitor | now (Opus) | e2e or a recording with two monitors that shows it first |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -109,6 +108,10 @@ tell the developer what to try, remove the worktree.
 
 ## Decided
 
+- 2026-12-21 Decided by the lead: a forged `XdndFinished` after a drop onto an X11 window stays possible. X11 does not
+  say who sent a client message, so any X11 app can end such a drop early (with a "move", the Wayland source may then
+  delete what was dragged before the copy is done); any X11 app can already read the others' keys and windows, which is
+  worse. Xwayland's own memory is Xwayland's (not fuzzed by ri3). The security scan and the bug hunts are in Done.
 - 2026-12-20 Decided by the lead, as the developer asked not to be asked: no more MCP rounds with GPT Astra (her findings
   were real, but each round added less and the tool descriptions cost every agent ~10k tokens); the MCP gets fixes from
   real use. Not done: a line about ri3 in the developer's private agent instructions, `kvm.enable_pmu=1` on the host
