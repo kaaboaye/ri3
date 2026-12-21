@@ -15,7 +15,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | what | where | notes |
 | --- | --- | --- |
 | Idle costs more wakeups than i3: 1.4–1.6 a second where i3 has 0.2 (suite `idle`; `many-idle` and `dual-idle` are in `known`), from the bar's clock: per change ri3 wakes 4 times and ri3-session twice | now (Opus) | account for each wakeup and remove what is not needed; drawing at once on an idle monitor would save one, but changes frame timing |
-| Switching workspaces or the focus costs ri3 5–10 ms of its own work (suite `switch-workspaces`, `many-switch`, `switch-focus` in `known`), and the second frame draws the whole screen again (two buffers) | now (Neon) | the two frames stay (Next 1); less work in each |
+| Switching workspaces or the focus costs ri3 5–10 ms of its own work (suite `switch-workspaces`, `many-switch`, `switch-focus` in `known`) | now (Opus reviews Neon's rest) | Neon's layout cache, surface-scale cache, popup and keysym shortcuts and smithay's opaque-region fast path: each measured alone, taken only above noise and with small risk |
 | A video in a window costs ri3 1.3–2.2 ms a frame, three times Xorg (suite `video-window`, `video-fullscreen` in `known`): a third the copy into a texture, the rest each frame's protocol | now (Neon) | what is left after today's quarter less; no udmabuf without a measurement that the whole is cheaper |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -142,6 +142,11 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 Saving the state for the next ri3 (after every change of the layout, at most every so often) looked up
+  each window's place among the windows of its app by going through all toplevels for every window, and each lookup
+  by surface through all windows: with fifty windows 14.5 % of ri3's main thread in `many-switch`. Now windows are
+  indexed by their surface and the places of an app's windows come from one pass; the saved file is the same. Found
+  by Gemini 4 Neon; e2e restart scenarios and the VM's under ri3-session pass.
 - 2026-12-21 Typing into xfce4-terminal redraws 2 megapixels a key (suite `typing`, `cast-typing`) because the terminal
   says so: VTE (0.84) invalidates its whole widget for every character, on Wayland (`wl_surface.damage(0, 27, 1901,
   1029)` for each key) as on X11 (the same under Xvfb alone, cursor blinking off; Xorg spends 74.5 ms a second on it
