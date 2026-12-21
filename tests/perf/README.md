@@ -61,16 +61,16 @@ compositor, in that virtual machine (about 15 minutes with the defaults):
 - vkms and virtio-gpu take no asynchronous page flips (`DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP`), so tearing on purpose cannot
   be tried in this machine.
 
-Where ri3 stands (`latency.py` 2026-12-19, `monitor.sh` 2026-12-18, `--rounds 10`; ms until the first change | the
+Where ri3 stands (`latency.py` 2026-12-21, three clean runs of `--rounds 10`, and `monitor.sh` 2026-12-21, `--rounds 5 --repeat 2`; ms until the first change | the
 finished picture, medians):
 
 | operation | `latency.py` i3 | `latency.py` ri3 | `monitor.sh` i3 | `monitor.sh` ri3 |
 | --- | --- | --- | --- | --- |
-| focus | 1.1 \| 1.4 | 1.1 \| 1.1 | 7.6 \| 7.6 | 19.5 \| 22.4 |
-| switch tab | 0.4 \| 3.5 | 1.6 \| 1.6 | 9.0 \| 9.4 | 22.4 \| 27.2 |
-| switch workspace | 0.4 \| 2.5 | 1.2 \| 1.5 | 7.1 \| 7.1 | 20.8 \| 23.6 |
-| resize | 1.2 \| 4.2 | 6.2 \| 6.9 | 12.3 \| 13.7 | 24.5 \| 24.5 |
-| open | 13.4 \| 17.8 | 17.5 \| 20.7 | 60.1 \| 64.2 | 55.2 \| 64.5 |
+| focus | 1.1 \| 1.5 | 1.2 \| 1.2 | 7.3 \| 9.0 | 19.4 \| 21.9 |
+| switch tab | 0.4 \| 3.5 | 1.7 \| 1.7 | 13.2 \| 13.2 | 17.4 \| 29.2 |
+| switch workspace | 0.4 \| 2.5 | 1.2 \| 1.5 | 8.8 \| 10.9 | 17.6 \| 28.1 |
+| resize | 1.2 \| 4.3 | 6.6 \| 7.3 | 10.0 \| 10.0 | 21.3 \| 21.3 |
+| open | 14.0 \| 18.3 | 19.1 \| 20.5 | 53.7 \| 68.6 | 55.3 \| 71.6 |
 
 Terminals that draw at once: foot on ri3, xterm on i3; `monitor.sh` until the middle row of the monitor shows it.
 With `immediate_resize enabled` (`--ri3-config`), `latency.py` ri3 shows a layout that resizes windows first in
@@ -167,20 +167,20 @@ with the GPU on a monitor, so there its drawing costs the processor less than he
 or the processor (glamor or not). `--backend headless-gpu` counts ri3 drawing through the render node; its times are by
 ri3's own account.
 
-Where ri3 stands (2026-12-19, three runs of `--rounds 10` since ri3 gives clients their buffers back at once, medians;
-millions of instructions, user and kernel mode; in brackets `main` before that, in the same runs):
+Where ri3 stands (2026-12-21, `main` at `31d511d`, three clean runs of `--rounds 10`, medians;
+millions of instructions, user and kernel mode; in brackets the 2026-12-19 baseline after `release_shm`, before SRC opaque copies and the 2026-12-21 speedups):
 
 | operation | `fast` i3 + Xvfb | ri3 + ri3-session | `xfce4` i3 + Xvfb | ri3 + ri3-session | `xfce4`, whole desktop: i3 | ri3 |
 | --- | --- | --- | --- | --- | --- | --- |
-| open | 49.9 | 32.8 (28.7) | 70.8 | 31.7 (35.6) | 376 | 537 (592) |
-| close | 35.7 | 22.0 (19.0) | 52.9 | 20.8 (23.7) | 106 | 102 (117) |
-| resize | 30.3 | 17.6 (15.8) | 49.8 | 19.2 (23.1) | 99 | 91 (107) |
-| swap | 13.3 | 9.8 (9.8) | 6.6 | 10.7 (10.7) | 7 | 11 (11) |
-| focus | 2.7 | 1.6 (1.6) | 29.1 | 12.7 (16.5) | 50 | 50 (65) |
-| to tabs | 37.4 | 24.3 (21.5) | 82.8 | 24.8 (25.8) | 159 | 128 (140) |
-| switch tab | 18.7 | 10.0 (10.4) | 54.7 | 13.9 (31.6) | 95 | 79 (119) |
-| switch workspace | 20.1 | 10.2 (10.2) | 68.8 | 13.5 (23.7) | 104 | 64 (91) |
-| send away | 21.4 | 16.2 (15.4) | 67.9 | 18.3 (22.3) | 130 | 90 (109) |
+| open | 49.7 | 19.5 (32.8) | 70.9 | 38.7 (31.7) | 377 | 581 (537) |
+| close | 35.6 | 11.3 (22.0) | 52.9 | 19.6 (20.8) | 105 | 100 (102) |
+| resize | 30.3 | 10.3 (17.6) | 49.4 | 19.5 (19.2) | 100 | 91 (91) |
+| swap | 12.9 | 2.4 (9.8) | 6.2 | 10.3 (10.7) | 6 | 10 (11) |
+| focus | 2.7 | 1.0 (1.6) | 29.1 | 12.2 (12.7) | 50 | 50 (50) |
+| to tabs | 33.4 | 14.7 (24.3) | 70.4 | 25.6 (24.8) | 140 | 123 (128) |
+| switch tab | 19.0 | 2.6 (10.0) | 54.7 | 13.7 (13.9) | 95 | 79 (79) |
+| switch workspace | 18.8 | 2.7 (10.2) | 68.6 | 13.0 (13.5) | 104 | 64 (64) |
+| send away | 21.4 | 13.1 (16.2) | 68.9 | 17.2 (18.3) | 131 | 90 (90) |
 
 - ri3 with ri3-session does about half the work of i3 with Xvfb for the same operation and takes 0.1 to 0.3 cores
   (i3 and Xvfb 0.4 to 0.9): it is not quicker by using more cores. Only swapping two xfce4-terminals costs it more.
@@ -238,12 +238,7 @@ which slows both, does not count. Times count only from rounds in which other pr
 processors (`foreign`); an operation with fewer than four such rounds has its times left out, and the check says so.
 The limits were set so that ten runs of `main` next to other agents' work all passed, each against a baseline of the
 other nine; they notice ri3 doing a fifth more work for an operation or taking a third longer plus 2 ms (2026-12-18).
-The baseline now comes from three runs since ri3 gives buffers back at once (2026-12-19; the allocations from the one
-before): that is meant to cost differently. The clients do less, ri3 drawing with the processor more to open, close and
-resize, and with xfce4-terminal the first change of a tab or workspace comes later (8 ms) and the finished picture
-sooner (9 instead of 19 ms): it now draws within the focus wait. Just within: ri3 shows that change in one frame or, when
-xfce4-terminal misses the wait (mostly on a busy machine), in two (14 or 24 M); `TWO_FRAMES` in `baseline.py` allows
-those operations the second frame, no others.
+The baseline now comes from three clean runs on `main` at `31d511d` (2026-12-21; `wm.allocs` kept from the earlier baseline): `fast/swap`, `fast/switch tab` and `fast/switch workspace` are now under their 4 M instruction budgets (2.4–2.7 M), `fast/open` finished picture fell from 35.0 to 20.5 ms, and `xfce4` resizes/closes/splits fell from 24–28 ms to 9–12 ms because follow-up frames after a layout change are shown immediately instead of a refresh later. Only `fast/resize` (10.5 M) stays over its 4 M budget. `TWO_FRAMES` in `baseline.py` still allows `xfce4/switch tab` and `xfce4/switch workspace` a second frame on a busy machine when xfce4-terminal misses the focus wait.
 For `fast` and `xfce4`, the idle wakeup budget applies even to older baselines that exceeded it. The default ten
 seconds allow three switches for late client activity. Even the old watchdog alone (six switches in ten
 seconds) would exceed the 0.3 switches/s limit.
