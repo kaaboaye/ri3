@@ -16,7 +16,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | Idle costs more wakeups than i3: 1.4–1.6 a second where i3 has 0.2 (suite `idle`; `many-idle` and `dual-idle` are in `known`), from the bar's clock: per change ri3 wakes 4 times and ri3-session twice | now (Opus) | account for each wakeup and remove what is not needed; drawing at once on an idle monitor would save one, but changes frame timing |
 | Switching workspaces or the focus costs ri3 5–10 ms of its own work (suite `switch-workspaces`, `many-switch`, `switch-focus` in `known`) | now (Opus reviews Neon's rest) | Neon's layout cache, surface-scale cache, popup and keysym shortcuts and smithay's opaque-region fast path: each measured alone, taken only above noise and with small risk |
-| A video in a window costs ri3 1.3–2.2 ms a frame, three times Xorg (suite `video-window`, `video-fullscreen` in `known`): a third the copy into a texture, the rest each frame's protocol | now (Neon) | what is left after today's quarter less; no udmabuf without a measurement that the whole is cheaper |
+| A video in a window costs ri3 1.3–2.2 ms a frame, three times Xorg (suite `video-window`, `video-fullscreen` in `known`) | now (Opus reviews Neon's) | Neon: 20 % fewer instructions a frame (391 → 312 k with ri3-session), a wakeup less; ri3-session's fast paths need the closest look |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
