@@ -4,6 +4,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use foldhash::fast::RandomState as FastHash;
+
 use ri3_tree::con::{AppFullscreen, FullscreenMode};
 use ri3_tree::snapshot::Placement;
 use ri3_tree::{ConId, Owner, WindowId, WindowInfo};
@@ -34,17 +36,19 @@ struct OpensFullscreen(RefCell<Option<Option<Output>>>);
 
 #[derive(Default)]
 pub struct Windows {
-    by_id: HashMap<WindowId, Window>,
+    by_id: HashMap<WindowId, Window, FastHash>,
+    /// Managed windows indexed by their root `wl_surface` object id for O(1) commit/save lookups.
+    by_surface: HashMap<ObjectId, WindowId, FastHash>,
     next_id: u64,
     /// Toplevels created but not yet managed: they have not done their initial commit.
     pending: Vec<Window>,
     /// Toplevels that did, waiting for the end of the event loop iteration.
     new: Vec<Window>,
     /// When each toplevel was announced the first time, counted; see [`Windows::announced`].
-    announced: HashMap<ObjectId, u64>,
+    announced: HashMap<ObjectId, u64, FastHash>,
     announcements: u64,
     /// Managed Wayland windows that have drawn something.
-    with_content: HashSet<WindowId>,
+    with_content: HashSet<WindowId, FastHash>,
     /// Override-redirect X11 windows (menus, tooltips), bottom to top: not in the tree, drawn above everything
     /// at their own position.
     pub unmanaged: Vec<Window>,
@@ -64,9 +68,46 @@ impl Windows {
         window.user_data().get::<WindowIdData>().map(|d| d.0)
     }
 
+    /// Inserts a managed window into `by_id` and indexes its root `wl_surface`, if already associated.
+    fn insert_managed(&mut self, id: WindowId, window: Window) {
+        if let Some(surface) = window.wl_surface() {
+            self.by_surface.insert(surface.id(), id);
+        }
+        self.by_id.insert(id, window);
+    }
+
+    /// Indexes an X11 window's newly associated `wl_surface` (Xwayland pairs it asynchronously).
+    pub fn register_x11_surface(&mut self, x11: &X11Surface, surface: &WlSurface) {
+        if let Some((&id, _)) = self.by_id.iter().find(|(_, w)| w.x11_surface() == Some(x11)) {
+            self.by_surface.insert(surface.id(), id);
+        }
+    }
+
+    /// The `WindowId` of the managed window whose root surface is `surface`, without cloning `Window`.
+    pub fn id_by_surface(&self, surface: &WlSurface) -> Option<WindowId> {
+        let &id = self.by_surface.get(&surface.id())?;
+        let window = self.by_id.get(&id)?;
+        window.wl_surface().is_some_and(|s| *s == *surface).then_some(id)
+    }
+
+    /// Whether every managed window already has contents on screen.
+    pub fn all_have_content(&self) -> bool {
+        self.with_content.len() >= self.by_id.len() && self.by_id.keys().all(|id| self.with_content.contains(id))
+    }
+
     /// The managed or pending window whose (root) surface is `surface`, Wayland or X11.
     pub fn find_by_surface(&self, surface: &WlSurface) -> Option<Window> {
-        self.by_id.values().chain(&self.pending).chain(&self.new).find(|w| w.wl_surface().is_some_and(|s| *s == *surface)).cloned()
+        if let Some(&id) = self.by_surface.get(&surface.id())
+            && let Some(window) = self.by_id.get(&id)
+            && window.wl_surface().is_some_and(|s| *s == *surface)
+        {
+            return Some(window.clone());
+        }
+        self.pending
+            .iter()
+            .chain(&self.new)
+            .find(|w| w.wl_surface().is_some_and(|s| *s == *surface))
+            .cloned()
     }
 
     /// The managed window of an X11 surface.
@@ -285,7 +326,7 @@ impl Ri3 {
         self.windows.next_id += 1;
         let id = WindowId(self.windows.next_id);
         window.user_data().insert_if_missing(|| WindowIdData(id));
-        self.windows.by_id.insert(id, window);
+        self.windows.insert_managed(id, window);
 
         self.timings.cause(format!("{} opens", info.class.as_deref().unwrap_or("a window")));
         info.id = Some(id);
@@ -309,7 +350,7 @@ impl Ri3 {
     /// A window from before a restart: its container is still there.
     fn take_back_window(&mut self, window: Window, info: WindowInfo, id: WindowId, con: ConId) {
         window.user_data().insert_if_missing(|| WindowIdData(id));
-        self.windows.by_id.insert(id, window);
+        self.windows.insert_managed(id, window);
         let title = self.title_for_tree(id, info.title);
         self.tree.update_window(con, |w| {
             w.title = title;
@@ -353,6 +394,11 @@ impl Ri3 {
         let Some(id) = Windows::id_of(window) else { return };
         if self.windows.by_id.remove(&id).is_none() {
             return;
+        }
+        if let Some(surface) = window.wl_surface() {
+            self.windows.by_surface.remove(&surface.id());
+        } else {
+            self.windows.by_surface.retain(|_, v| *v != id);
         }
         self.timings.cause(format!("{} closes", self.name_in_timings(id)));
         self.windows.with_content.remove(&id);

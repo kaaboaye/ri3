@@ -16,6 +16,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use foldhash::fast::RandomState as FastHash;
+
 use ri3_keeper::control::{self, ToCompositor, ToKeeper};
 use ri3_keeper::state;
 use ri3_tree::WindowId;
@@ -34,7 +36,7 @@ use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellSurfaceUserData, Xdg
 
 use crate::agent::sessions::SavedSession;
 use crate::backend::Backend;
-use crate::bars::SavedBar;
+use crate::bars::{SavedBar, SavedBarRef};
 use crate::environment::SharedEnv;
 use crate::handover::{Handover, SavedArea};
 use crate::app_shortcuts::SavedShortcuts;
@@ -141,7 +143,7 @@ struct Saved {
 #[derive(Serialize)]
 struct SavedRef<'a> {
     tree: ri3_tree::SavedTreeRef<'a>,
-    windows: &'a [SavedWindow],
+    windows: &'a [SavedWindowRef<'a>],
     next_window: u64,
     serial: u32,
     binding_mode: &'a str,
@@ -150,7 +152,7 @@ struct SavedRef<'a> {
     env_before: &'a SharedEnv,
     areas: HashMap<String, SavedArea>,
     pointer: Option<(f64, f64)>,
-    bars: Vec<SavedBar>,
+    bars: &'a [SavedBarRef<'a>],
     keep_picture: bool,
     off: Vec<String>,
     key_locks: Option<(bool, bool)>,
@@ -166,6 +168,14 @@ struct SavedWindow {
     app_id: Option<String>,
     /// What the user decided about ri3's keys for it, see [`crate::shortcuts`].
     #[serde(default)]
+    shortcuts: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SavedWindowRef<'a> {
+    id: u64,
+    place: Place,
+    app_id: Option<&'a str>,
     shortcuts: Option<bool>,
 }
 
@@ -469,9 +479,7 @@ impl Ri3 {
         let id = client.get_data::<ClientState>()?.keeper_id?;
         let of_client = |t: &&ToplevelSurface| t.wl_surface().client().is_some_and(|c| c.id() == client.id());
         // For `index` only windows ri3 manages count, and this one.
-        let managed = |t: &&ToplevelSurface| {
-            *t == toplevel || self.windows.find_by_surface(t.wl_surface()).and_then(|w| Windows::id_of(&w)).is_some()
-        };
+        let managed = |t: &&ToplevelSurface| *t == toplevel || self.windows.id_by_surface(t.wl_surface()).is_some();
         let mut windows = self.xdg_shell_state.toplevel_surfaces().iter().filter(of_client).filter(managed);
         let index = windows.position(|t| t == toplevel)?;
         // Among the windows ri3 manages too: one the app took off the screen (a dialog it hides) comes back with the
@@ -587,39 +595,79 @@ impl Ri3 {
         if self.keeper.is_none() {
             return;
         }
-        // Windows that are still on their way keep their places.
-        let mut windows = self.keeper.as_ref().unwrap().expected.clone();
-        windows.extend(self.windows.all().filter_map(|window: &Window| {
-            let place = self.place_of(window)?;
-            let id = Windows::id_of(window)?;
-            let con = self.tree.find_window(id)?;
-            let app_id = self.tree.get(con).window.as_ref().and_then(|w| w.class.clone());
-            Some(SavedWindow { id: id.0, place, app_id, shortcuts: self.shortcuts.decision(id) })
-        }));
-        let bars = self.bars_to_save(verify_bars);
-        let saved = SavedRef {
-            tree: self.tree.saved(),
-            windows: &windows,
-            next_window: self.windows.last_id(),
-            serial: SERIAL_COUNTER.next_serial().into(),
-            binding_mode: &self.binding_mode,
-            locked: self.lock.locked,
-            sessions: self.sessions.save(),
-            env_before: &self.env_before,
-            lost_output: self.keeper.as_ref().is_some_and(|k| k.lost_output),
-            areas: self.areas_to_save(),
-            pointer: self.seat.get_pointer().map(|p| p.current_location().into()),
-            bars,
-            keep_picture: self.lock.allows_picture(),
-            off: self.output_power.names_off(),
-            key_locks: self.seat.get_keyboard().map(|k| k.modifier_state()).map(|m| (m.num_lock, m.caps_lock)),
-            app_shortcuts: self.app_shortcuts.save(),
-            output_changes: self.output_management.changes.iter().map(|c| c.to_line()).collect(),
-        };
+        // Take the reusable serialization buffer first so `self` can be borrowed immutably for zero-copy views.
         let mut buffer = std::mem::take(&mut self.keeper.as_mut().unwrap().save_buffer);
         buffer.clear();
         buffer.extend_from_slice(&[0u8; 8]);
-        serde_json::to_writer(&mut buffer, &saved).expect("plain data");
+        // Update bar verification before immutable borrows.
+        if verify_bars {
+            let _ = self.bars_to_save(true);
+        }
+        {
+            let keeper = self.keeper.as_ref().unwrap();
+            // Windows that are still on their way keep their places.
+            let mut windows: Vec<SavedWindowRef<'_>> =
+                Vec::with_capacity(keeper.expected.len() + self.windows.all().size_hint().0);
+            for w in &keeper.expected {
+                windows.push(SavedWindowRef {
+                    id: w.id,
+                    place: w.place.clone(),
+                    app_id: w.app_id.as_deref(),
+                    shortcuts: w.shortcuts,
+                });
+            }
+            // Compute Wayland window places in a single O(N) pass over `toplevel_surfaces` grouped by client,
+            // instead of scanning all toplevels per window.
+            let mut by_client: HashMap<u64, Vec<(WindowId, Option<u64>)>, FastHash> = HashMap::default();
+            for toplevel in self.xdg_shell_state.toplevel_surfaces() {
+                let surface = toplevel.wl_surface();
+                let Some(id) = self.windows.id_by_surface(surface) else { continue };
+                let Some(client) = surface.client() else { continue };
+                let Some(keeper_id) = client.get_data::<ClientState>().and_then(|c| c.keeper_id) else { continue };
+                by_client.entry(keeper_id).or_default().push((id, self.windows.announced(toplevel)));
+            }
+            let mut announced_scratch: Vec<u64> = Vec::new();
+            for (client, entries) in by_client {
+                for (id, place) in wayland_places_for_client(client, &entries, &mut announced_scratch) {
+                    let Some(con) = self.tree.find_window(id) else { continue };
+                    let app_id = self.tree.get(con).window.as_ref().and_then(|w| w.class.as_deref());
+                    windows.push(SavedWindowRef { id: id.0, place, app_id, shortcuts: self.shortcuts.decision(id) });
+                }
+            }
+            for window in self.windows.all() {
+                let Some(x11) = window.x11_surface() else { continue };
+                let Some(id) = Windows::id_of(window) else { continue };
+                let Some(con) = self.tree.find_window(id) else { continue };
+                let app_id = self.tree.get(con).window.as_ref().and_then(|w| w.class.as_deref());
+                windows.push(SavedWindowRef {
+                    id: id.0,
+                    place: Place::X11(x11.window_id()),
+                    app_id,
+                    shortcuts: self.shortcuts.decision(id),
+                });
+            }
+            let bars = self.bars.saved_refs();
+            let saved = SavedRef {
+                tree: self.tree.saved(),
+                windows: &windows,
+                next_window: self.windows.last_id(),
+                serial: SERIAL_COUNTER.next_serial().into(),
+                binding_mode: &self.binding_mode,
+                locked: self.lock.locked,
+                sessions: self.sessions.save(),
+                env_before: &self.env_before,
+                lost_output: keeper.lost_output,
+                areas: self.areas_to_save(),
+                pointer: self.seat.get_pointer().map(|p| p.current_location().into()),
+                bars: &bars,
+                keep_picture: self.lock.allows_picture(),
+                off: self.output_power.names_off(),
+                key_locks: self.seat.get_keyboard().map(|k| k.modifier_state()).map(|m| (m.num_lock, m.caps_lock)),
+                app_shortcuts: self.app_shortcuts.save(),
+                output_changes: self.output_management.changes.iter().map(|c| c.to_line()).collect(),
+            };
+            serde_json::to_writer(&mut buffer, &saved).expect("plain data");
+        }
         let len = (buffer.len() - 8) as u64;
         buffer[..8].copy_from_slice(&len.to_ne_bytes());
         let keeper = self.keeper.as_mut().unwrap();
@@ -707,6 +755,40 @@ impl Ri3 {
     }
 }
 
+/// Computes `(WindowId, Place::Wayland)` for all managed toplevels of one client (`entries` in
+/// `toplevel_surfaces()` order, each with its `announced` sequence number if known).
+fn wayland_places_for_client<'a>(
+    client: u64,
+    entries: &'a [(WindowId, Option<u64>)],
+    announced_scratch: &'a mut Vec<u64>,
+) -> impl Iterator<Item = (WindowId, Place)> + 'a {
+    announced_scratch.clear();
+    let mut strictly_sorted = true;
+    let mut prev: Option<u64> = None;
+    for &(_, ann) in entries {
+        if let Some(a) = ann {
+            if prev.is_some_and(|p| a <= p) {
+                strictly_sorted = false;
+            }
+            prev = Some(a);
+            announced_scratch.push(a);
+        } else {
+            strictly_sorted = false;
+        }
+    }
+    if !strictly_sorted {
+        announced_scratch.sort_unstable();
+    }
+    entries.iter().enumerate().map(move |(index, &(id, ann))| {
+        let order = if strictly_sorted {
+            Some(index)
+        } else {
+            ann.map(|mine| announced_scratch.partition_point(|&other| other < mine))
+        };
+        (id, Place::Wayland { client, index, order })
+    })
+}
+
 /// Remaining time before the next routine save may run, or `None` when it may save immediately.
 fn save_cooldown(last_save: Option<Instant>, now: Instant) -> Option<Duration> {
     let elapsed = now.saturating_duration_since(last_save?);
@@ -716,6 +798,35 @@ fn save_cooldown(last_save: Option<Instant>, now: Instant) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wayland_places_match_announcement_order_fast_and_unsorted() {
+        let mut scratch = Vec::new();
+        // Fast path: strictly increasing announcements.
+        let sorted = [(WindowId(1), Some(10)), (WindowId(2), Some(20)), (WindowId(3), Some(30))];
+        let places: Vec<_> = wayland_places_for_client(7, &sorted, &mut scratch).collect();
+        assert_eq!(places.len(), 3);
+        for (i, (id, place)) in places.iter().enumerate() {
+            assert_eq!(*id, WindowId(i as u64 + 1));
+            assert!(matches!(place, Place::Wayland { client: 7, index, order } if *index == i && *order == Some(i)));
+        }
+
+        // Unsorted + missing announcement (fallback path): order counts strictly smaller announcements.
+        let unsorted = [
+            (WindowId(1), Some(30)),
+            (WindowId(2), None),
+            (WindowId(3), Some(10)),
+            (WindowId(4), Some(20)),
+        ];
+        let places: Vec<_> = wayland_places_for_client(9, &unsorted, &mut scratch).collect();
+        let expected = [(0, Some(2)), (1, None), (2, Some(0)), (3, Some(1))];
+        for ((_, place), (exp_idx, exp_ord)) in places.iter().zip(expected) {
+            assert!(
+                matches!(place, Place::Wayland { client: 9, index, order } if *index == exp_idx && *order == exp_ord),
+                "got {place:?}, expected ({exp_idx}, {exp_ord:?})"
+            );
+        }
+    }
 
     #[test]
     fn save_cooldown_allows_isolated_changes_immediately_and_throttles_bursts() {

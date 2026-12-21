@@ -937,6 +937,7 @@ impl XWaylandShellHandler for Ri3 {
     fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
         if !surface.is_override_redirect() {
             mark_managed_x11(&wl_surface);
+            self.windows.register_x11_surface(&surface, &wl_surface);
         }
         add_pre_commit_hook::<Ri3, _>(&wl_surface, |state, _, surface| state.before_x11_commit(surface));
     }

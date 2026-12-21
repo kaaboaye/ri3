@@ -47,17 +47,21 @@ pub struct Bars {
 }
 
 impl Bars {
-    fn collect_saved(&mut self, verify: bool, mut check: impl FnMut(Pid) -> bool) -> Vec<SavedBar> {
+    pub fn saved_refs(&self) -> Vec<SavedBarRef<'_>> {
+        self.processes
+            .iter()
+            .filter(|bar| bar.is_ri3_bar)
+            .map(|bar| SavedBarRef { pid: bar.pid.as_raw_nonzero().get(), config: &bar.config })
+            .collect()
+    }
+
+    fn collect_saved(&mut self, verify: bool, mut check: impl FnMut(Pid) -> bool) -> Vec<SavedBarRef<'_>> {
         if verify {
             for bar in &mut self.processes {
                 bar.is_ri3_bar = check(bar.pid);
             }
         }
-        self.processes
-            .iter()
-            .filter(|bar| bar.is_ri3_bar)
-            .map(|bar| SavedBar { pid: bar.pid.as_raw_nonzero().get(), config: bar.config.clone() })
-            .collect()
+        self.saved_refs()
     }
 }
 
@@ -80,6 +84,13 @@ struct Bar {
 pub struct SavedBar {
     pid: i32,
     config: String,
+}
+
+/// Borrowed view of [`SavedBar`] for direct serialization without cloning the JSON config string.
+#[derive(Debug, Clone, Serialize)]
+pub struct SavedBarRef<'a> {
+    pid: i32,
+    config: &'a str,
 }
 
 /// The command line of a process, its arguments separated by null bytes.
@@ -254,7 +265,7 @@ impl Ri3 {
 
     /// Bars that go on without this ri3. When `verify` is true (startup and restart), checks `/proc` and caches
     /// the result in `Bar::is_ri3_bar`; routine saves reuse that cached result without reading `/proc`.
-    pub fn bars_to_save(&mut self, verify: bool) -> Vec<SavedBar> {
+    pub fn bars_to_save(&mut self, verify: bool) -> Vec<SavedBarRef<'_>> {
         self.bars.collect_saved(verify, |pid| runs_ri3_bar(pid) || starts_ri3_bar(pid))
     }
 
