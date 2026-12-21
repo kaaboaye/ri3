@@ -47,6 +47,7 @@ bindsym Mod4+9 workspace 9
 bindsym Mod4+0 workspace 10
 bindsym Mod4+j focus left
 bindsym Mod4+k focus right
+bindsym Mod4+Shift+q kill
 bar {
     position bottom
     status_command i3status -c /tmp/i3status.conf
@@ -93,8 +94,8 @@ MPV = "mpv --no-config --really-quiet --loop=inf --no-audio --hwdec=no --no-osc 
 # What belongs to the window manager on each side, and the programs on the screen, counted apart.
 WM = {"ri3": ["ri3", "ri3-session", "Xwayland"], "i3": ["Xorg", "i3"]}
 BAR = {"ri3": ["ri3-bar"], "i3": ["i3bar"]}
-CLIENTS = ["xfce4-terminal", "chromium", "mpv", "i3status", "yes", "screencast_client", "ffmpeg", "pipewire",
-           "wireplumber", "xdg-desktop-portal", "xterm"]
+CLIENTS = ["xfce4-terminal", "foot", "xterm", "chromium", "mpv", "i3status", "yes", "screencast_client", "ffmpeg",
+           "pipewire", "wireplumber", "xdg-desktop-portal"]
 # What a unit of work may cost ri3's side (ms of its own CPU time, without the software renderer), for the budgets of
 # the workloads; why these: README.md, "Budgets".
 EVENT_MS = 0.05         # a pointer event, handed to the window under the pointer
@@ -207,6 +208,12 @@ def workloads(width, height):
         Workload("switch-focus", "moving the focus through five windows by key, 10 times a second", "3",
                  {"kind": "keys", "hz": 10, "keys": ["meta+k"] * 4 + ["meta+j"] * 4, "at": middle},
                  budget={**keys, "redrawn_mpx": round(10 * 2 * screen / 5 + 1, 1)}),
+        Workload("open-close", "opening and closing a terminal by key, 5 times a second (foot on ri3, xterm on i3)",
+                 "4", {"kind": "keys", "hz": 10, "keys": ["meta+ret", "meta+shift+q"], "at": middle}, quick=True,
+                 finish="clear_open_close",
+                 # Opening/closing a client also spawns it, connects it through ri3-session and uploads its full buffer.
+                 budget={"wm.own_cpu_ms": round(10 * (EVENT_MS + 2 * CHANGE_MS) + 15 * FRAME_MS, 1), "frames": 21,
+                         "primary_redraws": 16, "redrawn_mpx": round(10 * screen + 1, 1)}),
         Workload("video-window", "a video of 30 frames a second in half of the monitor (mpv)", "6",
                  at(width // 4, height // 2), prepare="video_window", finish="video_stop", warmup=2.5,
                  budget=video(screen / 2)),
@@ -375,6 +382,10 @@ class Desktop:
     def center_floating(self):
         self.command("[title=\"^float$\"] resize set 800 px 500 px, move position center")
 
+    def clear_open_close(self):
+        self.guest.sh("pkill -u dev -x foot; pkill -u dev -x xterm; true")
+        self.guest.wait("terminals to close", lambda: not self.guest.sh("pgrep -u dev -x 'foot|xterm' || true"))
+
     def video_window(self):
         self.command("workspace 6")
         self.open(MPV.format(vo=self.vo, extra=""))
@@ -421,7 +432,7 @@ class Desktop:
 
 
 class Ri3(Desktop):
-    name, platform, vo = "ri3", "wayland", "wlshm"
+    name, platform, vo, fast_terminal = "ri3", "wayland", "wlshm", "foot sleep 1000"
 
     def __init__(self, guest, monitors, programs, vm, env=()):
         super().__init__(guest, monitors)
@@ -435,7 +446,7 @@ class Ri3(Desktop):
         outputs = (f"output Virtual-1 disable\noutput Virtual-3 mode {self.guest.size} position 0 0\n"
                    f"output Virtual-4 mode {self.guest.size} position {width} 0\n"
                    "workspace 1 output Virtual-3\nworkspace 2 output Virtual-4\n")
-        self.guest.write("/tmp/wm.config", CONFIG + outputs + "input * accel_profile flat\n")
+        self.guest.write("/tmp/wm.config", CONFIG + outputs + f"bindsym Mod4+Return exec --no-startup-id {self.fast_terminal}\ninput * accel_profile flat\n")
         self.guest.sh("rm -f /tmp/exit")
         # From the console like a user, so that logind gives it the seat.
         self.guest.wait("the shell on the console", lambda: self.guest.sh("pgrep -t tty1 -x bash || true"))
@@ -450,7 +461,8 @@ class Ri3(Desktop):
     def stop(self):
         self.vm.key("ctrl-alt-backspace")
         self.guest.wait("ri3 to exit", lambda: self.guest.sh("cat /tmp/exit 2>/dev/null || true"))
-        self.guest.sh(f"pkill -u dev -x {TERMINAL}; pkill -u dev -x chromium; pkill -u dev -x mpv; pkill -u dev -x xterm; true")
+        self.guest.sh(f"pkill -u dev -x {TERMINAL}; pkill -u dev -x foot; pkill -u dev -x chromium; pkill -u dev -x mpv;"
+                      " pkill -u dev -x xterm; true")
         time.sleep(1)
 
 
@@ -476,12 +488,12 @@ class Ri3(Desktop):
 
 
 class I3(Desktop):
-    name, platform, vo = "i3", "x11", "x11"
+    name, platform, vo, fast_terminal = "i3", "x11", "x11", "xterm -e sleep 1000"
     msg_prefix = "DISPLAY=:1 i3-msg"
     frames = None
 
     def start(self):
-        self.guest.write("/tmp/wm.config", CONFIG)
+        self.guest.write("/tmp/wm.config", CONFIG + f"bindsym Mod4+Return exec --no-startup-id {self.fast_terminal}\n")
         self.guest.sh("setsid -f /usr/lib/Xorg :1 -config /tmp/xorg.conf -nolisten tcp -s 0 -dpms vt7 </dev/null"
                       " >/tmp/xorg.out 2>&1", root=True)
         self.guest.wait("Xorg", lambda: self.guest.sh("ls /tmp/.X11-unix/X1 2>/dev/null || true"))

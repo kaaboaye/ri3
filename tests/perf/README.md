@@ -370,6 +370,7 @@ processor and sends ordinary buffers). Workspace 1 has a terminal, 2 a long page
 | `drag-floating`, `resize-floating` | Mod4 and the left or right button drag or resize the floating terminal, 1000 Hz | drag |
 | `switch-workspaces` | Mod4+3 and Mod4+1 in turn, 10 times a second | yes |
 | `switch-focus` | Mod4+k four times, Mod4+j four times, 10 a second | |
+| `open-close` | Mod4+Return and Mod4+Shift+q in turn, 10 a second: opening and closing a terminal (`foot` on ri3, `xterm` on i3) 5 times a second | yes |
 | `video-window`, `video-fullscreen` | mpv plays a video of 30 frames a second in half of the monitor (next to a terminal) and fullscreen; `wlshm` on ri3, `x11` (XShm) on X, both scaled by mpv on the processor | |
 | `pointer-x11-1000` | the mouse moves in circles within an X11 terminal (`xterm`), 1000 Hz (through Xwayland on ri3) | yes |
 | `typing-x11` | 10 characters a second into `xterm` (X11; only the character cell is damaged) | yes |
