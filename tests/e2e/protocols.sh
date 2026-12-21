@@ -107,6 +107,24 @@ sleep 0.3
 check "on an output" "$(grep leave "$DIR/pointer")" leave
 $M '[app_id="protocols_client"] kill' >/dev/null
 
+# The pointer that comes onto another window gives it the focus and is told to it once: an `enter`, not also a `motion`
+# at the same place when the new focus is shown.
+$M 'workspace crossing' >/dev/null
+$P pointer cross-left >>"$DIR/cross-left" &
+wait_for cross-left
+$P pointer cross-right >>"$DIR/cross-right" &
+wait_for cross-right
+$P vpointer abs 750 500 >/dev/null
+before=$(wc -l <"$DIR/cross-left")
+check "the pointer goes onto the window on the left" "$($P vpointer abs 250 500 rel 1 0)" done
+sleep 0.3
+check "it has the focus" "$(node cross-left 'n["focused"]')" True
+check "it was told of the pointer once, then of its motion" "$(tail -n +$((before + 1)) "$DIR/cross-left" | cut -d' ' -f1 | xargs)" \
+    "enter motion"
+# Out of the way of the windows of what follows.
+$P vpointer abs-on HEADLESS-1 0 0 >/dev/null
+$M '[app_id="protocols_client"] kill' >/dev/null
+
 # wayvnc, as remote controls use it: a pointer for the output it shares.
 if command -v wayvnc >/dev/null; then
     $M 'workspace vnc' >/dev/null

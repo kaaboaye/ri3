@@ -317,7 +317,8 @@ streams3=$(echo "$line3" | sed -n 's/.*streams=\([^ ]*\).*/\1/p')
 # Verify NotifyPointerMotionAbsolute with the real PipeWire stream node ID!
 clear_logs
 echo "motion_abs $streams3 960 360" >&3
-wait_for "grep -q '^motion ' $work/ptr" && pass "D-Bus NotifyPointerMotionAbsolute with stream node reaches window" || fail "NotifyPointerMotionAbsolute failed: $(ptr_seen)"
+# One motion onto the window, which then has the focus: it is told so by `enter` (with where), not also by a `motion`.
+wait_for "grep -qE '^(enter|motion) ' $work/ptr" && pass "D-Bus NotifyPointerMotionAbsolute with stream node reaches window" || fail "NotifyPointerMotionAbsolute failed: $(ptr_seen)"
 
 $M -t remote-desktop '{"action":"stop","all":true}' | jq -e '.success' >/dev/null || fail "IPC stop failed"
 wait_for "grep -q '^closed' $work/rd3.out"

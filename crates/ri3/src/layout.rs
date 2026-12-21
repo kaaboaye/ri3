@@ -101,6 +101,10 @@ pub struct Layouts {
     /// Do not wait for clients to redraw a focus change (used for `focus_follows_mouse`, which would
     /// immediately cancel the wait on the next pointer event anyway).
     skip_answer_wait: bool,
+    /// The layouts shown now come from a motion of the pointer that changed the focus ([`Ri3::apply_pointer_focus`]),
+    /// which has just given the pointer to what is under it: one that moves nothing does not give it again (see
+    /// [`Ri3::show_layout`]).
+    from_pointer_motion: bool,
     /// Counts changes of the tree's layout and focus and of the layout on screen, see [`Layouts::changes`].
     changes: u64,
     /// The tree changed in a way that only moves windows: it is laid out before the next picture, see
@@ -257,6 +261,7 @@ impl Layouts {
             held_outputs: Vec::new(),
             chained: false,
             skip_answer_wait: false,
+            from_pointer_motion: false,
             changes: 0,
             put_off: false,
             last_shown_windows: Vec::new(),
@@ -390,11 +395,13 @@ impl Ri3 {
     /// urgent, something fullscreen) or a layout was put off, also without waiting for the focus to be drawn.
     pub fn apply_pointer_focus(&mut self) {
         self.layouts.skip_answer_wait = true;
+        self.layouts.from_pointer_motion = true;
         if self.tree.focus_change_needs_layout() || self.layouts.put_off {
             self.apply_layout();
         } else {
             self.apply_pointer_focus_only();
         }
+        self.layouts.from_pointer_motion = false;
         self.layouts.skip_answer_wait = false;
     }
 
@@ -953,8 +960,12 @@ impl Ri3 {
         }
         self.layouts.shown_scratch = shown;
         // Also when nothing moved: a window that has just drawn its first picture (one coming back after a restart) is
-        // under the pointer now.
-        self.refresh_pointer_focus();
+        // under the pointer now. Not for a change of focus by the pointer that moves nothing: the motion has just given
+        // the pointer to what is under it, and the client would get the same `wl_pointer.motion` a second time (or a
+        // tablet's window an `enter` it was not to get, see `move_cursor_without_pointer_focus`).
+        if geometry_changed || !self.layouts.from_pointer_motion {
+            self.refresh_pointer_focus();
+        }
         let wants_icons = |item: &Item| {
             matches!(item, Item::Title(title) if title.icon.as_ref().is_some_and(|i| i.app.is_some() || i.x11_id.is_some()))
         };
