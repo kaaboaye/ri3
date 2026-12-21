@@ -461,7 +461,7 @@ impl Ri3 {
         if grabbed || !self.config.config.focus_follows_mouse || self.lock.locked || self.over_unmanaged(location) {
             return;
         }
-        if !self.prompts.is_open() && self.tree.focus_follows_mouse(x, y) {
+        if !self.prompts.is_open() && self.tree.focus_follows_mouse_onto(hover, x, y) {
             self.apply_pointer_focus();
         }
     }

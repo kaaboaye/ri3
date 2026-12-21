@@ -410,6 +410,13 @@ impl Tree {
 
     // ----- layout -----
 
+    /// Whether a change of focus alone needs [`Tree::render`] before the next [`Tree::snapshot`]: anything was changed
+    /// since the last one, another workspace is shown, or something is fullscreen (where the focus decides what is
+    /// shown above it). Otherwise [`Tree::snapshot_focus_only`] has the layout.
+    pub fn focus_change_needs_layout(&self) -> bool {
+        self.layout_dirty || self.mapped_dirty || self.fullscreen_global > 0 || self.fullscreen_output > 0
+    }
+
     /// Recomputes all rectangles. `usable` gives each output's area minus panels (layer-shell exclusive
     /// zones), by output id; outputs not listed use their full rectangle.
     ///

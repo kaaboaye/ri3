@@ -50,12 +50,19 @@ impl Tree {
     /// tabs), and empty space focuses the output's visible workspace. Like any focus change this sends the
     /// `workspace` and `window` focus events; the pointer is never warped. Returns whether focus changed.
     pub fn focus_follows_mouse(&mut self, x: i32, y: i32) -> bool {
+        let target = self.hover_target(x, y);
+        self.focus_follows_mouse_onto(target, x, y)
+    }
+
+    /// [`Tree::focus_follows_mouse`] with `target`, the [`Tree::hover_target`] of (x, y) the caller already has.
+    pub fn focus_follows_mouse_onto(&mut self, target: Option<ConId>, x: i32, y: i32) -> bool {
         if !self.settings.focus_follows_mouse {
             return false;
         }
+        debug_assert_eq!(target, self.hover_target(x, y), "focus follows the mouse onto another container than is there");
         let owner = &Owner::User;
         let before = self.focused(owner);
-        match self.hover_target(x, y) {
+        match target {
             None => return false,
             Some(ws) if self.get(ws).kind == ConKind::Workspace => self.check_crossing_screen_boundary(x, y),
             Some(con) if Some(con) != before => {

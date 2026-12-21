@@ -152,6 +152,30 @@ impl Tree {
         }
     }
 
+    /// [`Tree::snapshot`] where only the focus changed since `prev`, the newest snapshot, was taken: `prev` with the new
+    /// focus and the colors that follow from it, without going through the whole tree again. The full one where
+    /// [`Tree::focus_change_needs_layout`] or anything is screen cast (groups show their containers' focus too). Debug
+    /// builds check it against the full one.
+    pub fn snapshot_focus_only(&self, prev: &Snapshot, groups: &[ConId]) -> Snapshot {
+        if self.focus_change_needs_layout() || !groups.is_empty() || !prev.groups.is_empty() || prev.outputs.is_empty() {
+            return self.snapshot(groups);
+        }
+        let focused = self.focused(&Owner::User);
+        let mut snap = prev.clone();
+        for p in &mut snap.windows {
+            p.focused = focused == Some(p.con);
+        }
+        for item in snap.outputs.iter_mut().flat_map(|o| &mut o.items) {
+            match item {
+                Item::Border { con, role, .. } => *role = self.role(*con, focused),
+                Item::Title(title) => title.role = self.role(title.con, focused),
+                Item::Window { .. } => {}
+            }
+        }
+        debug_assert_eq!(snap, self.snapshot(groups), "a snapshot for a change of focus differs from a full one");
+        snap
+    }
+
     fn placement_of(&self, con: ConId, focused: Option<ConId>) -> Option<Placement> {
         let c = self.get(con);
         Some(Placement {
@@ -631,5 +655,55 @@ mod tests {
         assert_eq!(before, snapshot(&mut tree));
         run(&mut tree, "focus left");
         assert_ne!(before, snapshot(&mut tree));
+    }
+
+    /// Every place the pointer can go to, one after the other, on two outputs with tabs, a stack, a floating window and
+    /// marks: where a change of focus needs no layout, the snapshot made from the one before is the full one.
+    #[test]
+    fn a_snapshot_for_a_change_of_focus_by_the_mouse_is_the_full_one() {
+        let mut tree = tree();
+        tree.add_output("B", Rect::new(1000, 0, 800, 600), Owner::User);
+        tree.manage(info(1));
+        tree.manage(info(2));
+        run(&mut tree, "split v");
+        tree.manage(info(3));
+        run(&mut tree, "layout stacking, mark --add s");
+        run(&mut tree, "focus left, split v");
+        tree.manage(info(4));
+        run(&mut tree, "layout tabbed");
+        tree.manage(info(5));
+        run(&mut tree, "floating enable");
+        run(&mut tree, "focus output B");
+        tree.manage(info(6));
+        tree.manage(info(7));
+        run(&mut tree, "split v");
+        tree.manage(info(8));
+        let mut prev = snapshot(&mut tree);
+        let points: Vec<(i32, i32)> = prev
+            .outputs
+            .iter()
+            .flat_map(|o| &o.items)
+            .filter_map(|item| match item {
+                Item::Window { rect, .. } => Some(*rect),
+                Item::Title(title) => Some(title.rect),
+                Item::Border { .. } => None,
+            })
+            .map(|r| (r.x + r.width / 2, r.y + r.height / 2))
+            .collect();
+        let mut quick = 0;
+        for &(x, y) in points.iter().chain(points.iter().rev()) {
+            if !tree.focus_follows_mouse(x, y) {
+                continue;
+            }
+            let next = if tree.focus_change_needs_layout() {
+                snapshot(&mut tree)
+            } else {
+                quick += 1;
+                tree.snapshot_focus_only(&prev, &[])
+            };
+            assert_eq!(next, snapshot(&mut tree), "after the pointer went to {x},{y}");
+            prev = next;
+        }
+        assert!(quick >= 8, "only {quick} changes of focus without a layout");
     }
 }

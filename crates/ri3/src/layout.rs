@@ -384,18 +384,29 @@ impl Answers {
 
 impl Ri3 {
     /// Lightweight layout update for `focus_follows_mouse`: no window moved or resized, so skip full tree
-    /// re-layout, surface scale walks, and focus-answer waits (which the next motion event would cancel anyway).
+    /// re-layout, surface scale walks, and focus-answer waits (which the next motion event would cancel anyway). The
+    /// snapshot is the newest one with the new focus. The full [`Ri3::apply_layout`] where the tree has to be laid out
+    /// for it (see [`ri3_tree::Tree::focus_change_needs_layout`]: a change not laid out yet, a window that stops being
+    /// urgent, something fullscreen) or a layout was put off, also without waiting for the focus to be drawn.
     pub fn apply_pointer_focus(&mut self) {
+        self.layouts.skip_answer_wait = true;
+        if self.tree.focus_change_needs_layout() || self.layouts.put_off {
+            self.apply_layout();
+        } else {
+            self.apply_pointer_focus_only();
+        }
+        self.layouts.skip_answer_wait = false;
+    }
+
+    fn apply_pointer_focus_only(&mut self) {
         self.layouts.changes += 1;
         self.update_keyboard_focus();
         self.save_focus_later();
-        let layout = self.tree.snapshot(&self.screencast.groups());
+        let layout = self.tree.snapshot_focus_only(self.layouts.transactions.latest(), &self.screencast.groups());
         if layout != **self.layouts.transactions.latest() {
             self.timings.queued();
             self.layouts.transactions.queue(Rc::new(layout));
-            self.layouts.skip_answer_wait = true;
             self.start_layouts();
-            self.layouts.skip_answer_wait = false;
         }
         self.update_foreign_toplevel_focus();
         self.update_ewmh();

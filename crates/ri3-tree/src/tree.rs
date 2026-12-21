@@ -50,7 +50,7 @@ pub struct Tree {
     pub(crate) fullscreen_output: usize,
     pub(crate) fullscreen_global: usize,
     /// Whether anything changed since the last [`Tree::render`] that it has to lay out: every change through
-    /// [`Tree::get_mut`] counts.
+    /// [`Tree::get_mut`] counts. See also [`Tree::focus_change_needs_layout`].
     pub(crate) layout_dirty: bool,
     /// Whether an output shows another workspace since the last [`Tree::render`].
     pub(crate) mapped_dirty: bool,
