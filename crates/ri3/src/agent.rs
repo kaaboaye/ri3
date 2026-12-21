@@ -117,7 +117,8 @@ pub(super) struct BurstTracker {
     last_input: Option<Instant>,
     /// Timestamp of the previous frame or text-input update in this burst.
     last_update: Option<Instant>,
-    /// Longest gap observed between consecutive updates in this burst (`updates_in_burst >= 2`).
+    /// Longest gap observed between consecutive updates in this burst (`updates_in_burst >= 2`) with no input between
+    /// them: the pace at which the app draws what it got, not the agent's pace between its steps.
     pub inter_update_gap: Duration,
     /// Until when a multi-process browser's renderer may still be working through the keys it got (see
     /// `wait::RENDERER_PER_KEY`). Not a matter of this burst only: it stays across pauses until it passed, a settled
@@ -146,6 +147,9 @@ impl BurstTracker {
         }
         self.last_input = Some(now);
         self.updates_after_input = 0;
+        // The time from the last update to the next spans the agent's pause before this input, no gap of the app's
+        // drawing (60 ms between two steps gave the wait for a frame before ri3-agent reads a field a quiet of 120 ms).
+        self.last_update = None;
     }
 
     pub fn record_backlog(&mut self) {

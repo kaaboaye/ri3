@@ -1571,6 +1571,31 @@ mod tests {
     }
 
     #[test]
+    fn the_quiet_follows_the_pace_of_the_app_not_of_the_agent() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut burst = super::super::BurstTracker::default();
+        burst.record_input(ms(0));
+        burst.record_update(ms(5));
+        // The agent pauses for 100 ms (it reads a field, or waits for the app to answer an emoji it committed) and
+        // types on: that is not how fast the app draws (two pictures of agent-mcp5's emoji waited 181 and 191 ms, a
+        // quiet of twice such a gap).
+        burst.record_input(ms(105));
+        burst.record_update(ms(110));
+        assert_eq!(burst.inter_update_gap, Duration::ZERO);
+        let params = |b: &super::super::BurstTracker| {
+            adaptive_settle_params(SettleMode::Input, false, b.updates_in_burst, b.updates_after_input,
+                                   b.inter_update_gap, true, false)
+        };
+        burst.record_update(ms(126));
+        assert_eq!(params(&burst), (INPUT_WINDOW, QUIET_AFTER_INPUT, Duration::ZERO, false));
+        // What it draws for the same input at its own pace keeps the picture waiting twice as long as its slowest gap.
+        burst.record_update(ms(226));
+        assert_eq!(burst.inter_update_gap, Duration::from_millis(100));
+        assert_eq!(params(&burst), (INPUT_WINDOW, Duration::from_millis(200), Duration::ZERO, false));
+    }
+
+    #[test]
     fn multiprocess_browser_matches_whole_words_only() {
         assert!(is_multiprocess_browser(Some("chromium")));
         assert!(is_multiprocess_browser(Some("org.mozilla.firefox")));

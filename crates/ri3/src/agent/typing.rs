@@ -574,6 +574,8 @@ impl Ri3 {
                         self.agent.typing.queue.push_front(Piece::Text(rest));
                     }
                     self.text_fields.write(Text { commit: Some(text), ..Text::default() });
+                    // Input as keys are: what the app draws for it is not drawn at the pace of the typing before it.
+                    self.agent.burst.record_input(Instant::now());
                     Ok(())
                 }
                 Piece::Text(text) => self.type_text_with_keys(text),
