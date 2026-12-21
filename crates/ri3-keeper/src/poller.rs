@@ -3,7 +3,9 @@
 //! Each turn the keeper says what it wants to hear about ([`Poller::watch`]) as it did for `ppoll`, but only what
 //! changed since the turn before goes to the kernel. `ppoll` made the kernel look at every socket of every client at
 //! each event, a third of the keeper's work while the mouse moved (every motion passes through it); a wait on epoll
-//! costs what happened, not what is open.
+//! costs what happened, not what is open. A turn that knows nothing changed (one that passed a client's messages) does
+//! not say it all again either, and waits for what epoll has ([`Poller::wait_again`]): listing every client's sockets
+//! and comparing them with the last turn's was most of the keeper's own work for a picture of a video.
 //!
 //! A key names one file descriptor for as long as it is open. A socket that takes the place of another one gets a new
 //! key (`Client::links`, `Compositor::serial`), so that a new socket which gets the number of a closed one is not taken
@@ -45,6 +47,8 @@ pub struct Poller<K, S> {
     stale: bool,
     /// epoll refused to watch a descriptor (it never has so far): said once.
     complained: bool,
+    /// epoll refused a descriptor of the last turn that told it what changed.
+    refused: bool,
 }
 
 impl<K: Ord + Copy, S: Copy> Poller<K, S> {
@@ -57,7 +61,13 @@ impl<K: Ord + Copy, S: Copy> Poller<K, S> {
             numbers: 0,
             stale: false,
             complained: false,
+            refused: false,
         })
+    }
+
+    /// Whether the next wait has to start with a new epoll (see `stale`), so with all descriptors watched again.
+    pub fn is_stale(&self) -> bool {
+        self.stale
     }
 
     /// Watches `fd` in the next wait: whether it can be read (`read`) or written to (`write`), and that it hung up or
@@ -69,8 +79,15 @@ impl<K: Ord + Copy, S: Copy> Poller<K, S> {
 
     /// Waits at most `timeout` for what was watched this turn, and adds what happened to `happened`.
     pub fn wait(&mut self, timeout: Option<Duration>, happened: &mut Vec<S>) -> rustix::io::Result<()> {
-        let refused = self.update();
-        let timeout = if refused { Some(timeout.map_or(REFUSED, |t| t.min(REFUSED))) } else { timeout };
+        self.refused = self.update();
+        self.wait_again(timeout, happened)
+    }
+
+    /// The same, for what was watched the turn before: for a turn that knows nothing changed (no descriptor came or
+    /// went, nor what it is watched for or what it means) and watched nothing. It costs what happened, not what is open.
+    pub fn wait_again(&mut self, timeout: Option<Duration>, happened: &mut Vec<S>) -> rustix::io::Result<()> {
+        debug_assert!(self.wanted.is_empty() && !self.stale);
+        let timeout = if self.refused { Some(timeout.map_or(REFUSED, |t| t.min(REFUSED))) } else { timeout };
         let timeout = timeout.map(|t| Timespec { tv_sec: t.as_secs() as i64, tv_nsec: t.subsec_nanos().into() });
         self.events.clear();
         match epoll::wait(&self.epoll, spare_capacity(&mut self.events), timeout.as_ref()) {
@@ -96,10 +113,22 @@ impl<K: Ord + Copy, S: Copy> Poller<K, S> {
                 }
             }
         }
-        if refused {
+        if self.refused {
             happened.extend(self.watched.iter().filter(|w| w.number == 0).flat_map(|w| [Some(w.sources.0), w.sources.1]).flatten());
         }
         Ok(())
+    }
+
+    /// Whether what was watched this turn is what was watched the turn before: what [`Poller::wait_again`] needs.
+    pub fn watches_the_same(&mut self) -> bool
+    where
+        S: PartialEq,
+    {
+        self.wanted.sort_unstable_by_key(|w| w.key);
+        let same = |(a, b): (&Watched<K, S>, &Watched<K, S>)| {
+            (a.key, a.fd, a.read, a.write) == (b.key, b.fd, b.read, b.write) && a.sources == b.sources
+        };
+        self.wanted.len() == self.watched.len() && self.wanted.iter().zip(&self.watched).all(same)
     }
 
     /// Tells epoll what changed since the last wait. Returns whether it refused something.
@@ -268,5 +297,33 @@ mod tests {
         poller.watch(0, a.as_fd(), true, false, ("read", Some("write")));
         poller.wait(Some(Duration::ZERO), &mut happened).unwrap();
         assert_eq!(happened, ["read"]);
+    }
+
+    #[test]
+    fn waiting_again_watches_what_was_watched() {
+        let mut poller: Poller<u32, &str> = Poller::new().unwrap();
+        let (a, mut a_peer) = UnixStream::pair().unwrap();
+        let (b, _b_peer) = UnixStream::pair().unwrap();
+        assert!(wait(&mut poller, &[(0, &a, true, false), (1, &b, false, true)]) == ["b"]);
+        let mut happened = Vec::new();
+        poller.wait_again(Some(Duration::ZERO), &mut happened).unwrap();
+        assert_eq!(happened, ["b"], "still for writing");
+        a_peer.write_all(b"x").unwrap();
+        happened.clear();
+        poller.wait_again(Some(Duration::ZERO), &mut happened).unwrap();
+        happened.sort_unstable();
+        assert_eq!(happened, ["a", "b"]);
+        // The same once more is the same, in any order; anything else is not.
+        for (key, socket, read, write) in [(1, &b, false, true), (0, &a, true, false)] {
+            poller.watch(key, socket.as_fd(), read, write, (["a", "b"][key as usize], None));
+        }
+        assert!(poller.watches_the_same());
+        poller.wait(Some(Duration::ZERO), &mut Vec::new()).unwrap();
+        poller.watch(0, a.as_fd(), true, false, ("a", None));
+        poller.watch(1, b.as_fd(), true, true, ("b", None));
+        assert!(!poller.watches_the_same());
+        poller.wait(Some(Duration::ZERO), &mut Vec::new()).unwrap();
+        poller.watch(0, a.as_fd(), true, false, ("a", None));
+        assert!(!poller.watches_the_same());
     }
 }

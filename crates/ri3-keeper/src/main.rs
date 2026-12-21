@@ -67,8 +67,16 @@ struct Session {
     sandboxes: Vec<Sandboxed>,
     last_sandbox: u64,
     poller: Poller<Key, Source>,
+    /// What `watch` tells the poller may have changed since the last wait: a descriptor came or went, or what it is
+    /// watched for or what it means. Most turns pass messages of a client or two, which change nothing of that, and
+    /// wait for what epoll has already ([`Poller::wait_again`]); debug builds check that (see `turn`).
+    watch_changed: bool,
+    /// Some client has a deadline (`restoring`, `abandoned`), else only the supervisor may have one.
+    client_deadlines: bool,
     /// What happened in this turn; kept for the next one's.
     happened: Vec<Source>,
+    /// The clients of this turn; kept for the next one's.
+    client_ids: Vec<u64>,
 }
 
 /// A sandbox's socket the keeper listens on.
@@ -132,7 +140,10 @@ fn run(arguments: Vec<OsString>) -> Result<ExitCode, String> {
         sandboxes: Vec::new(),
         last_sandbox: 0,
         poller,
+        watch_changed: true,
+        client_deadlines: false,
         happened: Vec::new(),
+        client_ids: Vec::new(),
     };
     loop {
         if let Some(code) = session.turn()? {
@@ -203,11 +214,21 @@ enum Part {
 impl Session {
     /// Waits for something to happen and handles it. Returns the exit code at the end.
     fn turn(&mut self) -> Result<Option<ExitCode>, String> {
+        debug_assert!(self.client_deadlines || !self.has_client_deadlines(), "a client's deadline is not looked at");
         let timeout = self.deadline().map(|at| at.saturating_duration_since(Instant::now()));
-        self.watch();
         let mut happened = std::mem::take(&mut self.happened);
         happened.clear();
-        self.poller.wait(timeout, &mut happened).map_err(|err| format!("epoll: {err}"))?;
+        let unchanged = !std::mem::take(&mut self.watch_changed) && !self.poller.is_stale();
+        let waited = if unchanged && !cfg!(debug_assertions) {
+            self.poller.wait_again(timeout, &mut happened)
+        } else {
+            self.watch();
+            // A turn that changes what is watched without saying so leaves a client (or ri3) unheard: the tests run
+            // debug builds, which look.
+            debug_assert!(!unchanged || self.poller.watches_the_same(), "what the keeper watches changed unnoticed");
+            self.poller.wait(timeout, &mut happened)
+        };
+        waited.map_err(|err| format!("epoll: {err}"))?;
         let result = self.handle(&happened);
         self.happened = happened;
         result
@@ -275,74 +296,122 @@ impl Session {
 
     /// Handles what happened.
     fn handle(&mut self, happened: &[Source]) -> Result<Option<ExitCode>, String> {
-        // Clients first: what ri3 told them before it ended still counts.
-        let mut ids: Vec<u64> =
-            happened.iter().filter_map(|s| if let Source::App(id) | Source::Server(id) = s { Some(*id) } else { None }).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        for id in ids {
-            let (client, server) = (happened.contains(&Source::App(id)), happened.contains(&Source::Server(id)));
-            self.with_client(id, |c| c.transfer(client, server));
-            let made = self.clients.get_mut(&id).map(|c| std::mem::take(&mut c.connection.sandboxes)).unwrap_or_default();
-            for listener in made {
-                self.last_sandbox += 1;
-                self.sandboxes.extend(Sandboxed::new(self.last_sandbox, listener));
+        // Clients first: what ri3 told them before it ended still counts. Mostly one client's messages either way.
+        let mut has_other = false;
+        match happened {
+            [Source::App(id)] => self.handle_client(*id, true, false),
+            [Source::Server(id)] => self.handle_client(*id, false, true),
+            [Source::App(a), Source::Server(b)] if a == b => self.handle_client(*a, true, true),
+            [Source::Server(a), Source::App(b)] if a == b => self.handle_client(*a, true, true),
+            _ => {
+                let mut ids = std::mem::take(&mut self.client_ids);
+                ids.clear();
+                for s in happened {
+                    match *s {
+                        Source::App(id) | Source::Server(id) => ids.push(id),
+                        _ => has_other = true,
+                    }
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                for &id in &ids {
+                    let (client, server) = (happened.contains(&Source::App(id)), happened.contains(&Source::Server(id)));
+                    self.handle_client(id, client, server);
+                }
+                self.client_ids = ids;
             }
         }
-        if happened.contains(&Source::Seat) {
-            self.seat_news();
-        }
-        if happened.contains(&Source::SeatRequest) {
-            self.seat_request();
-        }
-        if happened.contains(&Source::ControlRoom)
-            && let Some(running) = &mut self.supervisor.running
-        {
-            running.flush();
-        }
-        if happened.contains(&Source::NextControlRoom)
-            && let Some(next) = &mut self.supervisor.next
-        {
-            next.flush();
-        }
-        if happened.contains(&Source::Control) {
-            self.control();
-        }
-        self.x11_events(happened);
-        if happened.contains(&Source::Listener)
-            && let Some((socket, pid)) = self.listener.accept()
-        {
-            self.last_id += 1;
-            self.clients.insert(self.last_id, Client::new(self.last_id, pid, socket));
-            if self.ready {
-                self.introduce(self.last_id);
+        // Anything else may change what is watched.
+        if has_other {
+            self.watch_changed = true;
+            if happened.contains(&Source::Seat) {
+                self.seat_news();
             }
-        }
-        self.sandbox_events(happened);
-        if happened.contains(&Source::Ended)
-            && let Some(code) = self.compositor_ended()?
-        {
-            return Ok(Some(code));
-        }
-        if happened.contains(&Source::NextControl) {
-            self.next_control();
-        }
-        if happened.contains(&Source::NextEnded) {
-            self.supervisor.next_ended()?;
-        }
-        if happened.contains(&Source::Child) && let Some(fd) = &self.child_events {
-            let _ = rustix::io::read(fd, &mut [0; size_of::<libc::signalfd_siginfo>()]);
-            if let Some(running) = &mut self.supervisor.running {
-                running.check_stop();
+            if happened.contains(&Source::SeatRequest) {
+                self.seat_request();
             }
+            if happened.contains(&Source::ControlRoom)
+                && let Some(running) = &mut self.supervisor.running
+            {
+                running.flush();
+            }
+            if happened.contains(&Source::NextControlRoom)
+                && let Some(next) = &mut self.supervisor.next
+            {
+                next.flush();
+            }
+            if happened.contains(&Source::Control) {
+                self.control();
+            }
+            self.x11_events(happened);
+            if happened.contains(&Source::Listener)
+                && let Some((socket, pid)) = self.listener.accept()
+            {
+                self.last_id += 1;
+                self.clients.insert(self.last_id, Client::new(self.last_id, pid, socket));
+                if self.ready {
+                    self.introduce(self.last_id);
+                }
+            }
+            self.sandbox_events(happened);
+            if happened.contains(&Source::Ended)
+                && let Some(code) = self.compositor_ended()?
+            {
+                return Ok(Some(code));
+            }
+            if happened.contains(&Source::NextControl) {
+                self.next_control();
+            }
+            if happened.contains(&Source::NextEnded) {
+                self.supervisor.next_ended()?;
+            }
+            if happened.contains(&Source::Child) && let Some(fd) = &self.child_events {
+                let _ = rustix::io::read(fd, &mut [0; size_of::<libc::signalfd_siginfo>()]);
+                if let Some(running) = &mut self.supervisor.running {
+                    running.check_stop();
+                }
+            }
+            self.client_deadlines = self.has_client_deadlines();
         }
         self.check_deadlines();
         self.connect_window_manager();
         if self.restoring && self.ready && self.clients.values().all(|c| c.restoring.is_none()) {
             self.restoring = false;
+            self.watch_changed = true;
             self.supervisor.tell(&ToCompositor::Restored, None);
         }
         Ok(None)
+    }
+
+    /// Moves a client's messages. What the keeper watches changes only if its sockets come or go, or what they are
+    /// watched for, or the client makes a sandbox.
+    fn handle_client(&mut self, id: u64, app: bool, server: bool) {
+        let watched = |c: &Client| (c.interest(), c.server.is_some(), c.links);
+        let waits = |c: &Client| c.restoring.is_some() || c.abandoned.is_some();
+        let before = self.clients.get(&id).map(|c| (watched(c), waits(c)));
+        self.with_client(id, |c| c.transfer(app, server));
+        let Some(client) = self.clients.get_mut(&id) else {
+            // It is gone.
+            self.watch_changed = true;
+            self.client_deadlines = self.has_client_deadlines();
+            return;
+        };
+        let (now_watched, now_waits) = (watched(client), waits(client));
+        let made = std::mem::take(&mut client.connection.sandboxes);
+        self.watch_changed |= before.is_none_or(|(watched, _)| watched != now_watched) || !made.is_empty();
+        for listener in made {
+            self.last_sandbox += 1;
+            self.sandboxes.extend(Sandboxed::new(self.last_sandbox, listener));
+        }
+        if now_waits {
+            self.client_deadlines = true;
+        } else if before.is_some_and(|(_, waited)| waited) {
+            self.client_deadlines = self.has_client_deadlines();
+        }
+    }
+
+    fn has_client_deadlines(&self) -> bool {
+        self.clients.values().any(|c| c.restoring.is_some() || c.abandoned.is_some())
     }
 
     /// Apps that connect through sandboxes' sockets, and sockets that are closed.
@@ -535,6 +604,7 @@ impl Session {
         if !connected || !self.ready {
             return;
         }
+        self.watch_changed = true;
         match x11.connect_manager() {
             Ok(end) => self.supervisor.tell(&ToCompositor::WindowManager, Some(&end)),
             Err(err) => {
@@ -573,33 +643,49 @@ impl Session {
     }
 
     fn deadline(&self) -> Option<Instant> {
+        let supervisor = self.supervisor.deadline();
+        if !self.client_deadlines {
+            return supervisor;
+        }
         let clients = self.clients.values().flat_map(|c| {
             [c.restoring.map(|since| since + SIZES), c.abandoned.filter(|_| self.ready).map(|since| since + ABANDONED)]
         });
-        clients.flatten().chain(self.supervisor.deadline()).min()
+        clients.flatten().chain(supervisor).min()
     }
 
     fn check_deadlines(&mut self) {
-        let now = Instant::now();
-        let is_over = |since: Option<Instant>, limit: Duration| since.is_some_and(|since| now >= since + limit);
-        let ready = self.ready;
-        let due = |c: &&Client| is_over(c.restoring, SIZES) || (ready && is_over(c.abandoned, ABANDONED));
-        for id in self.clients.values().filter(due).map(|c| c.id).collect::<Vec<_>>() {
-            let client = &self.clients[&id];
-            if is_over(client.restoring, SIZES) {
-                self.with_client(id, Client::stop_waiting);
-                if let Some(client) = self.clients.get(&id).filter(|c| c.connection.late() > 0) {
-                    let (late, pid) = (client.connection.late(), client.pid);
-                    log(&format!("client {id} (pid {pid}): ri3 gave {late} of its windows no size within {SIZES:?} of the restart, they are shown once it does"));
-                }
-            } else if self.ready && is_over(client.abandoned, ABANDONED) {
-                // ri3 goes on without this client.
-                self.clients.remove(&id);
-            }
+        if !self.client_deadlines && self.supervisor.deadline().is_none() {
+            return;
         }
-        self.supervisor.check_deadline(now);
-        if self.supervisor.take_hung() {
-            self.end_stuck_xwayland();
+        let now = Instant::now();
+        if self.client_deadlines {
+            let is_over = |since: Option<Instant>, limit: Duration| since.is_some_and(|since| now >= since + limit);
+            let ready = self.ready;
+            let due = |c: &&Client| is_over(c.restoring, SIZES) || (ready && is_over(c.abandoned, ABANDONED));
+            let due: Vec<u64> = self.clients.values().filter(due).map(|c| c.id).collect();
+            self.watch_changed |= !due.is_empty();
+            for id in due {
+                let client = &self.clients[&id];
+                if is_over(client.restoring, SIZES) {
+                    self.with_client(id, Client::stop_waiting);
+                    if let Some(client) = self.clients.get(&id).filter(|c| c.connection.late() > 0) {
+                        let (late, pid) = (client.connection.late(), client.pid);
+                        log(&format!("client {id} (pid {pid}): ri3 gave {late} of its windows no size within {SIZES:?} of the restart, they are shown once it does"));
+                    }
+                } else if self.ready && is_over(client.abandoned, ABANDONED) {
+                    // ri3 goes on without this client.
+                    self.clients.remove(&id);
+                }
+            }
+            self.client_deadlines = self.has_client_deadlines();
+        }
+        // The supervisor may ping ri3 or end it.
+        if self.supervisor.deadline().is_some_and(|at| now >= at) {
+            self.watch_changed = true;
+            self.supervisor.check_deadline(now);
+            if self.supervisor.take_hung() {
+                self.end_stuck_xwayland();
+            }
         }
     }
 
