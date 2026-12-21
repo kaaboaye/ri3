@@ -37,6 +37,9 @@ rustix = { version = "1", features = ["fs", "mm", "net", "rand", "time"] }
 futures-channel = "0.3"
 futures-core = "0.3"
 zbus = { version = "6", default-features = false, features = ["default-rt", "service", "proxy", "tracing"] }
+# Maps looked up for every element of every frame (decorations): several times faster than SipHash, still seeded at
+# random. smithay hashes its element ids with it too.
+foldhash = "0.2"
 
 # DRM connector scanning and EDID (make, model, serial) for the udev backend; same revision as smithay.
 [dependencies.smithay-drm-extras]

@@ -1913,6 +1913,7 @@ name = "ri3"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "foldhash",
  "futures-channel",
  "futures-core",
  "hmac",

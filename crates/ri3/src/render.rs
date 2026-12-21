@@ -113,7 +113,7 @@ const MAX_CACHED_DECOS: usize = 512;
 
 #[derive(Default)]
 pub struct Decorations {
-    buffers: HashMap<DecoKey, (SolidColorBuffer, u64)>,
+    buffers: HashMap<DecoKey, (SolidColorBuffer, u64), foldhash::fast::RandomState>,
     frame: u64,
 }
 
