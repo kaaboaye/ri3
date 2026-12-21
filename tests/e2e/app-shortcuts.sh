@@ -54,6 +54,9 @@ unseen() { tail -n "+$(($(cat "$work/$1.seen" 2>/dev/null || echo 0) + 1))" "$wo
 heard_release() { wait_for "unseen $1 | grep -q '^released'"; }
 hold() { wtype -P "$1" -s "$2" -p "$1"; } # key milliseconds
 typed() { tr '\n' ' ' <"$work/keys"; : >"$work/keys"; }
+# What the window got, once the release of KEY is among it: the test client writes the keys down as they come, after
+# wtype ended (read at once, a full run on the GPU found only the press).
+typed_up() { wait_for "grep -qx 'up $1' $work/keys"; typed; } # key
 
 # ri3-session starts the ri3 this script comes from.
 session=$$
@@ -166,7 +169,7 @@ wtype -M logo -k Pause -m logo
 check "and they work" "$(heard talk)" "pressed talk, released talk"
 typed >/dev/null
 hold Scroll_Lock 50
-check "the old one is the window's again" "$(typed)" "key Scroll_Lock up Scroll_Lock "
+check "the old one is the window's again" "$(typed_up Scroll_Lock)" "key Scroll_Lock up Scroll_Lock "
 app second org.ri3.Talk "talk=Talk while held=Scroll_Lock" "note=New note"
 ready second
 check "known shortcuts need no question" "$(head -n1 "$work/second")" "bound talk [Super+Pause] Talk while held"
@@ -219,7 +222,7 @@ wait_for "! kill -0 $portal" || fail "xdg-desktop-portal $portal did not end"
 sleep 0.5
 typed >/dev/null
 hold Scroll_Lock 50
-check "without the portal service the key is the window's" "$(typed)" "key Scroll_Lock up Scroll_Lock "
+check "without the portal service the key is the window's" "$(typed_up Scroll_Lock)" "key Scroll_Lock up Scroll_Lock "
 $PORTAL >>"$E/app-shortcuts-xdp.log" 2>&1 &
 gdbus wait --session --timeout 10 org.freedesktop.portal.Desktop
 app again org.ri3.Talk "talk=Talk while held"
