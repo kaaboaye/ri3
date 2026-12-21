@@ -27,6 +27,11 @@
 //!                                                  says it showed the last (`wl_surface.frame`, as GTK does), into
 //!                                                  its last buffer if it got it back by then (`wl_buffer.release`):
 //!                                                  prints `reused`, or `held` and takes a new one
+//!     protocols_client video TITLE FPS N           a window that plays N pictures at FPS as mpv does with `wlshm`: each
+//!                                                  a gradient that moves, in a free buffer of its own
+//!                                                  (`wl_buffer.release`), all damaged, with a
+//!                                                  frame callback (the next waits for it) and presentation feedback, and
+//!                                                  says it shows video (`content-type`); prints `played N in MS ms`
 //!     protocols_client gamma OUTPUT warm|linear|bad   takes the gamma control of an output (`wlr-gamma-control`),
 //!                                                  prints `size N` and sets a warm, linear or wrongly sized table
 //!                                                  (`set`), or prints `failed`; stays until killed
@@ -100,6 +105,7 @@ use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gestures_v1::ZwpPointerGesturesV1,
 };
 use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
+use wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation;
 use wayland_protocols::wp::security_context::v1::client::wp_security_context_manager_v1::WpSecurityContextManagerV1;
 use wayland_protocols::wp::tablet::zv2::client::{
     zwp_tablet_manager_v2::ZwpTabletManagerV2,
@@ -161,6 +167,21 @@ struct App {
     reuse_buffer: Option<smithay_client_toolkit::shm::slot::Buffer>,
     workspaces: Workspaces,
     record: Record,
+    video: Option<Video>,
+}
+
+/// What `video` plays.
+struct Video {
+    presentation: WpPresentation,
+    interval: Duration,
+    left: u32,
+    played: u32,
+    size: (i32, i32),
+    buffers: Vec<smithay_client_toolkit::shm::slot::Buffer>,
+    /// A frame callback is outstanding; a picture that is due meanwhile waits for it.
+    waiting: bool,
+    due: bool,
+    began: Option<std::time::Instant>,
 }
 
 /// What `record` knows.
@@ -221,6 +242,7 @@ fn main() {
         reuse_buffer: None,
         workspaces: Workspaces::default(),
         record: Record::default(),
+        video: None,
     };
     event_loop.dispatch(Duration::from_millis(200), &mut app).expect("dispatch");
     conn.roundtrip().expect("roundtrip");
@@ -341,6 +363,25 @@ fn main() {
             let window = app.new_window(&globals, &qh, &arg(1));
             let pictures = arg(2).parse().unwrap_or_else(|_| usage());
             app.reuse_left = Some(pictures);
+            app.show(window);
+        }
+        Some("video") => {
+            let window = app.new_window(&globals, &qh, &arg(1));
+            let fps: f64 = arg(2).parse().unwrap_or_else(|_| usage());
+            let pictures = arg(3).parse().unwrap_or_else(|_| usage());
+            let manager: WpContentTypeManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("wp_content_type_manager_v1");
+            manager.get_surface_content_type(window.wl_surface(), &qh, Noop).set_content_type(wp_content_type_v1::Type::Video);
+            app.video = Some(Video {
+                presentation: globals.bind(&qh, 1..=2, Noop).expect("wp_presentation"),
+                interval: Duration::from_secs_f64(1.0 / fps),
+                left: pictures,
+                played: 0,
+                size: (0, 0),
+                buffers: Vec::new(),
+                waiting: false,
+                due: false,
+                began: None,
+            });
             app.show(window);
         }
         Some("gamma") => {
@@ -514,6 +555,51 @@ impl App {
         surface.damage_buffer(0, 0, w, h);
         surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
         surface.commit();
+    }
+
+    /// `video`: the next picture, if its frame callback came, else once it comes.
+    fn play(&mut self, qh: &QueueHandle<App>) {
+        let (Some(window), Some(video)) = (&self.window, self.video.as_mut()) else { return };
+        if video.waiting {
+            video.due = true;
+            return;
+        }
+        if video.left == 0 {
+            let took = video.began.map_or(0, |began| began.elapsed().as_millis());
+            say(&format!("played {} in {took} ms", video.played));
+            self.exit = true;
+            return;
+        }
+        let surface = window.wl_surface().clone();
+        let (w, h) = video.size;
+        let pool = self.pool.get_or_insert_with(|| SlotPool::new((w * h * 4 * 2) as usize, &self.shm).expect("pool"));
+        let index = match video.buffers.iter().position(|buffer| buffer.canvas(pool).is_some()) {
+            Some(index) => index,
+            None => {
+                video.buffers.push(pool.create_buffer(w, h, w * 4, wl_shm::Format::Xrgb8888).expect("buffer").0);
+                video.buffers.len() - 1
+            }
+        };
+        // Every pixel a little different, as in a video: a gradient that moves.
+        self.color = self.color.wrapping_add(0x00_03_05_07);
+        let buffer = &video.buffers[index];
+        let canvas = buffer.canvas(pool).expect("a free buffer");
+        for (y, row) in canvas.chunks_exact_mut(w as usize * 4).enumerate() {
+            let shade = self.color.wrapping_add((y as u32) << 8);
+            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                pixel.copy_from_slice(&(shade.wrapping_add(x as u32 * 0x01_00_01) | 0xff_00_00_00).to_le_bytes());
+            }
+        }
+        buffer.attach_to(&surface).expect("attach");
+        surface.damage_buffer(0, 0, w, h);
+        surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
+        video.presentation.feedback(&surface, qh, Noop);
+        surface.commit();
+        video.waiting = true;
+        video.due = false;
+        video.left -= 1;
+        video.played += 1;
+        video.began.get_or_insert_with(std::time::Instant::now);
     }
 
     /// `timed`: the second picture, for a moment later, with a frame callback that tells when it was drawn.
@@ -985,6 +1071,22 @@ impl WindowHandler for App {
         if self.damage.is_some() {
             return;
         }
+        if let Some(video) = self.video.as_mut() {
+            if video.size == (0, 0) {
+                video.size = (w as i32, h as i32);
+                let interval = video.interval;
+                let ticks = Timer::from_duration(interval);
+                let handle = qh.clone();
+                self.loop_handle
+                    .insert_source(ticks, move |_, _, app| {
+                        app.play(&handle);
+                        TimeoutAction::ToDuration(interval)
+                    })
+                    .expect("timer");
+                self.play(qh);
+            }
+            return;
+        }
         if self.reuse_left.is_some() {
             // Its first picture, then one at each frame callback.
             if self.reuse_buffer.is_none() {
@@ -1056,6 +1158,13 @@ impl CompositorHandler for App {
         }
         if self.damage.is_some_and(|(_, _, step)| (1..3).contains(&step)) {
             self.draw_damage(qh);
+            return;
+        }
+        if let Some(video) = self.video.as_mut() {
+            video.waiting = false;
+            if video.due {
+                self.play(qh);
+            }
             return;
         }
         if let Some(left) = self.reuse_left.as_mut() {
