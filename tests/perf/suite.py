@@ -94,7 +94,7 @@ MPV = "mpv --no-config --really-quiet --loop=inf --no-audio --hwdec=no --no-osc 
 WM = {"ri3": ["ri3", "ri3-session", "Xwayland"], "i3": ["Xorg", "i3"]}
 BAR = {"ri3": ["ri3-bar"], "i3": ["i3bar"]}
 CLIENTS = ["xfce4-terminal", "chromium", "mpv", "i3status", "yes", "screencast_client", "ffmpeg", "pipewire",
-           "wireplumber", "xdg-desktop-portal"]
+           "wireplumber", "xdg-desktop-portal", "xterm"]
 # What a unit of work may cost ri3's side (ms of its own CPU time, without the software renderer), for the budgets of
 # the workloads; why these: README.md, "Budgets".
 EVENT_MS = 0.05         # a pointer event, handed to the window under the pointer
@@ -213,6 +213,14 @@ def workloads(width, height):
         Workload("video-fullscreen", "the same video fullscreen", "6", at(width // 4, height // 2),
                  prepare="video_fullscreen", finish="video_stop", warmup=2.5,
                  budget=video(screen)),
+        Workload("pointer-x11-1000", "the mouse moves within an X11 terminal (xterm), 1000 Hz", "11", circle(*middle),
+                 quick=True, prepare="xterm_open", finish="xterm_close", budget=moving(1000)),
+        Workload("typing-x11", "typing into an X11 terminal (xterm), 10 characters a second", "11",
+                 {"kind": "type", "hz": 10, "text": "the quick brown fox jumps over the lazy dog\n", "at": middle},
+                 quick=True, prepare="xterm_open", finish="xterm_close", budget={**keys, "redrawn_mpx": 1}),
+        Workload("video-x11-window", "a video of 30 frames a second in an X11 window (mpv --vo=x11)", "6",
+                 at(width // 4, height // 2), prepare="video_x11_window", finish="video_stop", warmup=2.5,
+                 budget=video(screen / 2)),
         Workload("many-idle", "fifty windows on several workspaces, nothing happens", "8", at(*middle),
                  prepare="many_windows", budget=still, still=True),
         Workload("many-switch", "switching between workspaces of 15 windows each by key, 10 times a second", "8",
@@ -299,6 +307,7 @@ class Desktop:
     def __init__(self, guest, monitors):
         self.guest, self.monitors = guest, monitors
         self.video = False
+        self.xterm = False
 
     def msg(self, command):
         return json.loads(self.guest.sh(f"{self.msg_prefix} {command}"))
@@ -376,10 +385,29 @@ class Desktop:
         self.open(MPV.format(vo=self.vo, extra="--fs"))
         self.video = True
 
+    def video_x11_window(self):
+        self.command("workspace 6")
+        self.open(MPV.format(vo="x11", extra=""))
+        self.video = True
+
     def video_stop(self):
         self.guest.sh("pkill -x mpv; true")
         self.guest.wait("mpv to close", lambda: not self.guest.sh("pgrep -x mpv || true"))
         self.video = False
+
+    def xterm_open(self):
+        self.command("workspace 11")
+        if self.xterm:
+            return
+        self.open("xterm +bc -e cat")
+        self.xterm = True
+
+    def xterm_close(self):
+        if not self.xterm:
+            return
+        self.guest.sh("pkill -u dev -x xterm; true")
+        self.guest.wait("xterm to close", lambda: not self.guest.sh("pgrep -u dev -x xterm || true"))
+        self.xterm = False
 
     def many_windows(self):
         """Fifteen terminals on each of the workspaces 8, 9 and 10, once."""
@@ -422,7 +450,7 @@ class Ri3(Desktop):
     def stop(self):
         self.vm.key("ctrl-alt-backspace")
         self.guest.wait("ri3 to exit", lambda: self.guest.sh("cat /tmp/exit 2>/dev/null || true"))
-        self.guest.sh(f"pkill -u dev -x {TERMINAL}; pkill -u dev -x chromium; pkill -u dev -x mpv; true")
+        self.guest.sh(f"pkill -u dev -x {TERMINAL}; pkill -u dev -x chromium; pkill -u dev -x mpv; pkill -u dev -x xterm; true")
         time.sleep(1)
 
 
@@ -478,7 +506,7 @@ class I3(Desktop):
 
     def stop(self):
         self.guest.sh(f"{self.msg_prefix} exit >/dev/null 2>&1; sleep 0.5; pkill -x Xorg; pkill -u dev -x {TERMINAL};"
-                      " pkill -u dev -x chromium; pkill -u dev -x mpv; true", root=True)
+                      " pkill -u dev -x chromium; pkill -u dev -x mpv; pkill -u dev -x xterm; true", root=True)
         self.guest.wait("the console", lambda: self.guest.sh("fgconsole", root=True) == "1")
         time.sleep(1)
 
@@ -513,6 +541,8 @@ def measure(desktop, workload, seconds, runs, perf):
         except (ValueError, IndexError):
             raise Failed(f"the probe said: {output[-1000:]} {guest.sh('cat /tmp/probe.err', root=True)[-1000:]}")
         for comm in plan["profile"] or ():
+            if not any(comm in w["processes"] for w in numbers):
+                continue
             # By library, by function alone and with what it calls (inclusive), of the main thread.
             report = guest.sh(f"cd /tmp; p='perf report -i suite-perf.data --stdio --comm {comm} -g none"
                               " --percentage relative';"
@@ -688,7 +718,7 @@ WORKLOADS_BY_NAME = {}
 # --profile: the workloads whose window manager's main processes are sampled, and which processes (the first one's
 # report is named after the desktop, the others' after themselves).
 PROFILE = {}
-PROFILED = {"ri3": ["ri3", "ri3-session"], "i3": ["Xorg"]}
+PROFILED = {"ri3": ["ri3", "ri3-session", "Xwayland"], "i3": ["Xorg"]}
 # --trace: the workloads whose window manager and bar are traced, and which processes.
 TRACE = {}
 TRACED = {"ri3": ["ri3", "ri3-session", "Xwayland", "ri3-bar"], "i3": ["Xorg", "i3", "i3bar"]}
