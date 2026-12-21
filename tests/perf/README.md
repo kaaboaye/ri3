@@ -371,6 +371,9 @@ processor and sends ordinary buffers). Workspace 1 has a terminal, 2 a long page
 | `switch-workspaces` | Mod4+3 and Mod4+1 in turn, 10 times a second | yes |
 | `switch-focus` | Mod4+k four times, Mod4+j four times, 10 a second | |
 | `video-window`, `video-fullscreen` | mpv plays a video of 30 frames a second in half of the monitor (next to a terminal) and fullscreen; `wlshm` on ri3, `x11` (XShm) on X, both scaled by mpv on the processor | |
+| `pointer-x11-1000` | the mouse moves in circles within an X11 terminal (`xterm`), 1000 Hz (through Xwayland on ri3) | yes |
+| `typing-x11` | 10 characters a second into `xterm` (X11; only the character cell is damaged) | yes |
+| `video-x11-window` | mpv plays the 30 fps video in an X11 window (`--vo=x11` on both sides, through Xwayland on ri3) | |
 | `many-idle`, `many-switch` | 45 more terminals on workspaces 8, 9 and 10; nothing happens, then switching between those three | |
 | `dual-idle`, `dual-pointer` | two monitors side by side; nothing happens, then the mouse sweeps across both and their windows | |
 
@@ -514,6 +517,9 @@ before); the rest within the noise:
 | switch-focus | 49.0 | 394 | 238 | 73.9 | 224 | 20.2 | 20.2 | 16.6 | 158 \| 136 |
 | video-window | 58.8 | 516 | 308 | 27.5 | 60.6 | 30.2 | 30.2 | 29.9 | 233 \| 250 |
 | video-fullscreen | 80.7 | 914 | 315 | 51.4 | 64.6 | 30.0 | 30.0 | 62.2 | 325 \| 572 |
+| pointer-x11-1000 | 91.3 | 0.2 | 3131 | 66.8 | 3008 | 60.0 | 0.2 | 0.0 | 2.0 \| 1.9 |
+| typing-x11 | 16.3 | 4.7 | 144 | 3.1 | 50.2 | 10.1 | 10.1 | 0.0 | 2.6 \| 2.9 |
+| video-x11-window | 108 | 524 | 266 | 27.2 | 60.2 | 30.2 | 30.2 | 29.8 | 255 \| 266 |
 | many-idle | 0.3 | 0.4 | 1.1 | 0.0 | 0.3 | 0.2 | 0.2 | 0.0 | 0.3 \| 0.4 |
 | many-switch | 66.7 | 638 | 170 | 225 | 1008 | 20.2 | 20.2 | 41.4 | 58.0 \| 114 |
 | dual-idle | 0.2 | 0.3 | 2.1 | 0.1 | 0.3 | 0.4 | 0.4 | 0.0 | 0.8 \| 1.0 |
@@ -558,6 +564,18 @@ Where ri3 does more than it should (the baseline's `known`):
   background color of each picture was found by comparing its 81 samples with each other, `space.refresh()` ran after
   every request and vblank, and every frame looked through all surfaces for fifo barriers (pairs in the VM: 61.5 → 59.7
   ms a second, its main thread 53.4 → 51.3).
+- X11 apps through Xwayland (`pointer-x11-1000`, `typing-x11`, `video-x11-window`): every input event and frame crosses
+  three WM-side processes (`ri3`, `ri3-session` and `Xwayland`) instead of `Xorg` and `i3`. In `pointer-x11-1000` each
+  1000 Hz motion wakes all three (3000/s + 60 cursor plane frames, ~91 vs ~67 ms/s on Xorg+i3). In `typing-x11` xterm
+  only damages the character cell (0.0 Mpx/s), so the remaining ~16 ms/s (vs Xorg's 3.1) is the per-frame DRM atomic
+  commit (vkms vmap), Mesa/llvmpipe setup and watchdog timer re-arm at 10 Hz. In `video-x11-window` without glamor,
+  Xwayland spends 88 % of its ~50 ms/s in `pixman_blt` copying XShm into `wl_shm` before ri3 (~54 ms/s) uploads it into
+  a texture (two CPU copies per frame vs Xorg's one straight to the framebuffer). On 2026-12-21 (paired 3 rounds ABBA+AB),
+  resolving `X11Surface` lazily in `DndFocus` instead of per pointer motion (`pointer-x11-1000` 94.1 → 90.1 ms/s),
+  compact `Debug` on `KeyboardFocusTarget` so smithay's `send_keymap` span no longer dumps `X11Surface` on every key
+  (`typing-x11` 18.2 → 17.1 ms/s), and deferring `wl_buffer.release` to `render::push_window` for visible X11 windows
+  with a pending frame callback (coalescing release with `wl_callback.done` in one `sendto`: `typing-x11` 165 → 147
+  wakeups/s, `video-x11-window` 337 → 282 wakeups/s and 111.7 → 108.1 ms/s).
 
 Where nothing happens (`idle`, `many-idle`), ri3 and ri3-session wake 0.8 to 1.6 times a second, with two monitors
 (`dual-idle`, still in `known`) 1.4 to 2.8, where Xorg wakes 0.2 to 0.4 and i3 not at all (`--trace idle` shows each
