@@ -28,7 +28,11 @@ run() { # name outputs config [ri3 options…]
     names="$names $name"
     (
         export XDG_RUNTIME_DIR="/tmp/ri3-e2e/$name"
-        mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+        # What ri3 keeps is the scenario's own too. An agent session's Chromium profile is in there, by the session's
+        # name (agent-mcp4 and agent-mcp4-scaled both call theirs agent-mcp4): with one profile, a Chromium gives its
+        # page to the one that already runs, in the other scenario's session.
+        export XDG_STATE_HOME="/tmp/ri3-e2e/state/$name"
+        mkdir -p -m 700 "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME"
         timeout 180 $wrapper "target/debug/${RI3_E2E_PROGRAM:-ri3}" --backend "${RI3_E2E_BACKEND:-headless}" --headless-outputs "$outputs" -c "/src/tests/e2e/$config" \
             --exec "/src/tests/e2e/$name.sh" "$@" >"$out/$name" 2>"target/e2e/$name.log" </dev/null
         echo "ri3 exited with $?" >>"$out/$name"
@@ -91,7 +95,7 @@ wrapper=""
 run keymap 1280x720 input.config
 run drag 1280x720,1280x720 drag.config $(agent drag)
 run toplevel-drag 1280x720 test.config $(agent toplevel-drag)
-RI3_E2E_PROGRAM=ri3-session XDG_STATE_HOME=/tmp/ri3-e2e/session-management-state run session-management 1280x720 test.config
+RI3_E2E_PROGRAM=ri3-session run session-management 1280x720 test.config
 run shortcuts 1280x720 shortcuts.config $(agent shortcuts)
 run mouse 1280x720 mouse.config $(agent mouse)
 printf '# a comment\nfrobnicate everything\n' >target/e2e/nagbar-extra.config

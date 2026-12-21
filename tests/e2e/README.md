@@ -28,7 +28,8 @@ Scripts check themselves (`ok`/`FAIL` lines) or print what happened, which is co
 an intended change, copy the new output from `target/e2e/out/NAME`. Screenshots and logs land in `target/e2e/`.
 
 run-all.sh runs the scenarios side by side in one container, each with its own `XDG_RUNTIME_DIR`
-(`/tmp/ri3-e2e/NAME`). A scenario keeps its files there or in a `mktemp` directory, and ends and deletes only what is
+(`/tmp/ri3-e2e/NAME`) and `XDG_STATE_HOME` (`/tmp/ri3-e2e/state/NAME`, where its agent sessions keep their Chromium
+profiles). A scenario keeps its files there or in a `mktemp` directory, and ends and deletes only what is
 its own: `pkill -f` and `rm /tmp/…-*` reach the others. Both made scenarios fail now and then in full runs (lock.sh
 deleted move.sh's unlock file, app-shortcuts.sh ended screencast.sh's xdg-desktop-portal).
 

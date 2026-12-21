@@ -109,7 +109,7 @@ $A launch "setsid sh -c 'trap \"\" TERM HUP; while :; do sleep 1; done' &" >/dev
 start=$(date +%s%N)
 check "stop" "$($R session stop iso | field "r['success']")" True
 echo "     took $((($(date +%s%N) - start) / 1000000)) ms" >&2
-check "Chromium ended properly" "$(grep -o '"exit_type":"[^"]*"' ~/.local/state/ri3/sessions/iso/config/chromium/Default/Preferences)" '"exit_type":"Normal"'
+check "Chromium ended properly" "$(grep -o '"exit_type":"[^"]*"' "${XDG_STATE_HOME:-$HOME/.local/state}/ri3/sessions/iso/config/chromium/Default/Preferences")" '"exit_type":"Normal"'
 check "processes left" "$(members)" 0
 rm "$XDG_RUNTIME_DIR/app/after.sock" && rmdir "$XDG_RUNTIME_DIR/app" # the user's app
 check "files left" "$(traces | diff "$work/before" -)" ""
