@@ -181,10 +181,8 @@ impl Ri3 {
             }
             return;
         }
-        for window in self.space.elements() {
-            if self.space.outputs_for_element(window).contains(output) {
-                window.send_frame(output, elapsed, now, |_, _| Some(output.clone()));
-            }
+        for window in self.space.elements_on_output(output) {
+            window.send_frame(output, elapsed, now, |_, _| Some(output.clone()));
         }
         for layer in layer_map_for_output(output).layers() {
             layer.send_frame(output, elapsed, now, |_, _| Some(output.clone()));

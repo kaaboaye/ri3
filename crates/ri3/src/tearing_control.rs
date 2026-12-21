@@ -47,7 +47,7 @@ impl Ri3 {
     pub fn tearing_window_on(&self, output: &smithay::output::Output) -> Option<smithay::backend::renderer::element::Id> {
         use smithay::wayland::seat::WaylandFocus;
         let layout = self.layouts.current();
-        self.space.elements().filter(|w| self.space.outputs_for_element(w).contains(output)).find_map(|window| {
+        self.space.elements_on_output(output).find_map(|window| {
             let place = Windows::id_of(window).and_then(|id| layout.placement(id))?;
             if !(place.fullscreen && place.visible) {
                 return None;

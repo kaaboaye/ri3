@@ -1950,12 +1950,10 @@ impl Ri3 {
         let Backend::Udev(udev) = &self.backend else { return };
         let conn = udev.devices.get(&id.node).and_then(|d| d.connectors.get(&id.crtc));
         let Some(hints) = conn.and_then(|c| c.hints.as_ref()) else { return };
-        for window in self.space.elements() {
-            if self.space.outputs_for_element(window).contains(output) {
-                window.send_dmabuf_feedback(output, |_, _| Some(output.clone()), |surface, _| {
-                    select_dmabuf_feedback(surface, states, &hints.render, &hints.scanout)
-                });
-            }
+        for window in self.space.elements_on_output(output) {
+            window.send_dmabuf_feedback(output, |_, _| Some(output.clone()), |surface, _| {
+                select_dmabuf_feedback(surface, states, &hints.render, &hints.scanout)
+            });
         }
     }
 

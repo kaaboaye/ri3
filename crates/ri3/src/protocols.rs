@@ -272,10 +272,8 @@ impl Ri3 {
         let mut feedback = OutputPresentationFeedback::new(output);
         let flags = |surface: &WlSurface, states: &_| surface_presentation_feedback_flags_from_states(surface, None, states);
         let primary = |_: &WlSurface, _: &_| Some(output.clone());
-        for window in self.space.elements() {
-            if self.space.outputs_for_element(window).contains(output) {
-                window.take_presentation_feedback(&mut feedback, primary, |s, _| flags(s, elements));
-            }
+        for window in self.space.elements_on_output(output) {
+            window.take_presentation_feedback(&mut feedback, primary, |s, _| flags(s, elements));
         }
         for layer in layer_map_for_output(output).layers() {
             layer.take_presentation_feedback(&mut feedback, primary, |s, _| flags(s, elements));
@@ -398,7 +396,7 @@ impl Ri3 {
     /// Whether a window on `output` that can be seen says it shows video or a game (`content-type`).
     pub fn shows_moving_pictures(&self, output: &Output) -> bool {
         let layout = self.layouts.current();
-        self.space.elements().filter(|w| self.space.outputs_for_element(w).contains(output)).any(|window| {
+        self.space.elements_on_output(output).any(|window| {
             let visible = Windows::id_of(window).and_then(|id| layout.placement(id)).is_some_and(|p| p.visible);
             visible
                 && window.wl_surface().is_some_and(|surface| {

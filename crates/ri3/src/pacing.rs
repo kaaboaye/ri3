@@ -92,7 +92,7 @@ impl Ri3 {
                 with_surfaces_surface_tree(lock.wl_surface(), &mut each);
             }
         } else {
-            for window in self.space.elements().filter(|w| self.space.outputs_for_element(w).contains(output)) {
+            for window in self.space.elements_on_output(output) {
                 window.with_surfaces(&mut each);
             }
             for layer in layer_map_for_output(output).layers() {
