@@ -57,6 +57,16 @@ walk(json.load(sys.stdin))
 print(" ".join(docks) if docks else "none", ws1)'
 }
 wait_dock() { for _ in $(seq 100); do docks | grep -q "$1" && return; sleep 0.1; done; }
+# Moves the pointer to X,Y of the two outputs (2304x768 together): xdotool on i3's X server, a Wayland virtual pointer
+# on ri3 (Xwayland does not move the compositor's pointer).
+point() {
+    if [ "$DISPLAY" = "$ri3_display" ]; then
+        /src/target/debug/examples/protocols_client vpointer abs "$(awk "BEGIN { print $1 * 1000 / 2304 }")" \
+            "$(awk "BEGIN { print $2 * 1000 / 768 }")" >/dev/null
+    else
+        xdotool mousemove "$1" "$2"
+    fi
+}
 
 # The same for both window managers; prints one line per answer.
 steps() {
@@ -184,6 +194,20 @@ steps() {
     wait "$dock1_pid" "$dock2_pid" 2>/dev/null
     settle
     echo "docks closed: $(docks)"
+
+    # The focus follows the pointer onto a window on the other monitor, and the current desktop with it.
+    msg 'workspace 5' >/dev/null
+    xterm -T ewmh-p -e sleep 600 &
+    wait_win ewmh-p
+    msg 'focus output right, workspace 6' >/dev/null
+    xterm -T ewmh-q -e sleep 600 &
+    wait_win ewmh-q
+    title() { xprop -id "$(active)" WM_NAME | cut -d'"' -f2; }
+    point 1380 700 && settle
+    point 100 600 && settle
+    echo "the pointer onto the first monitor: $(focused_ws), $(xprop -root _NET_CURRENT_DESKTOP), active: $(title)"
+    point 1380 700 && settle
+    echo "the pointer onto the second monitor: $(focused_ws), $(xprop -root _NET_CURRENT_DESKTOP), active: $(title)"
 }
 
 # The real i3, on a virtual X server of its own. Far from the displays the Xwaylands of other scenarios take.

@@ -416,7 +416,7 @@ impl Ri3 {
             self.start_layouts();
         }
         self.update_foreign_toplevel_focus();
-        self.update_ewmh();
+        self.update_ewmh_focus();
         self.update_ext_workspaces();
     }
 

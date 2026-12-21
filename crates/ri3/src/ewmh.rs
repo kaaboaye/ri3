@@ -183,7 +183,27 @@ fn update<T: PartialEq + Clone>(last: &mut Option<T>, now: T, write: impl FnOnce
     }
 }
 
+/// Sets `_NET_CURRENT_DESKTOP` (`atom` on `root`) to `now` where `last`, what it was set to, is another. Like i3, it keeps
+/// the last one while no desktop has the focus.
+fn update_current_desktop(conn: &RustConnection<Impatient>, root: Window, atom: u32, last: &mut Option<u32>, now: Option<u32>) {
+    if let Some(now) = now.filter(|&c| *last != Some(c)) {
+        let _ = conn.change_property32(PropMode::REPLACE, root, atom, AtomEnum::CARDINAL, &[now]);
+        *last = Some(now);
+    }
+}
+
 impl Ri3 {
+    /// [`Ri3::update_ewmh`] after a change of focus alone, which changes nothing else X11 apps read of ri3
+    /// (`_NET_ACTIVE_WINDOW` is smithay's, `_NET_WM_STATE_FOCUSED` each window's configure): the current desktop. For
+    /// [`Ri3::apply_pointer_focus`], which does the full one where the tree changed in other ways too.
+    pub fn update_ewmh_focus(&mut self) {
+        let Some(x) = self.xwayland.conn.as_mut() else { return };
+        let Some(ewmh) = x.ewmh.as_mut() else { return };
+        let current = self.tree.focused(&Owner::User).and_then(|f| self.tree.ewmh_desktop_of(f));
+        update_current_desktop(&x.conn, ewmh.root, ewmh.atoms._NET_CURRENT_DESKTOP, &mut ewmh.current, current);
+        let _ = x.conn.flush();
+    }
+
     /// Brings what X11 apps read about desktops and windows in line with the tree. Runs after every change of it.
     pub fn update_ewmh(&mut self) {
         if self.xwayland.conn.as_ref().and_then(|x| x.ewmh.as_ref()).is_none() {
@@ -237,11 +257,7 @@ impl Ri3 {
         update(&mut ewmh.viewports, viewports, |v| {
             let _ = conn.change_property32(PropMode::REPLACE, root, a._NET_DESKTOP_VIEWPORT, AtomEnum::CARDINAL, v);
         });
-        // Like i3, it keeps the last one while no desktop has the focus.
-        if let Some(current) = current.filter(|&c| ewmh.current != Some(c)) {
-            let _ = conn.change_property32(PropMode::REPLACE, root, a._NET_CURRENT_DESKTOP, AtomEnum::CARDINAL, &[current]);
-            ewmh.current = Some(current);
-        }
+        update_current_desktop(conn, root, a._NET_CURRENT_DESKTOP, &mut ewmh.current, current);
         let mut seen = Vec::with_capacity(windows.len());
         for WindowEwmh { surface, is_dock, desktop, sticky, visible_name } in windows {
             let window = surface.window_id();
