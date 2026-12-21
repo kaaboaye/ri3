@@ -1,6 +1,6 @@
 --- a/src/epoll.rs
 +++ b/src/epoll.rs
-@@ -176,6 +176,27 @@
+@@ -176,6 +176,31 @@
  
          let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
  
@@ -17,7 +17,11 @@
 +                Some(t) => pwait2(&self.epoll_fd, &mut events.list, t),
 +            };
 +            match result {
-+                Err(rustix::io::Errno::NOSYS) => NO_PWAIT2.store(true, std::sync::atomic::Ordering::Relaxed),
++                // Or a seccomp filter that does not know it (Docker's older default: EPERM, which epoll_pwait2
++                // itself never returns).
++                Err(rustix::io::Errno::NOSYS | rustix::io::Errno::PERM) => {
++                    NO_PWAIT2.store(true, std::sync::atomic::Ordering::Relaxed)
++                }
 +                result => {
 +                    result?;
 +                    return self.rearm_notifier(events);
@@ -28,7 +32,7 @@
          #[cfg(not(target_os = "redox"))]
          let timer_fd = if timeout.is_some() {
              if let Some(ref timer_fd) = self.timer_fd {
-@@ -232,13 +253,21 @@
+@@ -232,13 +257,21 @@
              "new events",
          );
  
@@ -57,7 +61,7 @@
          Ok(())
      }
  
-@@ -289,6 +318,39 @@
+@@ -289,6 +322,39 @@
      }
  }
  

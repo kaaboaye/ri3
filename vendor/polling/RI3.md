@@ -20,10 +20,10 @@ armed it again in epoll (`epoll_ctl`), and after the wait it read the notifier's
 was 9 % of ri3's main thread while the mouse moved over a terminal.
 
 - `Poller::wait_deadline` gives a timeout to `epoll_pwait2` (Linux 5.11), which takes it to the nanosecond, and
-  touches the timerfd only on a kernel without it (`ENOSYS`, remembered in `NO_PWAIT2`). A zero timeout or none at
-  all goes to `epoll_pwait` as before. rustix calls `epoll_pwait2` only with its feature `linux_5_11`, which would then
-  hold for every crate using rustix 1 here and has no fallback, so the patch calls it through `libc` (a new dependency
-  on Linux, already part of every build here).
+  touches the timerfd only on a kernel without it (`ENOSYS`, or `EPERM` from a seccomp filter that does not know it;
+  remembered in `NO_PWAIT2`). A zero timeout or none at all goes to `epoll_pwait` as before. rustix calls
+  `epoll_pwait2` only with its feature `linux_5_11`, which would then hold for every crate using rustix 1 here and has
+  no fallback, so the patch calls it through `libc` (a new dependency on Linux, already part of every build here).
 - The notifier is cleared and armed again only when the wait reported it: it is oneshot, so it stays armed until it
   is reported, and a notification after the wait is reported by the next one.
 

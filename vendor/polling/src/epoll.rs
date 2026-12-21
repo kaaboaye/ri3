@@ -189,7 +189,11 @@ impl Poller {
                 Some(t) => pwait2(&self.epoll_fd, &mut events.list, t),
             };
             match result {
-                Err(rustix::io::Errno::NOSYS) => NO_PWAIT2.store(true, std::sync::atomic::Ordering::Relaxed),
+                // Or a seccomp filter that does not know it (Docker's older default: EPERM, which epoll_pwait2
+                // itself never returns).
+                Err(rustix::io::Errno::NOSYS | rustix::io::Errno::PERM) => {
+                    NO_PWAIT2.store(true, std::sync::atomic::Ordering::Relaxed)
+                }
                 result => {
                     result?;
                     return self.rearm_notifier(events);
