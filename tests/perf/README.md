@@ -468,9 +468,11 @@ redraws and redrawn pixels within 5 %, wakeups within 10 % (not while idle: a ha
   `wm.render_cpu_ms` only where ri3's own work is about the same.
 - Ten `--quick --check` runs of an unchanged ri3 (`main` at 6811481) against its baseline passed, with other agents'
   builds and benchmarks running meanwhile.
-- `idle` in `--quick` (three windows of 3 s) breaks its budget of 2 wakeups a second whenever two of its windows have a
-  change of the bar's clock (every 5 s, about 7 wakeups of ri3 and ri3-session together): `main` at 4156eb1 did in 2
-  of 3 runs on 2026-12-21. The whole suite's windows of 4 s do not. Run it again before looking for a cause.
+- Where nothing happens (`idle`, `many-idle`, `dual-idle`) each window is a whole number of the bar clock's changes
+  long (5 s, also with `--quick`), and the warm-up takes the first change: with windows of 3 or 4 s, two changes in one
+  window and none in the next broke the budget of 2 wakeups a second (about 7 of ri3 and ri3-session a change), and the
+  first change after the setup, which also draws the setup's last picture into the monitor's other buffer (0.83 Mpx),
+  broke that of 0.05 Mpx a second whenever it fell into a window (`main` at 4156eb1 and 0aefb15, 2026-12-21).
 
 ### Where ri3 stands
 

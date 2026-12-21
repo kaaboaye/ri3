@@ -52,13 +52,15 @@ bar {
     status_command i3status -c /tmp/i3status.conf
 }
 """
-I3STATUS = """general {
-    interval = 5
-}
+# The bar's clock changes every CLOCK seconds.
+CLOCK = 5
+I3STATUS = f"""general {{
+    interval = {CLOCK}
+}}
 order += "tztime local"
-tztime local {
+tztime local {{
     format = "%Y-%m-%d %H:%M:%S"
-}"""
+}}"""
 XORG = """
 Section "ServerFlags"
     Option "AutoAddGPU" "false"
@@ -120,8 +122,10 @@ class Workload:
     `prepare`/`finish` name methods of the desktop that set it up and take it down again."""
 
     def __init__(self, name, what, ws, input=None, quick=False, monitors=1, prepare=None, finish=None, trigger=None,
-                 warmup=1.5, budget=None, k=None):
+                 warmup=1.5, budget=None, k=None, still=False):
         self.name, self.what, self.ws, self.input, self.quick = name, what, ws, input or {"kind": "none"}, quick
+        # Nothing happens but the bar's clock: see `measure`.
+        self.still = still
         self.monitors, self.prepare, self.finish, self.trigger, self.warmup = monitors, prepare, finish, trigger, warmup
         self.budget = budget or {}
         # ri3's own work (without the software renderer) may be k[0] times all i3 and Xorg do, plus k[1] ms a second.
@@ -161,7 +165,8 @@ def workloads(width, height):
 
     keys = {"wm.own_cpu_ms": 10 * (EVENT_MS + CHANGE_MS + FRAME_MS), "frames": 21}
     return [
-        Workload("idle", "five windows on the screen, nothing happens", "3", at(*middle), quick=True, budget=still),
+        Workload("idle", "five windows on the screen, nothing happens", "3", at(*middle), quick=True, budget=still,
+                 still=True),
         Workload("pointer-terminal-1000", "the mouse moves within a terminal, 1000 Hz", "1", circle(*middle), quick=True,
                  budget=moving(1000)),
         Workload("pointer-terminal-125", "the same with a mouse of 125 Hz", "1", circle(*middle, hz=125),
@@ -209,11 +214,12 @@ def workloads(width, height):
                  prepare="video_fullscreen", finish="video_stop", warmup=2.5,
                  budget=video(screen)),
         Workload("many-idle", "fifty windows on several workspaces, nothing happens", "8", at(*middle),
-                 prepare="many_windows", budget=still),
+                 prepare="many_windows", budget=still, still=True),
         Workload("many-switch", "switching between workspaces of 15 windows each by key, 10 times a second", "8",
                  {"kind": "keys", "hz": 10, "keys": ["meta+8", "meta+9", "meta+0"], "at": middle},
                  prepare="many_windows", budget={**keys, "redrawn_mpx": round(10 * screen + 1, 1)}),
-        Workload("dual-idle", "two monitors, five windows, nothing happens", "1", at(*middle), monitors=2, budget=still),
+        Workload("dual-idle", "two monitors, five windows, nothing happens", "1", at(*middle), monitors=2, budget=still,
+                 still=True),
         Workload("dual-pointer", "the mouse moves across two monitors and their windows, 1000 Hz", "1",
                  sweep(right=2.0), monitors=2, budget=moving(1000, 12, monitors=2)),
     ]
@@ -484,10 +490,18 @@ def measure(desktop, workload, seconds, runs, perf):
     if workload.prepare:
         getattr(desktop, workload.prepare)()
     desktop.command(f"workspace {workload.ws}")
-    plan = {"seconds": seconds, "runs": runs, "extra": runs, "steal": STEAL, "warmup": workload.warmup,
+    warmup = workload.warmup
+    if workload.still:
+        # Where nothing happens but the bar's clock, each window is a whole number of its changes long, so that each
+        # has as many whatever their phase (two in one window of 3 s and none in the next made wakeups and frames
+        # jump). And the first change after what was set up last is in the warm-up: that frame also draws the setup's
+        # last picture into the monitor's other buffer (0.83 Mpx), once.
+        seconds = CLOCK * max(1, round(seconds / CLOCK))
+        warmup = max(warmup, CLOCK + 0.5)
+    plan = {"seconds": seconds, "runs": runs, "extra": runs, "steal": STEAL, "warmup": warmup,
             "input": workload.input, "perf": perf,
             "groups": {"wm": WM[desktop.name], "bar": BAR[desktop.name], "clients": CLIENTS}, "frames": desktop.frames,
-            "trigger": workload.trigger and workload.trigger.format(seconds=round(workload.warmup + seconds * 2 * runs + 1)),
+            "trigger": workload.trigger and workload.trigger.format(seconds=round(warmup + seconds * 2 * runs + 1)),
             "profile": PROFILED[desktop.name] if workload.name in PROFILE.get("workloads", ()) else None}
     guest.write("/tmp/plan.json", json.dumps(plan))
     try:
