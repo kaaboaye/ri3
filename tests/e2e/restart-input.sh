@@ -93,7 +93,11 @@ $M '[title="not-win"] focus' >/dev/null; sleep 0.3
 keys +125 45 -125
 check "the others' are ri3's" "yes" sh -c "[ -e $bound ] && echo yes || echo no"
 rm -f "$bound"
-$M '[title="x11-win"] focus' >/dev/null; sleep 0.5
+# It grabs the keyboard 100 ms after it got the focus, later on a busy machine: the keys go after it said so.
+grabs=$(grep -c 'grab success' "$work/x11")
+$M '[title="x11-win"] focus' >/dev/null
+for _ in $(seq 50); do [ "$(grep -c 'grab success' "$work/x11")" -gt "$grabs" ] && break; sleep 0.1; done
+sleep 0.1
 keys +125 45 -125; sleep 0.3
 check "an X11 app's keyboard grab counts as well" "no" sh -c "[ -e $bound ] && echo yes || echo no"
 
