@@ -14,7 +14,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| A new window that is later with its first picture than its layout waits gets a `leave` and an `enter` of its own monitor (seen once as Chromium started): ri3 tells it its monitor before its first buffer (`update_surface_scales`), smithay's space takes it away again while it has none | now (Opus) | e2e `shadow` shows it; the window should keep its monitor |
+| e2e `protocols` said `held` instead of `reused` for an shm buffer twice in full runs (2026-12-21 again): if ri3 really keeps such a buffer past its commit, the app takes new memory for its next picture | now (Opus) | find the race and show it deterministically, not under load |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -58,8 +58,10 @@ tell the developer what to try, remove the worktree.
 - A new window that takes longer than 30 ms with its first picture (gtk3-demo in 3–4 % of opens) is shown for a frame
   with an empty tile: since 2026-12-20 in the background color of that app's last picture (white for gtk3-demo), but an
   app's first window gets `client.background`, black by default as in i3.
-- Seen once each in full runs: a panic in `screencast-client.log` (the log was overwritten), `protocols` (`held` instead
-  of `reused` for an shm buffer), `agent-mcp6` (`page A opens`: Chromium opened no window in 30 s).
+- Seen once each in full runs: a panic in `screencast-client.log` (the log was overwritten), `agent-mcp6` (`page A
+  opens`: Chromium opened no window in 30 s), `agent-mcp4` (a picture taken as settled while a busy page showed 0 of
+  10 keys: the 5 ms a key for its renderer lost under load), `waited-frames` (an answer in 4.35 ms where it allows 4).
+  All pass alone.
 - e2e `agent-mcp5` failed once each with runs side by side: `ambiguous_window` in `conditions`, and a screenshot of a
   fresh Chromium that waited 3.8 s to settle. Not seen again.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
@@ -139,6 +141,16 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 A new window that is later with its first picture than its layout waits keeps its monitor. ri3 tells a
+  new window its monitor before its first picture (so that it draws it at the monitor's scale), and smithay's space
+  took it away again while a layout showed the window without one: an empty bounding box inside an output counted as
+  overlapping it, the window entered the monitor with an empty overlap and its surface, without a buffer, was left at
+  once. Chromium as it starts got `enter`, `leave` and `enter` of its own monitor (WAYLAND_DEBUG, a ri3 that waits
+  1 ms: the `leave` 2 ms after its configure); now one `enter`. The smithay fork puts an element with nothing to show
+  on no output (`desktop/space: Put an element with nothing to show on no output`), ri3 tells a window its monitor
+  until it has drawn, so one moved to the other monitor before its first picture goes there at once, and the commits
+  of such a window redraw only the monitors that show it. e2e `shadow` (test_client shadow TITLE MS, late from the
+  start): 3 checks failed on main.
 - 2026-12-21 A window is only on the monitors that show it. Chromium leaves 10 px around its window for its shadow,
   also when tiled, and smithay's space made a window enter every monitor its buffer reached: at the left edge of the
   right monitor or in the `fullscreen` command's fullscreen Chromium had `wl_surface.enter` of the left monitor for as
