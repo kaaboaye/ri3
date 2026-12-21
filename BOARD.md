@@ -14,7 +14,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| Going fullscreen on two monitors: the old buffer with Chromium's shadow margins reaches 10 px onto the next monitor for a frame, and the window gets an `enter` and `leave` of that monitor | now (Opus) | e2e or a recording with two monitors that shows it first |
+| A new window that is later with its first picture than its layout waits gets a `leave` and an `enter` of its own monitor (seen once as Chromium started): ri3 tells it its monitor before its first buffer (`update_surface_scales`), smithay's space takes it away again while it has none | now (Opus) | e2e `shadow` shows it; the window should keep its monitor |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -101,8 +101,6 @@ tell the developer what to try, remove the worktree.
 - A new Chromium surface (the "press Esc" notice) asks for its fractional scale before it is a subsurface of its window,
   and gets the first monitor's (1.0 instead of 1.5) until the next layout, about 220 ms later: blurry for that time.
   Only with a scaled monitor; needs a test client with fractional scale.
-- Going fullscreen, the old buffer with Chromium's shadow margins reaches 10 px onto the next monitor for a frame, and
-  ri3 sends the window an `enter` and `leave` of that monitor it never was on.
 - Chromium cuts emoji typed by key to 16 bits; text-input (see above) may be the way around it.
 - Custom modes, adaptive sync, the pointer in screenshots, dmabuf screencopy.
 
@@ -141,6 +139,17 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 A window is only on the monitors that show it. Chromium leaves 10 px around its window for its shadow,
+  also when tiled, and smithay's space made a window enter every monitor its buffer reached: at the left edge of the
+  right monitor or in the `fullscreen` command's fullscreen Chromium had `wl_surface.enter` of the left monitor for as
+  long as it was there, and going fullscreen by itself an `enter` and `leave` of it for the frames where a layout that
+  stopped waiting showed its old buffer in the new place. It also counted there: its commits redrew that monitor, that
+  monitor's frames sent it frame callbacks, and its popups could be fitted to it. Nothing of it was drawn there (each
+  monitor draws only its part of the layout). ri3 limits each window to the monitors whose part of the layout shows it
+  (smithay fork: `Space::set_element_output_clip`). e2e `shadow` (test_client shadow, Chromium's margin in magenta,
+  every frame of the other monitor recorded): 6 checks failed on main; real Chromium 159 no longer gets the left
+  monitor. Chromium's "press Esc" notice, which e54cd7e saw moved to the middle by that enter and leave, stayed in the
+  middle in 42 of 42 runs with and without the change.
 - 2026-12-21 A frame of an app costs ri3 a quarter fewer instructions: 330 000 → 252 000 per frame of a video
   (tests/perf/frame_cost.sh, new: headless under ri3-session, protocols_client video playing as mpv does with wlshm;
   the kernel's part and ri3-session unchanged). smithay finds user data and cached states by their TypeId instead of
