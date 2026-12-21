@@ -18,6 +18,8 @@ debug = "line-tables-only"
 opt-level = 2
 
 # reis with ri3's patch for its EIS server (no descriptors from clients; bounded reads, frame queues and unsent
-# data): vendor/reis/RI3.md.
+# data): vendor/reis/RI3.md. polling (calloop's) waits with epoll_pwait2 instead of four more system calls a wait:
+# vendor/polling/RI3.md.
 [patch.crates-io]
 reis = { path = "vendor/reis" }
+polling = { path = "vendor/polling" }
