@@ -166,12 +166,16 @@ impl Ri3 {
     }
 
     /// Nothing of the previous ri3 is needed anymore.
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         let Backend::Udev(udev) = &mut self.backend else { return };
+        // ri3-session keeps the devices of the previous ri3 for this one until then (see `Ri3::start_input`).
+        if udev.opening_input() {
+            return;
+        }
         let events = std::mem::take(&mut udev.held_input);
         let missed = udev.seat().kept().map(|seat| {
             seat.settled();
-            seat.missed.take()
+            std::mem::take(&mut *seat.missed())
         });
         // In the order things happened.
         if let Some(missed) = missed {

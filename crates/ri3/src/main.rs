@@ -282,6 +282,8 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     state.wait_for_session(&mut event_loop)?;
     state.start_backend()?;
     state.configure_outputs();
+    // In a thread of its own, while ri3 gets ready and the apps come back.
+    state.start_input()?;
     if !restored {
         state.tree.focus_initial_output(&ri3_tree::Owner::User);
     }
@@ -315,10 +317,9 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         state.spawn(command);
     }
     // ri3-session gives the apps back once ri3 says it is ready, and waits a second for their windows' sizes. So ri3 says
-    // so only right before its event loop answers them: with the input devices opened in between, 0.8 to 1.3 s passed
-    // on the developer's desktop, and a window whose size did not come in time was shown without it. A panel that drew
-    // meanwhile was ended for that (ri3-bar on 2026-12-20, see `ri3_keeper::connection`).
-    state.start_input()?;
+    // so only right before its event loop answers them: once 0.8 to 1.3 s passed in between on the developer's desktop,
+    // and a window whose size did not come in time was shown without it. A panel that drew meanwhile was ended for that
+    // (ri3-bar on 2026-12-20, see `ri3_keeper::connection`).
     state.listen_to_keeper()?;
     state.start_handover();
 

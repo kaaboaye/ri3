@@ -2,12 +2,12 @@
 //! and nothing typed gets lost while ri3 restarts. Without it, or under one from before it could do that, ri3 takes
 //! the seat itself.
 
-use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 
 use ri3_keeper::control::{self, FromSeat, ToSeat};
 use smithay::backend::session::libseat::{LibSeatSession, LibSeatSessionNotifier};
@@ -28,25 +28,28 @@ const PATIENCE: Timespec = Timespec { tv_sec: 5, tv_nsec: 0 };
 #[derive(Clone)]
 pub enum Seat {
     Own(LibSeatSession),
-    Kept(Rc<KeptSeat>),
+    Kept(Arc<KeptSeat>),
 }
 
 /// Tells when another virtual terminal takes the seat, and when it is back.
 pub enum SeatEvents {
     Own(LibSeatSessionNotifier),
-    Kept(Rc<KeptSeat>, Channel<Event>),
+    Kept(Arc<KeptSeat>, Channel<Event>),
 }
 
-/// The seat as `ri3-session` holds it.
+/// The seat as `ri3-session` holds it. Its input devices are opened by a thread of their own (see
+/// `Ri3::start_input`), so this is shared.
 pub struct KeptSeat {
     socket: OwnedFd,
     name: String,
-    active: Cell<bool>,
+    active: AtomicBool,
     /// The keeper's numbers for open devices.
-    devices: RefCell<HashMap<RawFd, u32>>,
-    events: Sender<Event>,
+    devices: Mutex<HashMap<RawFd, u32>>,
+    events: Mutex<Sender<Event>>,
+    /// Held while a question waits for its answer, which only the one who asked may read.
+    asking: Mutex<()>,
     /// What input devices had to say since the previous ri3 ended.
-    pub missed: RefCell<MissedInput>,
+    missed: Mutex<MissedInput>,
 }
 
 #[derive(Debug)]
@@ -83,25 +86,26 @@ impl Seat {
         let mut seat = KeptSeat {
             socket,
             name: String::new(),
-            active: Cell::new(false),
-            devices: RefCell::default(),
-            events: sender,
-            missed: RefCell::default(),
+            active: AtomicBool::new(false),
+            devices: Mutex::default(),
+            events: Mutex::new(sender),
+            asking: Mutex::new(()),
+            missed: Mutex::default(),
         };
         match seat.ask(&ToSeat::Take) {
             Ok((FromSeat::Taken { active, name }, _)) => {
                 seat.name = name;
-                seat.active.set(active);
+                seat.active.store(active, Ordering::Relaxed);
             }
             Ok(_) => return Err("ri3-session does not give the seat".into()),
             Err(err) => return Err(format!("ri3-session could not take over the seat through libseat ({err}). {advice}")),
         }
-        let seat = Rc::new(seat);
+        let seat = Arc::new(seat);
         Ok((Seat::Kept(seat.clone()), SeatEvents::Kept(seat, receiver)))
     }
 
     /// The seat, if it outlives ri3.
-    pub fn kept(&self) -> Option<&KeptSeat> {
+    pub fn kept(&self) -> Option<&Arc<KeptSeat>> {
         if let Seat::Kept(seat) = self { Some(seat) } else { None }
     }
 }
@@ -139,6 +143,7 @@ impl KeptSeat {
 
     /// Asks the keeper and waits for the answer.
     fn ask(&self, request: &ToSeat) -> Result<(FromSeat, Option<OwnedFd>), SeatError> {
+        let _asking = self.asking.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         control::send(&self.socket, &request.encode(), None).map_err(|err| SeatError(err.raw_os_error()))?;
         loop {
             if !self.has_news(Some(&PATIENCE))? {
@@ -165,6 +170,16 @@ impl KeptSeat {
 
     /// Takes in what the keeper says by itself. `false` when it is gone.
     fn read_events(&self) -> bool {
+        // The thread that waits for an answer reads what comes before it itself, and the answer is its own.
+        let _asking = match self.asking.try_lock() {
+            Ok(asking) => asking,
+            Err(TryLockError::Poisoned(asking)) => asking.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                // Until it has read it, there is something to read: let it.
+                std::thread::yield_now();
+                return true;
+            }
+        };
         // An answer somebody waited for may have been read along with them.
         while self.has_news(Some(&Timespec::default())).unwrap_or(false) {
             match self.receive() {
@@ -181,8 +196,8 @@ impl KeptSeat {
             FromSeat::Resumed => (true, Event::ActivateSession),
             _ => return,
         };
-        self.active.set(active);
-        let _ = self.events.send(event);
+        self.active.store(active, Ordering::Relaxed);
+        let _ = self.events.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).send(event);
     }
 
     fn open(&self, path: &Path) -> Result<OwnedFd, SeatError> {
@@ -191,10 +206,14 @@ impl KeptSeat {
             return Err(Errno::PROTO.into());
         };
         if name.starts_with("/dev/input/") {
-            self.missed.borrow_mut().take_from(path, &device);
+            self.missed().take_from(path, &device);
         }
-        self.devices.borrow_mut().insert(device.as_raw_fd(), id);
+        self.devices.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(device.as_raw_fd(), id);
         Ok(device)
+    }
+
+    pub fn missed(&self) -> std::sync::MutexGuard<'_, MissedInput> {
+        self.missed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The monitors show this ri3's picture: the keeper can forget about the one before.
@@ -217,7 +236,8 @@ impl Session for Seat {
         match self {
             Seat::Own(session) => session.close(device).map_err(|err| SeatError(err.as_errno().unwrap_or(1))),
             Seat::Kept(seat) => {
-                if let Some(id) = seat.devices.borrow_mut().remove(&device.as_fd().as_raw_fd()) {
+                let id = seat.devices.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&device.as_fd().as_raw_fd());
+                if let Some(id) = id {
                     seat.tell(&ToSeat::Close { id });
                 }
                 Ok(())
@@ -238,7 +258,7 @@ impl Session for Seat {
     fn is_active(&self) -> bool {
         match self {
             Seat::Own(session) => session.is_active(),
-            Seat::Kept(seat) => seat.active.get(),
+            Seat::Kept(seat) => seat.active.load(Ordering::Relaxed),
         }
     }
 

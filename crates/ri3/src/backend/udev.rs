@@ -46,6 +46,7 @@ use smithay::desktop::utils::send_frames_surface_tree;
 use smithay::input::keyboard::LedState;
 use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
 use smithay::output::{Mode as WlMode, Output, PhysicalProperties};
+use smithay::reexports::calloop::channel;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay::reexports::drm::control::atomic::AtomicModeReq;
@@ -126,7 +127,12 @@ pub struct Udev {
     rendered_since_cleanup: HashSet<OutputId>,
     /// What the monitors were sent, for `ri3-msg -t frames`.
     pub counts: super::counts::Counts,
-    libinput: Libinput,
+    /// Without it until the input devices are open (see [`Ri3::start_input`]).
+    libinput: Option<Libinput>,
+    /// The input devices are being opened.
+    opening_input: bool,
+    /// Another VT took the seat while they were.
+    paused_while_opening: bool,
     /// Last, so the devices are closed before the seat is given up.
     session: Seat,
 }
@@ -398,14 +404,17 @@ impl Udev {
         let udev = UdevBackend::new(&seat).map_err(|err| format!("could not talk to udev: {err}"))?;
         let initial_devices = udev.device_list().map(|(id, path)| (id, path.to_path_buf())).collect();
 
-        let mut libinput = Libinput::new_with_udev::<LibinputSessionInterface<Seat>>(session.clone().into());
-        if session.kept().is_none() {
-            // Opening devices the previous ri3 just closed takes a while, so it is done first.
-            libinput.udev_assign_seat(&seat).map_err(|()| format!("libinput could not use seat {seat}"))?;
-        }
-        let input = LibinputInputBackend::new(libinput.clone());
-
-        loop_handle.insert_source(input, |event, _, state| state.handle_libinput_event(event)).map_err(|e| e.error)?;
+        // Opening devices the previous ri3 just closed takes a while, so it is done first. Those ri3-session kept are
+        // opened in `Ri3::start_input`.
+        let libinput = match session.kept() {
+            Some(_) => None,
+            None => {
+                let mut libinput = Libinput::new_with_udev::<LibinputSessionInterface<Seat>>(session.clone().into());
+                libinput.udev_assign_seat(&seat).map_err(|()| format!("libinput could not use seat {seat}"))?;
+                watch_input(loop_handle, &libinput)?;
+                Some(libinput)
+            }
+        };
         session_events.listen(loop_handle)?;
         loop_handle.insert_source(udev, |event, _, state| state.handle_udev_event(event)).map_err(|e| e.error)?;
 
@@ -414,6 +423,8 @@ impl Udev {
             loop_handle: loop_handle.clone(),
             session,
             libinput,
+            opening_input: false,
+            paused_while_opening: false,
             gpus,
             devices: HashMap::new(),
             initial_devices,
@@ -432,6 +443,11 @@ impl Udev {
             rendered_since_cleanup: HashSet::new(),
             counts: Default::default(),
         })
+    }
+
+    /// The input devices are being opened (see [`Ri3::start_input`]).
+    pub fn opening_input(&self) -> bool {
+        self.opening_input
     }
 
     pub fn input_devices(&self) -> Vec<libinput::Device> {
@@ -1236,7 +1252,9 @@ impl Ri3 {
         {
             tracing::info!("waiting for this virtual terminal to become active");
             // Opened without permission, the input devices are useless; resuming opens them again.
-            udev.libinput.suspend();
+            if let Some(libinput) = &mut udev.libinput {
+                libinput.suspend();
+            }
         }
         while !self.backend.is_active() {
             event_loop.dispatch(None, self)?;
@@ -1278,17 +1296,89 @@ impl Ri3 {
         Ok(())
     }
 
-    /// Opens the input devices `ri3-session` kept.
+    /// Opens the input devices `ri3-session` kept, in a thread of their own: libinput reads its quirks and has every
+    /// device opened through ri3-session (some take it a while), which the apps need not wait for after a restart. What
+    /// is typed meanwhile waits in the devices and is handled once they are open and the desktop is back (see
+    /// `crate::handover`). Should the thread fail, they are opened here.
     pub fn start_input(&mut self) -> Result<(), BoxError> {
         let Backend::Udev(udev) = &mut self.backend else { return Ok(()) };
-        let Some(kept) = udev.session.kept() else { return Ok(()) };
+        let Some(kept) = udev.session.kept().cloned() else { return Ok(()) };
         let seat = udev.session.seat();
-        let started = std::time::Instant::now();
-        udev.libinput.udev_assign_seat(&seat).map_err(|()| format!("libinput could not use seat {seat}"))?;
-        if started.elapsed() > std::time::Duration::from_millis(100) {
-            tracing::info!(after = ?started.elapsed(), "the input devices are open");
+        let (done, opened) = channel::channel();
+        let token = self.loop_handle.insert_source(opened, |event, _, state| {
+            let opened = match event {
+                channel::Event::Msg(opened) => opened,
+                channel::Event::Closed => None,
+            };
+            state.input_opened(opened);
+        });
+        let Ok(token) = token else { return self.open_input_here() };
+        udev.opening_input = true;
+        udev.paused_while_opening = false;
+        let thread = std::thread::Builder::new().name("ri3-input".into()).spawn(move || {
+            let opened = open_input(kept, &seat);
+            let _ = done.send(opened);
+        });
+        if thread.is_err() {
+            self.loop_handle.remove(token);
+            return self.open_input_here();
         }
-        kept.missed.borrow_mut().look_again();
+        Ok(())
+    }
+
+    /// The thread that opens the input devices is done: `None` if it failed.
+    fn input_opened(&mut self, opened: Option<OpenedInput>) {
+        let Backend::Udev(udev) = &mut self.backend else { return };
+        if !std::mem::take(&mut udev.opening_input) {
+            return; // its channel closing after it said so
+        }
+        let opened = match opened {
+            Some(opened) => opened,
+            None => {
+                tracing::warn!("the thread that opens the input devices failed, opening them here");
+                if let Err(err) = self.open_input_here() {
+                    // Without input nobody can do anything: better ri3-session starts ri3 again.
+                    tracing::error!(%err, "could not open the input devices");
+                    std::process::exit(1);
+                }
+                return;
+            }
+        };
+        if let Err(err) = self.use_input(opened) {
+            tracing::error!(%err, "could not watch the input devices");
+            std::process::exit(1);
+        }
+    }
+
+    /// Opens the input devices `ri3-session` kept on this thread.
+    fn open_input_here(&mut self) -> Result<(), BoxError> {
+        let Backend::Udev(udev) = &mut self.backend else { return Ok(()) };
+        let Some(kept) = udev.session.kept().cloned() else { return Ok(()) };
+        let opened = open_input(kept, &udev.session.seat()).ok_or("libinput could not use the seat")?;
+        self.use_input(opened)
+    }
+
+    /// Takes over what [`open_input`] opened: tells about each device, watches them from now on.
+    fn use_input(&mut self, opened: OpenedInput) -> Result<(), BoxError> {
+        let OpenedInput { mut libinput, devices } = opened;
+        for device in devices {
+            self.handle_libinput_event(InputEvent::DeviceAdded { device });
+        }
+        let Backend::Udev(udev) = &mut self.backend else { return Ok(()) };
+        watch_input(&self.loop_handle, &libinput)?;
+        // The devices it opened before another VT took the seat were taken away; resuming opens them again.
+        if std::mem::take(&mut udev.paused_while_opening) || !udev.session.is_active() {
+            libinput.suspend();
+            if udev.session.is_active()
+                && let Err(err) = libinput.resume()
+            {
+                tracing::error!(?err, "could not resume input");
+            }
+        }
+        udev.libinput = Some(libinput);
+        if self.handover.is_none() {
+            self.settle();
+        }
         Ok(())
     }
 
@@ -1735,7 +1825,10 @@ impl Ri3 {
             SessionEvent::PauseSession => {
                 tracing::info!("session paused (another VT is active)");
                 udev.interrupted = false;
-                udev.libinput.suspend();
+                match &mut udev.libinput {
+                    Some(libinput) => libinput.suspend(),
+                    None => udev.paused_while_opening |= udev.opening_input,
+                }
                 for device in udev.devices.values_mut() {
                     device.drm.pause();
                     for conn in device.connectors.values_mut() {
@@ -1751,7 +1844,9 @@ impl Ri3 {
             }
             SessionEvent::ActivateSession => {
                 tracing::info!("session resumed");
-                if let Err(err) = udev.libinput.resume() {
+                if let Some(libinput) = &mut udev.libinput
+                    && let Err(err) = libinput.resume()
+                {
                     tracing::error!(?err, "could not resume input");
                 }
                 for (node, device) in &mut udev.devices {
@@ -2205,4 +2300,46 @@ impl Ri3 {
             send_frames_surface_tree(surface, output, time, throttle, |_, _| Some(output.clone()));
         }
     }
+}
+
+/// What [`open_input`] opened, made in one thread and used in another. libinput may be used by one thread at a time.
+struct OpenedInput {
+    libinput: Libinput,
+    /// Every device it has, which it would otherwise tell about only once something happens on one.
+    devices: Vec<libinput::Device>,
+}
+
+// Safety: libinput and its devices go to the other thread together, with all references to them (the context's
+// interface is reference counted without atomics), and the thread that made them keeps none.
+unsafe impl Send for OpenedInput {}
+
+/// Opens the input devices `ri3-session` kept for `seat`.
+fn open_input(kept: std::sync::Arc<super::seat::KeptSeat>, seat: &str) -> Option<OpenedInput> {
+    let started = Instant::now();
+    let mut libinput = Libinput::new_with_udev::<LibinputSessionInterface<Seat>>(Seat::Kept(kept.clone()).into());
+    if libinput.udev_assign_seat(seat).is_err() {
+        tracing::error!(seat, "libinput could not use the seat");
+        return None;
+    }
+    if started.elapsed() > Duration::from_millis(100) {
+        tracing::info!(after = ?started.elapsed(), "the input devices are open");
+    }
+    kept.missed().look_again();
+    // Only devices so far: everything else comes once libinput reads the devices (`Libinput::dispatch`).
+    let devices = (&mut libinput)
+        .filter_map(|event| match event {
+            libinput::event::Event::Device(libinput::event::DeviceEvent::Added(added)) => {
+                Some(libinput::event::EventTrait::device(&added))
+            }
+            _ => None,
+        })
+        .collect();
+    Some(OpenedInput { libinput, devices })
+}
+
+/// Has the event loop handle what the input devices say.
+fn watch_input(loop_handle: &LoopHandle<'static, Ri3>, libinput: &Libinput) -> Result<(), BoxError> {
+    let input = LibinputInputBackend::new(libinput.clone());
+    loop_handle.insert_source(input, |event, _, state| state.handle_libinput_event(event)).map_err(|e| e.error)?;
+    Ok(())
 }
