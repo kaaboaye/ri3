@@ -14,7 +14,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| e2e `protocols` said `held` instead of `reused` for an shm buffer twice in full runs (2026-12-21 again): if ri3 really keeps such a buffer past its commit, the app takes new memory for its next picture | now (Opus) | find the race and show it deterministically, not under load |
+| The `agent-mcp*` scenarios fail now and then in full runs (Chromium opened no window, a picture that waited too long): Chromium aborted at its start (`SingletonLock: File exists`). All of them use Chromium's default profile, so side by side one Chromium meets the lock of another scenario's, and within one a new one meets that of the last, still closing; a Chromium that finds another running asks that one to open its page, in the other scenario's session (`ambiguous_window` of `agent-mcp5` below fits) | now (Opus) | a profile of each scenario's own, and waiting for Chromium to have gone |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -58,10 +58,9 @@ tell the developer what to try, remove the worktree.
 - A new window that takes longer than 30 ms with its first picture (gtk3-demo in 3–4 % of opens) is shown for a frame
   with an empty tile: since 2026-12-20 in the background color of that app's last picture (white for gtk3-demo), but an
   app's first window gets `client.background`, black by default as in i3.
-- Seen once each in full runs: a panic in `screencast-client.log` (the log was overwritten), `agent-mcp6` (`page A
-  opens`: Chromium opened no window in 30 s), `agent-mcp4` (a picture taken as settled while a busy page showed 0 of
-  10 keys: the 5 ms a key for its renderer lost under load), `waited-frames` (an answer in 4.35 ms where it allows 4).
-  All pass alone.
+- Seen once each in full runs: a panic in `screencast-client.log` (the log was overwritten), `agent-mcp4` (a picture
+  taken as settled while a busy page showed 0 of 10 keys: the 5 ms a key for its renderer lost under load),
+  `waited-frames` (an answer in 4.35 and 4.95 ms where it allows 4). All pass alone.
 - e2e `agent-mcp5` failed once each with runs side by side: `ambiguous_window` in `conditions`, and a screenshot of a
   fresh Chromium that waited 3.8 s to settle. Not seen again.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
@@ -141,6 +140,15 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 A new window whose first picture waits for its layout gets that picture's shared memory buffer back
+  before it draws ahead. ri3 lets such a window draw its next picture at once (`draw_ahead`: its frame callback before
+  the layout is shown), but gave the buffer of the first picture back only when the layout was shown, so the window
+  took another one for the next picture: GTK 3 a new buffer and pool, foot a second buffer it kept (next to a hung
+  window 2 instead of 1). That was e2e `protocols`' `held` in full runs (its window's layout waited under load). ri3 now
+  copies the first picture as it holds it back and gives the buffer back with the frame callback; the copy goes with
+  the commit (`renderer/utils: Allow releasing the shm buffer of a held-back first commit before it is applied`). The
+  same copy as before, only earlier: no more work, no wakeups. e2e `transactions`: a window that draws ahead next to a
+  hung one said `held` 3 of 3 without the change.
 - 2026-12-21 A new window that is later with its first picture than its layout waits keeps its monitor. ri3 tells a
   new window its monitor before its first picture (so that it draws it at the monitor's scale), and smithay's space
   took it away again while a layout showed the window without one: an empty bounding box inside an output counted as
