@@ -22,7 +22,8 @@
 //!                                    `fullscreen` and `enter OUTPUT` and `leave OUTPUT` of its surface, obeys
 //!                                    `fullscreen`'s lines and `slow MS`: from then on it draws each answer MS ms after
 //!                                    the configure, as Chromium does on a busy desktop; with MS it is that slow from
-//!                                    the start, also with its first picture (Chromium as it starts)
+//!                                    the start, also with its first picture (Chromium as it starts); `draw WxH` draws
+//!                                    a picture of that size of its own, as a window that fits itself to its contents
 //!     test_client activated TITLE    a window that prints `activated` or `inactive` on every configure
 //!     test_client spin TITLE         a window that commits again, with nothing new, at every frame callback and prints
 //!                                    `frame` for each, like a toolkit that keeps its own pace with them
@@ -365,6 +366,12 @@ impl App {
                 ("slow", ms) if app.shadow.is_some() => {
                     let ms = ms.parse().unwrap_or_else(|_| panic!("cannot {line}"));
                     app.shadow.as_mut().unwrap().slow = Duration::from_millis(ms);
+                }
+                ("draw", size) if app.shadow.is_some() => {
+                    let size = size.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                    let (w, h) = size.unwrap_or_else(|| panic!("cannot {line}"));
+                    app.shadow.as_mut().unwrap().pending = Some((w, h, false));
+                    app.draw_shadowed();
                 }
                 _ => panic!("cannot {line}"),
             }

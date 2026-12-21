@@ -63,10 +63,11 @@ pub struct Ri3 {
     /// The scale (in 120ths) and transform of the only output, once every window was told it and has drawn: with
     /// `scales_dirty` unset, [`Ri3::update_surface_scales`] has nothing to tell.
     pub last_single_output_scale: Option<(u32, smithay::utils::Transform)>,
-    /// Whether `space.refresh()` and `popups.cleanup()` should run in `after_dispatch`: after a commit, a surface or
-    /// menu that ended, an IPC request, and with every new layout or picture (`layout_changed`, `needs_redraw`). Not for
-    /// pointer motion, a vblank or a client's request that changes nothing until it commits (mpv asks for its next frame
-    /// callback as soon as it has the last one: a turn of its own each frame).
+    /// Whether `space.refresh()` and `popups.cleanup()` should run in `after_dispatch`: after a commit that may change
+    /// where a surface is (not the next picture of a window of the same size), a surface or menu that ended, an IPC
+    /// request, and with every new layout or picture (`layout_changed`, `needs_redraw`). Not for pointer motion, a vblank
+    /// or a client's request that changes nothing until it commits (mpv asks for its next frame callback as soon as it
+    /// has the last one: a turn of its own each frame).
     pub needs_refresh: bool,
     /// The open menu that holds the keyboard and the pointer.
     pub popup_grab: crate::popups::OpenMenu,

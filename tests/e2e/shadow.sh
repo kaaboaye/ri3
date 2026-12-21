@@ -91,6 +91,13 @@ run '[title="^client$"] floating enable, resize set 600 400, move absolute posit
 check "floating across both monitors, it is on both" "$(outputs)" "enter HEADLESS-1,"
 run '[title="^client$"] move absolute position 1400 100'
 check "and only on the right one once it is all there" "$(outputs)" "leave HEADLESS-1,"
+# Its own pictures can take it off a monitor too: one that fits itself to its contents, smaller than its place.
+run '[title="^client$"] move absolute position 1000 100'
+check "across both again" "$(outputs)" "enter HEADLESS-1,"
+echo "draw 600x400" >&3
+check "a picture of the same size changes nothing" "$(outputs)" ""
+echo "draw 200x400" >&3
+check "a smaller one that ends on the left monitor leaves the right one" "$(outputs)" "leave HEADLESS-2,"
 
 # Another window, later with its first picture, moved to the other monitor before it has one: it goes there at once,
 # and its picture comes there.

@@ -13,12 +13,12 @@ use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
-use smithay::utils::Serial;
+use smithay::utils::{Logical, Rectangle, Serial, Size};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::{Dispatch2, GlobalDispatch2};
 use smithay::wayland::compositor::{
     CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, add_destruction_hook, add_pre_commit_hook,
-    get_parent, get_role, is_sync_subsurface, with_states,
+    get_children, get_parent, get_role, is_sync_subsurface, with_states,
 };
 use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
 use smithay::wayland::output::OutputHandler;
@@ -39,6 +39,23 @@ use smithay::xwayland::XWaylandClientData;
 use crate::focus::KeyboardFocusTarget;
 use crate::pointer_focus::PointerFocusTarget;
 use crate::state::{ClientState, Ri3};
+
+impl Ri3 {
+    /// Of a window that is on an output, and has neither subsurfaces nor menus, what its commits can change of where it is
+    /// (which outputs `space.refresh()` finds it on): the size of its surface, its geometry and its bounding box (which
+    /// a subsurface that is no longer one leaves with the commit after). `None` for anything else.
+    fn placed_shape(&self, surface: &WlSurface, window: &Window) -> Option<(Size<i32, Logical>, [Rectangle<i32, Logical>; 2])> {
+        if window.wl_surface().is_none_or(|root| *root != *surface)
+            || !self.active_popups.is_empty()
+            || !get_children(surface).is_empty()
+            || !self.space.outputs().any(|output| self.space.is_element_on_output(window, output))
+        {
+            return None;
+        }
+        let size = with_renderer_surface_state(surface, |state| state.surface_size()).flatten()?;
+        Some((size, [window.geometry(), window.bbox()]))
+    }
+}
 
 impl CompositorHandler for Ri3 {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -98,18 +115,16 @@ impl CompositorHandler for Ri3 {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        // What a surface shows, where and how large, changes only with a commit (or its end): which outputs it is on
-        // is looked at again then (`space.refresh()`), not after every request of every client.
-        self.needs_refresh = true;
-        self.backend.early_import(surface);
-        on_commit_buffer_handler::<Self>(surface);
-        // Before a commit that takes a window off the screen is handled: only the one after it announces it again.
-        self.toplevel_announced(surface);
         let mut root = surface.clone();
         while let Some(parent) = get_parent(&root) {
             root = parent;
         }
         let window = self.windows.find_by_surface(&root);
+        let shape = window.as_ref().and_then(|window| self.placed_shape(surface, window));
+        self.backend.early_import(surface);
+        on_commit_buffer_handler::<Self>(surface);
+        // Before a commit that takes a window off the screen is handled: only the one after it announces it again.
+        self.toplevel_announced(surface);
         if let Some(window) = &window {
             // What fills a window that has not drawn a larger size yet, from the buffer before it goes back, and a new
             // window of the same app before its first picture.
@@ -127,6 +142,12 @@ impl CompositorHandler for Ri3 {
                 self.toplevel_committed(window, surface);
                 self.answer_drawn(window);
             }
+        }
+        // What a surface shows, where and how large, changes only with a commit (or its end): which outputs it is on
+        // is looked at again then (`space.refresh()`), not after every request of every client. Not after the next
+        // picture of a window of the same size (each picture of a video), which is on the same outputs.
+        if shape.is_none() || shape != window.as_ref().and_then(|window| self.placed_shape(surface, window)) {
+            self.needs_refresh = true;
         }
         handle_xdg_commit(&mut self.popups, surface);
         let is_layer = self.layer_surface_commit(surface);
