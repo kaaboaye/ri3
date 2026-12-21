@@ -76,11 +76,15 @@ pub const RENDERER_WAIT: Duration = STILL_AT_MOST;
 /// and real input backpressure (`had_backlog`) in multi-process browsers, never by raw event count alone (many keys
 /// are waited for by [`RENDERER_PER_KEY`]).
 ///
-/// `require_update`, a frame after the last input, only where the app's answers came late: frames alone do not say
-/// that the renderer is behind with the keys. A new Chromium window draws its tab's loading spinner at 60 Hz for a few
-/// hundred milliseconds; where it stopped before the last key and the keys drew nothing, a picture waited for a frame
-/// that did not come, until Chromium happened to redraw its page (the picture waited 3.4–3.9 s) or the deadline (6 s,
-/// e2e `agent-mcp5` in full runs). Keys still in the renderer are waited for by [`RENDERER_PER_KEY`] anyway.
+/// The longer window and quiet, the later deadline and a frame after the last input (`require_update`) only where the
+/// app's answers came late: frames alone do not say that the renderer is behind with the keys. A new Chromium window
+/// draws its tab's loading spinner at 60 Hz for a few hundred milliseconds; where it stopped before the last key and
+/// the keys drew nothing, a picture waited for a frame that did not come, until Chromium happened to redraw its page
+/// (the picture waited 3.4–3.9 s) or the deadline (6 s, e2e `agent-mcp5` in full runs). And text typed into a page's
+/// field draws a frame or two for its keys: with three frames in the burst every step into a browser waited 250 ms (and
+/// a quiet of 220 ms) where `settle: "input"` says 50 (and 40), although nothing was behind. Keys still in the renderer
+/// are waited for by [`RENDERER_PER_KEY`], typed text is checked in the field by `ri3-agent`, and frames that go on
+/// keep the picture waiting by the quiet after them, which follows their pace (`cadence_quiet`).
 fn adaptive_settle_params(
     mode: SettleMode,
     had_backlog: bool,
@@ -100,12 +104,12 @@ fn adaptive_settle_params(
     } else {
         Duration::ZERO
     };
-    if had_backlog || updates_in_burst >= 3 {
+    if had_backlog {
         return (
             base_window.max(BACKLOG_BROWSER_WINDOW),
             base_quiet.max(cadence_quiet).max(BACKLOG_BROWSER_QUIET),
             BACKLOG_BROWSER_DEADLINE_EXTRA,
-            had_backlog,
+            true,
         );
     }
     if updates_after_input >= 2 {
@@ -1150,7 +1154,8 @@ impl Ri3 {
         } else {
             Duration::ZERO
         };
-        let backlog = if self.agent.burst.had_backlog || self.agent.burst.updates_in_burst >= 3 {
+        // Only where its answers came late, as for a picture (see `adaptive_settle_params`).
+        let backlog = if self.agent.burst.had_backlog {
             BACKLOG_IDLE_QUIET
         } else {
             Duration::ZERO
@@ -1459,21 +1464,26 @@ mod tests {
             adaptive_settle_params(SettleMode::Input, false, 2, 2, Duration::from_millis(150), true, false),
             (INPUT_WINDOW, Duration::from_millis(300), Duration::ZERO, false)
         );
-        // Backlogged or multi-frame draining browser without AT-SPI confirmation requires an update and extends quiet/deadline.
+        // A backlogged browser without AT-SPI confirmation requires an update and extends quiet/deadline.
         let (win, quiet, extra, req) =
             adaptive_settle_params(SettleMode::Input, true, 3, 0, Duration::from_millis(350), true, false);
         assert!(win >= BACKLOG_BROWSER_WINDOW);
         assert_eq!(quiet, ADAPTIVE_QUIET_CAP);
         assert_eq!(extra, BACKLOG_BROWSER_DEADLINE_EXTRA);
         assert!(req);
-        // Multi-frame draining browser even without ack backlog (e.g. 2000 arrows) also guards against premature
-        // settle, by its quiet and deadline; it does not wait for a frame after the last input (see the test below).
-        let (win2, quiet2, extra2, req2) =
-            adaptive_settle_params(SettleMode::Input, false, 4, 1, Duration::from_millis(80), true, false);
-        assert!(win2 >= BACKLOG_BROWSER_WINDOW);
-        assert!(quiet2 >= BACKLOG_BROWSER_QUIET);
-        assert_eq!(extra2, BACKLOG_BROWSER_DEADLINE_EXTRA);
-        assert!(!req2);
+        // Frames alone, however many, do not: the keys still in its renderer are waited for by RENDERER_PER_KEY, and
+        // frames that go on by the quiet after them (see the tests below).
+        for (updates, after) in [(3, 1), (4, 1), (15, 14), (30, 0)] {
+            assert_eq!(
+                adaptive_settle_params(SettleMode::Input, false, updates, after, Duration::from_millis(17), true, false),
+                (INPUT_WINDOW, QUIET_AFTER_INPUT, Duration::ZERO, false),
+                "{updates} updates, {after} after the input"
+            );
+        }
+        assert_eq!(
+            adaptive_settle_params(SettleMode::Reaction, false, 5, 1, Duration::from_millis(17), true, false),
+            (ACTION_WINDOW, QUIET_AFTER_FRAME, Duration::ZERO, false)
+        );
         // Once AT-SPI confirmed the browser renderer caught up, no artificial backlog floor or require_update.
         assert_eq!(
             adaptive_settle_params(SettleMode::Input, true, 5, 1, Duration::from_millis(200), true, true),
@@ -1500,6 +1510,64 @@ mod tests {
         // A browser whose answers came late still draws once more first.
         let late = adaptive_settle_params(SettleMode::Input, true, 11, 0, Duration::from_millis(17), true, false).3;
         assert!(late);
+    }
+
+    /// When a picture after `keys` sent 1 ms apart into a browser at `t0`, which drew `frames` frames while they went
+    /// in, is taken (counted from `t0`), and whether it is settled.
+    fn picture_after_keys_that_drew(keys: u64, frames: u64) -> (Duration, bool) {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut burst = super::super::BurstTracker::default();
+        let mut changed = t0;
+        for i in 0..keys {
+            burst.record_input(ms(i));
+            burst.record_browser_key(ms(i));
+            if frames > 0 && i % (keys / frames).max(1) == 0 && burst.updates_in_burst < frames as u32 {
+                changed = ms(i + 1);
+                burst.record_update(changed);
+            }
+        }
+        // The browser process took the last key at once.
+        let taken = ms(keys);
+        let (window, quiet, extra, require_update) = adaptive_settle_params(
+            SettleMode::Input,
+            burst.had_backlog,
+            burst.updates_in_burst,
+            burst.updates_after_input,
+            burst.inter_update_gap,
+            true,
+            false,
+        );
+        let waiting_for_renderer = require_update && burst.updates_after_input == 0;
+        let mut now = taken;
+        loop {
+            let unconfirmed = burst.renderer_until(now).map(|until| (until, taken + RENDERER_WAIT));
+            let decision = settle_decision(now, taken + STILL_AT_MOST + extra, false, changed, Some(taken), window,
+                                           quiet, true, false, waiting_for_renderer, unconfirmed);
+            match decision {
+                Decision::Until(at) => now = at,
+                Decision::Done(outcome) => return (now - t0, outcome.settled),
+            }
+        }
+    }
+
+    #[test]
+    fn frames_of_the_keys_do_not_stretch_the_window_and_the_renderer_is_waited_for_all_the_same() {
+        // The ten everyday steps into a page's field (e2e agent-mcp5 everyday, tests/perf/agent.py --browser): 18 keys,
+        // the text drew three frames, and the picture waited 250 ms after the input and 220 ms after the last frame,
+        // where `settle: "input"` says 50 and 40 (with two frames it did). Now 5 ms a key, as for keys that draw
+        // nothing.
+        let (waited, settled) = picture_after_keys_that_drew(18, 3);
+        assert!(settled);
+        assert_eq!(waited, Duration::from_millis(18 * 5));
+        // However many frames came, the same: agent-mcp4's 10 keys into a busy page drew one frame, and its picture
+        // never had the longer window. 50 ms after the last key was taken.
+        for frames in [0, 1, 2, 3, 10] {
+            assert_eq!(picture_after_keys_that_drew(10, frames), (Duration::from_millis(60), true), "{frames} frames");
+        }
+        // Bursts (agent-mcp5 bursts): 400 keys are waited for at 5 ms a key, 2000 up to RENDERER_WAIT, as before.
+        assert_eq!(picture_after_keys_that_drew(400, 20), (Duration::from_millis(2000), true));
+        assert_eq!(picture_after_keys_that_drew(2000, 20), (Duration::from_millis(2000) + RENDERER_WAIT, false));
     }
 
     #[test]

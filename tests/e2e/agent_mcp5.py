@@ -9,7 +9,8 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agent_mcp4 as base  # noqa: E402
-from agent_mcp4 import Mcp, check, decode_bits, find_win, read, wait_for, wanted  # noqa: E402
+from agent_mcp4 import Mcp, check, decode_bits, find_win, picture, read, wait_for, wanted  # noqa: E402
+from PIL import ImageChops  # noqa: E402
 
 SESSION = "agent-mcp5"
 WORK = base.WORK
@@ -393,10 +394,99 @@ def everyday(mcp):
     wait_for(lambda: find_win(mcp, contains="Agent Benchmark Page") is None, 10)
 
 
+# A long page of rows that each look different, so that a picture tells how far it is scrolled, with a search field at
+# its top: what is typed there draws its length at the top left as 16 cyan (1) and magenta (0) squares (decode_bits),
+# and 120 ms after the last key, as a search box asks for them after a pause, its suggestions and 0x8000 with how many.
+PACE_ROWS = "".join(f'<div style="height:24px;background:hsl({i * 37 % 360},60%,75%)">row {i}</div>' for i in range(1000))
+PACE_PAGE = """<!doctype html><meta charset=utf-8><title>pace-test</title>
+<body style="margin:0;font:16px sans-serif;background:#fff">
+<canvas id="bits" width="320" height="20" style="display:block"></canvas>
+<input id="query" aria-label="query" style="margin:10px;width:400px">
+<ul id="suggestions" role="listbox" aria-label="suggestions"></ul>
+""" + PACE_ROWS + """
+<script>
+const ctx = document.getElementById('bits').getContext('2d');
+function drawBits(n) { for (let i = 0; i < 16; i++) { ctx.fillStyle = ((n >> i) & 1) ? '#00ffff' : '#ff00ff'; ctx.fillRect(i * 20, 0, 20, 20); } }
+drawBits(0);
+const query = document.getElementById('query'), list = document.getElementById('suggestions');
+let timer = 0;
+query.addEventListener('input', () => {
+  clearTimeout(timer);
+  list.replaceChildren();
+  drawBits(query.value.length);
+  timer = setTimeout(() => {
+    for (const word of query.value.split(' ').filter((w) => w)) {
+      const item = document.createElement('li');
+      item.setAttribute('role', 'option');
+      item.textContent = word + ' suggestion';
+      list.append(item);
+    }
+    drawBits(0x8000 | list.children.length);
+  }, 120);
+});
+</script></body>"""
+
+
+def same(a, b):
+    """Whether two pictures are the same, pixel for pixel."""
+    return a is not None and b is not None and a.size == b.size and ImageChops.difference(a, b).getbbox() is None
+
+
+def pace(mcp):
+    """What a picture right after keys into a browser shows, now that frames alone no longer give it a window of 250 ms
+    and a quiet of 220 (`settle: "input"` says 50 and 40): keys that scroll the page with an animation, and a page that
+    answers a moment later. A picture that says settled shows where the page ends up; the default one waits for the
+    answer of a search box, `settle: "input"` for what the keys draw at once."""
+    print("== pace: keys that scroll a page, a page that answers later")
+    win = open_page(mcp, PACE_PAGE, "pace-test", "query")
+    # Into the page, off the field: the keys scroll it, and no text cursor blinks.
+    mcp.call("left_click", coordinate=[900, 500])
+    before = picture(mcp.call_raw("screenshot", settle="input"))
+    for keys in (["Down"] * 3, ["Page_Down"], ["Up", "Up"], ["Page_Down"] * 3, ["End"], ["Home"]):
+        t0 = time.monotonic()
+        raw = mcp.call_raw("batch", actions=[{"action": "key", "text": k} for k in keys], screenshot=True, settle="input")
+        took = (time.monotonic() - t0) * 1000
+        r = raw["structuredContent"]
+        shown = picture(raw)
+        time.sleep(1.0)
+        final = picture(mcp.call_raw("screenshot", settle="input"))
+        print(f"     {keys}: {took:.0f} ms settled={r.get('settled')} reason={r.get('settle_reason')} "
+              f"waited={r.get('waited_ms')} the same as a second later={same(shown, final)}")
+        check(f"{keys} scrolled the page", final is not None and not same(final, before), True)
+        check(f"{keys}: settled only if the picture shows where the page ended up",
+              (not r.get("settled")) or same(shown, final), True)
+        before = final
+
+    mcp.call("focus_element", name="query", document=True)
+    check("the page draws its number", wait_for(lambda: decode_bits(mcp.call_raw("screenshot", settle="input")) == 0, 5),
+          True)
+    for mode, words in (("reaction", "red green blue"), ("input", "one two"), ("reaction", "alpha beta gamma delta"),
+                        ("input", "x y z")):
+        raw = mcp.call_raw("batch", screenshot=True, settle=mode, actions=[
+            {"action": "key", "text": "ctrl+a"}, {"action": "key", "text": "BackSpace"}, {"action": "type", "text": words}])
+        r = raw["structuredContent"]
+        shown = decode_bits(raw)
+        answer = 0x8000 | len(words.split())
+        print(f"     {words!r} ({mode}): settled={r.get('settled')} reason={r.get('settle_reason')} "
+              f"waited={r.get('waited_ms')} shown={shown if shown is None else hex(shown)}")
+        if mode == "reaction":
+            check(f"{words!r}, the default picture: settled, with the suggestions", (r.get("settled"), shown),
+                  (True, answer))
+        else:
+            check(f"{words!r}, settle input: settled, with all of the text",
+                  (r.get("settled"), shown in (len(words), answer)), (True, True))
+        check("the suggestions came", mcp.call("wait_for_element", name=f"{words.split()[-1]} suggestion", document=True,
+                                               timeout=5).get("success"), True)
+    mcp.call("i3_command", command=f"[con_id={win}] kill")
+    wait_for(lambda: find_win(mcp, contains="pace-test") is None, 10)
+
+
 def chromium_sections(mcp):
     # First, in a browser of its own: with another window of it open the steps never took 6 s.
     if wanted("everyday"):
         everyday(mcp)
+    if wanted("pace"):
+        pace(mcp)
     sections = [("choices", choices), ("conditions", conditions), ("emoji", emoji), ("bursts", bursts), ("big_tree", big_tree)]
     if not any(wanted(name) for name, _ in sections):
         return
