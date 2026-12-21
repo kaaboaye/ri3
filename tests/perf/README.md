@@ -632,3 +632,34 @@ What ri3 already does better, and should keep:
 - Input latency and when frames reach the monitor: `latency.py` and `monitor.sh` measure those.
 - On the running desktop, `./health` looks at idle and, if the mouse happens to move while it looks, at what that costs
   ri3 and ri3-session (from `ri3-msg -t frames`' `pointer_motions`, nothing injected).
+
+## Restart
+
+How long `ri3-msg restart` (each `./update`) holds the desktop, in the virtual machine of `tests/vm` on the `udev`
+backend under `ri3-session`, with release builds:
+
+    tests/perf/restart.sh                                     target/release, both scenarios, 5 restarts each
+    tests/perf/restart.sh --before target/old --repeat 3      an earlier build (a copy of target/release) against it
+    tests/perf/restart.sh --build a=DIR --build b=DIR         any builds, also a new ri3 with an old ri3-session
+    tests/perf/restart.sh --check                             fail on a monitor that lost its picture, a handover that
+                                                              ran out of time or a median freeze above its limit
+
+`simple` has two foot windows and a bar, `realistic` icons in the titlebars, xfce4-terminal, xterm (X11), Chromium and
+windows on another workspace, as the developer's desktop has. Each build runs `--rounds` restarts in a session of its
+own, `--repeat` sessions in turns with the other builds. The numbers come from ri3's log and the guest's clock:
+
+- `freeze`: from the moment the old ri3 left (`making room for the next ri3`) to the new one's first picture (`the
+  desktop is back on the monitors`). Nothing moves and nothing answers meanwhile; the picture is the old one.
+- `total`: from `ri3-msg restart` to that first picture. Most of the time before the freeze the new ri3 gets ready while
+  the old one still runs.
+- `key`: a key pressed 2 ms after the old ri3 left, until the focused foot has it, from that moment. It has to arrive,
+  after the first picture.
+- `tree`: until `get_tree` has every window back in its place.
+- `to_running`, `to_gpu`, `to_handover`, `handover`: the freeze in steps, from the leave to `ri3 is running`, to `GPU
+  added`, to the handover's start, and the handover itself (the apps' windows coming back with their contents).
+- `overdue`: handovers that ran out of their second; `dark`: what the kernel's function tracer saw of the monitors going
+  dark or getting a mode (as in the VM scenario `restart`).
+
+It waits for any other benchmark on this machine (`flock`), as `suite.sh` does, and writes its output to
+`target/vm/restart.log`. What it does not see: the developer's desktop has 25 input devices where the VM has four, and a
+real GPU, whose driver takes longer to load than virtio's.
