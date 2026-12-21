@@ -535,10 +535,20 @@ Where ri3 does more than it should (the baseline's `known`):
   vblank; llvmpipe takes 2 to 14 ms a frame, also on a smaller monitor) has mostly passed when the key comes. Drawing the
   first frame later would show the change a refresh later. And because the monitor flips between two buffers, the
   second frame draws the first one's damage again: two screens per workspace switch, 1.6 megapixels per change of focus.
-- A video: 1.3 to 2.8 ms of ri3's own work per frame, three times Xorg's. A third of it is the one copy of each frame
-  into a texture, which Xorg does too (into the screen); only the video's area is drawn, once per frame. The rest is the
-  protocol of each frame, spread thin: ri3-session passing it on, frame callbacks and presentation feedback, the atomic
-  commit with its fence. A buffer in shared memory cannot be scanned out.
+- A video: 1.3 to 2.8 ms of ri3's own work per frame, three times Xorg's; only the video's area is drawn, once per
+  frame, and a buffer in shared memory cannot be scanned out. Of ri3's main thread in `video-window` (51 ms a second,
+  profiled with frame pointers on 2026-12-21), 42 % is the one copy of each frame into a texture, which Xorg does too
+  (into the screen); llvmpipe's own share of that thread (setting up the draw, its fence, which ri3 waits for because
+  vkms cannot) about 12 %; the atomic commit 5 %, most of it vkms mapping the framebuffer, which real hardware does not;
+  the event loop's system calls and sending to the clients about 8 %; ri3's and smithay's own code (damage tracking, the
+  list of what is drawn, presentation feedback, frame callbacks, the commit) about a quarter. ri3-session takes 7.6 ms a
+  second: five messages a frame, mpv's commit and its request for the next frame callback (a message and a turn of
+  ri3's own: mpv asks as soon as it has the last one), and the buffer's release, the frame callback and the presentation
+  feedback back to it. Until 2026-12-21 ri3 did a fifth more instructions per frame (`frame_cost.sh`: 330 000 →
+  252 000): smithay hashed element ids with SipHash and asked every user data and cached state for its type, the
+  background color of each picture was found by comparing its 81 samples with each other, `space.refresh()` ran after
+  every request and vblank, and every frame looked through all surfaces for fifo barriers (pairs in the VM: 61.5 → 59.7
+  ms a second, its main thread 53.4 → 51.3).
 
 ### Where i3 does more than it needs
 
