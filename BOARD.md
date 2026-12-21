@@ -14,7 +14,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| Less of ri3's own work for each frame of an app (commit, drawing, frame callbacks, presentation feedback, release): a video costs ri3 3 times Xorg's CPU a frame (video-window 62 ms/s at 30 frames), and every app that draws pays the same per frame | now (Opus) | paired runs against main; what is drawn and when stays the same (recordings) |
 | A full security scan of ri3 (GPT-6 Sol, Daybreak): done; portals answered anyone on the session bus (a screenshot without asking, a screen cast from forged `restore_data`, another app's global shortcut), fixed by the sender check; agent processes could pass as the user's (not a boundary, see Decided). Wayland protocols were not covered dynamically: a second round with fuzzing later | done | its proofs are regression tests (e2e `portal-direct`, `agent-origin`) |
 | Finding bugs before the developer does: ri3 against the real i3 (`tests/fuzz/i3diff.py`), monitors and restarts (`tests/fuzz/outputs.py`, e2e `restart-apps`), Wayland protocols (`tests/fuzz/wayland.py`), X11 clients (`tests/fuzz/x11_clients.py`) and X11 clipboard transfers and drags (`tests/fuzz/x11_transfers.py`, e2e `drag`) from a buggy or hostile app are done. Also forged `XdndEnter/Position/Leave/Drop`, drop targets that vanish and stalled INCR (2026-12-20); not covered: a forged `XdndFinished` after the drop, Xwayland's own memory. The tests that failed in full runs are fixed (see Done); the agent's taking over of control too (2026-12-20); left in Later: three seen once | done | next to it the hourly `./health` |
 
@@ -46,17 +45,12 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
-- The daily suite (2026-12-21, `main` at 0aefb15) failed only `idle`: `redrawn_mpx` 0.11 a second, budget 0.05. Not a
-  regression: every window is as on 2026-12-20, before the baseline, and `--only idle --repeat 6` passed (0.011). The
-  first window after a session's setup holds one frame of 0.83 Mpx, about Chromium's two windows of workspace 3 (likely
-  the setup's last picture drawn again into the other buffer), later changes of the bar's clock 0.044 Mpx. When the
-  clock changes in the first window of all three sessions, the median of six is 0.11: in 2 of the last 6 full runs; the
-  baseline's (a0174b5) had no change in three windows (0.006). Wants the windows to start after a change of the clock,
-  or `idle` back in `known`.
 - A key that switches the workspace or the focus still gives 2 frames in the VM: ri3's own part at once, the windows'
   answer 3–11 ms later; waiting for them would cost a refresh there, as llvmpipe takes 2–14 ms a frame. Whether a real GPU
   makes it one: `ri3-msg -t frames` on the developer's monitor. A playing video costs ri3 3 times Xorg's CPU a frame
-  (64.5 against 18.9 ms/s): one copy into a texture, the rest protocol; shm buffers cannot be scanned out. A pointer
+  (60 against 18.9 ms/s): the copy into a texture is 42 % of ri3's main thread, llvmpipe and vkms a sixth, ri3's and
+  smithay's code a quarter; shm buffers cannot be scanned out. Importing them without a copy (udmabuf) would mean
+  holding the client's buffer until the next one, which ri3 now gives back at once (GTK and foot would take new pools). A pointer
   crossing windows redraws what the clients redraw on a change of focus (whole windows, as under i3).
 - Moving the mouse over a terminal costs ri3 and ri3-session 62–64 ms a second (Xorg 76, the suite's budget 62): what
   is left is one wakeup of each per event and the system calls it needs. Idle: 2.0 wakeups a second where i3 has 0.2,
@@ -73,6 +67,8 @@ tell the developer what to try, remove the worktree.
   `display_manager` watches for it.
 - `Failed to render texture …, import for wrong devices` in the log now and then: a window's contents were not drawn for a
   frame. Found by `./health` on 2026-12-17.
+- e2e `x11-sync` failed once in a full run (2026-12-21): `ri3-msg -t timings` had no change for the resize 1.2 s after
+  it; passes alone.
 - `vt_switch` failed once at its first step (Mod+Return opened no terminal), not seen again in 40 runs.
 - The udev backend waits for the GPU itself where the kernel cannot (`element.sync.wait()` in `backend/udev.rs`); seat
   access through libseat is synchronous, in ri3-session and in the udev backend.
@@ -142,6 +138,20 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 A frame of an app costs ri3 a quarter fewer instructions: 330 000 → 252 000 per frame of a video
+  (tests/perf/frame_cost.sh, new: headless under ri3-session, protocols_client video playing as mpv does with wlshm;
+  the kernel's part and ri3-session unchanged). smithay finds user data and cached states by their TypeId instead of
+  asking each, hashes element ids and renderer contexts with foldhash instead of SipHash, its damage tracker asks each
+  element for its geometry once, and Space::elements_on_output goes through a monitor's windows without collecting each
+  one's monitors. ri3 finds a picture's background color without comparing its 81 samples with each other (26 000
+  instructions a frame of a video), looks decorations up with foldhash, runs space.refresh() after commits instead of
+  after every request and vblank (mpv asks for each frame callback in a message of its own), looks for fifo barriers
+  only once a surface uses fifo, and a window that draws again no longer counts as a change of the tree. In the VM
+  (paired with main 4 times by the agent, 3 by the lead) video-window 62 → 60 ms a second, scroll-chromium 33.9 →
+  33.3, video-fullscreen and typing within the noise: there the copy into a texture is 42 % of ri3's main thread,
+  llvmpipe and vkms a sixth, ri3's and smithay's code a quarter (tests/perf/README.md). The fork's commits:
+  docs/smithay.md. Also: the suite's idle windows are whole changes of the bar's clock long and its first change is in
+  the warm-up, so `idle` no longer fails by the clock's phase (the daily suite of 2026-12-21, `--quick` now and then).
 - 2026-12-21 Moving the mouse costs less than on Xorg: pointer-terminal-1000 77 → 64 ms a second (paired with main 3
   times by the lead and 4 by the agent; Xorg 76), pointer-desktop 36 → 31, at 125 Hz within its limits now (17.4, Xorg
   18.8). ri3-session waits with epoll instead of ppoll over all its sockets at each event, reads only the socket that
