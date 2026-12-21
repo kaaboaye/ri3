@@ -497,8 +497,11 @@ impl Ri3 {
         let scene_pending = self.needs_redraw || !self.damaged_outputs.is_empty();
         let cursor_pending = self.cursor_image_dirty || !self.cursor_damaged_outputs.is_empty();
         // Configures, the keyboard focus and frame callbacks go out before drawing, so that clients draw their answers
-        // meanwhile, in time for the frame after a short wait, or for the next one.
-        if (scene_pending || self.layout_changed)
+        // meanwhile, in time for the frame after a short wait, or for the next one. Not for commits alone: what they
+        // queued is the buffers given back (`wl_buffer.release`), which go out with the frame callbacks of the frame
+        // drawn now (or at the end of this turn if it waits): one message to the client (and a turn of ri3-session)
+        // instead of two for each picture of a video.
+        if (self.needs_redraw || self.layout_changed)
             && let Err(err) = self.display_handle.flush_clients()
         {
             tracing::warn!(?err, "failed to flush clients");
