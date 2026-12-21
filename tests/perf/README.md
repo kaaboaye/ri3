@@ -289,6 +289,29 @@ real redraws. With `RI3_AGENT_TIMINGS_FILE` (a path set by the script, unset in 
 record each phase: request receive (`recv`), session connect (`conn`), action execution (`act`), settling (`settl`),
 capture (`capt`), image encoding (`enc`), base64 (`b64`), IPC transfer (`ipc`) and MCP response send (`send`).
 
+## What a frame of an app costs
+
+    RI3_PERF=1 ./dev tests/perf/frame_cost.sh                       this build
+    RI3_PERF=1 ./dev tests/perf/frame_cost.sh --before target/old   and an older one, for the difference
+    RI3_PERF=1 ./dev tests/perf/frame_cost.sh --record              where ri3's instructions go
+
+The work ri3 does for each picture of an app, counted by the processor (instructions of ri3's main thread and of
+ri3-session, user and kernel, per frame, and turns of the event loop per frame), not timed: the same build gives the
+same numbers to a few tenths of a percent, so a change of 1 % shows in one run, where the efficiency suite's CPU times
+move by twice their difference between runs (the host clocks its processors up and down). ri3 runs headless under
+`ri3-session` (drawing with the GPU where there is a render node, else with pixman), a still window beside
+`protocols_client video`, which plays 300 pictures at 30 a second as mpv does with `wlshm`: a moving gradient (every
+pixel different, as in a video), a frame callback for each, the next one asked for at once in a message of its own,
+and presentation feedback. Copying each picture into a texture is a third of ri3's instructions here; the rest is what
+every app that draws costs, also scrolling and typing. `--record` samples ri3's main thread by instructions, with the
+processor's last-branch records for call graphs where it has them (Rust keeps no frame pointers, and DWARF unwinding
+stops in ri3's frames). Instruction sampling without precise events lands a little after loads that miss the caches,
+so a function that reads cold memory (a client's buffer) looks dearer than it is: compare the counts.
+
+What it does not see: the `udev` backend (the atomic commit, the plane assignment of smithay's DrmCompositor, the
+vblank's turn of the event loop), llvmpipe's share and the VM's monitors, which the efficiency suite has. On a processor
+with two kinds of cores it counts the larger ones and keeps ri3 on them.
+
 ## The efficiency suite
 
 What everyday work costs ri3, next to i3 on Xorg, so that ri3 stays efficient everywhere and not only where something was
