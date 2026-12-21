@@ -217,11 +217,17 @@ fn effect_only_commands() {
             Effect::Restart,
         ]
     );
-    // `exec` with criteria runs once per match.
+    // `exec` with criteria runs once per match and does not touch the tree.
     let outcome = f.ok("[class=.] exec --no-startup-id bar");
     assert_eq!(outcome.effects.len(), 2);
+    assert!(!outcome.tree_changed);
+    let outcome = f.ok("exec foot; nop hi");
+    assert!(!outcome.tree_changed);
+    let outcome = f.ok("exec foot; focus left");
+    assert!(outcome.tree_changed);
     let outcome = f.ok("[class=nope] exec bar");
     assert!(outcome.effects.is_empty());
+    assert!(!outcome.tree_changed);
     let outcome = f.ok("bar mode toggle");
     assert!(matches!(outcome.effects[..], [Effect::Bar { .. }]));
     assert_eq!(f.error("append_layout /tmp/x.json"), "append_layout is not supported by ri3");

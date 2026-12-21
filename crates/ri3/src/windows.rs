@@ -178,17 +178,24 @@ pub fn root_surface(surface: &WlSurface) -> WlSurface {
     root
 }
 
-fn toplevel_info(toplevel: &ToplevelSurface) -> WindowInfo {
-    let (title, app_id, parent, hint) = with_states(toplevel.wl_surface(), |states| {
-        let data = states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap();
-        (data.title.clone(), data.app_id.clone(), data.parent.clone(), data.dialog_hint)
-    });
+type SizeLimits = (Option<(i32, i32)>, Option<(i32, i32)>);
+
+fn toplevel_size_limits(toplevel: &ToplevelSurface) -> SizeLimits {
     let (min, max) = with_states(toplevel.wl_surface(), |states| {
         let mut cached = states.cached_state.get::<SurfaceCachedState>();
         let current = cached.current();
         (current.min_size, current.max_size)
     });
     let size = |s: smithay::utils::Size<i32, smithay::utils::Logical>| (s.w > 0 || s.h > 0).then_some((s.w, s.h));
+    (size(min), size(max))
+}
+
+fn toplevel_info(toplevel: &ToplevelSurface) -> WindowInfo {
+    let (title, app_id, parent, hint) = with_states(toplevel.wl_surface(), |states| {
+        let data = states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap();
+        (data.title.clone(), data.app_id.clone(), data.parent.clone(), data.dialog_hint)
+    });
+    let (min_size, max_size) = toplevel_size_limits(toplevel);
     WindowInfo {
         class: app_id.clone(),
         instance: app_id,
@@ -197,8 +204,8 @@ fn toplevel_info(toplevel: &ToplevelSurface) -> WindowInfo {
         // by the caller.
         window_type: Some(window_type(parent.is_some(), hint).into()),
         modal: hint == ToplevelDialogHint::Modal,
-        min_size: size(min),
-        max_size: size(max),
+        min_size,
+        max_size,
         ..Default::default()
     }
 }
@@ -490,10 +497,10 @@ impl Ri3 {
 
     /// GTK 4 names the smallest and largest size only with the first picture, when the window is managed already.
     fn float_fixed_size(&mut self, id: WindowId, toplevel: &ToplevelSurface) {
-        let fresh = toplevel_info(toplevel);
-        let fixed = matches!((fresh.min_size, fresh.max_size), (Some(min), Some(max)) if min == max && min.0 > 0 && min.1 > 0);
+        let (min_size, max_size) = toplevel_size_limits(toplevel);
+        let fixed = matches!((min_size, max_size), (Some(min), Some(max)) if min == max && min.0 > 0 && min.1 > 0);
         let Some(con) = self.tree.find_window(id).filter(|&con| fixed && !self.tree.get(con).drawn) else { return };
-        self.tree.update_window(con, |w| (w.min_size, w.max_size) = (fresh.min_size, fresh.max_size));
+        self.tree.update_window(con, |w| (w.min_size, w.max_size) = (min_size, max_size));
         if self.tree.float_automatically(con, &Owner::User) {
             self.apply_layout();
         }

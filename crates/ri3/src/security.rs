@@ -116,6 +116,9 @@ impl Origin {
 
 /// Where the process `pid` comes from, given the first processes of the agent sessions.
 pub fn origin_of(pid: Option<u32>, sessions: &[u32]) -> Origin {
+    if sessions.is_empty() {
+        return Origin::User;
+    }
     let mut pid = pid;
     let mut seen = std::collections::HashSet::new();
     while let Some(current) = pid.filter(|&p| p > 1 && seen.insert(p)) {

@@ -576,8 +576,10 @@ impl Ri3 {
         self.timings.cause(input);
         let outcome = self.tree.run_command_str(input, &Owner::User);
         self.apply_effects(outcome.effects);
-        self.apply_layout();
-        self.save_at_once();
+        if outcome.tree_changed {
+            self.apply_layout();
+            self.save_at_once();
+        }
         outcome.results
     }
 

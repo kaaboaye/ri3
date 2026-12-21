@@ -79,6 +79,8 @@ pub enum Effect {
 pub struct CommandOutcome {
     pub results: Vec<CommandResult>,
     pub effects: Vec<Effect>,
+    /// Whether any operation could have changed the tree or compositor layout/state.
+    pub tree_changed: bool,
 }
 
 impl CommandOutcome {
@@ -139,6 +141,9 @@ impl Tree {
             let matched = group.criteria.as_ref().map(|c| self.matching_containers(c, owner));
             let ctx = Ctx { owner, matched: matched.as_ref() };
             for op in &group.ops {
+                if !matches!(op, Command::Exec { .. } | Command::Nop { .. } | Command::Debuglog { .. } | Command::Shmlog { .. }) {
+                    out.tree_changed = true;
+                }
                 self.run_op(op, &ctx, out);
             }
         }
