@@ -8,6 +8,7 @@ use smithay::backend::input::KeyState;
 use smithay::desktop::PopupKind;
 use smithay::input::Seat;
 use smithay::input::keyboard::{KeyboardTarget, KeysymHandle, ModifiersState};
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Serial};
 use smithay::wayland::seat::WaylandFocus;
@@ -15,12 +16,24 @@ use smithay::xwayland::X11Surface;
 
 use crate::state::Ri3;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum KeyboardFocusTarget {
     /// A Wayland toplevel, popup or other surface.
     Surface(WlSurface),
     /// A managed X11 window (boxed: an `X11Surface` is large).
     X11(Box<X11Surface>),
+}
+
+/// Compact representation: smithay's `KeyboardHandle::send_keymap` is `#[instrument]`ed at INFO level and formats
+/// the focus on every key press/release even when the keymap is unchanged; deriving `Debug` dumped all of
+/// `X11Surface` (~40 atoms, size hints, connection) on every keystroke.
+impl std::fmt::Debug for KeyboardFocusTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeyboardFocusTarget::Surface(s) => f.debug_tuple("Surface").field(&s.id()).finish(),
+            KeyboardFocusTarget::X11(s) => f.debug_tuple("X11").field(&s.window_id()).finish(),
+        }
+    }
 }
 
 impl From<WlSurface> for KeyboardFocusTarget {
