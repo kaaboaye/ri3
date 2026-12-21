@@ -50,8 +50,6 @@ tell the developer what to try, remove the worktree.
   save it, but a key pressed between that frame and the vblank would wait a refresh longer), ri3-session twice (the
   commit and `wl_buffer.release` go through its proxy, by which the bar survives a restart of ri3); Xorg once.
   `dual-idle` stays in `known` for llvmpipe's waits, which only the VM has.
-- `eis_server_read_is_bounded_while_client_floods` failed once in a full `check.sh` ("the client did not keep the socket
-  full"): its writer thread gets 50 ms to fill the socket, too little on a busy machine.
 - A key that switches the workspace or the focus still gives 2 frames in the VM: ri3's own part at once, the windows'
   answer 3–11 ms later; waiting for them would cost a refresh there, as llvmpipe takes 2–14 ms a frame. Whether a real GPU
   makes it one: `ri3-msg -t frames` on the developer's monitor. A playing video costs ri3 3 times Xorg's CPU a frame

@@ -1090,11 +1090,12 @@ mod tests {
     #[test]
     fn eis_server_read_is_bounded_while_client_floods() {
         use std::io::Write;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let (server, client) = UnixStream::pair().unwrap();
         let context = eis::Context::new(server).unwrap();
         let stop = AtomicBool::new(false);
+        let written = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let chunk = [0u8; 4096];
@@ -1102,10 +1103,14 @@ mod tests {
                     if (&client).write_all(&chunk).is_err() {
                         break;
                     }
+                    written.fetch_add(chunk.len(), Ordering::Relaxed);
                 }
             });
-            // Let the client fill the socket.
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            // Let the client put more than one read's worth into the socket; on a busy machine its thread may start late.
+            let start = std::time::Instant::now();
+            while written.load(Ordering::Relaxed) < 64 * 1024 && start.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             let reads: Vec<usize> = (0..200).map(|_| context.read().unwrap()).collect();
             stop.store(true, Ordering::Relaxed);
             client.shutdown(std::net::Shutdown::Both).unwrap();
