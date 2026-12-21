@@ -482,11 +482,15 @@ is from a run of its own (in the whole run it had 25 frames a second, which neit
 
 Where ri3 does more than it should (the baseline's `known`):
 
-- Moving the mouse: over a terminal ri3 and ri3-session need about what Xorg does (75 to 80 ms a second at 1000 Hz,
-  the budget is 62), over Chromium a little less than Xorg; every motion event costs ri3 a wakeup and ri3-session
-  (forwarding it) another. About a third of ri3-session's part is its `ppoll` over all its sockets at each event. The
-  125 Hz mouse showed no regression between fabee27 and 6811481: the same wakeups, while the CPU time of one build
-  moves from 10 to 40 ms a second between runs.
+- Moving the mouse: over a terminal ri3 and ri3-session need 62 to 64 ms a second at 1000 Hz (Xorg about 76, the
+  budget is 62), over Chromium less than Xorg; every motion event costs ri3 a wakeup and ri3-session (forwarding it)
+  another. What is left at each event are those wakeups and the system calls the work needs (`perf trace` in the
+  guest): ri3 waits, libinput looks into its own epoll and reads the device twice, ri3 sends the motion; ri3-session
+  waits, reads it and passes it on. Until 2026-12-21 (paired with main 4 times: 78 → 63 ms a second, ri3-session 30 →
+  20, pointer-desktop 35 → 31) ri3-session waited with `ppoll` over all its sockets at each event, a third of its
+  part, and ri3 made six system calls an event besides: calloop's polling set a timerfd and armed it and its notifier
+  again, and ri3's watchdog set and stopped its timer at every turn. The 125 Hz mouse showed no regression between
+  fabee27 and 6811481: the same wakeups, while the CPU time of one build moves from 10 to 40 ms a second between runs.
 - Crossing windows (12 changes of focus a second): 95 to 135 ms a second of ri3's own work, and 20 redraws a second of
   0.8 megapixels. ri3's own part of a change of focus, the borders and titles, is 30 kilopixels; the rest is
   xfce4-terminal and Chromium drawing their whole window again for their new focus (GTK 3 and Chromium damage all of
@@ -495,8 +499,10 @@ Where ri3 does more than it should (the baseline's `known`):
   31: Chromium redraws a corner of its shadow, which ri3 cuts off, a few ms after each change of focus.
 - A key typed into the terminal redraws its whole window (2 megapixels).
 - Idle: about 2 wakeups a second where i3 and Xorg have 0.2, more with more windows (`perf trace` in the guest shows
-  them): each change of the bar's clock wakes ri3 for the commit, for llvmpipe's picture and for the vblank, and
-  ri3-session twice, to pass the commit and the buffer's release on.
+  them): each change of the bar's clock (every 5 s) wakes ri3's main thread four times, for the commit, for the moment
+  it draws before the vblank, for llvmpipe's threads and for the vblank, and ri3-session twice, to pass the commit on
+  and the buffer's release: the message of 8 bytes the bar gets after each of its pictures is `wl_buffer.release`, as
+  ri3 gives a buffer back once it copied it, and the bar draws its next picture into it.
 - Switching workspaces or focus: 2 frames per key instead of one (3 with Chromium before commits that change nothing
   made no frame). The first has ri3's part at once (the new workspace, the borders); the second what the windows drew
   for their new focus and the bar its new button, 3 to 11 ms after the key. ri3 waits for that until the last moment a

@@ -9,7 +9,7 @@
   "pointer-across-1000": "crossing windows: 95 to 135 ms a second of ri3's own work, and 20 redraws a second of 0.8 megapixels (31 until commits that change nothing made no frame): xfce4-terminal and Chromium draw their whole window again for a change of focus; ri3's own part, the borders and titles, is 30 kilopixels",
   "pointer-across-125": "the same at 125 Hz: 70 to 80 ms a second",
   "pointer-chromium-1000": "the mouse over Chromium: about 80 ms a second (Xorg about 90), and 6 to 12 megapixels a second redrawn where links change",
-  "pointer-terminal-1000": "moving the mouse over a window: ri3 and ri3-session 75 to 80 ms a second at 1000 Hz, about what Xorg needs (BOARD): a wakeup of ri3 and one of ri3-session, which passes each event on, per event",
+  "pointer-terminal-1000": "moving the mouse over a window: ri3 and ri3-session 62 to 64 ms a second at 1000 Hz (Xorg about 76): a wakeup of ri3 and one of ri3-session, which passes each event on, per event, and the system calls the work needs",
   "pointer-terminal-125": "the same at 125 Hz: about 20 ms a second, 1.3 times Xorg (the CPU time of one build moves from 10 to 40 between runs)",
   "resize-floating": "4 ms per frame of a window being resized (i3 with Xorg about 6)",
   "switch-focus": "2 frames per change of focus (3 with Chromium until commits that change nothing made no frame): the borders at once, then what the two windows drew 5 to 11 ms later. ri3 waits for that until the last moment a frame can start for the next vblank, which in the VM (llvmpipe, 2 to 14 ms a frame) has mostly passed when the key comes; and the monitor's two buffers make each frame draw the damage of the one before again: 1.6 megapixels a change, 5 ms of ri3's own work",
