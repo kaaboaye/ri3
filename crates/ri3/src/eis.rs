@@ -1082,9 +1082,21 @@ mod tests {
                 drop(context);
             });
         }
-        // No copy is left anywhere, here or queued in a socket: with this read end closed, nobody can read the pipe.
+        // No copy is left anywhere, here or queued in a socket: with this read end closed, nobody can read the pipe. The
+        // last copies may go a moment later: the kernel's collector of descriptors in flight runs on its own, and a child
+        // that another test forked holds every descriptor until it runs its program.
         drop(pipe_r);
-        assert_eq!(pipe_w.write(b"x").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        let start = std::time::Instant::now();
+        let error = loop {
+            match pipe_w.write(b"x") {
+                Err(err) => break err,
+                Ok(_) if start.elapsed() < std::time::Duration::from_secs(5) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(_) => panic!("a copy of the pipe's read end is still open"),
+            }
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
     }
 
     #[test]
