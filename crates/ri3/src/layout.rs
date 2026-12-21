@@ -664,6 +664,8 @@ impl Ri3 {
         self.layouts.held.push(HeldCommit { window, serial, fences, barrier, client });
         self.layouts.answers.held(window);
         if first_picture {
+            // Its buffer goes back before its turn to draw the next picture, which can then go into the same one.
+            self.backend.release_held_shm_buffer(surface);
             draw_ahead(surface);
         }
         self.window_ready(window);

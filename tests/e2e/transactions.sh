@@ -114,6 +114,14 @@ sleep 0.5
 slow_window
 check "the next window of that app shows what the last one did" "$(pixel 1100 400)" 223860
 kill $SLOW
+sleep 0.5
+
+# A new window that draws ahead while its layout waits for a hung one gets the shared memory buffer of its first
+# picture back before that turn, and draws the next picture into the same buffer instead of taking new memory for it
+# (GTK 3 a new pool, foot a second buffer).
+kill -STOP $HUNG
+check "draws ahead into the buffer of its first picture" "$(timeout 10 /src/target/debug/examples/protocols_client reuse reuse 1 | xargs)" reused
+kill -CONT $HUNG
 
 echo "== $fails failures"
 $M exit >/dev/null

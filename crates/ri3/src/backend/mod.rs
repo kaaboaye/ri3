@@ -30,9 +30,9 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::backend::renderer::element::RenderElement;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::utils::{Buffer, Physical, Point, Rectangle, Size, Transform};
-use smithay::backend::renderer::utils::{RendererSurfaceStateUserData, import_surface};
+use smithay::backend::renderer::utils::{RendererSurfaceStateUserData, import_surface, release_pending_shm_buffer};
 use smithay::backend::renderer::{BufferType, buffer_type};
-use smithay::wayland::compositor::{TraversalAction, get_role, is_sync_subsurface, with_surface_tree_upward};
+use smithay::wayland::compositor::{TraversalAction, get_role, is_sync_subsurface, with_states, with_surface_tree_upward};
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::seat::CURSOR_IMAGE_ROLE;
 use smithay::wayland::selection::data_device::DND_ICON_ROLE;
@@ -236,6 +236,27 @@ impl Backend {
             type Output = ();
             fn run<R: AnyRenderer<T>, T: 'static>(self, renderer: &mut R) {
                 release_shm(renderer, self.0);
+            }
+        }
+        let _ = self.with_renderer(Job(surface));
+    }
+
+    /// Copies the shared memory buffer of a window's first picture that its layout holds back, and gives it back to
+    /// the client at once instead of when the layout is shown: the window gets its turn to draw the next picture before
+    /// that (`layout::draw_ahead`), and draws it into the same buffer instead of taking new memory for it (GTK 3 a new
+    /// pool, foot a second buffer it keeps). Only where clients get their buffers back at their commit
+    /// ([`Self::releases_shm_early`]); the copy is the one the commit would make when the layout is shown.
+    pub fn release_held_shm_buffer(&mut self, surface: &WlSurface) {
+        if !self.releases_shm_early() {
+            return;
+        }
+        struct Job<'a>(&'a WlSurface);
+        impl RendererJob for Job<'_> {
+            type Output = ();
+            fn run<R: AnyRenderer<T>, T: 'static>(self, renderer: &mut R) {
+                if let Err(err) = with_states(self.0, |states| release_pending_shm_buffer(renderer, states)) {
+                    tracing::debug!(?err, "could not import a shared memory buffer");
+                }
             }
         }
         let _ = self.with_renderer(Job(surface));
