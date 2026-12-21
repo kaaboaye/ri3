@@ -14,7 +14,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| An agent's steps into Chromium wait 250 ms for their picture to settle (a `batch` of ten steps and a picture: ~370 ms), where docs/for-agents.md says ~50 + 40 ms for `settle: "input"`: the window for a browser that drew several frames during the input, now brought by the typed text's own frames | now (Opus) | whether it is needed besides the 5 ms a key; mind `agent-mcp4`'s busy page that showed 0 of 10 keys |
+| Idle costs more wakeups than i3: 1.4–1.6 a second where i3 has 0.2 (suite `idle`; `many-idle` and `dual-idle` are in `known`), from the bar's clock: per change ri3 wakes 4 times and ri3-session twice | now (Opus) | account for each wakeup and remove what is not needed; drawing at once on an idle monitor would save one, but changes frame timing |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -52,9 +52,7 @@ tell the developer what to try, remove the worktree.
   holding the client's buffer until the next one, which ri3 now gives back at once (GTK and foot would take new pools). A pointer
   crossing windows redraws what the clients redraw on a change of focus (whole windows, as under i3).
 - Moving the mouse over a terminal costs ri3 and ri3-session 62–64 ms a second (Xorg 76, the suite's budget 62): what
-  is left is one wakeup of each per event and the system calls it needs. Idle: 2.0 wakeups a second where i3 has 0.2,
-  all from the bar's clock (per change ri3 wakes 4 times, ri3-session twice); drawing at once on an idle monitor would
-  save one, but changes frame timing. `idle` in `--quick` goes over its budget of 2 now and then, on main too.
+  is left is one wakeup of each per event and the system calls it needs.
 - A new window that takes longer than 30 ms with its first picture (gtk3-demo in 3–4 % of opens) is shown for a frame
   with an empty tile: since 2026-12-20 in the background color of that app's last picture (white for gtk3-demo), but an
   app's first window gets `client.background`, black by default as in i3.
@@ -139,6 +137,16 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 An agent's step into Chromium no longer waits 250 ms for its picture where `settle: "input"` says 50 (+40
+  quiet): three frames in a burst gave a browser the window, the quiet of 220 ms and 4 s more of a renderer behind with
+  its keys, and text typed into a page draws its own frames, so most steps paid it by chance (two frames: 50 ms, three:
+  250). That window was from before the 5 ms a key and the AT-SPI check of typed text; now it is only where the app's
+  answers came late (bursts). What it seemed to guard: agent-mcp4's 10 keys into a busy page never had it (one frame);
+  keys that scroll a page are held by the quiet until the animation ends (e2e agent-mcp5 pace, new: each picture the same
+  as one a second later); a search box's suggestions after 120 ms are in the default `reaction` picture, `input` shows
+  all of the text. The quiet after frames follows the app's pace, no longer the agent's pauses between steps (emoji
+  pictures 181–223 ms → 50). tests/perf/agent.py --browser batch(10+input): release p95 322 → 141 ms, debug 369 → 194 ms
+  (settling 250 → 71).
 - 2026-12-21 An agent's first steps in a fresh Chromium no longer wait 3.6–6 s for their picture (e2e `agent-mcp5`
   in full runs; alone about 0.4 s). A new Chromium window draws its tab's loading spinner at 60 Hz for a few hundred
   milliseconds, and three frames during the input made ri3 take the browser for a renderer working through a backlog,
