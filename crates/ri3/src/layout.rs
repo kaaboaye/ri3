@@ -1242,6 +1242,26 @@ impl Ri3 {
             && self.layouts.transactions.latest().placement(id).is_some_and(|p| p.visible)
     }
 
+    /// Marks the outputs whose part of the layout on the screen shows `window` for a redraw (all of them where the
+    /// layout does not show it), for a commit of a window the space has on no output: one it has just mapped, before
+    /// `space.refresh()` recorded its outputs, or one without a picture yet (a new window later with its first one than
+    /// its layout waited).
+    pub fn damage_where_shown(&mut self, window: &Window) {
+        let shown = Windows::id_of(window)
+            .and_then(|id| self.layouts.last_shown_windows.iter().find(|(shown, ..)| *shown == id));
+        let Some(&(.., seen)) = shown else {
+            self.needs_redraw = true;
+            return;
+        };
+        let seen = Rectangle::new((seen.x, seen.y).into(), (seen.width, seen.height).into());
+        for output in self.space.outputs() {
+            let shows = self.space.output_geometry(output).is_some_and(|geometry| geometry.overlaps(seen));
+            if shows && !self.damaged_outputs.contains(output) {
+                self.damaged_outputs.push(output.clone());
+            }
+        }
+    }
+
     /// Whether a window on screen has not drawn the size the layout gives it.
     pub fn layout_is_torn(&self) -> bool {
         self.layouts.transactions.current().windows.iter().filter(|p| p.visible).any(|p| {

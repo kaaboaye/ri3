@@ -43,14 +43,14 @@ for _ in $(seq 50); do tree | grep -q left && break; sleep 0.1; done
 mkfifo "$DIR/orders"
 echo 0 >"$DIR/seen"
 : >"$DIR/said"
-$T shadow client <"$DIR/orders" >>"$DIR/said" &
+# It is later with its first picture than its layout waits, as Chromium is as it starts: the layout shows it without one.
+$T shadow client 300 <"$DIR/orders" >>"$DIR/said" &
 exec 3>"$DIR/orders"
 for _ in $(seq 50); do tree | grep -q client && break; sleep 0.1; done
 check "a window right of another one on the right monitor" "$(tree)" "3: left client*"
-# A window later with its first picture than its layout waits leaves its monitor until it has one: only the last counts.
-opened=$(news | tr ',' '\n' | grep -E '^(enter|leave) ')
-check "is on the right monitor" "$(echo "$opened" | tail -n 1)" "enter HEADLESS-2"
-check "and never on the left one" "$(echo "$opened" | grep -c HEADLESS-1)" 0
+# It is told its monitor before its first picture, so that it draws that at the monitor's scale, and keeps it.
+check "is on the right monitor from the start, and only there" "$(outputs 1)" "enter HEADLESS-2,"
+echo "slow 0" >&3
 
 # Going fullscreen, the window answers later than the layout waits (Chromium on a busy desktop): its buffer from before,
 # with the margin, is shown at the left edge of the monitor until then.
@@ -92,7 +92,21 @@ check "floating across both monitors, it is on both" "$(outputs)" "enter HEADLES
 run '[title="^client$"] move absolute position 1400 100'
 check "and only on the right one once it is all there" "$(outputs)" "leave HEADLESS-1,"
 
+# Another window, later with its first picture, moved to the other monitor before it has one: it goes there at once,
+# and its picture comes there.
+$T shadow late 2000 </dev/null >"$DIR/late" &
+for _ in $(seq 50); do tree | grep -q late && break; sleep 0.1; done
+sleep 0.3
+late() { grep -E '^(enter|leave) ' "$DIR/late" | tr '\n' ','; }
+check "a late window opens on the right monitor" "$(late)" "enter HEADLESS-2,"
+run '[title="^late$"] move container to output HEADLESS-1'
+sleep 0.3
+check "and goes to the left one before its picture" "$(late)" "enter HEADLESS-2,leave HEADLESS-2,enter HEADLESS-1,"
+sleep 2
+check "where its picture comes" "$(late)" "enter HEADLESS-2,leave HEADLESS-2,enter HEADLESS-1,"
+
 exec 3>&-
+run '[title="^late$"] kill'
 run '[title="^client$"] kill'
 run '[title="^left$"] kill'
 sleep 0.5
