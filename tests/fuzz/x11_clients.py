@@ -127,10 +127,17 @@ def resolve(value, windows, bad):
 def perform(wm, bad, step, windows):
     op = step["op"]
     if op == "ipc":
-        result = wm.command(step["command"])
-        if not all(item.get("success") for item in result):
-            raise AssertionError(f"IPC command failed: {result}")
-        return
+        # ri3 manages a window mapped just before once it has read Xwayland's events about it, which a busy machine
+        # delays past the IPC command: its criteria match nothing yet, and such a command changes nothing.
+        deadline = time.monotonic() + 2
+        while True:
+            result = wm.command(step["command"])
+            if all(item.get("success") for item in result):
+                return
+            unmatched = all("criteria don't match" in item.get("error", "") for item in result if not item.get("success"))
+            if not unmatched or time.monotonic() > deadline:
+                raise AssertionError(f"IPC command failed: {result}")
+            time.sleep(0.02)
     if op == "assert_workspace":
         focused = [ws["name"] for ws in wm.ipc.ask(WORKSPACES) if ws["focused"]]
         if focused != [step["name"]]:
