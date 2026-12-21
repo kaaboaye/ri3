@@ -323,6 +323,7 @@ fixed once. In the virtual machine of `tests/vm`, on the real `udev` backend, wi
     tests/perf/suite.sh --only pointer-across-1000,idle --desktops ri3,i3 --repeat 2
     tests/perf/suite.sh --only switch-focus --ri3-env RUST_LOG=ri3::frames=debug --ri3 target/old
     tests/perf/suite.sh --only video-window --profile video-window
+    tests/perf/suite.sh --only idle --desktops ri3,i3 --trace idle
     tests/perf/suite.sh --help
 
 It prints a table and what broke a limit, writes all numbers to `target/vm/suite.json` and its output to
@@ -336,6 +337,11 @@ other benchmark on this machine to end first (`flock /tmp/claude-1000/ri3-perf.l
 library, by function, and with what each function calls. The guest has no
 PMU, so it samples by the clock, and DWARF call graphs often stop in Mesa and libc, which have no symbols there: trust
 the flat view more than the inclusive one. Sampling costs time, so the numbers of a profiled run do not count.
+`--trace WORKLOAD,…` records every system call and context switch of the window manager, its display server and the
+bar (`perf trace` with `sched:sched_switch`; ri3, ri3-session, Xwayland and ri3-bar, or Xorg, i3 and i3bar) during
+those workloads, after what each had open (to tell its fds apart) and the guest's Unix sockets with their peers, into
+`target/vm/trace-DESKTOP-WORKLOAD.txt`: what woke each thread up (the call it slept in and what it did next) and why.
+Tracing costs time too.
 
 The daily run, for the agent that does it: in the main checkout on `main`, `tests/perf/suite.sh --check`. If it fails,
 the `FAIL` lines say which workload and number; the baseline's `commit` is the last good one, `git log` from there and
@@ -385,7 +391,9 @@ because their work is not the window manager's fault, and `system` the whole gue
   takes the processor away is not in it). ri3's is split into `wm.render_cpu_ms`, the threads of Mesa's software
   renderer, which does what a GPU does on real hardware, and `wm.own_cpu_ms`, the rest: what ri3 itself does, and what
   would still cost the processor with a GPU. Xorg draws with pixman in its main thread, so its number includes its drawing.
-- `wm.wakeups`: context switches, voluntary or not (as `./health` and `cpu.py` count them); `wm.faults`: page faults;
+- `wm.wakeups`: context switches, voluntary or not (as `./health` and `cpu.py` count them); `wm.own_wakeups` the same
+  without the threads of Mesa's software renderer (ri3's main thread waiting for them is counted, though it would not
+  wait for a GPU: the kernel waits for that); `wm.faults`: page faults;
   `wm.anon_mb` and `wm.anon_growth_mb`: memory the side allocated itself (`Anonymous`), and how much that grew within
   the window (leaks).
 - `wm.instructions`, `wm.cycles`, `wm.cache_misses`: `perf stat` in the guest, only if the host gives the guest a PMU.
@@ -394,7 +402,9 @@ because their work is not the window manager's fault, and `system` the whole gue
 - What ri3 sent the monitors, from `ri3-msg -t frames` (counters in the udev backend since ri3 started): `frames`,
   `primary_redraws` (frames for which ri3 drew the picture on the primary plane anew, not only moved the cursor plane or
   showed a window's own buffer), `redrawn_mpx` (megapixels drawn there), `cursor_plane`, `scanouts`, `render_ms` (how
-  long putting frames together took) and `pointer_motions` (events from the mouse).
+  long putting frames together took) and `pointer_motions` (events from the mouse). Asking for them between two windows
+  wakes ri3 twice (the connection and its end), which is in neither window: until 2026-12-21 it was in the next one,
+  0.4 of ri3's wakeups a second where nothing happens, which i3 never had.
 - `system.steal_ms`: time the host gave the guest's processors to others. With much of it, CPU times get noisy.
 
 ### Limits

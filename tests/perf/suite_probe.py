@@ -3,13 +3,14 @@
 Started by suite.py, see README.md.
 
     suite_probe.py PLAN    PLAN: JSON, {"seconds", "runs", "extra", "steal", "warmup", "input", "groups", "frames",
-                                         "trigger", "perf"}
+                                         "trigger", "perf", "profile", "trace"}
 
 The input comes from a mouse and a keyboard of the probe's own (uinput), written at a fixed rate by a process of its
 own, so that both desktops get the same events at the same moments and the counting does not hold them up. After
 `warmup` seconds of it, the probe reads what the processes of `groups` used so far from /proc, and again every
 `seconds`, until `runs` windows were quiet (the host took at most `steal` ms a second from the guest) or `runs + extra`
-were measured; it prints the differences as a JSON list of objects:
+were measured (what asking ri3 for its frames between two windows costs is in neither); it prints the differences as a
+JSON list of objects:
 
     {"seconds": …, "quiet": …, "system": {"cpu_ms", "steal_ms"}, "input": {"events", "late"},
      "processes": {NAME: {"group", "count", "cpu_ms", "render_cpu_ms", "wakeups", "render_wakeups", "voluntary",
@@ -301,6 +302,27 @@ def frames_difference(before, after):
     return {"pointer_motions": after["pointer_motions"] - before["pointer_motions"], "outputs": outputs}
 
 
+def trace_start(pids, names):
+    """`perf trace` of the processes' threads: every system call and every context switch (`sched_switch`, which is
+    what `wakeups` counts), into /tmp/suite-trace.txt, and before it what each process has open and which threads it
+    has, into /tmp/suite-trace-fds.txt, so that the fds in the trace can be told apart."""
+    with open("/tmp/suite-trace-fds.txt", "w") as out:
+        for pid in pids:
+            threads = " ".join(f"{tid}:{(read(f'/proc/{pid}/task/{tid}/comm') or '').strip()}"
+                               for tid in sorted(os.listdir(f"/proc/{pid}/task"), key=int))
+            out.write(f"# {names[pid]} {pid} threads {threads}\n")
+            for fd in sorted(os.listdir(f"/proc/{pid}/fd"), key=int):
+                try:
+                    out.write(f"#   fd {fd} -> {os.readlink(f'/proc/{pid}/fd/{fd}')}\n")
+                except OSError:
+                    pass
+        sockets = subprocess.run(["ss", "-xpn"], capture_output=True, text=True).stdout
+        out.write("".join(f"# {line}\n" for line in sockets.splitlines()))
+    return subprocess.Popen(["perf", "trace", "-T", "--sort-events", "-o", "/tmp/suite-trace.txt", "--syscalls",
+                             "-e", "sched:sched_switch",
+                             "-p", ",".join(map(str, pids))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 # ----- the processor's counters -----
 
 PERF_EVENTS = {"instructions": "instructions", "cycles": "cycles", "cache_misses": "cache-misses"}
@@ -391,6 +413,9 @@ def main():
             profiler = subprocess.Popen(["perf", "record", "-q", "-e", "cpu-clock", "-F", "499", "--call-graph",
                                          "dwarf,32768", "-o", "/tmp/suite-perf.data", "-p", ",".join(wm)],
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        tracer = None
+        if plan.get("trace"):
+            tracer = trace_start([pid for pid, name in names.items() if name in plan["trace"]], names)
         frames_before, system_before, before = frames(plan.get("frames")), system(), sample(names)
         began = time.monotonic()
         # Windows in which the host took more than `steal` ms a second from the guest's processors are noisy: up to
@@ -414,12 +439,19 @@ def main():
             windows.append({"seconds": round(ended - began, 3), "system": took, "pmu": has_pmu(),
                             "quiet": took["steal_ms"] <= plan.get("steal", 1e9) * (ended - began),
                             "processes": processes, "frames": frames_difference(frames_before, frames_after)})
-            # The next window starts where this one ended.
+            # The next window starts where this one ended, but after the question for the frames: `ri3-msg -t frames`
+            # wakes ri3 twice (the connection and its end), which is the probe's doing, and i3 is not asked anything.
+            # Counted, it was 0.4 of ri3's wakeups a second where nothing happens.
             began, frames_before, system_before, before = ended, frames_after, system_after, after
+            if plan.get("frames"):
+                system_before, before, began = system(), sample(names), time.monotonic()
 
         if profiler:
             profiler.send_signal(signal.SIGINT)
             profiler.wait(timeout=60)
+        if tracer:
+            tracer.send_signal(signal.SIGINT)
+            tracer.wait(timeout=60)
         played = {}
         if child:
             os.kill(child, signal.SIGTERM)

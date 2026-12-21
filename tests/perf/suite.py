@@ -502,7 +502,8 @@ def measure(desktop, workload, seconds, runs, perf):
             "input": workload.input, "perf": perf,
             "groups": {"wm": WM[desktop.name], "bar": BAR[desktop.name], "clients": CLIENTS}, "frames": desktop.frames,
             "trigger": workload.trigger and workload.trigger.format(seconds=round(warmup + seconds * 2 * runs + 1)),
-            "profile": PROFILED[desktop.name] if workload.name in PROFILE.get("workloads", ()) else None}
+            "profile": PROFILED[desktop.name] if workload.name in PROFILE.get("workloads", ()) else None,
+            "trace": TRACED[desktop.name] if workload.name in TRACE.get("workloads", ()) else None}
     guest.write("/tmp/plan.json", json.dumps(plan))
     try:
         output = guest.sh(f"python3 {HERE}/suite_probe.py /tmp/plan.json 2>/tmp/probe.err", root=True,
@@ -526,6 +527,14 @@ def measure(desktop, workload, seconds, runs, perf):
             give_back(path)
         if plan["profile"]:
             guest.sh("rm -f /tmp/suite-perf.data", root=True)
+        if plan["trace"]:
+            # What each process had open (to tell the fds in the trace apart), then the system calls and context
+            # switches of all their threads.
+            path = f"{OUT}/trace-{desktop.name}-{workload.name}.txt"
+            with open(path, "w") as file:
+                file.write(guest.sh("cat /tmp/suite-trace-fds.txt /tmp/suite-trace.txt; rm -f /tmp/suite-trace*.txt",
+                                    root=True, timeout=120))
+            give_back(path)
         return numbers
     finally:
         if workload.finish:
@@ -680,6 +689,9 @@ WORKLOADS_BY_NAME = {}
 # report is named after the desktop, the others' after themselves).
 PROFILE = {}
 PROFILED = {"ri3": ["ri3", "ri3-session"], "i3": ["Xorg"]}
+# --trace: the workloads whose window manager and bar are traced, and which processes.
+TRACE = {}
+TRACED = {"ri3": ["ri3", "ri3-session", "Xwayland", "ri3-bar"], "i3": ["Xorg", "i3", "i3bar"]}
 
 
 # ----- report -----
@@ -789,6 +801,10 @@ def main():
                         " target/vm/profile-DESKTOP-WORKLOAD.txt, and ri3-session's into"
                         " target/vm/profile-ri3-session-WORKLOAD.txt; the sampling costs time, so the numbers of those"
                         " runs do not count")
+    parser.add_argument("--trace", metavar="WORKLOAD,…", help="record the system calls and context switches of the"
+                        " window manager, its display server and the bar during these workloads (perf trace), with"
+                        " the files each had open, into target/vm/trace-DESKTOP-WORKLOAD.txt: what woke them and why;"
+                        " tracing costs time, so the numbers of those runs do not count")
     parser.add_argument("--perf", action="store_true", default=True, help=argparse.SUPPRESS)
     parser.add_argument("--json", default=f"{OUT}/suite.json", help="where all results go")
     parser.add_argument("--baseline", default=BASELINE)
@@ -804,6 +820,8 @@ def main():
     WORKLOADS_BY_NAME.update({w.name: w for w in chosen})
     if options.profile:
         PROFILE.update(workloads=options.profile.split(","))
+    if options.trace:
+        TRACE.update(workloads=options.trace.split(","))
     if options.only:
         wanted = options.only.split(",")
         if unknown := set(wanted) - set(WORKLOADS_BY_NAME):
