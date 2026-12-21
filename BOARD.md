@@ -14,8 +14,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| A small change of the picture (a key typed into xterm: 0.0 megapixels) costs ri3 about 1.1 ms of its own work, Xorg 0.3 (suite `typing-x11`) | now (Opus reviews Neon's) | Neon: a small frame 13 % fewer instructions with one window, 36 % with 5, 50 % with 10 (caches of borders and titles, of the surfaces that wait for a frame callback or still hold a buffer, smithay's damage tracker skipping unchanged layouts); each cache needs the closest look |
-| The mouse crossing windows costs ri3 95–135 ms a second of its own work (suite `pointer-across-1000`, budget 86) | now (Opus reviews Neon's) | Neon: a motion event a third fewer instructions, a crossing 8–17 % fewer (caches of the surface under the pointer and of the focus-only snapshot, steps skipped at a change of focus); each cache and skipped step needs the closest look |
 | A layout that resizes several windows shows 1–2 ms after the last of them drew, on every kind of app: their held buffers are all copied only then (`finish_layout`), not while ri3 waits for the slowest (`hold_for_layout` copies early only a new window's first picture) | now (Neon) | measured 2026-12-21 (`latency.py --details`: `shown` minus the last `drew`) |
 | On a monitor, a switch of tab or workspace or a focus change often takes two refreshes (VM 60 Hz: finished after 28–29 ms, p95 44): one slow frame (a resize, 6–11 ms with the CPU) makes `pace.rs` keep the largest of the last 8 as reserve, so ri3 stops waiting for the windows' new focus 8 ms before it has to | now (Neon) | measured 2026-12-21 (`monitor.sh` timings); on a GPU frames are quicker, but one slow frame does the same |
 | `floating enable` changes the layout twice: the window's answer (a terminal rounding its size to whole characters) makes a second layout right after the first (`window_drew`), 2–3.6 ms more, gtk3-demo's float finished 12.7 ms vs 8.1 on i3 | now (Neon) | measured 2026-12-21 (`--details`: `changes=2`) |
@@ -51,6 +49,8 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
+- When xterm (X11) is resized, one frame sometimes shows its whole tile filled with the background, without contents;
+  also on `main` (tests/visual, `x11` "resize", 2026-12-21).
 - After a restart ri3 stood 0.75–1.3 s before its event loop in all 40 restarts in the developer's log since
   2026-12-19, not from opening the input devices; ri3 now logs each step when getting ready takes over 200 ms
   ("ri3 took long to get ready"): read it after the next `./update`. Also to try on the real GPU: the render-node
@@ -172,6 +172,25 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-22 A small change of the picture (a key typed, a clock, a cursor) no longer costs ri3 the same work for every
+  window on the monitor: per frame (`frame_cost.sh --small`, headless-gpu) alone 135 k → 120 k instructions, among 5
+  windows 242 k → 170 k, among 10 396 k → 229 k, a video frame 217 k → 196 k. smithay's damage tracker takes the frame
+  before's occlusion and states when only pictures changed (tested against the full pass over 3000 random frames), and
+  a surface's texture is not imported again; borders and titles are kept while their layout, look and icons stay
+  (`tests/e2e/decorations.sh`); frames look for presentation feedback only while a surface asks; a picture of which
+  less than a tenth changed since its background sample is not sampled again. From Gemini 4 Neon's branch, reviewed and
+  partly rewritten by Opus. Not taken: caches of frame callbacks and of shm buffers to release (a miss stops an app or
+  keeps its buffer), the watchdog's longer quick sleeps and smithay's DrmCompositor shortcut (no gain measured).
+- 2026-12-22 Moving the mouse costs ri3 less: a motion within a window 40 % fewer instructions of ri3's main thread
+  (headless-gpu, 17.0 k → 10.2 k; with 45 windows elsewhere 20.5 k → 14.0 k), a second of sweeping over five windows at
+  1000 Hz 30.3 M → 23.5 M, a change of window by the mouse 1.8 % fewer with five windows and 10.6 % with fifty. The
+  surface under the pointer is remembered while nothing changes (commits, subsurfaces, layer surfaces, X11 menus,
+  outputs, a new layout; not while locked, prompted, captured, with menus or an input method; debug builds check every
+  hit), and so is its output. A change of focus by the mouse takes the layout before with the new focus, no longer
+  sends the window a second `wl_pointer.motion` right after `enter`, tells hidden windows nothing when nothing changed
+  for them and writes only `_NET_CURRENT_DESKTOP` for X11 apps (ewmh.sh compares it with the real i3). From Gemini 4
+  Neon's work, reviewed by Opus. Left out: skipping `space.refresh()` after pictures and layouts that move nothing (it
+  missed X11 menus moved by their app), a lookahead in `push_window` (~1 %) and shortcuts under 0.5 %.
 - 2026-12-22 A restart holds the desktop half as long: `tests/perf/restart.sh` (new: in the VM on the udev backend,
   from the old ri3 leaving to the new one's first picture) simple 72.9 → 39.2 ms, realistic (titlebar icons, X11,
   Chromium, a hidden workspace) 98.0 → 52.7 ms; a key pressed meanwhile reaches the terminal after 52–55 instead of
