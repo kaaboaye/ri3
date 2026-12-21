@@ -4,7 +4,9 @@
 # is shown. Now it draws a picture or two at once, so that it answers as soon as it can, then at its monitor's pace, and
 # from shortly before the moment it was last seen not ready the layout before at once again: its answer comes as quickly
 # as before.
-# drawing_client.py answers 20 ms late, at once, or with its next picture.
+# drawing_client.py answers 20 ms late, at once, or with its next picture. Needs a long RI3_LAYOUT_TIMEOUT_MS (run-all.sh):
+# a window whose answer ri3 saw come after the 30 ms a layout waits is not waited for by the next ones, and is let draw
+# only at its monitor's pace (a busy machine adds 5-15 ms between the configure and the answer as ri3 sees it).
 M=/src/target/debug/ri3-msg
 fails=0
 check() { # description got want
@@ -95,6 +97,7 @@ for mode in "draw --late 20" "draw" "now"; do
         check "--ack $mode, $part: at the monitor's pace while it is not about to answer" \
             "$(answers "$out" "$lines" paced)" yes
         check "--ack $mode, $part: let draw its answer as soon as before" "$(answers "$out" "$lines" quick)" yes
+        [ "$(answers "$out" "$lines" paced)$(answers "$out" "$lines" quick)" = yesyes ] || tail -n +"$lines" "$out" | sed 's/^/     /'
     done
     kill $CLIENT
     wait_windows 1

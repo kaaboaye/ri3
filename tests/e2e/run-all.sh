@@ -127,7 +127,9 @@ run tray 1280x720 tray.config $(agent tray)
 wrapper=""
 RI3_LAYOUT_TIMEOUT_MS=2000 run transactions 1280x720 transactions.config
 run answers 1280x720 test.config
-run waited-frames 1280x720 test.config
+# The layout waits for the window that answers 20 ms late as long as it takes: under load ri3 saw it answer after 34 ms
+# now and then, and the next layouts did not wait for a window that slow, which is not what is looked at.
+RI3_LAYOUT_TIMEOUT_MS=1000 run waited-frames 1280x720 test.config
 RI3_LAYOUT_TIMEOUT_MS=4000 run immediate-resize 1280x720 immediate-resize.config
 RI3_LAYOUT_TIMEOUT_MS=4000 RI3_FOCUS_WAIT_MS=3000 run focus 1280x720 test.config $(agent focus)
 run fullscreen 1280x720,1920x1080 fullscreen.config $(agent fullscreen)
