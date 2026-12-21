@@ -31,7 +31,11 @@ run-all.sh runs the scenarios side by side in one container, each with its own `
 (`/tmp/ri3-e2e/NAME`) and `XDG_STATE_HOME` (`/tmp/ri3-e2e/state/NAME`, where its agent sessions keep their Chromium
 profiles). A scenario keeps its files there or in a `mktemp` directory, and ends and deletes only what is
 its own: `pkill -f` and `rm /tmp/…-*` reach the others. Both made scenarios fail now and then in full runs (lock.sh
-deleted move.sh's unlock file, app-shortcuts.sh ended screencast.sh's xdg-desktop-portal).
+deleted move.sh's unlock file, app-shortcuts.sh ended screencast.sh's xdg-desktop-portal). Chromium runs once per
+profile: one started outside an agent session gets a `--user-data-dir` of the scenario's own. A new one that finds
+another with its profile gives that one its page; if that one is just closing its last window, it drops the page, or
+the new one gives up (`SingletonLock: File exists`). So a scenario that starts Chromium again after closing its last
+window waits until the old one has ended (`launch_chromium` in `agent_mcp4.py`).
 
 There are three ways to draw without a monitor: `headless` uses the CPU, `headless-gpu` a GPU's render node through
 the code that also drives real monitors (run the scenarios on it after changing anything about rendering), and

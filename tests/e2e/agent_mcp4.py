@@ -279,9 +279,45 @@ def title_of(mcp, wid):
     return next((w.get("title") for w in windows(mcp) if w["id"] == wid), None)
 
 
+CHROMIUM = "chromium --no-sandbox --test-type --no-first-run --force-renderer-accessibility"
+
+
+def chromium_profile(mcp):
+    """The session's Chromium profile: ri3 gives each agent session its own (CHROME_CONFIG_HOME)."""
+    if getattr(mcp, "chromium_profile", None) is None:
+        home = mcp.call("launch", command='echo "$CHROME_CONFIG_HOME"').get("output", "").strip()
+        assert home, "the session gives Chromium no CHROME_CONFIG_HOME"
+        mcp.chromium_profile = os.path.join(home, "chromium")
+    return mcp.chromium_profile
+
+
+def chromium_running(profile):
+    """Whether the Chromium that holds the profile (its SingletonLock says "host-pid") still runs."""
+    try:
+        pid = int(os.readlink(os.path.join(profile, "SingletonLock")).rsplit("-", 1)[1])
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def launch_chromium(mcp, args):
+    """Opens `args` in the session's Chromium, in a new window of the one running if it has a window. If it has none,
+    the last one may still be closing: it would take the page and drop it, or say it is shutting down, and the new one
+    gives up (`SingletonLock: File exists`). So that one has to have ended first."""
+    if not any(w.get("app_id") == "chromium" for w in windows(mcp)):
+        profile = chromium_profile(mcp)
+        if chromium_running(profile):
+            t0 = time.monotonic()
+            ended = wait_for(lambda: not chromium_running(profile), 15)
+            print(f"     the Chromium before was still closing: {(time.monotonic() - t0) * 1000:.0f} ms")
+            check("the Chromium before has ended", ended, True)
+    mcp.call("launch", command=f"{CHROMIUM} {args}")
+
+
 def open_form(mcp):
     url = serve(FORM_PAGE)
-    mcp.call("launch", command=f"chromium --no-sandbox --test-type --no-first-run --force-renderer-accessibility {url}")
+    launch_chromium(mcp, url)
     check("Chromium opens the form", wait_for(lambda: find_win(mcp, contains="form-test") is not None, 30), True)
     win = find_win(mcp, contains="form-test")
     mcp.call("i3_command", command=f"[con_id={win['id']}] focus")

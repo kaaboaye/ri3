@@ -101,7 +101,7 @@ assert R5_EXTRA in R5_PAGE
 def open_page(mcp, page, title, ready):
     """Opens `page` in Chromium (a new window of the one running, if any) and gives the window's id."""
     url = base.serve(page)
-    mcp.call("launch", command=f"chromium --no-sandbox --test-type --no-first-run --force-renderer-accessibility {url}")
+    base.launch_chromium(mcp, url)
     check(f"Chromium opens {title}", wait_for(lambda: find_win(mcp, contains=title) is not None, 30), True)
     win = find_win(mcp, contains=title)
     mcp.call("i3_command", command=f"[con_id={win['id']}] focus")

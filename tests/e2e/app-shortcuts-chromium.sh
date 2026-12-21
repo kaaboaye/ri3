@@ -44,6 +44,9 @@ press
 eventually "Chromium does not have to register again" 2 opened
 kill $chromium
 eventually "Chromium ends" false running
+# Its portal session may end before it does: started again while it still closes, Chromium gives its page to it,
+# or gives up (`SingletonLock: File exists`).
+wait $chromium
 chromium one
 eventually "started again it has it without a question" true running
 sleep 1

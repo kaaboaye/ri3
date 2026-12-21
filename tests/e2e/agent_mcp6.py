@@ -15,7 +15,6 @@ from agent_mcp4 import Mcp, check, decode_bits, find_win, wait_for, wanted  # no
 
 SESSION = "agent-mcp6"
 WORK = base.WORK
-CHROMIUM = "chromium --no-sandbox --test-type --no-first-run --force-renderer-accessibility"
 
 # Like https://www.selenium.dev/selenium/web/web-form.html, where Astra found it: a text input, a disabled one and a
 # read-only one, and a heading that takes no focus.
@@ -193,7 +192,7 @@ def incognito(mcp):
     ids = []
     for title in ("ri3 · Text", "ri3 · Text 2"):
         url = base.serve(INCOGNITO_PAGE.format(title=title))
-        mcp.call("launch", command=f"{CHROMIUM} --incognito --new-window {url}")
+        base.launch_chromium(mcp, f"--incognito --new-window {url}")
         check(f"{title} opens", wait_for(lambda t=title: find_win(mcp, title=f"{t} - Chromium") is not None, 30), True)
         ids.append((find_win(mcp, title=f"{title} - Chromium") or {}).get("id"))
     check("two windows", len(set(ids)), 2)
@@ -231,7 +230,7 @@ def navigate(mcp):
     right after typing into a browser's text field that does not show it is not pressed (text_unconfirmed)."""
     print("== navigate: Ctrl+L, an address, Return")
     url_a, url_b = base.serve(PAGE_A), base.serve(PAGE_B)
-    mcp.call("launch", command=f"{CHROMIUM} {url_a}")
+    base.launch_chromium(mcp, url_a)
     check("page A opens", wait_for(lambda: find_win(mcp, title="page-a - Chromium") is not None, 30), True)
     win = find_win(mcp, title="page-a - Chromium")["id"]
     mcp.call("i3_command", command=f"[con_id={win}] focus")
