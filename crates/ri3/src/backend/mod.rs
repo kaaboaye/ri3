@@ -178,6 +178,14 @@ impl Backend {
         }
     }
 
+    /// Whether damaging `output` will render a frame (active VT, powered-on monitor).
+    pub fn output_will_render(&self, output: &Output) -> bool {
+        match self {
+            Backend::Udev(b) => b.output_will_render(output),
+            _ => true,
+        }
+    }
+
     /// Whether ri3 draws the pointer itself, so moving it changes the picture.
     pub fn draws_pointer(&self) -> bool {
         matches!(self, Backend::Udev(_))

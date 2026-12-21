@@ -17,8 +17,8 @@ use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::{Dispatch2, GlobalDispatch2};
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState, add_destruction_hook, add_pre_commit_hook, get_parent, get_role,
-    is_sync_subsurface,
+    CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, add_destruction_hook, add_pre_commit_hook,
+    get_parent, get_role, is_sync_subsurface, with_states,
 };
 use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
 use smithay::wayland::output::OutputHandler;
@@ -119,9 +119,6 @@ impl CompositorHandler for Ri3 {
                 self.windows.note_app_background(window, color);
             }
         }
-        // Also where nobody sees the window: kept until a frame draws it, a buffer the window drew into while hidden
-        // would make it take another one for its next picture (GTK a new pool, foot a stale buffer it draws anew).
-        self.backend.release_shm_buffers(surface);
         let synced = is_sync_subsurface(surface);
         if let Some(window) = window.as_ref().filter(|_| !synced) {
             window.on_commit();
@@ -135,6 +132,7 @@ impl CompositorHandler for Ri3 {
         let is_layer = self.layer_surface_commit(surface);
         self.drag_icon_committed(surface);
         self.hidden_commit(surface, &root, window.as_ref());
+        let mut defer_shm_release = false;
         // Only mark the output(s) that actually show this surface, so activity on one monitor never wakes or stalls
         // another. The commit of a synchronized subsurface is part of its parent's, which follows.
         if !synced && !is_layer {
@@ -145,6 +143,20 @@ impl CompositorHandler for Ri3 {
                         // Newly mapped, before `space.refresh()` has recorded its outputs, or without a picture yet.
                         self.damage_where_shown(&window);
                     } else {
+                        // Xwayland waits for its `wl_surface.frame` callback before committing again. Deferring
+                        // `release_shm` until `render::push_window` draws the frame sends `wl_buffer.release` together
+                        // with `wl_callback.done` in one flush (avoiding a separate wakeup of `ri3-session` and
+                        // Xwayland per frame) and avoids an extra renderer activation on the commit turn.
+                        if window.is_x11()
+                            && root == *surface
+                            && !self.lock.locked
+                            && outputs.iter().any(|o| self.backend.output_will_render(o))
+                            && with_states(surface, |states| {
+                                !states.cached_state.get::<SurfaceAttributes>().current().frame_callbacks.is_empty()
+                            })
+                        {
+                            defer_shm_release = true;
+                        }
                         for output in outputs {
                             self.damage_output(output);
                         }
@@ -170,6 +182,11 @@ impl CompositorHandler for Ri3 {
                     self.needs_redraw = true;
                 }
             }
+        }
+        // Also where nobody sees the window: kept until a frame draws it, a buffer the window drew into while hidden
+        // would make it take another one for its next picture (GTK a new pool, foot a stale buffer it draws anew).
+        if !defer_shm_release {
+            self.backend.release_shm_buffers(surface);
         }
     }
 }

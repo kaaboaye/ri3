@@ -626,6 +626,18 @@ impl Udev {
         }
     }
 
+    /// Whether `output` is on an active VT, has a DRM surface and is powered on, so damaging it will draw a frame.
+    pub fn output_will_render(&self, output: &Output) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        let Some(id) = output.user_data().get::<OutputId>().copied() else { return false };
+        self.devices
+            .get(&id.node)
+            .and_then(|d| d.connectors.get(&id.crtc))
+            .is_some_and(|c| c.surface.is_some() && !c.powered_off)
+    }
+
     /// DPMS: an output that is off keeps its mode and place, but its CRTC is disabled until it draws again.
     /// Returns whether the output still has to be set up, by [`Ri3::configure_outputs`].
     pub fn set_output_power(&mut self, output: &Output, on: bool) -> bool {
