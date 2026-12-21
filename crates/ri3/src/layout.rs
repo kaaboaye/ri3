@@ -1407,8 +1407,8 @@ fn place_toplevel(state: &mut ToplevelState, p: &Placement) {
     }
 }
 
-/// Whether `layout` tells the windows nobody sees something that `previous`, the layout on screen before, did not: each
-/// of them was hidden there as well, in the same place and state. The windows are mostly in the same order in both.
+/// Whether `layout` tells the windows nobody sees nothing that `previous`, the layout on screen before, did not: each of
+/// them was hidden there as well, in the same place and state. The windows are mostly in the same order in both.
 fn hidden_unchanged(previous: &Snapshot, layout: &Snapshot) -> bool {
     layout.windows.iter().enumerate().all(|(i, p)| {
         layout.is_seen(p) || {
