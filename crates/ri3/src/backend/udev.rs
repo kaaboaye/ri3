@@ -1964,9 +1964,6 @@ impl Ri3 {
         let Backend::Udev(udev) = &mut self.backend else { return };
         let Some(conn) = udev.connector(id) else { return };
         let cursor_only = std::mem::take(&mut conn.cursor_only_frame);
-        if !cursor_only {
-            self.needs_refresh = true;
-        }
         if let Some(surface) = conn.surface.as_mut()
             && let Err(err) = surface.frame_submitted()
         {

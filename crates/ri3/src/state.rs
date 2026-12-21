@@ -56,7 +56,10 @@ pub struct Ri3 {
     pub popups: PopupManager,
     /// Live popup surfaces tracked by `popups`, so hit-testing skips `PopupManager::popups_for_surface` when empty.
     pub active_popups: Vec<WlSurface>,
-    /// Whether `space.refresh()` and `popups.cleanup()` should run in `after_dispatch` (skipped on pure pointer motion).
+    /// Whether `space.refresh()` and `popups.cleanup()` should run in `after_dispatch`: after a commit, a surface or
+    /// menu that ended, an IPC request, and with every new layout or picture (`layout_changed`, `needs_redraw`). Not for
+    /// pointer motion, a vblank or a client's request that changes nothing until it commits (mpv asks for its next frame
+    /// callback as soon as it has the last one: a turn of its own each frame).
     pub needs_refresh: bool,
     /// The open menu that holds the keyboard and the pointer.
     pub popup_grab: crate::popups::OpenMenu,
@@ -437,7 +440,6 @@ impl Ri3 {
             }
         };
         loop_handle.insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, state| {
-            state.needs_refresh = true;
             // Safety: the display is never dropped while the loop runs.
             unsafe { display.get_mut().dispatch_clients(state)? };
             Ok(PostAction::Continue)

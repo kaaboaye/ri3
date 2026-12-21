@@ -59,6 +59,8 @@ impl CompositorHandler for Ri3 {
         // Menus, pointer images and lock screens may go away without any other commit. The end of a window is a new
         // layout, which is drawn when the others have filled its place.
         add_destruction_hook::<Ri3, _>(surface, |state, surface| {
+            // Gone from the outputs it was on, and a popup from its window.
+            state.needs_refresh = true;
             if crate::xwayland::is_managed_x11(surface) || get_role(surface) == Some(XDG_TOPLEVEL_ROLE) {
                 if let Some(window) = state.windows.find_by_surface(surface) {
                     state.keep_contents(&window);
@@ -90,6 +92,9 @@ impl CompositorHandler for Ri3 {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        // What a surface shows, where and how large, changes only with a commit (or its end): which outputs it is on
+        // is looked at again then (`space.refresh()`), not after every request of every client.
+        self.needs_refresh = true;
         self.backend.early_import(surface);
         on_commit_buffer_handler::<Self>(surface);
         // Before a commit that takes a window off the screen is handled: only the one after it announces it again.
@@ -281,8 +286,14 @@ impl XdgShellHandler for Ri3 {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.needs_refresh = true;
         self.agent_window_closed(&surface);
         self.remove_toplevel(&surface);
+    }
+
+    /// A menu that ends without its surface: the popups of its window are tidied up (`popups.cleanup()`).
+    fn popup_destroyed(&mut self, _surface: PopupSurface) {
+        self.needs_refresh = true;
     }
 
     fn parent_changed(&mut self, surface: ToplevelSurface) {

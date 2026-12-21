@@ -95,6 +95,7 @@ impl WlrLayerShellHandler for Ri3 {
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        self.needs_refresh = true;
         for output in self.space.outputs() {
             let mut map = layer_map_for_output(output);
             let layer = map.layers().find(|l| l.layer_surface() == &surface).cloned();
