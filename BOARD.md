@@ -15,7 +15,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | what | where | notes |
 | --- | --- | --- |
 | A video in a window costs ri3 1.3–2.2 ms a frame, three times Xorg (suite `video-window`, `video-fullscreen` in `known`) | now (Opus reviews Neon's) | Neon: 20 % fewer instructions a frame (391 → 312 k with ri3-session), a wakeup less; ri3-session's fast paths need the closest look |
-| X11 apps (through Xwayland) are not measured by the suite at all: typing, the mouse, video in an X11 window, ri3 with Xwayland against i3 with Xorg | now (Neon) | new workloads, then cut what ri3 does more per event |
 | Opening a window: gtk3-demo 22 ms (i3 21), xfce4-terminal's first picture at 54 ms (i3 shows its empty window at 20); the suite does not watch what opening costs | now (Neon) | split ri3's time from the request to the frame into waiting for the app and ri3's own work, cut the latter |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -147,6 +146,17 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-21 X11 apps are measured by the efficiency suite and cost less: `pointer-x11-1000` (the mouse over xterm),
+  `typing-x11` (into xterm) and `video-x11-window` (`mpv --vo=x11`), with Xwayland counted on ri3's side and profiled
+  by `--profile`. The pointer's target no longer looks up its X11 window at every motion, only for a drag
+  (`pointer-x11-1000` 94.1 → 90.1 ms a second); smithay's `send_keymap` span, at every key press and release, no
+  longer formats the whole X11 window that has the focus (`typing-x11` 18.2 → 17.1); a visible X11 window that waits
+  for its frame callback gets its buffer back when the frame draws it, in one message with the callback instead of two
+  (`typing-x11` 165 → 147 wakeups a second, `video-x11-window` 337 → 282, ri3-session's and Xwayland's a third
+  fewer). Paired with main 3 times each. Still more than i3 on Xorg, in `known`: the mouse 91 against 67 ms a second
+  (three processes wake for each event instead of two), typing 16 against 3 (each frame's atomic commit and the
+  renderer's setup in the VM), a video 108 against 27 (without glamor Xwayland copies each frame from XShm into a
+  wl_shm buffer, then ri3 into a texture; Xorg copies it once). By Gemini 4 Neon.
 - 2026-12-21 Switching workspaces and focus among many windows costs ri3 a tenth less: with 50 windows (headless,
   drawing with the GPU) a workspace switch 5.74 → 5.11 M instructions of ri3's main thread, a change of focus 2.93 →
   2.63 M; a video frame 253 → 247 k. The tree no longer lays out every workspace again when only the focus or the
