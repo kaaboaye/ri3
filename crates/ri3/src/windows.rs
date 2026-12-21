@@ -418,6 +418,7 @@ impl Ri3 {
         self.shortcuts.forget(id);
         self.keep_contents(window);
         self.space.unmap_elem(window);
+        self.surface_gen += 1;
         self.forget_in_layouts(id);
         if let Some(con) = self.tree.find_window(id) {
             self.agent_window_unmanaged(con);

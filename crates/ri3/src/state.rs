@@ -69,6 +69,14 @@ pub struct Ri3 {
     /// or a client's request that changes nothing until it commits (mpv asks for its next frame callback as soon as it
     /// has the last one: a turn of its own each frame).
     pub needs_refresh: bool,
+    /// Counts what may change the surface under a point other than a new layout on screen: a commit, a surface or
+    /// subsurface made or destroyed, a layer surface or X11 menu that comes, goes or moves, a window taken off the
+    /// screen, other outputs. The surface under the pointer is remembered while it stays the same (see
+    /// [`crate::pointer_focus::UnderPointer`]).
+    pub surface_gen: u64,
+    /// Counts changes of the outputs (which there are, where and how large): the pointer's output is remembered while
+    /// it stays the same.
+    pub output_gen: u64,
     /// The open menu that holds the keyboard and the pointer.
     pub popup_grab: crate::popups::OpenMenu,
     pub backend: Backend,
@@ -458,6 +466,8 @@ impl Ri3 {
             scales_dirty: true,
             last_single_output_scale: None,
             needs_refresh: true,
+            surface_gen: 0,
+            output_gen: 0,
             popup_grab: Default::default(),
             backend,
             tree,
@@ -876,7 +886,6 @@ impl Ri3 {
         if let Some(hit) = self.layer_surface_under(pos, true) {
             return Some(hit);
         }
-        let layout = self.layouts.current();
         let dragged = self.toplevel_drag.attached_surface();
         let all_kinds = if self.active_popups.is_empty() {
             WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE
@@ -891,11 +900,23 @@ impl Ri3 {
             {
                 return None;
             }
-            let location = self.space.element_location(window)? - window.geometry().loc;
-            let place = Windows::id_of(window).and_then(|id| layout.placement(id)).map(|p| p.rect);
+            let geometry = window.geometry();
+            let location = self.space.element_location(window)? - geometry.loc;
+            // The windows in the space are those the layout on screen shows.
+            let place = Windows::id_of(window).and_then(|id| self.layouts.shown_rect(id));
+            debug_assert_eq!(
+                place,
+                Windows::id_of(window).and_then(|id| self.layouts.current().placement(id).map(|p| p.rect)),
+                "a window in the space is not where the layout on screen has it"
+            );
             let outside = |r: &Rect| !r.contains(px, py);
+            // What `is_cut_off` looks at, with the geometry already at hand for a Wayland window.
+            let cut_off = |place: Rect| match window.x11_surface() {
+                Some(_) => is_cut_off(window, place),
+                None => geometry.size.w > place.width || geometry.size.h > place.height,
+            };
             let kinds = match place.filter(outside) {
-                Some(place) if is_cut_off(window, place) => {
+                Some(place) if cut_off(place) => {
                     let k = all_kinds - WindowSurfaceType::TOPLEVEL;
                     if !k.contains(WindowSurfaceType::POPUP) {
                         return None;

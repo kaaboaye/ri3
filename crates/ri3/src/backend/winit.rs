@@ -56,6 +56,8 @@ pub fn init(
             if let crate::backend::Backend::Winit(b) = &mut state.backend {
                 b.output.change_current_state(Some(Mode { size, refresh: 60_000 }), None, None, None);
             }
+            state.output_gen += 1;
+            state.surface_gen += 1;
             state.apply_layout();
             state.needs_redraw = true;
         }

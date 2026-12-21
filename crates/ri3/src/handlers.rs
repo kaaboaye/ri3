@@ -72,6 +72,7 @@ impl CompositorHandler for Ri3 {
     /// Part of its window from now on: told the scale with it (`update_surface_scales`).
     fn new_subsurface(&mut self, _surface: &WlSurface, _parent: &WlSurface) {
         self.scales_dirty = true;
+        self.surface_gen += 1;
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
@@ -84,6 +85,7 @@ impl CompositorHandler for Ri3 {
         add_destruction_hook::<Ri3, _>(surface, |state, surface| {
             // Gone from the outputs it was on, and a popup from its window.
             state.needs_refresh = true;
+            state.surface_gen += 1;
             if crate::xwayland::is_managed_x11(surface) || get_role(surface) == Some(XDG_TOPLEVEL_ROLE) {
                 if let Some(window) = state.windows.find_by_surface(surface) {
                     state.keep_contents(&window);
@@ -115,6 +117,8 @@ impl CompositorHandler for Ri3 {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        // It may have another size, place, input region or subsurfaces now.
+        self.surface_gen += 1;
         let mut root = surface.clone();
         while let Some(parent) = get_parent(&root) {
             root = parent;

@@ -15,9 +15,14 @@ use ri3_tree::con::Orientation;
 use ri3_tree::mouse::{BindingScope, Click, ClickDest, ClickInput, ClickOutcome, Corner, DropTarget};
 use ri3_tree::{ConId, Owner, Rect};
 use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime};
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+use smithay::desktop::layer_map_for_output;
 use smithay::input::pointer::{AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, MotionEvent, RelativeMotionEvent};
-use smithay::utils::{Logical, Point, SERIAL_COUNTER};
-use smithay::wayland::compositor::get_parent;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
+use smithay::wayland::compositor::{RectangleKind, SurfaceAttributes, get_children, get_parent, with_states};
+use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::shell::wlr_layer::Layer;
 
 use crate::protocols::ActiveConstraint;
 use crate::app_shortcuts::Input;
@@ -46,6 +51,8 @@ pub struct Mouse {
     /// Valid for `hover_changes` (see [`crate::layout::Layouts::changes`]).
     hover_rect: Option<Rect>,
     hover_changes: u64,
+    /// Where the surface under the pointer stays the same, see [`UnderPointer`].
+    under: Option<UnderPointer>,
     /// Continuous scrolling not yet turned into wheel clicks, per axis.
     scroll: [f64; 2],
     /// Global pointer cursor image (kept separate from stylus tool cursors).
@@ -63,6 +70,7 @@ impl Default for Mouse {
             hover: None,
             hover_rect: None,
             hover_changes: 0,
+            under: None,
             scroll: [0.0; 2],
             pointer_cursor: CursorImageStatus::default_named(),
             local_buttons: Vec::new(),
@@ -75,6 +83,21 @@ impl Mouse {
     pub fn has_held_buttons(&self) -> bool {
         self.drag.is_some() || !self.consumed.is_empty() || !self.armed.is_empty() || !self.local_buttons.is_empty()
     }
+}
+
+/// The surface the pointer was found over, and the part of it where it stays that surface: inside a window's surface
+/// that has no subsurfaces, where nothing is in front of it (another window, a layer surface above the windows). While
+/// the layout on screen, the surfaces and the outputs stay as they are, a motion in there needs no look at the windows
+/// and layer surfaces ([`Ri3::surface_under`] goes through every window from the top, and their surface trees): a
+/// third of what a motion within a window cost.
+struct UnderPointer {
+    /// [`crate::layout::Layouts::changes`], [`Ri3::surface_gen`] and [`Ri3::output_gen`] when it was found.
+    layout_changes: u64,
+    surface_gen: u64,
+    output_gen: u64,
+    rect: Rectangle<f64, Logical>,
+    surface: WlSurface,
+    origin: Point<f64, Logical>,
 }
 
 struct Drag {
@@ -208,7 +231,7 @@ impl Ri3 {
             .current_focus()
             .is_some_and(|focus| self.has_pointer_constraint(&focus.surface, &pointer));
         if !has_constraint {
-            let under = self.pointer_target_under(target);
+            let under = self.pointer_target_under_motion(target);
             pointer.relative_motion(self, under.clone(), &RelativeMotionEvent { delta, delta_unaccel, time });
             return self.pointer_moved_with_under(target, under, time);
         }
@@ -267,8 +290,105 @@ impl Ri3 {
             self.pointer_moved_with_under(location, None, time);
             return;
         }
-        let under = self.pointer_target_under(location);
+        let under = self.pointer_target_under_motion(location);
         self.pointer_moved_with_under(location, under, time);
+    }
+
+    /// [`Ri3::pointer_target_under`] for a motion of the pointer: from [`UnderPointer`] where it holds, else looked up
+    /// and remembered where that is safe.
+    fn pointer_target_under_motion(
+        &mut self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(crate::pointer_focus::PointerFocusTarget, Point<f64, Logical>)> {
+        let may_remember = self.may_remember_under();
+        if may_remember
+            && let Some(under) = &self.mouse.under
+            && under.layout_changes == self.layouts.changes()
+            && under.surface_gen == self.surface_gen
+            && under.output_gen == self.output_gen
+            && under.rect.contains(pos)
+        {
+            let hit = (under.surface.clone(), under.origin);
+            debug_assert_eq!(Some(&hit), self.surface_under(pos).as_ref(), "the remembered surface under {pos:?} is wrong");
+            return Some((self.pointer_target(hit.0), hit.1));
+        }
+        let hit = self.surface_under(pos);
+        self.mouse.under = None;
+        if may_remember && let Some((surface, origin)) = &hit {
+            self.mouse.under = self.under_pointer(pos, surface, *origin);
+        }
+        hit.map(|(surface, origin)| (self.pointer_target(surface), origin))
+    }
+
+    /// Whether [`UnderPointer`] may be used: nothing is there that [`Ri3::surface_under`] looks at before the windows
+    /// or that takes the pointer from them (a lock, a prompt, captured input, an input method's popup, menus, X11
+    /// menus and tooltips, a window dragged by a client).
+    fn may_remember_under(&self) -> bool {
+        !self.lock.locked
+            && !self.prompts.is_open()
+            && !self.is_capturing_capability(crate::eis::DEV_POINTER)
+            && !self.input_method.is_connected()
+            && self.active_popups.is_empty()
+            && self.windows.unmanaged.is_empty()
+            && self.toplevel_drag.attached_surface().is_none()
+    }
+
+    /// Where `surface`, found under `pos` at `origin`, stays what is under the pointer while nothing changes: the part
+    /// of its window's place that the surface covers and takes input in, if that is one rectangle, nothing is in front
+    /// of it and the surface has no subsurfaces. `None` where that cannot be said as simply.
+    fn under_pointer(&self, pos: Point<f64, Logical>, surface: &WlSurface, origin: Point<f64, Logical>) -> Option<UnderPointer> {
+        if !get_children(surface).is_empty() {
+            return None;
+        }
+        let window = self.windows.find_by_surface(surface)?;
+        if window.wl_surface().is_none_or(|root| *root != *surface) {
+            return None;
+        }
+        let place = crate::windows::Windows::id_of(&window).and_then(|id| self.layouts.shown_rect(id))?;
+        let location = self.space.element_location(&window)? - window.geometry().loc;
+        let inside = with_states(surface, |states| {
+            let view = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap().view()?;
+            let at = location + view.offset;
+            if at.to_f64() != origin {
+                return None;
+            }
+            let mut inside = Rectangle::new(at, view.dst);
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            if let Some(region) = &attributes.current().input_region {
+                let [(RectangleKind::Add, r)] = region.rects.as_slice() else { return None };
+                inside = inside.intersection(Rectangle::new(at + r.loc, r.size))?;
+            }
+            Some(inside)
+        })?;
+        let inside = inside.intersection(Rectangle::new((place.x, place.y).into(), (place.width, place.height).into()))?;
+        if !inside.to_f64().contains(pos) {
+            return None;
+        }
+        // Windows above it (floating ones), and layer surfaces above the windows.
+        for higher in self.space.elements().rev().take_while(|w| **w != window) {
+            if self.space.element_bbox(higher).is_none_or(|b| b.overlaps(inside)) {
+                return None;
+            }
+        }
+        for output in self.space.outputs() {
+            let Some(geometry) = self.space.output_geometry(output).filter(|g| g.overlaps(inside)) else { continue };
+            let map = layer_map_for_output(output);
+            for layer in [Layer::Overlay, Layer::Top].into_iter().flat_map(|kind| map.layers_on(kind)) {
+                let place = map.layer_geometry(layer)?;
+                let (at, bbox) = (geometry.loc + place.loc, layer.bbox());
+                if Rectangle::new(at, place.size).overlaps(inside) || Rectangle::new(at + bbox.loc, bbox.size).overlaps(inside) {
+                    return None;
+                }
+            }
+        }
+        Some(UnderPointer {
+            layout_changes: self.layouts.changes(),
+            surface_gen: self.surface_gen,
+            output_gen: self.output_gen,
+            rect: inside.to_f64(),
+            surface: surface.clone(),
+            origin,
+        })
     }
 
     fn pointer_moved_with_under(

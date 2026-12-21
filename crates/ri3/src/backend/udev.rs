@@ -1682,6 +1682,8 @@ impl Ri3 {
         crate::layer_shell::close_layers(&conn.output);
         conn.output.leave_all();
         self.space.unmap_output(&conn.output);
+        self.output_gen += 1;
+        self.surface_gen += 1;
         drop(conn.surface);
         udev.restore_modifiers(node);
     }

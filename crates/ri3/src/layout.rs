@@ -294,6 +294,12 @@ impl Layouts {
         self.changes
     }
 
+    /// The place of a window the layout on screen shows on an output: what `current().placement(id)` has for it, without
+    /// going through every window, also those nobody sees.
+    pub fn shown_rect(&self, id: WindowId) -> Option<Rect> {
+        self.last_shown_windows.iter().find(|(shown, ..)| *shown == id).map(|&(_, rect, _)| rect)
+    }
+
     /// The layout in flight waits only for windows to draw a new focus, for a short while: nothing is drawn meanwhile,
     /// so that the next frame shows the change complete.
     pub fn holds_frames(&self) -> bool {

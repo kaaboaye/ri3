@@ -690,6 +690,7 @@ impl Ri3 {
         window.override_z_index(RenderZindex::Overlay as u8);
         self.space.map_element(window.clone(), surface.last_configure().loc, false);
         self.windows.unmanaged.push(window);
+        self.surface_gen += 1;
         self.needs_redraw = true;
     }
 
@@ -698,6 +699,7 @@ impl Ri3 {
         if let Some(pos) = self.windows.unmanaged.iter().position(|w| w.x11_surface() == Some(surface)) {
             let window = self.windows.unmanaged.remove(pos);
             self.space.unmap_elem(&window);
+            self.surface_gen += 1;
             self.needs_redraw = true;
         }
         if let Some(window) = self.windows.find_x11(surface) {
@@ -904,6 +906,7 @@ impl Ri3 {
         for window in std::mem::take(&mut self.windows.unmanaged) {
             self.space.unmap_elem(&window);
         }
+        self.surface_gen += 1;
         let x11: Vec<Window> = self.windows.all().filter(|w| w.is_x11()).cloned().collect();
         for window in x11 {
             self.unmanage(&window);
@@ -1012,6 +1015,8 @@ impl XwmHandler for Ri3 {
         geometry: Rectangle<i32, Logical>,
         _above: Option<u32>,
     ) {
+        // A window's geometry, which is where its surface is.
+        self.surface_gen += 1;
         if let Some(window) = self.windows.unmanaged.iter().find(|w| w.x11_surface() == Some(&surface)).cloned() {
             self.space.relocate_element(&window, geometry.loc);
             self.needs_redraw = true;

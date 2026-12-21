@@ -113,6 +113,8 @@ impl Ri3 {
         // tree keeps its last output until another one appears, so this also retries earlier removals.
         self.tree.set_outputs(&rects, &Owner::User);
         self.scales_dirty = true;
+        self.output_gen += 1;
+        self.surface_gen += 1;
         self.apply_layout();
         self.keep_pointer_on_screen();
         // Setting up one monitor can blank the others for a moment.

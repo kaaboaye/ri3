@@ -88,6 +88,7 @@ impl WlrLayerShellHandler for Ri3 {
         if let Err(err) = layer_map_for_output(&output).map_layer(&LayerSurface::new(surface, namespace)) {
             tracing::warn!(?err, "could not map layer surface");
         }
+        self.surface_gen += 1;
     }
 
     fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
@@ -96,6 +97,7 @@ impl WlrLayerShellHandler for Ri3 {
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
         self.needs_refresh = true;
+        self.surface_gen += 1;
         for output in self.space.outputs() {
             let mut map = layer_map_for_output(output);
             let layer = map.layers().find(|l| l.layer_surface() == &surface).cloned();

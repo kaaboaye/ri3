@@ -404,6 +404,8 @@ impl Ri3 {
                 if let crate::backend::Backend::Nested(nested) = &mut self.backend
                     && nested.resize()
                 {
+                    self.output_gen += 1;
+                    self.surface_gen += 1;
                     self.apply_layout();
                     self.needs_redraw = true;
                 }
