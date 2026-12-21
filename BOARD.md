@@ -16,10 +16,10 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | A small change of the picture (a key typed into xterm: 0.0 megapixels) costs ri3 about 1.1 ms of its own work, Xorg 0.3 (suite `typing-x11`) | now (Opus reviews Neon's) | Neon: a small frame 13 % fewer instructions with one window, 36 % with 5, 50 % with 10 (caches of borders and titles, of the surfaces that wait for a frame callback or still hold a buffer, smithay's damage tracker skipping unchanged layouts); each cache needs the closest look |
 | The mouse crossing windows costs ri3 95–135 ms a second of its own work (suite `pointer-across-1000`, budget 86) | now (Opus reviews Neon's) | Neon: a motion event a third fewer instructions, a crossing 8–17 % fewer (caches of the surface under the pointer and of the focus-only snapshot, steps skipped at a change of focus); each cache and skipped step needs the closest look |
-| A restart of ri3 (each `./update`) holds the desktop for a while, sometimes the old picture for a whole second; nothing measures it | now (Opus reviews Neon's) | Neon: the desktop stands half as long (VM: 106 → 41 ms with the usual windows), the second-long case was slow USB input devices opened before the handover; it adds threads for libinput and GBM and changes ri3-session's handover, which has to work with the ri3-session running now |
 | A layout that resizes several windows shows 1–2 ms after the last of them drew, on every kind of app: their held buffers are all copied only then (`finish_layout`), not while ri3 waits for the slowest (`hold_for_layout` copies early only a new window's first picture) | now (Neon) | measured 2026-12-21 (`latency.py --details`: `shown` minus the last `drew`) |
 | On a monitor, a switch of tab or workspace or a focus change often takes two refreshes (VM 60 Hz: finished after 28–29 ms, p95 44): one slow frame (a resize, 6–11 ms with the CPU) makes `pace.rs` keep the largest of the last 8 as reserve, so ri3 stops waiting for the windows' new focus 8 ms before it has to | now (Neon) | measured 2026-12-21 (`monitor.sh` timings); on a GPU frames are quicker, but one slow frame does the same |
 | `floating enable` changes the layout twice: the window's answer (a terminal rounding its size to whole characters) makes a second layout right after the first (`window_drew`), 2–3.6 ms more, gtk3-demo's float finished 12.7 ms vs 8.1 on i3 | now (Neon) | measured 2026-12-21 (`--details`: `changes=2`) |
+| e2e `screencast` on the GPU: the test client could not import a frame after the stream got a new size (`EGLImageCreationFailed`, 1276x696, AMD modifier) and aborted, and the scenario ended without failing (only `panics:` in the summary); seen twice in full runs | now (Opus) | could be ri3's buffers after renegotiation, which real apps sharing a window would get too |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -51,6 +51,10 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
+- After a restart ri3 stood 0.75–1.3 s before its event loop in all 40 restarts in the developer's log since
+  2026-12-19, not from opening the input devices; ri3 now logs each step when getting ready takes over 200 ms
+  ("ri3 took long to get ready"): read it after the next `./update`. Also to try on the real GPU: the render-node
+  renderer for the monitors and GBM in a thread (another ~18 ms in the VM, but a GPU path only restarts would take).
 - Titles are drawn again with Pango and Cairo whenever a window's width changes, also when the text fits before and
   after (`text.rs`): 1–2 M instructions of `fast/resize` (10.5 M, budget 4). After the small-frame review, whose cache
   of borders and titles is in the same place.
@@ -88,9 +92,8 @@ tell the developer what to try, remove the worktree.
 - A new window that takes longer than 30 ms with its first picture (gtk3-demo in 3–4 % of opens) is shown for a frame
   with an empty tile: since 2026-12-20 in the background color of that app's last picture (white for gtk3-demo), but an
   app's first window gets `client.background`, black by default as in i3.
-- Seen once each in full runs: a panic in `screencast-client.log` (the log was overwritten), `agent-mcp4` (a picture
-  taken as settled while a busy page showed 0 of 10 keys: the 5 ms a key for its renderer lost under load). Both pass
-  alone.
+- Seen once in a full run: `agent-mcp4` (a picture taken as settled while a busy page showed 0 of 10 keys: the 5 ms a
+  key for its renderer lost under load). Passes alone.
 - e2e `agent-mcp5` failed once with runs side by side with `ambiguous_window` in `conditions`; not seen in four full
   runs since each scenario has its own Chromium profile.
 - Once in about fifteen logouts in the VM the login screen stayed black, with X running. Not explained. The scenario
@@ -169,6 +172,17 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-22 A restart holds the desktop half as long: `tests/perf/restart.sh` (new: in the VM on the udev backend,
+  from the old ri3 leaving to the new one's first picture) simple 72.9 → 39.2 ms, realistic (titlebar icons, X11,
+  Chromium, a hidden workspace) 98.0 → 52.7 ms; a key pressed meanwhile reaches the terminal after 52–55 instead of
+  73–99 ms. ri3 opens the input devices in a thread of its own while the apps come back (and knows them at once, so a
+  mouse moved during the restart is caught up too), compiles the keymap once before the old ri3 leaves, asks for the
+  titlebars' icons right away and looks for unknown bars once the desktop is back; ri3-session (from the next login)
+  no longer sends a client the keymap it has (Xwayland, GTK, Chromium: realistic −12 ms). Under the ri3-session running
+  now: 38.7 and 61.4 ms; an old ri3 under the new ri3-session works too. From Gemini 4 Neon's branch, reviewed and
+  partly rewritten by Opus. Left out: ri3-session deferring input devices (a ri3 from before would wait 5 s for each),
+  the render-node renderer and GBM in a thread (Later), a hidden-window change (not reproducible) and four keeper
+  changes without a measured gain.
 - 2026-12-22 Measured again against i3 on `main` (`latency.py`, all six kinds of apps, and `monitor.sh`): ri3 does less
   work than i3 for every operation except under the CPU renderer with X11 apps (Xwayland without glamor copies every
   picture) and a swap of two xfce4-terminals (no opaque region, so blended); on the GPU it is below i3 there too, and its finished picture is as quick or quicker except for resizes of
