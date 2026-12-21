@@ -457,9 +457,12 @@ def pace(mcp):
               (not r.get("settled")) or same(shown, final), True)
         before = final
 
-    mcp.call("focus_element", name="query", document=True)
-    check("the page draws its number", wait_for(lambda: decode_bits(mcp.call_raw("screenshot", settle="input")) == 0, 5),
-          True)
+    focused = mcp.call("focus_element", name="query", document=True)
+    seen = []
+    drawn = wait_for(lambda: seen.append(decode_bits(mcp.call_raw("screenshot", settle="input"))) or seen[-1] == 0, 5)
+    if not drawn:
+        print(f"     focus_element: {focused}; the number shown last: {seen[-1] if seen else None}")
+    check("the page draws its number", drawn, True)
     for mode, words in (("reaction", "red green blue"), ("input", "one two"), ("reaction", "alpha beta gamma delta"),
                         ("input", "x y z")):
         raw = mcp.call_raw("batch", screenshot=True, settle=mode, actions=[

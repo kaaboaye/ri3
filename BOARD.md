@@ -56,6 +56,9 @@ tell the developer what to try, remove the worktree.
 - A new window that takes longer than 30 ms with its first picture (gtk3-demo in 3–4 % of opens) is shown for a frame
   with an empty tile: since 2026-12-20 in the background color of that app's last picture (white for gtk3-demo), but an
   app's first window gets `client.background`, black by default as in i3.
+- e2e `agent-mcp5` `pace` failed once in a full run (2026-12-21) at "the page draws its number", a check before its
+  real ones: after scrolling back with Home and focusing the search field, no picture in 5 s showed the page's number 0;
+  passed 4 times since. It now prints what it saw.
 - Seen once each in full runs: a panic in `screencast-client.log` (the log was overwritten), `agent-mcp4` (a picture
   taken as settled while a busy page showed 0 of 10 keys: the 5 ms a key for its renderer lost under load),
   `waited-frames` (an answer in 4.35 and 4.95 ms where it allows 4). All pass alone.
