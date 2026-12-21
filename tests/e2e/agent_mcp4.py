@@ -292,11 +292,11 @@ def chromium_profile(mcp):
 
 
 def chromium_running(profile):
-    """Whether the Chromium that holds the profile (its SingletonLock says "host-pid") still runs."""
+    """Whether the Chromium that holds the profile (its SingletonLock says "host-pid") still runs, told as Chromium
+    tells it: by the program of that process (none once it has ended)."""
     try:
         pid = int(os.readlink(os.path.join(profile, "SingletonLock")).rsplit("-", 1)[1])
-        with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+        return os.path.basename(os.readlink(f"/proc/{pid}/exe")).removesuffix(" (deleted)") == "chromium"
     except (OSError, ValueError, IndexError):
         return False
 
