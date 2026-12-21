@@ -26,21 +26,14 @@ use crate::focus::KeyboardFocusTarget;
 use crate::state::Ri3;
 use crate::windows::root_surface;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PointerFocusTarget {
     pub surface: WlSurface,
-    x11: Option<Box<X11Surface>>,
-}
-
-impl PartialEq for PointerFocusTarget {
-    fn eq(&self, other: &Self) -> bool {
-        self.surface == other.surface
-    }
 }
 
 impl From<WlSurface> for PointerFocusTarget {
     fn from(surface: WlSurface) -> Self {
-        PointerFocusTarget { surface, x11: None }
+        PointerFocusTarget { surface }
     }
 }
 
@@ -71,10 +64,18 @@ impl Ri3 {
     }
 
     pub fn pointer_target(&self, surface: WlSurface) -> PointerFocusTarget {
+        PointerFocusTarget { surface }
+    }
+}
+
+impl PointerFocusTarget {
+    /// Resolves the X11 window for `self.surface` on demand (only needed for XDND drag-and-drop, not pointer motion).
+    fn x11_surface(&self, data: &Ri3) -> Option<X11Surface> {
         use smithay::reexports::wayland_server::Resource;
-        let is_x11 = surface.client().is_some_and(|c| c.get_data::<XWaylandClientData>().is_some());
-        let x11 = is_x11.then(|| self.windows.find_x11_by_surface(&root_surface(&surface))).flatten();
-        PointerFocusTarget { surface, x11: x11.map(Box::new) }
+        if self.surface.client().is_none_or(|c| c.get_data::<XWaylandClientData>().is_none()) {
+            return None;
+        }
+        data.windows.find_x11_by_surface(&root_surface(&self.surface))
     }
 }
 
@@ -115,39 +116,29 @@ impl PointerTarget<Ri3> for PointerFocusTarget {
 /// What is dragged, as a Wayland or X11 client was told.
 pub enum Offer<S: Source> {
     Wayland(WlOfferData<S>),
-    X11(XwmOfferData<S>),
+    X11(Box<X11Surface>, XwmOfferData<S>),
 }
 
 impl<S: Source> OfferData for Offer<S> {
     fn disable(&self) {
         match self {
             Offer::Wayland(offer) => offer.disable(),
-            Offer::X11(offer) => offer.disable(),
+            Offer::X11(_, offer) => offer.disable(),
         }
     }
 
     fn drop(&self) {
         match self {
             Offer::Wayland(offer) => offer.drop(),
-            Offer::X11(offer) => offer.drop(),
+            Offer::X11(_, offer) => offer.drop(),
         }
     }
 
     fn validated(&self) -> bool {
         match self {
             Offer::Wayland(offer) => offer.validated(),
-            Offer::X11(offer) => offer.validated(),
+            Offer::X11(_, offer) => offer.validated(),
         }
-    }
-}
-
-impl<S: Source> Offer<S> {
-    fn wayland(&mut self) -> Option<&mut WlOfferData<S>> {
-        if let Offer::Wayland(offer) = self { Some(offer) } else { None }
-    }
-
-    fn x11(&mut self) -> Option<&mut XwmOfferData<S>> {
-        if let Offer::X11(offer) = self { Some(offer) } else { None }
     }
 }
 
@@ -168,11 +159,15 @@ impl DndFocus<Ri3> for PointerFocusTarget {
             // smithay starts drags of X11 apps on its own.
             data.drag.started_by_x11();
         }
-        match &self.x11 {
+        if let Some(x11) = self.x11_surface(data) {
             // smithay asks for the window manager, which is gone if Xwayland just ended.
-            Some(_) if data.xwayland.wm.is_none() => None,
-            Some(x11) => DndFocus::enter(x11.as_ref(), data, dh, source, seat, location, serial).map(Offer::X11),
-            None => DndFocus::enter(&self.surface, data, dh, source, seat, location, serial).map(Offer::Wayland),
+            if data.xwayland.wm.is_none() {
+                return None;
+            }
+            DndFocus::enter(&x11, data, dh, source, seat, location, serial)
+                .map(|offer| Offer::X11(Box::new(x11), offer))
+        } else {
+            DndFocus::enter(&self.surface, data, dh, source, seat, location, serial).map(Offer::Wayland)
         }
     }
 
@@ -184,26 +179,68 @@ impl DndFocus<Ri3> for PointerFocusTarget {
         location: Point<f64, Logical>,
         time: InputTime,
     ) {
-        match &self.x11 {
-            Some(_) if data.xwayland.wm.is_none() => {}
-            Some(x11) => DndFocus::motion(x11.as_ref(), data, offer.and_then(Offer::x11), seat, location, time),
-            None => DndFocus::motion(&self.surface, data, offer.and_then(Offer::wayland), seat, location, time),
+        match offer {
+            Some(Offer::X11(x11, offer)) => {
+                if data.xwayland.wm.is_some() {
+                    DndFocus::motion(x11.as_ref(), data, Some(offer), seat, location, time);
+                }
+            }
+            Some(Offer::Wayland(offer)) => {
+                DndFocus::motion(&self.surface, data, Some(offer), seat, location, time);
+            }
+            None => {
+                if let Some(x11) = self.x11_surface(data) {
+                    if data.xwayland.wm.is_some() {
+                        DndFocus::motion::<S>(&x11, data, None, seat, location, time);
+                    }
+                } else {
+                    DndFocus::motion::<S>(&self.surface, data, None, seat, location, time);
+                }
+            }
         }
     }
 
     fn leave<S: Source>(&self, data: &mut Ri3, offer: Option<&mut Offer<S>>, seat: &Seat<Ri3>) {
-        match &self.x11 {
-            Some(_) if data.xwayland.wm.is_none() => {}
-            Some(x11) => DndFocus::leave(x11.as_ref(), data, offer.and_then(Offer::x11), seat),
-            None => DndFocus::leave(&self.surface, data, offer.and_then(Offer::wayland), seat),
+        match offer {
+            Some(Offer::X11(x11, offer)) => {
+                if data.xwayland.wm.is_some() {
+                    DndFocus::leave(x11.as_ref(), data, Some(offer), seat);
+                }
+            }
+            Some(Offer::Wayland(offer)) => {
+                DndFocus::leave(&self.surface, data, Some(offer), seat);
+            }
+            None => {
+                if let Some(x11) = self.x11_surface(data) {
+                    if data.xwayland.wm.is_some() {
+                        DndFocus::leave::<S>(&x11, data, None, seat);
+                    }
+                } else {
+                    DndFocus::leave::<S>(&self.surface, data, None, seat);
+                }
+            }
         }
     }
 
     fn drop<S: Source>(&self, data: &mut Ri3, offer: Option<&mut Offer<S>>, seat: &Seat<Ri3>) {
-        match &self.x11 {
-            Some(_) if data.xwayland.wm.is_none() => {}
-            Some(x11) => DndFocus::drop(x11.as_ref(), data, offer.and_then(Offer::x11), seat),
-            None => DndFocus::drop(&self.surface, data, offer.and_then(Offer::wayland), seat),
+        match offer {
+            Some(Offer::X11(x11, offer)) => {
+                if data.xwayland.wm.is_some() {
+                    DndFocus::drop(x11.as_ref(), data, Some(offer), seat);
+                }
+            }
+            Some(Offer::Wayland(offer)) => {
+                DndFocus::drop(&self.surface, data, Some(offer), seat);
+            }
+            None => {
+                if let Some(x11) = self.x11_surface(data) {
+                    if data.xwayland.wm.is_some() {
+                        DndFocus::drop::<S>(&x11, data, None, seat);
+                    }
+                } else {
+                    DndFocus::drop::<S>(&self.surface, data, None, seat);
+                }
+            }
         }
     }
 }
