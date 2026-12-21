@@ -535,7 +535,9 @@ Where ri3 does more than it should (the baseline's `known`):
   20, pointer-desktop 35 → 31) ri3-session waited with `ppoll` over all its sockets at each event, a third of its
   part, and ri3 made six system calls an event besides: calloop's polling set a timerfd and armed it and its notifier
   again, and ri3's watchdog set and stopped its timer at every turn. The 125 Hz mouse is within its limits since then
-  (17.4 ms a second, Xorg 18.8).
+  (17.4 ms a second, Xorg 18.8). Since the second change of 2026-12-21 ri3-session no longer lists all its sockets anew
+  at each event, only after one that may change them (paired with main twice: ri3-session 18.9 and 19.8 → 15.4 and
+  14.1 ms a second).
 - Crossing windows (12 changes of focus a second): 95 to 135 ms a second of ri3's own work, and 20 redraws a second of
   0.8 megapixels. ri3's own part of a change of focus, the borders and titles, is 30 kilopixels; the rest is
   xfce4-terminal and Chromium drawing their whole window again for their new focus (GTK 3 and Chromium damage all of
@@ -556,14 +558,19 @@ Where ri3 does more than it should (the baseline's `known`):
   (into the screen); llvmpipe's own share of that thread (setting up the draw, its fence, which ri3 waits for because
   vkms cannot) about 12 %; the atomic commit 5 %, most of it vkms mapping the framebuffer, which real hardware does not;
   the event loop's system calls and sending to the clients about 8 %; ri3's and smithay's own code (damage tracking, the
-  list of what is drawn, presentation feedback, frame callbacks, the commit) about a quarter. ri3-session takes 7.6 ms a
-  second: five messages a frame, mpv's commit and its request for the next frame callback (a message and a turn of
-  ri3's own: mpv asks as soon as it has the last one), and the buffer's release, the frame callback and the presentation
-  feedback back to it. Until 2026-12-21 ri3 did a fifth more instructions per frame (`frame_cost.sh`: 330 000 →
-  252 000): smithay hashed element ids with SipHash and asked every user data and cached state for its type, the
-  background color of each picture was found by comparing its 81 samples with each other, `space.refresh()` ran after
-  every request and vblank, and every frame looked through all surfaces for fifo barriers (pairs in the VM: 61.5 → 59.7
-  ms a second, its main thread 53.4 → 51.3).
+  list of what is drawn, presentation feedback, frame callbacks, the commit) about a quarter. ri3-session takes 3 to 4 ms
+  a second: mpv's commit and its request for the next frame callback (a message and a turn of ri3's own: mpv asks as
+  soon as it has the last one) go to ri3, the buffer's release, the frame callback and the presentation feedback come
+  back in one message, and it passes them on as they are. Until 2026-12-21 ri3 did a fifth more instructions per frame
+  (`frame_cost.sh`: 330 000 → 252 000): smithay hashed element ids with SipHash and asked every user data and cached
+  state for its type, the background color of each picture was found by comparing its 81 samples with each other,
+  `space.refresh()` ran after every request and vblank, and every frame looked through all surfaces for fifo barriers
+  (pairs in the VM: 61.5 → 59.7 ms a second, its main thread 53.4 → 51.3). Then another eighth (252 000 → 222 000,
+  ri3-session 32 000 → 9 000 user and 48 000 → 36 000 kernel instructions, a wakeup less a frame): the buffer's release
+  went to the client in a message of its own before the frame callback, every picture had its background color sampled
+  and made ri3 look for its outputs again, the damage tracker built its list of elements anew, and ri3-session took
+  every message apart and listed all its sockets at each turn (pairs in the VM, twice: `video-window` wakeups 309 →
+  278 a second, ri3-session 7.6 → 3.0–4.2 ms a second; `video-fullscreen` 316 → 287, 6.5–7.1 → 3.2–4.0).
 - X11 apps through Xwayland (`pointer-x11-1000`, `typing-x11`, `video-x11-window`): every input event and frame crosses
   three WM-side processes (`ri3`, `ri3-session` and `Xwayland`) instead of `Xorg` and `i3`. In `pointer-x11-1000` each
   1000 Hz motion wakes all three (3000/s + 60 cursor plane frames, ~91 vs ~67 ms/s on Xorg+i3). In `typing-x11` xterm
