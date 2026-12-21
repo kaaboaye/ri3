@@ -18,6 +18,11 @@ check() { # NAME WANTED COMMAND…: waits until the command prints that
         sleep 0.1
     done
     echo "FAIL $name: got '$got', want '$want'"
+    # What every client said since it was last asked, and what its toolkit complained about.
+    for client in a b c d e gtk x11 x22; do
+        [ -f "$work/$client" ] && echo "     $client said: $(said "$client")"
+        [ -s "$work/$client.err" ] && echo "     $client stderr: $(tail -n 5 "$work/$client.err" | tr '\n' ' ')"
+    done
     fails=$((fails + 1))
 }
 icon() { grim -o "$1" "$E/drag.png" && $P "$E/drag.png" box ff0000; }
@@ -143,7 +148,7 @@ $M '[class="drag_client"] kill' >/dev/null
 check "all closed" 0 windows
 
 # Wayland and X11 apps, with GTK's drag and drop.
-/src/tests/e2e/drag_gtk.py gtk-win >"$work/gtk" 2>"$work/gtk.err" &
+DRAG_GTK_SLOW="$work/slow" /src/tests/e2e/drag_gtk.py gtk-win >"$work/gtk" 2>"$work/gtk.err" &
 check "a GTK window" 1 windows
 GDK_BACKEND=x11 /src/tests/e2e/drag_gtk.py x11-win >"$work/x11" 2>"$work/x11.err" &
 check "one on X11" 2 windows
@@ -169,6 +174,17 @@ check "the source knows" "drag end" as_source gtk
 drag x11 640 gtk 200; up
 check "X11 to Wayland" "over leave got 'from x11-win'" as_target gtk
 check "the source knows" "drag end" as_source x11
+# A Wayland app that takes its time to take what is dragged over it, as a busy one does: the X11 app learns of it
+# without moving the pointer again, and drops there (it had been told only in answer to its last motion, which came
+# before the Wayland app answered, so it gave up at the release, and the Wayland app got nothing).
+touch "$work/slow"
+heard gtk; heard x11
+move 640 300; down 640 300; move 660 300; move 680 300
+check "an X11 drag starts" "drag" as_source x11
+move 420 320; move 200 320; sleep 1; up
+check "X11 to a Wayland app that answers late" "over leave got 'from x11-win'" as_target gtk
+check "the source knows" "drag end" as_source x11
+rm "$work/slow"
 heard gtk; heard x11
 move 640 300; down 640 300; move 660 300; move 680 300; sleep 0.2
 check "an X11 drag starts" "drag" as_source x11
@@ -222,7 +238,7 @@ check "X11 source starts before Wayland target vanishes" "drag" as_source x11
 pkill -f 'drag_gtk.py gtk-win'
 $A key Escape >/dev/null; up
 check "vanished Wayland target cancels X11 source" "drag failed end" as_source x11
-/src/tests/e2e/drag_gtk.py gtk-win >>"$work/gtk" 2>>"$work/gtk.err" &
+DRAG_GTK_SLOW="$work/slow" /src/tests/e2e/drag_gtk.py gtk-win >>"$work/gtk" 2>>"$work/gtk.err" &
 check "Wayland target restarts" 3 windows
 $M '[title="gtk-win"] move left, move left' >/dev/null
 drag gtk "$(center gtk-win)" x11 "$(center x11-win)"; up

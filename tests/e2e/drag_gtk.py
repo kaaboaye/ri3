@@ -3,8 +3,13 @@
 
     drag_gtk.py TITLE       prints `drag`, `failed` and `end` as the source, `over`, `leave` and `got 'TEXT'` as
                             the target. What it drags is the text `from TITLE`.
+
+While the file DRAG_GTK_SLOW names exists, it answers a drag that comes over it only half a second later, as a busy
+app does.
 """
+import os
 import sys
+import time
 
 import gi
 
@@ -37,6 +42,10 @@ def motion(*_):
     if not state["over"]:
         state["over"] = True
         say("over")
+        # GTK has said whether it takes the drag (gdk_drag_status) before this handler; it goes out after it.
+        slow = os.environ.get("DRAG_GTK_SLOW")
+        if slow and os.path.exists(slow):
+            time.sleep(0.5)
     return False
 
 
