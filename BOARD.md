@@ -16,7 +16,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | A layout that resizes several windows shows 1–2 ms after the last of them drew, on every kind of app: their held buffers are all copied only then (`finish_layout`), not while ri3 waits for the slowest (`hold_for_layout` copies early only a new window's first picture) | now (Opus reviews Neon's) | measured 2026-12-21 (`latency.py --details`: `shown` minus the last `drew`) |
 | On a monitor, a switch of tab or workspace or a focus change often takes two refreshes (VM 60 Hz: finished after 28–29 ms, p95 44): one slow frame (a resize, 6–11 ms with the CPU) makes `pace.rs` keep the largest of the last 8 as reserve, so ri3 stops waiting for the windows' new focus 8 ms before it has to | now (Opus reviews Neon's) | measured 2026-12-21 (`monitor.sh` timings); on a GPU frames are quicker, but one slow frame does the same |
-| `floating enable` changes the layout twice: the window's answer (a terminal rounding its size to whole characters) makes a second layout right after the first (`window_drew`), 2–3.6 ms more, gtk3-demo's float finished 12.7 ms vs 8.1 on i3 | now (Opus reviews Neon's) | measured 2026-12-21 (`--details`: `changes=2`) |
 | A debug check of ri3 panicked once in e2e `agent-mcp` (GPU, heavy load): "a hidden window was not told its place" (`ee3603a`, windows nobody sees told a layout only when it changes something for them); in release builds such a window may miss a configure | now (Opus) | |
 | Titles are drawn again with Pango and Cairo whenever a window's width changes, also when the text fits before and after (`text.rs`): 1–2 M instructions of `fast/resize` (10.5 M, budget 4) | now (Neon) | |
 | xterm through Xwayland finishes a resize after 8.7 ms (i3 4.2): ri3 holds a non-sync X11 window's commits up to 5 ms so Xwayland does not show it half-drawn, xterm needs about 3 | now (Neon) | a hold that learns each window's time; XDamage instead of the fixed hold was measured before: no gain |
@@ -173,6 +172,14 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-22 `floating enable` of a window that rounds its size (foot, xfce4-terminal, Chromium) is one change of the
+  layout instead of two: the size the window drew is taken into the layout before it is shown, and the window is not
+  told it again (it counts as told, so a later `resize set` back to the size asked before still tells it). ri3's own
+  work per float 0.2–0.9 ms and 2–5 wakeups less; times as before (`latency.py --details`, 10 rounds: the 2–3.6 ms
+  first thought were not there, the second layout was shown in the same turn). gtk3-demo draws the size it is given:
+  unchanged (its 12 ms against i3's 8 are GTK restyling a window that stops being tiled). From Neon's branch, reviewed
+  and rewritten by Opus: Neon's kept size left a container larger than its window after `resize set` to that size,
+  and made a debug ri3 panic for a hidden floating window.
 - 2026-12-22 A screen cast that gets a new size no longer sends, now and then, a first buffer ri3 never filled (all its
   data blocks empty and not marked corrupted). PipeWire 1.6 keeps a frame queued just as the consumer paused the stream
   for the new format in the stream's io and attaches that io unchanged to the new buffers, so the frame's number named a
