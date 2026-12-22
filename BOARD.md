@@ -14,7 +14,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| A layout that resizes several windows shows 1–2 ms after the last of them drew, on every kind of app: their held buffers are all copied only then (`finish_layout`), not while ri3 waits for the slowest (`hold_for_layout` copies early only a new window's first picture) | now (Opus reviews Neon's) | measured 2026-12-21 (`latency.py --details`: `shown` minus the last `drew`) |
 | On a monitor, a switch of tab or workspace or a focus change often takes two refreshes (VM 60 Hz: finished after 28–29 ms, p95 44): one slow frame (a resize, 6–11 ms with the CPU) makes `pace.rs` keep the largest of the last 8 as reserve, so ri3 stops waiting for the windows' new focus 8 ms before it has to | now (Opus reviews Neon's) | measured 2026-12-21 (`monitor.sh` timings); on a GPU frames are quicker, but one slow frame does the same |
 | A debug check of ri3 panicked once in e2e `agent-mcp` (GPU, heavy load): "a hidden window was not told its place" (`ee3603a`, windows nobody sees told a layout only when it changes something for them); in release builds such a window may miss a configure | now (Opus) | |
 | Titles are drawn again with Pango and Cairo whenever a window's width changes, also when the text fits before and after (`text.rs`): 1–2 M instructions of `fast/resize` (10.5 M, budget 4) | now (Neon) | |
@@ -172,6 +171,15 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-22 A layout that resizes several windows no longer waits after the last one drew while ri3 uploads all their
+  shm buffers: where the GPU draws, each window but the last has its new size uploaded as ri3 holds its commit back and
+  gets the buffer back at once (smithay `release_pending_shm_buffer` now takes surfaces that show a buffer of another
+  size; it goes into a new texture). headless-gpu, medians: the layout's frame 0.3–1.6 ms after the last window drew
+  instead of 1.0–2.6, the finished picture mostly 0.5–1.7 ms sooner, ri3's work the same. Not where the processor draws:
+  pixman would take new memory for it (up to 950 more page faults, 1 ms more of ri3 for open and close) with no picture
+  sooner. e2e `transactions` checks with a client that destroys each buffer as it goes back that the old picture stays
+  until the layout and the new one shows with it. From Gemini 4 Neon's branch, reviewed by Opus; left out: its
+  `MultiTextureInternal` check (dead code) and a racy release count in the test.
 - 2026-12-22 `floating enable` of a window that rounds its size (foot, xfce4-terminal, Chromium) is one change of the
   layout instead of two: the size the window drew is taken into the layout before it is shown, and the window is not
   told it again (it counts as told, so a later `resize set` back to the size asked before still tells it). ri3's own
