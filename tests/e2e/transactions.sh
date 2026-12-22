@@ -123,5 +123,60 @@ kill -STOP $HUNG
 check "draws ahead into the buffer of its first picture" "$(timeout 10 /src/target/debug/examples/protocols_client reuse reuse 1 | xargs)" reused
 kill -CONT $HUNG
 
+# A floating window that rounds the size it is given to whole characters (foot) is laid out once for `floating enable`
+# and told its size once: its container takes the size it drew, which it is not told again.
+configures() { grep -c 'xdg_toplevel#[0-9]*\.configure(' $AHEAD_LOG; }
+told() { grep -o 'xdg_toplevel#[0-9]*\.configure([0-9]*, [0-9]*' $AHEAD_LOG | tail -1 | sed 's/.*(//; s/, /x/'; }
+drew() { grep -o 'set_window_geometry(0, 0, [0-9]*, [0-9]*' $AHEAD_LOG | tail -1 | sed 's/.*0, 0, //; s/, /x/'; }
+# The size of its window in the tree, or with an argument (WxH) what `resize set` gives its window that size.
+placed() {
+    $M -t get_tree | python3 -c '
+import json, sys
+def find(n, parent=None):
+    if n.get("name") == "ahead": return n, parent
+    for c in n.get("nodes", []) + n.get("floating_nodes", []):
+        found = find(c, n)
+        if found: return found
+w, fc = find(json.load(sys.stdin))
+r = w["window_rect"]
+if len(sys.argv) < 2:
+    print("%dx%d" % (r["width"], r["height"]))
+else:
+    width, height = map(int, sys.argv[1].split("x"))
+    print("%d px %d px" % (width + fc["rect"]["width"] - r["width"], height + fc["rect"]["height"] - r["height"]))
+' "$@"
+}
+$M '[title="^ahead$"] focus' >/dev/null
+sleep 0.2
+before=$(configures)
+$M -t timings clear >/dev/null
+$M 'floating enable' >/dev/null
+sleep 0.3
+check "floating enable is one change of the layout" "$($M -t timings | python3 -c 'import json, sys; print([c["cause"] for c in json.load(sys.stdin)])')" "['floating enable']"
+check "a terminal is told its floating size once" "$(($(configures) - before))" 1
+asked=$(told)
+check "and rounds it" "$([ "$(drew)" != "$asked" ] && echo rounded)" rounded
+check "its container takes the size it drew" "$(placed)" "$(drew)"
+# Given the size it was told before again, which it does not have, it is told that again, and its container follows what
+# it draws as before.
+before=$(configures)
+$M "resize set $(placed "$asked")" >/dev/null
+sleep 0.3
+check "the size it was told before is told again" "$(($(configures) - before)) $(told)" "1 $asked"
+check "and its container follows what it drew" "$(placed)" "$(drew)"
+
+# A window made floating without the focus is told only that. Once nobody sees it (another workspace), a layout that
+# changes nothing for the windows nobody sees tells them nothing: debug builds check that it has nothing to tell them.
+foot -T unfocused sh -c 'exec sleep 60' &
+sleep 1
+$M '[title="^hung$"] focus' >/dev/null
+$M '[title="^unfocused$"] floating enable' >/dev/null
+sleep 0.3
+$M 'workspace 5' >/dev/null
+sleep 0.3
+foot -T elsewhere sh -c 'exec sleep 60' &
+sleep 1
+check "a floating window nobody sees has nothing more to be told" "$($M -t get_version >/dev/null 2>&1 && echo nothing)" nothing
+
 echo "== $fails failures"
 $M exit >/dev/null
