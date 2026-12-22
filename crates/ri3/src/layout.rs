@@ -79,6 +79,11 @@ pub struct Layouts {
     timer: Option<Alarm>,
     /// The transaction completes at the end of this event loop iteration.
     finishing: bool,
+    /// The commits held back for the layout are being applied ([`Ri3::finish_layout`]): floating windows whose
+    /// container follows what they drew for it are noted in `drew_own_size` and laid out with it (see
+    /// [`Ri3::take_drawn_sizes`]).
+    applying_held: bool,
+    drew_own_size: Vec<WindowId>,
     timeout: Duration,
     /// See [`ANSWER_TIME_ENV`].
     pub answer_time: Option<Duration>,
@@ -252,6 +257,8 @@ impl Layouts {
             held: Vec::new(),
             timer: Alarm::new(loop_handle, Ri3::on_layout_timer),
             finishing: false,
+            applying_held: false,
+            drew_own_size: Vec::new(),
             timeout: ms(TIMEOUT_ENV).unwrap_or(TIMEOUT),
             answer_time: ms(ANSWER_TIME_ENV),
             asked: HashMap::new(),
@@ -834,6 +841,7 @@ impl Ri3 {
         self.layouts.late_answers.remove(&window);
         self.layouts.slow_answers.retain(|(id, _), _| *id != window);
         self.layouts.x11_held_commits.retain(|id| *id != window);
+        self.layouts.drew_own_size.retain(|id| *id != window);
         if self.layouts.x11_held_commits.is_empty()
             && let Some(timer) = &self.layouts.x11_commit_timer
         {
@@ -881,18 +889,80 @@ impl Ri3 {
             commit.barrier.signal();
         }
         let dh = self.display_handle.clone();
+        self.layouts.applying_held = true;
         for commit in &held {
             self.client_compositor_state(&commit.client).blocker_cleared(self, &dh);
         }
+        self.layouts.applying_held = false;
+        let lay_out_again = !self.layouts.drew_own_size.is_empty() && !self.take_drawn_sizes();
         self.show_layout();
         self.layouts.chained = true;
-        // What was put off while the windows drew (a floating window resized with the mouse) comes next.
-        if self.layouts.put_off {
+        // What was put off while the windows drew (a floating window resized with the mouse) comes next, as do containers
+        // that follow what their windows drew where the layout could not take that in.
+        if self.layouts.put_off || lay_out_again {
             self.apply_layout();
         }
         // Also when that laid out nothing new: a layout queued meanwhile starts now.
         self.start_layouts();
         self.layouts.chained = false;
+    }
+
+    /// Floating windows drew the layout that has just completed in another size than it gave them (a terminal rounds it
+    /// to whole characters, a dialog chooses its own) and their containers followed: the tree is laid out again and
+    /// taken in place of that layout before it is shown, if all it changes is their sizes, which they have (see
+    /// [`drew_its_size`]). The change is then laid out and shown once, and no window is told anything again: a second
+    /// layout right after it told each such window the size it had just drawn, and a toolkit draws that once more.
+    /// Returns whether it was taken in; if not, the tree is laid out as usual once the layout is shown.
+    fn take_drawn_sizes(&mut self) -> bool {
+        let drew = std::mem::take(&mut self.layouts.drew_own_size);
+        let transactions = &self.layouts.transactions;
+        // Another layout is on its way, or a window is dragged (and may have left its monitor for another).
+        if transactions.is_in_flight()
+            || transactions.has_next()
+            || self.layouts.put_off
+            || self.toplevel_drag.attached_surface().is_some()
+        {
+            return false;
+        }
+        let usable = self.usable_areas();
+        self.tree.render(&usable);
+        let layout = self.tree.snapshot(&self.screencast.groups());
+        let current = self.layouts.current();
+        if layout == *current {
+            return true;
+        }
+        if layout.windows.len() != current.windows.len() {
+            return false;
+        }
+        let mut taken = Vec::new();
+        for (i, p) in layout.windows.iter().enumerate() {
+            let old = current.windows.get(i).filter(|o| o.window == p.window).or_else(|| current.placement(p.window));
+            let Some(old) = old else { return false };
+            if old == p {
+                continue;
+            }
+            // Only its place, and that it chose its size, may be new; and it has drawn that size.
+            let same = Placement { rect: p.rect, natural_size: p.natural_size, ..old.clone() } == *p;
+            let window = self.windows.get(p.window).filter(|_| same && drew.contains(&p.window));
+            let Some((window, toplevel)) = window.and_then(|w| Some((w, w.toplevel()?))) else { return false };
+            if !drew_its_size(window, toplevel, p, false) {
+                return false;
+            }
+            taken.push(p);
+        }
+        for p in taken {
+            if let Some(window) = self.windows.get(p.window)
+                && let Some(toplevel) = window.toplevel()
+            {
+                drew_its_size(window, toplevel, p, true);
+            }
+        }
+        // As `apply_layout` does for a new layout.
+        self.update_surface_scales();
+        self.save_soon();
+        self.layouts.transactions.replace_current(Rc::new(layout));
+        self.sync_xdg_sessions();
+        true
     }
 
     /// Puts the windows where the current layout has them.
@@ -1343,7 +1413,12 @@ impl Ri3 {
         let size = window.geometry().size;
         if asked == latest && !superseded && self.tree.window_drew(con, size.w, size.h) {
             self.reposition_dragged_toplevel(con);
-            self.apply_layout();
+            if self.layouts.applying_held {
+                // With the layout it drew for, see `take_drawn_sizes`.
+                self.layouts.drew_own_size.push(id);
+            } else {
+                self.apply_layout();
+            }
         }
     }
 }

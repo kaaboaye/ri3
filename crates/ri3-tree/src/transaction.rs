@@ -81,6 +81,13 @@ impl<L> Transactions<L> {
         &self.current
     }
 
+    /// Takes `layout` in place of the one on screen, while no other is on its way: the one just completed, with what
+    /// its windows drew for it (a floating window's container takes the size the window chose).
+    pub fn replace_current(&mut self, layout: L) {
+        debug_assert!(self.in_flight.is_none() && self.queued.is_none(), "another layout is on its way");
+        self.current = layout;
+    }
+
     /// The newest layout, whether or not it is on screen yet.
     pub fn latest(&self) -> &L {
         self.queued.as_ref().or(self.in_flight.as_ref().map(|t| &t.layout)).unwrap_or(&self.current)
@@ -392,6 +399,16 @@ mod tests {
         t.complete();
         start_with(&mut t, "focus", &[(A, 3, Expect::Answer(quick))]);
         assert!(t.stop_waiting_for_answers());
+    }
+
+    #[test]
+    fn the_layout_just_completed_takes_in_what_its_windows_drew() {
+        let mut t = Transactions::new("old");
+        start(&mut t, "float", &[(A, 1)]);
+        assert!(t.drew(A, 1, now()));
+        assert!(t.complete());
+        t.replace_current("float, as drawn");
+        assert_eq!((*t.current(), *t.latest(), t.has_next()), ("float, as drawn", "float, as drawn", false));
     }
 
     #[test]
