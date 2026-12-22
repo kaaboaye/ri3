@@ -47,6 +47,14 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
+- To try on the real GPU: the render-node renderer for the monitors and GBM in a thread after a restart (another
+  ~18 ms in the VM, but a GPU path only restarts would take).
+- At every start smithay's X11 window manager takes `_XSETTINGS_S0` from xsettingsd when xsettingsd had it first, and
+  xsettingsd exits ("took a selection from us"): every other restart, GTK apps on X11 lose its settings.
+- A new input device (VM scenario `tablet`) holds the event loop for 124–233 ms inside smithay's libinput handling
+  (`a turn of the event loop took long`).
+- ri3-session gives up on Xwayland when a ready ri3 has not taken it back within a second of the old one's end (a slow
+  start after a crash).
 - `configure_hidden_now`, run for a deferred `hidden_pending` while a transaction is in flight, may tell a window that
   this layout is about to show its old hidden state (no focus, the old size); likelier under load. Older than
   2026-12-22's fix of what windows nobody sees are told; found by reading.
@@ -55,10 +63,6 @@ tell the developer what to try, remove the worktree.
   buffers come (`forget_unsent_frame`). Not reproduced; from PipeWire 1.6's code (2026-12-22).
 - When xterm (X11) is resized, one frame sometimes shows its whole tile filled with the background, without contents;
   also on `main` (tests/visual, `x11` "resize", 2026-12-21).
-- After a restart ri3 stood 0.75–1.3 s before its event loop in all 40 restarts in the developer's log since
-  2026-12-19, not from opening the input devices; ri3 now logs each step when getting ready takes over 200 ms
-  ("ri3 took long to get ready"): read it after the next `./update`. Also to try on the real GPU: the render-node
-  renderer for the monitors and GBM in a thread (another ~18 ms in the VM, but a GPU path only restarts would take).
 - Opening xfce4-terminal costs ri3 39 M instructions instead of 32 since a new window counts as an action (2026-12-21):
   more pictures, finished 15 ms sooner (57 ms, i3 61 ms and 71 M). Still less than i3; worth a look with the open work.
 - A window ri3 once took for slow (its answer later than the layout's 30 ms) gets its turns only in step with the monitor
@@ -173,6 +177,20 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-22 After a restart the keyboard and mouse no longer stand still for a second on the developer's desktop
+  (0.8–1.5 s at every restart since 2026-12-19; before the input thread the whole desktop stood still, and Xwayland and
+  its X11 apps were ended at every other restart, as ri3-session gives up on a client a ready ri3 has not taken back
+  within a second). ri3 reads what was typed during a restart through descriptors of its own before libinput has the
+  devices; for the 15 of the 26 that libinput leaves alone (a sound card's jacks, HDMI audio) these were the last ones
+  open, and closing each waited for two RCU grace periods (30–70 ms there) before the devices went to the event loop.
+  Now the input thread hands them over first and closes them afterwards, once ri3-session closed its own. Found by
+  reading the new ri3's threads from /proc during two real restarts (main thread idle, `ri3-input` in `__wait_rcu_gp`
+  for 1.0 and 1.3 s); not Xwayland, the keymap (xkbcomp of `pl`: 5 ms) or ri3-session's wait for sizes.
+  tests/perf/restart.sh realistic now has 15 such devices: key 222 → 61 ms (under the ri3-session of the developer's
+  login 215 → 73 ms), freeze unchanged (60 ms). ri3's log now says what held up a turn of its event loop over 100 ms
+  (`a turn of the event loop took long`), a wait for Xwayland that long (`waited long for Xwayland`; ri3-session too
+  from the next login) and how long the input thread took; the look for stray bars goes through /proc in a thread.
+  By Opus.
 - 2026-12-22 Windows nobody sees are compared with what they were told last, not with the layout shown before (fix of
   ee3603a; debug builds stopped on its check in `agent-mcp` under load). A layout that `finish_layout` lays out anew
   while showing it (a floating window that drew another size, a window that left) is never shown on its own, and a
