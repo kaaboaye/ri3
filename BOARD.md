@@ -15,9 +15,11 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | what | where | notes |
 | --- | --- | --- |
 | A layout that resizes several windows shows 1–2 ms after the last of them drew, on every kind of app: their held buffers are all copied only then (`finish_layout`), not while ri3 waits for the slowest (`hold_for_layout` copies early only a new window's first picture) | now (Opus reviews Neon's) | measured 2026-12-21 (`latency.py --details`: `shown` minus the last `drew`) |
-| On a monitor, a switch of tab or workspace or a focus change often takes two refreshes (VM 60 Hz: finished after 28–29 ms, p95 44): one slow frame (a resize, 6–11 ms with the CPU) makes `pace.rs` keep the largest of the last 8 as reserve, so ri3 stops waiting for the windows' new focus 8 ms before it has to | now (Neon) | measured 2026-12-21 (`monitor.sh` timings); on a GPU frames are quicker, but one slow frame does the same |
+| On a monitor, a switch of tab or workspace or a focus change often takes two refreshes (VM 60 Hz: finished after 28–29 ms, p95 44): one slow frame (a resize, 6–11 ms with the CPU) makes `pace.rs` keep the largest of the last 8 as reserve, so ri3 stops waiting for the windows' new focus 8 ms before it has to | now (Opus reviews Neon's) | measured 2026-12-21 (`monitor.sh` timings); on a GPU frames are quicker, but one slow frame does the same |
 | `floating enable` changes the layout twice: the window's answer (a terminal rounding its size to whole characters) makes a second layout right after the first (`window_drew`), 2–3.6 ms more, gtk3-demo's float finished 12.7 ms vs 8.1 on i3 | now (Opus reviews Neon's) | measured 2026-12-21 (`--details`: `changes=2`) |
 | A debug check of ri3 panicked once in e2e `agent-mcp` (GPU, heavy load): "a hidden window was not told its place" (`ee3603a`, windows nobody sees told a layout only when it changes something for them); in release builds such a window may miss a configure | now (Opus) | |
+| Titles are drawn again with Pango and Cairo whenever a window's width changes, also when the text fits before and after (`text.rs`): 1–2 M instructions of `fast/resize` (10.5 M, budget 4) | now (Neon) | |
+| xterm through Xwayland finishes a resize after 8.7 ms (i3 4.2): ri3 holds a non-sync X11 window's commits up to 5 ms so Xwayland does not show it half-drawn, xterm needs about 3 | now (Neon) | a hold that learns each window's time; XDamage instead of the fixed hold was measured before: no gain |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -30,16 +32,15 @@ tell the developer what to try, remove the worktree.
 ## Next
 
 1. Still slower than i3 (tests/perf/latency.py headless, medians, 2026-12-21): a layout that resizes windows shows
-   first after 6–12 ms (i3 0.4–1.5), because ri3 waits until the windows drew their new size; `immediate_resize enabled` shows it
-   after 0.4–1.5 ms, old contents in place and the window's own background beside them as on X11, but on a monitor with
-   vblank (the VM: vkms 60 Hz, no tearing) its finished picture came 5 ms later on average (the picture in between takes
-   a refresh and the processor), so it is not the default: it needs the real GPU with tearing to decide. The finished
-   picture of resizes is 7–12 ms (i3 4–8): the Wayland apps draw their new size in that time (foot 5–6 ms, GTK 6–11 ms;
-   xterm under i3 redraws in the X server in about 3), ri3's own part is 1–2 ms (in Now). xterm through Xwayland
-   finishes a resize after 8.7 ms (i3 4.2): ri3 holds a non-sync X11 window's commits up to 5 ms so Xwayland does not
-   show it half-drawn, xterm needs about 3; a hold that learns each window's time could save 2–3 ms. Quicker than i3 by now: finished
-   picture of tab and workspace switches, xfce4-terminal. GTK on X11 draws a new focus in 4–15 ms, which is GTK and
-   XRender, not ri3 (measured). XDamage instead of the fixed hold of at most 5 ms was measured: no gain.
+   first after 6–12 ms (i3 0.4–1.5), because ri3 waits until the windows drew their new size; `immediate_resize enabled`
+   shows it after 0.4–1.5 ms, old contents in place and the window's own background beside them as on X11, but on a
+   monitor with vblank (the VM: vkms 60 Hz, no tearing) its finished picture came 5 ms later on average (the picture in
+   between takes a refresh and the processor), so it is not the default: it needs the real GPU with tearing to decide.
+   The finished picture of resizes is 7–12 ms (i3 4–8): the Wayland apps draw their new size in that time (foot 5–6 ms,
+   GTK 6–11 ms; xterm under i3 redraws in the X server in about 3), ri3's own part is 1–2 ms (in Now). xterm through
+   Xwayland: in Now. Quicker than i3 by now: finished picture of tab and workspace switches, xfce4-terminal. GTK on X11
+   draws a new focus in 4–15 ms, which is GTK and XRender, not ri3 (measured). XDamage instead of the fixed hold of at
+   most 5 ms was measured: no gain.
 2. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
 
 ## Waiting for the developer
@@ -58,9 +59,6 @@ tell the developer what to try, remove the worktree.
   2026-12-19, not from opening the input devices; ri3 now logs each step when getting ready takes over 200 ms
   ("ri3 took long to get ready"): read it after the next `./update`. Also to try on the real GPU: the render-node
   renderer for the monitors and GBM in a thread (another ~18 ms in the VM, but a GPU path only restarts would take).
-- Titles are drawn again with Pango and Cairo whenever a window's width changes, also when the text fits before and
-  after (`text.rs`): 1–2 M instructions of `fast/resize` (10.5 M, budget 4). After the small-frame review, whose cache
-  of borders and titles is in the same place.
 - Opening xfce4-terminal costs ri3 39 M instructions instead of 32 since a new window counts as an action (2026-12-21):
   more pictures, finished 15 ms sooner (57 ms, i3 61 ms and 71 M). Still less than i3; worth a look with the open work.
 - A window ri3 once took for slow (its answer later than the layout's 30 ms) gets its turns only in step with the monitor
