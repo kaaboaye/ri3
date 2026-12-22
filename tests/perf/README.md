@@ -652,8 +652,9 @@ backend under `ri3-session`, with release builds:
     tests/perf/restart.sh --check                             fail on a monitor that lost its picture, a handover that
                                                               ran out of time or a median freeze above its limit
 
-`simple` has two foot windows and a bar, `realistic` icons in the titlebars, xfce4-terminal, xterm (X11), Chromium and
-windows on another workspace, as the developer's desktop has. Each build runs `--rounds` restarts in a session of its
+`simple` has two foot windows and a bar, `realistic` icons in the titlebars, xfce4-terminal, xterm (X11), Chromium,
+windows on another workspace and 15 input devices like a sound card's jacks, which libinput opens and leaves alone, as
+the developer's desktop has. Each build runs `--rounds` restarts in a session of its
 own, `--repeat` sessions in turns with the other builds. The numbers come from ri3's log and the guest's clock:
 
 - `freeze`: from the moment the old ri3 left (`making room for the next ri3`) to the new one's first picture (`the
@@ -669,5 +670,9 @@ own, `--repeat` sessions in turns with the other builds. The numbers come from r
   dark or getting a mode (as in the VM scenario `restart`).
 
 It waits for any other benchmark on this machine (`flock`), as `suite.sh` does, and writes its output to
-`target/vm/restart.log`. What it does not see: the developer's desktop has 25 input devices where the VM has four, and a
-real GPU, whose driver takes longer to load than virtio's.
+`target/vm/restart.log`. What it does not see: a real GPU, whose driver takes longer to load than virtio's, and how long
+the kernel takes for an RCU grace period on a desktop with many processors and processes. Closing an input device that
+libinput left alone waits for two of them: 4 to 7 ms each in the VM, 30 to 70 on the developer's desktop, where the 15
+jacks held up the input for 0.8 to 1.5 s after every restart until ri3 closed them after handing the devices over
+(2026-12-22). ri3's log says what held up a turn of its event loop (`a turn of the event loop took long`) and the input
+devices (`the input devices are open`, see docs/development.md): read it after a restart on real hardware.

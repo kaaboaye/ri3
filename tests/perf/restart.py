@@ -34,7 +34,8 @@ bar {
 }
 """
 
-# What the developer's desktop has too: icons in the titlebars, X11 and Chromium, windows on another workspace.
+# What the developer's desktop has too: icons in the titlebars, X11 and Chromium, windows on another workspace (and in
+# `session`, input devices that libinput leaves alone).
 CONFIG_REALISTIC = CONFIG_SIMPLE + """
 for_window [all] title_window_icon on
 for_window [all] title_window_icon padding 2px
@@ -166,6 +167,28 @@ def main(rounds):
 main(int(sys.argv[1]))
 """
 
+# Input devices like a desktop's sound card jacks (HDMI/DP audio, front and rear): switches only, which libinput opens
+# and leaves alone. Closing them again held up the input after every restart on the developer's desktop, where 15 of
+# its 26 input devices are such. Runs as root; keeps them until it is ended.
+JACKS = r"""
+import fcntl, os, signal, struct, sys
+EV_SW = 5
+UI_SET_EVBIT, UI_SET_SWBIT = 0x40045564, 0x4004556d
+UI_DEV_SETUP, UI_DEV_CREATE = 0x405C5503, 0x5501
+fds = []
+for n in range(int(sys.argv[1])):
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    fcntl.ioctl(fd, UI_SET_EVBIT, EV_SW)
+    for switch in (2, 4, 6, 7):  # headphone, microphone, line out, physical jack
+        fcntl.ioctl(fd, UI_SET_SWBIT, switch)
+    fcntl.ioctl(fd, UI_DEV_SETUP, struct.pack("=4H80sI", 0x03, 0x1234, 0x5600 + n, 1, f"restart-bench jack {n}".encode(), 0))
+    fcntl.ioctl(fd, UI_DEV_CREATE)
+    fds.append(fd)
+print("ready", flush=True)
+signal.pause()
+"""
+JACK_COUNT = 15
+
 # The focused terminal writes down when each key comes, in wall-clock time.
 KEY_RX = r"""
 import sys, termios, time, tty
@@ -199,7 +222,10 @@ def session(vm, programs, scenario, rounds):
     has = lambda *names: all(name in msg("-t get_tree")[1] for name in names)
     sh(f"rm -rf /tmp/bin /tmp/chromium && mkdir -p /tmp/bin && cp {programs}/* /tmp/bin/")
     sh(f"cat >/tmp/ri3.config <<'END'\n{CONFIG_SIMPLE if scenario == 'simple' else CONFIG_REALISTIC}\nEND")
-    sh("rm -f /tmp/ri3.log /tmp/key_rx.log /tmp/exit")
+    sh("rm -f /tmp/ri3.log /tmp/key_rx.log /tmp/exit /tmp/jacks.log")
+    if scenario == "realistic":
+        sh(f"nohup python3 /tmp/jacks.py {JACK_COUNT} >/tmp/jacks.log 2>&1 &", root=True)
+        assert wait(lambda: "ready" in sh("cat /tmp/jacks.log 2>/dev/null")[1], 10), sh("cat /tmp/jacks.log")[1]
     vm.type("clear; RUST_LOG=info /tmp/bin/ri3-session -c /tmp/ri3.config 2>/tmp/ri3.log; echo $? >/tmp/exit\n")
     assert wait(lambda: "ri3 is running" in sh("cat /tmp/ri3.log 2>/dev/null")[1], 15), sh("cat /tmp/ri3.log")[1]
 
@@ -231,6 +257,7 @@ def session(vm, programs, scenario, rounds):
     interruptions = [f for _, _, f in json.loads(trace) if f in dark]
     vm.key("ctrl-alt-backspace")
     assert wait(lambda: sh("cat /tmp/exit 2>/dev/null")[1].strip(), 10), "ri3-session did not end"
+    sh("pkill -f /tmp/jacks.py", root=True)
     return json.loads(out.strip().splitlines()[-1]), interruptions
 
 
@@ -261,6 +288,7 @@ def main():
         vm.wait_boot()
         vm.sh(f"cat >/tmp/key_rx.py <<'END'\n{KEY_RX}\nEND")
         vm.sh(f"cat >/tmp/probe.py <<'END'\n{GUEST_PROBE}\nEND")
+        vm.sh(f"cat >/tmp/jacks.py <<'END'\n{JACKS}\nEND")
         assert wait(lambda: "bash" in vm.sh("ps -o comm= -t tty1")[1], 15)
         for scenario in scenarios:
             for _ in range(args.repeat):
