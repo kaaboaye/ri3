@@ -59,6 +59,8 @@ impl Timing {
 pub struct Pace {
     /// How long the last frames took to draw on the processor.
     recent: [Duration; RECENT],
+    /// How many frames are in `recent` (at most [`RECENT`]).
+    drawn: usize,
     slot: usize,
     /// The extra reserve, and since when it has not been touched.
     extra: Duration,
@@ -74,6 +76,14 @@ pub struct Pace {
 impl Pace {
     fn slowest(&self) -> Duration {
         self.recent.iter().copied().max().unwrap_or_default()
+    }
+
+    /// The quickest of the last frames, once there were a few: how soon a frame started now can be on its way at best.
+    fn quickest(&self) -> Duration {
+        if self.drawn < RECENT / 2 {
+            return Duration::ZERO;
+        }
+        self.recent[..self.drawn].iter().copied().min().unwrap_or_default()
     }
 
     /// A frame was on the monitor at `vblank`: if it came a refresh later than it was meant to, the reserve grows.
@@ -116,6 +126,25 @@ impl Pace {
     /// `None` if that has passed, or nobody knows when the monitor refreshes.
     pub fn deadline(&self, last: Option<Duration>, timing: Timing, now: Duration, queued: bool) -> Option<Duration> {
         let next = self.next_vblank(last, timing, now, queued)?;
+        self.start_for(next, timing, now)
+    }
+
+    /// Until when windows may be waited for to draw what a new layout told them (a new focus), on a monitor in step with
+    /// vblank: as [`Pace::deadline`], but where not even the quickest of the last frames would reach the next vblank
+    /// any more, for the one after it. The layout shown at once would only reach that one as well, and what the windows
+    /// draw would come a refresh after it.
+    pub fn answer_deadline(&self, last: Option<Duration>, timing: Timing, now: Duration, queued: bool) -> Option<Duration> {
+        let mut next = self.next_vblank(last, timing, now, queued)?;
+        // At most a quarter of the refresh: after a few slow frames, a quick one could still reach the next vblank.
+        let unreachable = (timing.blanking + self.quickest()).min(timing.refresh / 4);
+        if !queued && next.saturating_sub(now) < unreachable {
+            next += timing.refresh;
+        }
+        self.start_for(next, timing, now)
+    }
+
+    /// The last moment drawing a frame can start so that it is on the monitor at the vblank `next`.
+    fn start_for(&self, next: Duration, timing: Timing, now: Duration) -> Option<Duration> {
         let start = next.checked_sub(timing.blanking + timing.reserve() + self.slowest() + self.extra)?;
         (start >= now + SHORTEST).then_some(start)
     }
@@ -133,6 +162,7 @@ impl Pace {
         let took = finished.saturating_sub(started);
         self.recent[self.slot] = took;
         self.slot = (self.slot + 1) % RECENT;
+        self.drawn = (self.drawn + 1).min(RECENT);
         let aim = self.aim.take();
         // Only a frame that waited, and was drawn as quickly as the ones before, says anything about the reserve: a
         // frame that took longer already makes drawing count longer for the next ones.
@@ -270,5 +300,61 @@ mod tests {
             pace.queued(ms(200 + i * 16), ms(201 + i * 16), true);
         }
         assert_eq!(pace.slowest(), ms(1));
+    }
+
+    /// Eight frames drawn in `took` each.
+    fn drawing_takes(took: Duration) -> Pace {
+        let mut pace = Pace::default();
+        for i in 0..RECENT as u64 {
+            pace.queued(ms(100 + i * 17), ms(100 + i * 17) + took, false);
+        }
+        pace
+    }
+
+    #[test]
+    fn answers_are_waited_for_until_the_refresh_after_one_no_frame_can_reach() {
+        let timing = Timing { blanking: ms(1), ..HZ_60 };
+        let pace = drawing_takes(ms(2));
+        let (v1, v2) = (ms(1000) + timing.refresh, ms(1000) + timing.refresh * 2);
+        let wait_for = |vblank: Duration| Some(vblank - timing.blanking - RESERVE - ms(2));
+        // 2 ms before v1: the blanking interval (1 ms) and the quickest frame (2 ms) do not fit in.
+        let now = v1 - ms(2);
+        assert_eq!(pace.deadline(Some(ms(1000)), timing, now, false), None, "a frame is drawn at once");
+        assert_eq!(pace.answer_deadline(Some(ms(1000)), timing, now, false), wait_for(v2));
+        // With a frame queued for v1, the next one it can reach is v2 already.
+        assert_eq!(pace.answer_deadline(Some(ms(1000)), timing, now, true), wait_for(v2));
+        // 4 ms before v1 a quick frame still reaches it: the first change is not put off.
+        assert_eq!(pace.answer_deadline(Some(ms(1000)), timing, v1 - ms(4), false), None);
+        // Early enough: as for any frame.
+        assert_eq!(pace.answer_deadline(Some(ms(1000)), timing, ms(1002), false), wait_for(v1));
+    }
+
+    #[test]
+    fn no_refresh_is_given_up_before_a_few_frames_tell_how_quick_drawing_is() {
+        let mut pace = Pace::default();
+        for i in 0..RECENT as u64 / 2 - 1 {
+            pace.queued(ms(100 + i * 17), ms(102 + i * 17), false);
+        }
+        let v1 = ms(1000) + HZ_60.refresh;
+        assert_eq!(pace.answer_deadline(Some(ms(1000)), HZ_60, v1 - ms(1), false), None);
+        pace.queued(ms(200), ms(202), false);
+        assert!(pace.answer_deadline(Some(ms(1000)), HZ_60, v1 - ms(1), false).is_some());
+    }
+
+    #[test]
+    fn slow_frames_give_up_at_most_a_quarter_of_the_refresh() {
+        // After slow frames (8 ms) the next vblank is given up only within its last quarter of a refresh, and here not
+        // waited for at all, as without answers.
+        let pace = drawing_takes(ms(8));
+        for timing in [HZ_60, HZ_144, HZ_240] {
+            let v1 = ms(1000) + timing.refresh;
+            let now = v1 - timing.refresh / 4;
+            assert_eq!(pace.answer_deadline(Some(ms(1000)), timing, now, false), None, "{timing:?}");
+        }
+        let pace = drawing_takes(Duration::from_micros(300));
+        let v1 = ms(1000) + HZ_144.refresh;
+        let now = v1 - Duration::from_micros(200);
+        let deadline = pace.answer_deadline(Some(ms(1000)), HZ_144, now, false).expect("144 Hz");
+        assert_eq!(deadline, v1 + HZ_144.refresh - HZ_144.reserve() - Duration::from_micros(300));
     }
 }

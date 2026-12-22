@@ -2268,10 +2268,11 @@ impl Ri3 {
         }
     }
 
-    /// The last moment at which a frame can be started for every lit monitor to show it at its next refresh, by the
-    /// kernel's last vblank (see `Ri3::answer_wait`), whether a monitor shows frames as soon as they are drawn (one
-    /// that may flip without waiting for vblank, or that does not have one), and the shortest refresh of them all. `None`:
-    /// that moment has passed. Only for the monitor named `output`, if given.
+    /// The last moment at which a frame can be started for every lit monitor to show it at its next refresh (where no
+    /// frame can reach that any more, the one after: see [`Pace::answer_deadline`]), by the kernel's last vblank (see
+    /// `Ri3::answer_wait`), whether a monitor shows frames as soon as they are drawn (one that may flip without waiting
+    /// for vblank, or that does not have one), and the shortest refresh of them all. `None`: that moment has passed.
+    /// Only for the monitor named `output`, if given.
     pub fn udev_frame_deadline(
         &self,
         action: Option<Duration>,
@@ -2299,7 +2300,7 @@ impl Ri3 {
                 // A flip that was not watched is done once the monitor had a vblank after its frame was queued.
                 let flipped = conn.unwatched.is_some_and(|at| last.is_some_and(|last| last > at));
                 let queued = conn.frame.is_queued() && !flipped;
-                let deadline = conn.pace.deadline(last, timing, now, queued)?;
+                let deadline = conn.pace.answer_deadline(last, timing, now, queued)?;
                 earliest = Some(earliest.map_or(deadline, |e| e.min(deadline)));
             }
         }
