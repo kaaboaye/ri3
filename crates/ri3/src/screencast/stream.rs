@@ -142,11 +142,16 @@ pub struct Shared {
     /// When to send the picture again although nothing changed, soonest first (see [`REPEAT_AFTER_START`]).
     pub repeats: Vec<Instant>,
     buffers: Vec<StreamBuffer>,
+    /// Numbers the buffers, see [`StreamBuffer::serial`].
+    added: u64,
 }
 
 /// A buffer ri3 allocated for a stream.
 struct StreamBuffer {
     raw: *mut pw::sys::pw_buffer,
+    /// Tells it from the buffers before it: PipeWire keeps its buffers in an array, so the buffers that replace
+    /// those of an earlier size have the same addresses (`raw`).
+    serial: u64,
     memory: Memory,
     /// The picture it holds (see [`Frame::holds`]).
     holds: Option<u64>,
@@ -254,6 +259,7 @@ impl PipeWire {
             needs_frame: true,
             repeats: Vec::new(),
             buffers: Vec::new(),
+            added: 0,
         }));
         let listener = stream
             .add_local_listener::<()>()
@@ -324,6 +330,7 @@ pub struct CastStream {
 /// A dequeued buffer to draw the next frame into.
 pub struct Frame {
     raw: *mut pw::sys::pw_buffer,
+    serial: u64,
     pub format: Negotiated,
     /// The number of the picture this buffer was last filled with: only what changed since needs drawing.
     pub holds: Option<u64>,
@@ -389,37 +396,52 @@ impl CastStream {
         }
         let shared = self.shared.borrow();
         let Some(buffer) = shared.buffers.iter().find(|b| b.raw == raw) else {
-            // Safety: hands the buffer back untouched.
-            unsafe { self.stream.queue_raw_buffer(raw) };
+            // One without memory (see `add_buffer`): consumers are told that it holds no frame.
+            // Safety: a buffer just dequeued from this stream.
+            unsafe { self.send_empty(raw) };
             return None;
         };
         let dmabuf = match &buffer.memory {
             Memory::Gpu(dmabuf) => Some(dmabuf.clone()),
             Memory::Mapped(_) => None,
         };
-        Some(Frame { raw, format, holds: buffer.holds, dmabuf })
+        Some(Frame { raw, serial: buffer.serial, format, holds: buffer.holds, dmabuf })
     }
 
     /// Returns a buffer that could not be filled. It is marked corrupted, so consumers skip it.
     pub fn give_back(&self, frame: Frame) {
-        if !self.set_holds(&frame, None) {
-            return;
+        if self.set_holds(&frame, None) {
+            // Safety: `frame` holds a buffer dequeued from this stream, which is still there.
+            unsafe { self.send_empty(frame.raw) };
         }
-        // Safety: `frame` holds a buffer dequeued from this stream.
+    }
+
+    /// Queues a dequeued buffer marked as holding no frame: corrupted and empty, which consumers skip.
+    ///
+    /// # Safety
+    /// `raw` is a buffer dequeued from this stream and not queued since.
+    unsafe fn send_empty(&self, raw: *mut pw::sys::pw_buffer) {
         unsafe {
-            let chunk = &mut *(*(*(*frame.raw).buffer).datas).chunk;
-            chunk.size = 0;
-            chunk.flags = spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
-            self.stream.queue_raw_buffer(frame.raw);
+            let spa_buffer = (*raw).buffer;
+            for i in 0..(*spa_buffer).n_datas as usize {
+                let chunk = &mut *(*(*spa_buffer).datas.add(i)).chunk;
+                chunk.size = 0;
+                chunk.flags = spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
+            }
+            self.stream.queue_raw_buffer(raw);
         }
     }
 
     /// Notes which picture a dequeued buffer holds. `false` if the buffer is gone: the stream was set up anew
-    /// since it was dequeued.
+    /// since it was dequeued (a buffer at the same address is another one, which is not ours to fill or send).
     fn set_holds(&self, frame: &Frame, picture: Option<u64>) -> bool {
         let mut shared = self.shared.borrow_mut();
-        let buffer = shared.buffers.iter_mut().find(|b| b.raw == frame.raw);
-        buffer.map(|b| b.holds = picture).is_some()
+        let buffer = shared.buffers.iter_mut().find(|b| b.raw == frame.raw && b.serial == frame.serial);
+        let found = buffer.map(|b| b.holds = picture).is_some();
+        if !found {
+            tracing::debug!(size = ?(frame.format.width, frame.format.height), "screen cast: a frame for replaced buffers is dropped");
+        }
+        found
     }
 
     /// Sends a frame filled with picture number `picture`. `seq` numbers frames, `pts` is the monotonic time in
@@ -722,7 +744,9 @@ fn add_buffer(shared: &Rc<RefCell<Shared>>, gpu: Option<&GpuMemory>, buffer: *mu
         }
         _ => return Err(format!("the consumer takes other kinds of buffers ({accepted:#x})")),
     };
-    shared.buffers.push(StreamBuffer { raw: buffer, memory, holds: None });
+    shared.added += 1;
+    let serial = shared.added;
+    shared.buffers.push(StreamBuffer { raw: buffer, serial, memory, holds: None });
     shared.needs_frame = true;
     Ok(())
 }
