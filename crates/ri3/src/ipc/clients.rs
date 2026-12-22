@@ -184,7 +184,10 @@ impl Ri3 {
         let source = Generic::new(stream.clone(), Interest::READ, Mode::Level);
         let reader = self
             .loop_handle
-            .insert_source(source, move |_, _, state| Ok(state.ipc_client_sent(id)))
+            .insert_source(source, move |_, _, state| {
+                let _step = crate::stall::step("IPC requests");
+                Ok(state.ipc_client_sent(id))
+            })
             .map_err(|err| io::Error::other(err.to_string()))?;
         let client = IpcClient {
             stream,
@@ -307,6 +310,7 @@ impl Ri3 {
         for id in std::mem::take(&mut self.ipc_clients.postponed) {
             // A source of its own, because the loop would sleep now.
             let go_on = self.loop_handle.insert_source(Timer::immediate(), move |_, _, state| {
+                let _step = crate::stall::step("IPC requests");
                 state.serve_ipc_client(id);
                 state.pause_ipc_client(id);
                 state.maybe_remove_finished_ipc_client(id);

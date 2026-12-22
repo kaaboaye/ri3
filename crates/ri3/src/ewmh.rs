@@ -109,6 +109,7 @@ pub struct Ewmh {
 impl Ewmh {
     /// Takes over the root window's EWMH properties and starts listening for requests there.
     pub fn new(conn: &RustConnection<Impatient>, sync: bool) -> Result<Ewmh, Box<dyn std::error::Error>> {
+        let _asking = ri3_keeper::x11::asking("the atoms of EWMH");
         let atoms = Atoms::new(conn)?.reply()?;
         let root = conn.setup().roots.first().ok_or("no screen")?.root;
         let a = &atoms;

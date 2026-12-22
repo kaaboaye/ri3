@@ -101,6 +101,7 @@ struct WorkerX11 {
 
 impl WorkerX11 {
     fn connect(display: u32, x11_gen: u64) -> Option<Self> {
+        let _asking = ri3_keeper::x11::asking("a connection for the titlebars' icons");
         let conn = connect_x11(display).ok()?;
         let net_wm_icon = conn.intern_atom(false, b"_NET_WM_ICON").ok()?.reply().ok()?.atom;
         Some(Self { display, x11_gen, conn, net_wm_icon })
@@ -109,6 +110,7 @@ impl WorkerX11 {
     /// Reads `_NET_WM_ICON` for `x11_id`, decodes only `size`, and drops the raw property immediately.
     /// Returns `Err(())` if the X11 connection itself broke.
     fn fetch(&self, x11_id: u32, size: u32) -> Result<Option<ri3_icons::Image>, ()> {
+        let _asking = ri3_keeper::x11::asking("a window's _NET_WM_ICON");
         let cookie = self
             .conn
             .get_property(false, x11_id, self.net_wm_icon, AtomEnum::CARDINAL, 0, MAX_ICON_LONGS)

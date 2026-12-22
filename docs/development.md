@@ -90,6 +90,12 @@ Every window, panel and lock screen has to answer a size of the new `ri3` before
 
 To keep monitors from blanking for 1–2 seconds during a restart, `ri3-session` holds the logind/seatd seat and passes DRM and input file descriptors to `ri3`. During a restart, the new `ri3` starts and initializes while the old one is still displaying frames (if the new binary fails, the old one keeps running): it reads its config, loads the graphics driver, makes its Wayland globals and compiles the keymap. The old `ri3` then exits while leaving its last scanout buffer on the monitors; the new `ri3` keeps the same display mode and presents once all windows, bars and lock screens have redrawn. Input events queued during the handoff remain in the kernel device buffers. The new `ri3` opens the input devices in a thread of its own (libinput reads its quirks and has each device opened through `ri3-session`), while the apps come back, and handles what was typed meanwhile once both are done. A client whose keyboard gets the keymap it has already is not sent it again (`ri3-session`): GTK and Chromium would parse it once more before they draw, and Xwayland would compile it and have every X11 app read the keyboard anew. `tests/perf/restart.sh` measures how long the desktop stands still.
 
+What holds the desktop up shows in ri3's log, at any time and not only at a restart: a turn of the event loop that took
+over 100 ms (`a turn of the event loop took long`, with the step it spent most of that in: Wayland clients, X11 events,
+a message from ri3-session, the handover, drawing, …), a wait for Xwayland on one of ri3's own connections that long
+(`waited long for Xwayland`, with what it asked), and the same of ri3-session (`ri3-session: waited … for Xwayland`).
+It costs a reading of the clock where a step begins and ends (`crate::stall`).
+
 ri3 gives a client its shared memory buffer back once it has a copy (see above), so the buffer `ri3-session` replays to
 the new `ri3` is one the client may be drawing into again. Mostly the new `ri3` shows a window only once it has redrawn
 for it; where a window does not redraw, its first frame can be wrong if the client was in the middle of a frame at the

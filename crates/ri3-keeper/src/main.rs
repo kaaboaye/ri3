@@ -116,6 +116,8 @@ fn main() -> ExitCode {
 }
 
 fn run(arguments: Vec<OsString>) -> Result<ExitCode, String> {
+    // While the keeper waits for Xwayland it passes nothing on, to ri3 or the apps.
+    x11::on_slow_wait(|waited, what| log(&format!("waited {waited:.0?} for Xwayland: {what}")));
     let listener = Listener::new().map_err(|err| format!("cannot listen for Wayland clients: {err}"))?;
     let x11 = if arguments.iter().any(|a| a == "--no-xwayland") {
         None
@@ -693,6 +695,7 @@ impl Session {
     /// as well. The next X11 app starts a new one.
     fn end_stuck_xwayland(&mut self) {
         let Some(x11) = self.x11.as_mut().filter(|x| x.server.as_ref().is_some_and(|s| s.is_ready())) else { return };
+        let _asking = x11::asking("whether it answers at all");
         let answers = x11::connect(x11.display).is_ok_and(|conn| {
             use x11rb::protocol::xproto::ConnectionExt as _;
             conn.get_input_focus().is_ok_and(|cookie| cookie.reply().is_ok())

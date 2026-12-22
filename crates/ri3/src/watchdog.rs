@@ -23,6 +23,9 @@ use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, 
 use smithay::reexports::calloop::{self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
 use smithay::reexports::x11rb::protocol::xproto::ConnectionExt;
 
+// The monotonic clock to a few milliseconds, read twice at every turn of the event loop (also for `crate::stall`).
+use crate::stall::now;
+
 /// How long a turn of the event loop may take before the thread looks at what it waits for…
 const BUSY: Duration = Duration::from_secs(3);
 /// … and again after this, while it still is: it may have waited for something else first.
@@ -33,14 +36,6 @@ const QUICK: Duration = Duration::from_millis(50);
 /// … this many times in a row leave the timer set (a change of the bar's clock takes three or four turns).
 const QUICK_TURNS: u32 = 16;
 
-/// The monotonic clock to a few milliseconds, which the kernel gives without reading the hardware clock: read twice at
-/// every turn of the event loop.
-fn now() -> Duration {
-    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // Safety: a plain system call (in the vDSO) that writes `time`.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut time) };
-    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
-}
 
 /// The thread itself announces both transitions, so even an early exit or panic restores pings.
 struct Reporting(OwnedFd);
@@ -281,6 +276,7 @@ fn waits_for_a_file() -> bool {
 
 /// Whether the X server of `display` answers a new connection within 2 seconds.
 fn answers(display: u32) -> bool {
+    let _asking = ri3_keeper::x11::asking("whether it answers at all");
     ri3_keeper::x11::connect(display).is_ok_and(|conn| conn.get_input_focus().is_ok_and(|cookie| cookie.reply().is_ok()))
 }
 
@@ -331,8 +327,10 @@ impl EventSource for Heartbeat {
     }
 
     fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
-        self.slept = Some(now());
+        let now = now();
+        self.slept = Some(now);
         self.watchdog.end(self.quick < QUICK_TURNS);
+        crate::stall::turn_ended(now);
         Ok(None)
     }
 
@@ -341,5 +339,6 @@ impl EventSource for Heartbeat {
         let quick = self.slept.is_some_and(|slept| now.saturating_sub(slept) < QUICK);
         self.quick = if quick { self.quick.saturating_add(1) } else { 0 };
         self.watchdog.begin(now);
+        crate::stall::turn_began(now);
     }
 }

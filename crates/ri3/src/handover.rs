@@ -138,6 +138,7 @@ impl Ri3 {
     /// Ends the handover once everything is there. Runs after every dispatch.
     pub fn continue_handover(&mut self) {
         let Some(handover) = &self.handover else { return };
+        let _step = crate::stall::step("the handover");
         let missing = if handover.clients_are_back { self.missing_from_desktop() } else { Some("apps".into()) };
         match missing {
             Some(missing) if handover.overdue => {
@@ -155,9 +156,12 @@ impl Ri3 {
         let Some(handover) = self.handover.take() else { return };
         // Bars have their real sizes now.
         self.apply_layout();
+        let gamma = crate::stall::step("the monitors' gamma after the handover");
         self.gamma_resumed();
         self.reset_unclaimed_gamma();
+        drop(gamma);
         if matches!(&self.backend, Backend::Udev(udev) if udev.keeps_a_picture()) {
+            let _step = crate::stall::step("the first picture");
             self.show_first_picture();
             tracing::info!(after = ?handover.started.elapsed(), "the desktop is back on the monitors");
         }

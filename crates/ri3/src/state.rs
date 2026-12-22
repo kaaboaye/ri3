@@ -577,6 +577,7 @@ impl Ri3 {
             }
         };
         loop_handle.insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, state| {
+            let _step = crate::stall::step("Wayland clients");
             // Safety: the display is never dropped while the loop runs.
             unsafe { display.get_mut().dispatch_clients(state)? };
             Ok(PostAction::Continue)
@@ -586,6 +587,7 @@ impl Ri3 {
 
     /// Runs after every event loop iteration.
     pub fn after_dispatch(&mut self) {
+        let _step = crate::stall::step("the work after the events");
         self.loop_turns += 1;
         self.clear_blockers();
         self.next_ipc_turn();

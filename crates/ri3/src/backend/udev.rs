@@ -416,7 +416,12 @@ impl Udev {
             }
         };
         session_events.listen(loop_handle)?;
-        loop_handle.insert_source(udev, |event, _, state| state.handle_udev_event(event)).map_err(|e| e.error)?;
+        loop_handle
+            .insert_source(udev, |event, _, state| {
+                let _step = crate::stall::step("a device came or went");
+                state.handle_udev_event(event)
+            })
+            .map_err(|e| e.error)?;
 
         Ok(Udev {
             dh: dh.clone(),
@@ -1306,6 +1311,7 @@ impl Ri3 {
         let seat = udev.session.seat();
         let (done, opened) = channel::channel();
         let token = self.loop_handle.insert_source(opened, |event, _, state| {
+            let _step = crate::stall::step("taking the input devices ri3-input opened");
             let opened = match event {
                 channel::Event::Msg(opened) => opened,
                 channel::Event::Closed => None,
@@ -1435,9 +1441,12 @@ impl Ri3 {
 
         let token = self
             .loop_handle
-            .insert_source(notifier, move |event, metadata, state| match event {
-                DrmEvent::VBlank(crtc) => state.on_vblank(OutputId { node, crtc }, metadata.take()),
-                DrmEvent::Error(err) => tracing::error!(%node, ?err, "DRM error"),
+            .insert_source(notifier, move |event, metadata, state| {
+                let _step = crate::stall::step("a monitor showed a frame");
+                match event {
+                    DrmEvent::VBlank(crtc) => state.on_vblank(OutputId { node, crtc }, metadata.take()),
+                    DrmEvent::Error(err) => tracing::error!(%node, ?err, "DRM error"),
+                }
             })
             .map_err(|err| err.error.to_string())?;
         let async_flip = matches!(drm.device().get_driver_capability(DriverCapability::AtomicASyncPageFlip), Ok(1));
@@ -1895,6 +1904,7 @@ impl Ri3 {
     /// Renders every idle connector that has something new. Runs after each event loop dispatch.
     pub fn udev_render_pending(&mut self) {
         let Backend::Udev(udev) = &mut self.backend else { return };
+        let _step = crate::stall::step("drawing");
         let mark_all = std::mem::take(&mut self.needs_redraw);
         let cursor_image = std::mem::take(&mut self.cursor_image_dirty);
         let at_once = std::mem::take(&mut self.layout_changed);
@@ -2342,6 +2352,11 @@ fn open_input(kept: std::sync::Arc<super::seat::KeptSeat>, seat: &str) -> Option
 /// Has the event loop handle what the input devices say.
 fn watch_input(loop_handle: &LoopHandle<'static, Ri3>, libinput: &Libinput) -> Result<(), BoxError> {
     let input = LibinputInputBackend::new(libinput.clone());
-    loop_handle.insert_source(input, |event, _, state| state.handle_libinput_event(event)).map_err(|e| e.error)?;
+    loop_handle
+        .insert_source(input, |event, _, state| {
+            let _step = crate::stall::step("input");
+            state.handle_libinput_event(event)
+        })
+        .map_err(|e| e.error)?;
     Ok(())
 }

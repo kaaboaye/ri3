@@ -310,6 +310,7 @@ impl Ri3 {
     }
 
     fn keeper_says(&mut self, text: &str, socket: Option<OwnedFd>) {
+        let _step = crate::stall::step("a message from ri3-session");
         match (ToCompositor::decode(text), socket) {
             (Some(ToCompositor::Client { id, pid, sandbox }), Some(socket)) => {
                 tracing::debug!(id, pid, ?sandbox, "client from ri3-session");

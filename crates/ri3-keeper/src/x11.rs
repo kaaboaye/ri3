@@ -11,6 +11,7 @@
 //! smithay only talks to an Xwayland it started itself. So ri3 does start one: a stand-in that hands its
 //! connection over to the keeper ([`stand_in`]), which connects it with the real one.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -19,7 +20,8 @@ use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{FdFlags, fcntl_setfd};
@@ -40,17 +42,57 @@ const LINGER: &str = "30";
 /// The longest the X server may take to answer.
 const PATIENCE: Duration = Duration::from_secs(2);
 
+/// A wait for the X server longer than this is told to the hook of [`on_slow_wait`].
+pub const SLOW: Duration = Duration::from_millis(100);
+
+static SLOW_WAIT: OnceLock<fn(Duration, &'static str)> = OnceLock::new();
+
+thread_local! {
+    /// What a wait of this thread is for, see [`asking`].
+    static ASKING: Cell<&'static str> = const { Cell::new("an X11 request") };
+}
+
+/// From now on `hook` hears of every wait of an [`Impatient`] connection for the X server that takes longer than
+/// [`SLOW`]: how long, and what for (see [`asking`]). The program decides how to tell it; once per process.
+pub fn on_slow_wait(hook: fn(Duration, &'static str)) {
+    let _ = SLOW_WAIT.set(hook);
+}
+
+/// Names what this thread asks the X server until the guard goes away, for the hook of [`on_slow_wait`].
+pub fn asking(what: &'static str) -> Asking {
+    Asking(ASKING.replace(what))
+}
+
+/// See [`asking`].
+pub struct Asking(&'static str);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        ASKING.set(self.0);
+    }
+}
+
 /// A connection that gives up when the X server does not answer. It may be waiting for us, after all, or be gone
 /// before it even took the connection.
 pub struct Impatient(DefaultStream, OwnedFd);
 
 impl Stream for Impatient {
+    /// Only called when x11rb has to wait: for an answer that is not there yet, or for room to write. That costs two
+    /// readings of the clock.
     fn poll(&self, mode: PollMode) -> io::Result<()> {
         let mut flags = PollFlags::empty();
         flags.set(PollFlags::IN, mode.readable());
         flags.set(PollFlags::OUT, mode.writable());
         let timeout = Timespec { tv_sec: PATIENCE.as_secs() as i64, tv_nsec: 0 };
-        match poll(&mut [PollFd::new(&self.1, flags)], Some(&timeout))? {
+        let started = Instant::now();
+        let ready = poll(&mut [PollFd::new(&self.1, flags)], Some(&timeout));
+        let waited = started.elapsed();
+        if waited > SLOW
+            && let Some(hook) = SLOW_WAIT.get()
+        {
+            hook(waited, ASKING.get());
+        }
+        match ready? {
             0 => Err(io::ErrorKind::TimedOut.into()),
             _ => Ok(()),
         }
@@ -229,6 +271,7 @@ impl X11 {
             None => {
                 let stream = UnixStream::connect(socket_path(display))?;
                 // The X server takes connections in order: once this one works, it has the one for ri3 too.
+                let _asking = asking("a connection for the next window manager");
                 drop(connect(display)?);
                 stream
             }
@@ -278,6 +321,7 @@ impl Xwayland {
     /// The window manager is gone: saves the windows from its frames and hides them until there is another.
     pub fn release_windows(&mut self, display: u32) -> Result<(), Failure> {
         let Some(manager) = self.manager.take() else { return Ok(()) };
+        let _asking = asking("taking the windows out of the frames of the window manager that ended");
         let x = connect(display)?;
         let root = x.setup().roots[0].root;
         let list = x.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
@@ -307,6 +351,7 @@ impl Xwayland {
         if self.windows.is_empty() {
             return Ok(());
         }
+        let _asking = asking("showing the windows to the new window manager");
         let x = connect(display)?;
         let root = x.setup().roots[0].root;
         for window in x.query_tree(root)?.reply()?.children {

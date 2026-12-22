@@ -29,7 +29,10 @@ impl Alarm {
         let shared = Rc::new(Cell::new(None));
         let source = AlarmSource { timer: Timer::from_deadline(Instant::now()), due: shared.clone() };
         handle
-            .insert_source(source, move |(), &mut (), data| on_fire(data))
+            .insert_source(source, move |(), &mut (), data| {
+                let _step = crate::stall::step("a timer (layouts, frames, saving)");
+                on_fire(data)
+            })
             .ok()
             .map(|token| Alarm { due: shared, token })
     }

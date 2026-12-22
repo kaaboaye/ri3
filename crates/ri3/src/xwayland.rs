@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ri3_config::command::KillMode;
-use ri3_keeper::x11::{Impatient, connect};
+use ri3_keeper::x11::{Impatient, asking, connect};
 use ri3_tree::{ConId, Rect, ReservedEdges, WindowInfo};
 use smithay::backend::renderer::buffer_dimensions;
 use smithay::backend::renderer::element::AsRenderElements;
@@ -95,6 +95,7 @@ pub struct XConnection {
 impl XConnection {
     fn connect(display: u32) -> Result<XConnection, Box<dyn std::error::Error>> {
         static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let _asking = asking("a connection of ri3's own and its atoms");
         let conn = connect(display)?;
         let role = conn.intern_atom(false, b"WM_WINDOW_ROLE")?;
         let strut = conn.intern_atom(false, b"_NET_WM_STRUT_PARTIAL")?;
@@ -127,6 +128,7 @@ impl XConnection {
 
     /// Puts ri3's name where X11 programs like `wmctrl -m` look for the window manager's, instead of smithay's.
     fn set_window_manager_name(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let _asking = asking("where the window manager's name goes");
         let atom = |name: &[u8]| -> Result<Atom, Box<dyn std::error::Error>> {
             Ok(self.conn.intern_atom(false, name)?.reply()?.atom)
         };
@@ -143,6 +145,7 @@ impl XConnection {
     /// Reads `_NET_WM_DESKTOP`, `WM_WINDOW_ROLE`, `WM_CLIENT_MACHINE`, `_NET_WM_STRUT_PARTIAL` and
     /// `_NET_WM_WINDOW_TYPE` in one round trip.
     fn window_properties(&self, window: u32) -> (Option<u32>, Option<String>, Option<String>, ReservedEdges, bool) {
+        let _asking = asking("a new window's _NET_WM_DESKTOP, WM_WINDOW_ROLE, WM_CLIENT_MACHINE, strut and type");
         let desktop = self
             .ewmh
             .as_ref()
@@ -174,6 +177,7 @@ impl XConnection {
 
     /// Reads `_NET_WM_STRUT_PARTIAL`.
     fn strut_partial(&self, window: u32) -> ReservedEdges {
+        let _asking = asking("a dock's _NET_WM_STRUT_PARTIAL");
         let cookie = self.conn.get_property(false, window, self.net_wm_strut_partial, AtomEnum::CARDINAL, 0, 12);
         let reply = cookie.ok().and_then(|c| c.reply().ok());
         self.drain();
@@ -182,6 +186,7 @@ impl XConnection {
 
     /// A text property (`STRING` or `UTF8_STRING`); unset and empty are both `None`.
     fn text(&self, window: u32, property: Atom) -> Option<String> {
+        let _asking = asking("a window's WM_WINDOW_ROLE or WM_CLIENT_MACHINE");
         let cookie = self.conn.get_property(false, window, property, AtomEnum::ANY, 0, 1024);
         let reply = cookie.ok().and_then(|c| c.reply().ok());
         self.drain();
@@ -469,6 +474,7 @@ impl Ri3 {
     }
 
     fn xwayland_ready(&mut self, socket: UnixStream, display_number: u32, client: Client) {
+        let _step = crate::stall::step("becoming the X11 window manager");
         if let Some(watchdog) = &self.watchdog {
             watchdog.watch_x11(display_number);
         }
@@ -514,6 +520,7 @@ impl Ri3 {
         let generation = x.generation;
         let source = Generic::new(fd, Interest::READ, Mode::Level);
         let inserted = self.loop_handle.insert_source(source, move |_, _, state| {
+            let _step = crate::stall::step("X11 requests to the window manager");
             let Some(x) = state.xwayland.conn.as_ref().filter(|x| x.generation == generation) else {
                 return Ok(PostAction::Remove);
             };
@@ -951,7 +958,9 @@ impl XWaylandShellHandler for Ri3 {
 }
 
 impl XwmHandler for Ri3 {
+    /// smithay asks for it at each X11 event, after it may have waited for Xwayland already (see `crate::stall`).
     fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
+        crate::stall::begin("X11 events");
         self.xwayland.wm.as_mut().expect("X11 event without a window manager")
     }
 

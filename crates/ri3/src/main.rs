@@ -52,6 +52,7 @@ mod screencopy;
 mod screenshot;
 mod session_management;
 mod shortcuts;
+mod stall;
 mod stand_ins;
 mod state;
 mod tablet;
@@ -263,6 +264,7 @@ fn main() -> ExitCode {
 }
 
 fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
+    ri3_keeper::x11::on_slow_wait(stall::slow_x11_wait);
     let keeper = restart::Keeper::from_environment();
     if keeper.is_some() {
         crash::end_quickly();
