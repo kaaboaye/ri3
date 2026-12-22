@@ -178,5 +178,40 @@ foot -T elsewhere sh -c 'exec sleep 60' &
 sleep 1
 check "a floating window nobody sees has nothing more to be told" "$($M -t get_version >/dev/null 2>&1 && echo nothing)" nothing
 
+# A window may destroy a buffer as soon as it has it back. Where the GPU draws, a window's new size that its layout
+# holds back is copied while the layout waits for a hung window, and its buffer goes back at once; where the processor
+# draws, when the layout is shown (`Backend::copies_new_sizes_early`). It is not on the screen before the layout, but
+# with it, also from a buffer destroyed meanwhile, and the window keeps its place in the tree. The window draws its
+# first size in 336699, every later one in 993366.
+[ "${RI3_E2E_BACKEND:-headless}" = headless-gpu ] && early=back || early=held
+con_of() { # the id of the container of the window with this title
+    $M -t get_tree | python3 -c 'import json, sys
+def find(node):
+    if node.get("name") == sys.argv[1]:
+        print(node["id"]); sys.exit()
+    for child in node.get("nodes", []) + node.get("floating_nodes", []):
+        find(child)
+find(json.load(sys.stdin))' "$1"
+}
+$M 'workspace 9' >/dev/null
+foot -T hung2 sh -c 'exec sleep 60' &
+HUNG2=$!
+sleep 1
+DESTROYING_LOG=/src/target/e2e/transactions-destroying.log
+python3 /src/tests/e2e/destroying_client.py destroying 336699 993366 >$DESTROYING_LOG &
+sleep 1
+con=$(con_of destroying)
+split >/dev/null
+check "a window that destroys its buffers as they go back" "$(pixel 1000 400)" 336699
+kill -STOP $HUNG2
+$M 'resize set width 75 ppt' >/dev/null
+sleep 0.5
+new_size=$(grep drew $DESTROYING_LOG | tail -1 | cut -d' ' -f2)
+check "its new size goes back while the layout waits, if the GPU draws" "$(grep -qx "destroyed $new_size" $DESTROYING_LOG && echo back || echo held)" $early
+check "but what it shows stays until the layout is shown" "$(split) $(pixel 1000 400)" "641 336699"
+kill -CONT $HUNG2
+sleep 0.5
+check "then it shows the new size" "$(split) $(pixel 500 400) $(con_of destroying)" "321 993366 $con"
+
 echo "== $fails failures"
 $M exit >/dev/null
