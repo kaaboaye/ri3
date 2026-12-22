@@ -23,6 +23,9 @@ pass() { echo "ok: $*"; }
 
 finish() {
     exec 3>&- 2>/dev/null
+    # A frame ri3 could not draw reaches the app as a buffer marked corrupted, which it skips: only ri3's log tells.
+    unsent=$(grep -E 'screen cast frame failed|screen cast: no buffer' "$out/screencast-ri3.log" 2>/dev/null | sed 's/.* WARN //')
+    [ -z "$unsent" ] || fail "ri3 could not draw or allocate frames of a cast: $unsent"
     rm -rf "$work"
     if [ "$failures" -eq 0 ]; then echo "screencast: all checks passed"; else echo "screencast: $failures check(s) failed"; fi
     exit 0
@@ -49,10 +52,32 @@ open_foot() { # class background command…
     wait_for "[ -n \"\$(con_of_class $class)\" ]" 100 || fail "window $class did not open"
 }
 
+# Whether the client still runs (a zombie, not yet waited for, does not).
+client_alive() {
+    kill -0 "$client_pid" 2>/dev/null && ! grep -qs '^State:[[:space:]]*Z' "/proc/$client_pid/status"
+}
+
+# The client ended on its own (it could not read a frame, or crashed): what follows cannot be checked.
+client_gone() {
+    wait "$client_pid"
+    fail "the client ended with $?: $(grep '^error' "$work/client.out" || tail -n3 "$out/screencast-client.log")"
+    finish
+}
+
+# Ends the client and checks that it read every frame.
+quit_client() {
+    echo quit >&3
+    exec 3>&-
+    wait_for "grep -q '^closed' $work/client.out" 50 || fail "the client did not close"
+    wait "$client_pid" || fail "the client ended with $?: $(grep '^error' "$work/client.out")"
+}
+
 snap() { # name → saves the latest frame; sets size, color (the most common one) and frames
-    n=$(grep -c "^snap $1 " "$work/client.out")
+    answers=$(grep -c "^snap $1 " "$work/client.out")
     echo "snap $1" >&3
-    wait_for "[ \$(grep -c '^snap $1 ' $work/client.out) -gt $n ]" 50 || { size=none color=none frames=0; return; }
+    wait_for "[ \$(grep -c '^snap $1 ' $work/client.out) -gt $answers ] || ! client_alive" 50
+    client_alive || client_gone
+    [ "$(grep -c "^snap $1 " "$work/client.out")" -gt "$answers" ] || { size=none color=none frames=0; return; }
     line=$(grep "^snap $1 " "$work/client.out" | tail -n1)
     size=$(echo "$line" | cut -d' ' -f3)
     color=$(echo "$line" | sed -n 's/.* top=\([0-9a-f]*\):.*/\1/p')
@@ -123,6 +148,7 @@ echo "group: $($msg -t get_tree | jq -r ".. | objects | select(.id == $group) | 
 # An app asks for a window or a screen; the picker opens and the test picks the group.
 mkfifo "$work/cmd"
 $client --types 3 --cursor-mode 1 --out "$out" <"$work/cmd" >"$work/client.out" 2>"$out/screencast-client.log" &
+client_pid=$!
 exec 3>"$work/cmd"
 wait_for "$msg -t screencast | jq -e '.picker != null'" 100 || { fail "the picker did not open"; finish; }
 echo "picker offers:"
@@ -181,9 +207,7 @@ $msg -q '[class="grey"] move container to workspace 3'
 wide=1276x${size0#*x}
 expect resized "$wide" cc2222 "the stream follows the group's size ($size0 → $wide)"
 
-echo quit >&3
-exec 3>&-
-wait_for "grep -q '^closed' $work/client.out" 50 || fail "the client did not close"
+quit_client
 wait_for "$msg -t screencast | jq -e '.casts == []'" 50 && pass "closing the session ends the cast" || fail "cast still running"
 
 # An output with the pointer drawn in, remembered (persist_mode 2) and restored without asking.
@@ -191,6 +215,7 @@ $msg -q 'workspace 1'
 rm -f "$work/cmd" && mkfifo "$work/cmd"
 : >"$work/client.out"
 $client --types 1 --cursor-mode 2 --persist-mode 2 --out "$out" <"$work/cmd" >"$work/client.out" 2>>"$out/screencast-client.log" &
+client_pid=$!
 exec 3>"$work/cmd"
 wait_for "$msg -t screencast | jq -e '.picker != null'" 100 || { fail "the picker did not open for the output"; finish; }
 hint=$($msg -t screencast | jq -r '.picker.candidates[] | select(.kind == "output") | .hint')
@@ -198,15 +223,14 @@ $msg -t screencast "{\"action\":\"pick\",\"hint\":\"$hint\"}" >/dev/null
 wait_for "grep -q '^started' $work/client.out" 100 || { fail "the output cast did not start"; finish; }
 token=$(sed -n 's/.*restore_token=\([^ ]*\).*/\1/p' "$work/client.out")
 expect output 1280x720 cc2222 "an output cast shows the workspace (red)"
-echo quit >&3
-exec 3>&-
-wait_for "grep -q '^closed' $work/client.out" 50
+quit_client
 
 if [ -n "$token" ]; then
     rm -f "$work/cmd" && mkfifo "$work/cmd"
     : >"$work/client.out"
     $client --types 1 --cursor-mode 2 --persist-mode 2 --restore-token "$token" --out "$out" \
         <"$work/cmd" >"$work/client.out" 2>>"$out/screencast-client.log" &
+    client_pid=$!
     exec 3>"$work/cmd"
     if wait_for "grep -q '^started' $work/client.out" 100; then
         pass "restored with the token, without the picker"
@@ -239,9 +263,7 @@ if [ -n "$token" ]; then
     wait_for "$msg -t screencast | jq -e '.picker == null'" 30 && pass "locking closes the picker" || fail "picker open behind the lock"
     wait "$second" && fail "the app was not told"
     touch "$work/unlock"
-    echo quit >&3
-    exec 3>&-
-    wait_for "grep -q '^closed' $work/client.out" 50
+    quit_client
 else
     fail "no restore token"
 fi

@@ -165,7 +165,11 @@ RI3_PROGRAM=/tmp/ri3-upgrade/ri3 RI3_E2E_PROGRAM=ri3-session run upgrade 1280x72
 portal() { # name [config [outputs]]
     wanted "$1" || return 0
     names="$names $1"
-    timeout 180 tests/e2e/with-portal.sh debug "${3:-1280x720}" "/src/tests/e2e/$1.sh" "${2:-}" >"$out/$1" 2>&1 </dev/null &
+    # A script that hangs is ended by the timeout, in the middle: its status says so, as its output does not.
+    {
+        timeout 180 tests/e2e/with-portal.sh debug "${3:-1280x720}" "/src/tests/e2e/$1.sh" "${2:-}" 2>&1 </dev/null
+        echo "with-portal.sh exited with $?"
+    } >"$out/$1" &
 }
 : >target/e2e/app-shortcuts-extra.config # included by app-shortcuts.config
 portal screencast

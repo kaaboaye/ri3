@@ -8,15 +8,17 @@
 //! `snap NAME` saves the latest frame (the first one, if none came yet) to `DIR/screencast-NAME.png` and prints
 //! `snap NAME WxH frames=N top=RRGGBB:FRACTION second=…`, where `frames` counts all frames received so far;
 //! with `--dmabuf` it takes frames in GPU buffers, like Chromium, and reads them back with the GPU;
-//! `quit` closes the session. Exits with 1 if the portal refused.
+//! `quit` closes the session. Exits with 1 if the portal refused. A frame it cannot read ends it with
+//! `error MESSAGE` (what the frame's buffer said) and exit status 2.
 
 #[path = "common/portal.rs"]
 mod portal;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::os::fd::{BorrowedFd, OwnedFd};
+use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 
 use pipewire as pw;
@@ -26,8 +28,9 @@ use smithay::backend::allocator::gbm::GbmDevice;
 use smithay::backend::allocator::{Buffer, Fourcc, Modifier};
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::{ExportMem, ImportDma};
+use smithay::backend::renderer::{ExportMem, ImportDma, Renderer};
 use smithay::utils::{DeviceFd, Rectangle as GpuRectangle};
+use spa::buffer::ChunkFlags;
 use spa::param::video::{VideoFormat, VideoInfoRaw};
 use spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
@@ -129,14 +132,16 @@ fn open_gpu() -> GlesRenderer {
 }
 
 /// Reads a frame back as tightly packed RGBA.
-fn read_dmabuf(gpu: &mut GlesRenderer, dmabuf: &Dmabuf) -> Vec<u8> {
-    let texture = gpu.import_dmabuf(dmabuf, None).expect("import the frame");
-    let mapping = gpu.copy_texture(&texture, GpuRectangle::from_size(dmabuf.size()), Fourcc::Abgr8888).expect("copy");
-    gpu.map_texture(&mapping).expect("map").to_vec()
+fn read_dmabuf(gpu: &mut GlesRenderer, dmabuf: &Dmabuf) -> Result<Vec<u8>, String> {
+    let texture = gpu.import_dmabuf(dmabuf, None).map_err(|err| format!("import the frame: {err:?}"))?;
+    let mapping = gpu
+        .copy_texture(&texture, GpuRectangle::from_size(dmabuf.size()), Fourcc::Abgr8888)
+        .map_err(|err| format!("copy the frame: {err:?}"))?;
+    Ok(gpu.map_texture(&mapping).map_err(|err| format!("map the frame: {err:?}"))?.to_vec())
 }
 
 /// The frame's buffer, as described by its PipeWire data blocks.
-fn dmabuf_of(datas: &[spa::buffer::Data], (format, width, height): (VideoFormat, u32, u32), modifier: u64) -> Dmabuf {
+fn dmabuf_of(datas: &[spa::buffer::Data], (format, width, height): (VideoFormat, u32, u32), modifier: u64) -> Result<Dmabuf, String> {
     let fourcc = match format {
         VideoFormat::BGRx => Fourcc::Xrgb8888,
         VideoFormat::BGRA => Fourcc::Argb8888,
@@ -146,10 +151,32 @@ fn dmabuf_of(datas: &[spa::buffer::Data], (format, width, height): (VideoFormat,
     let mut builder = Dmabuf::builder((width as i32, height as i32), fourcc, Modifier::from(modifier), DmabufFlags::empty());
     for data in datas {
         // Safety: the stream keeps the descriptor open while the buffer exists.
-        let fd = unsafe { BorrowedFd::borrow_raw(data.as_raw().fd as i32) }.try_clone_to_owned().expect("dup");
+        let fd = unsafe { BorrowedFd::borrow_raw(data.as_raw().fd as i32) }.try_clone_to_owned();
+        let fd = fd.map_err(|err| format!("the buffer's descriptor {}: {err}", data.as_raw().fd))?;
         builder.add_plane(fd, data.chunk().offset(), data.chunk().stride() as u32);
     }
-    builder.build().expect("a dmabuf")
+    builder.build().ok_or_else(|| "a buffer without planes".to_string())
+}
+
+/// What a buffer's data blocks say, for error messages.
+fn describe(datas: &[spa::buffer::Data]) -> String {
+    let blocks: Vec<String> = datas
+        .iter()
+        .map(|data| {
+            let (raw, chunk) = (data.as_raw(), data.chunk());
+            format!(
+                "{:?} fd {} maxsize {}: offset {} stride {} size {} flags {:#x}",
+                data.type_(),
+                raw.fd,
+                raw.maxsize,
+                chunk.offset(),
+                chunk.stride(),
+                chunk.size(),
+                chunk.flags().bits()
+            )
+        })
+        .collect();
+    format!("[{}]", blocks.join(", "))
 }
 
 /// The latest frame (tightly packed, in `format`), and snapshots asked for before the first one came.
@@ -162,6 +189,76 @@ struct Frames {
     latest: Option<(VideoFormat, u32, u32, Vec<u8>)>,
     pending: Vec<String>,
     out: String,
+}
+
+/// Takes the next frame, if one came.
+fn take_frame(stream: &pw::stream::Stream, frames: &RefCell<Frames>) -> Result<(), String> {
+    let Some(mut buffer) = stream.dequeue_buffer() else { return Ok(()) };
+    let datas = buffer.datas_mut();
+    let Some(first) = datas.first() else { return Ok(()) };
+    // Like Chromium and OBS: a buffer the producer marked as broken holds no frame (ri3 sends those when it could
+    // not draw one). One left empty without saying so is an error: ri3 never sends it.
+    if first.chunk().flags().contains(ChunkFlags::CORRUPTED) {
+        eprintln!("consumer: skipped a buffer marked corrupted {}", describe(datas));
+        return Ok(());
+    }
+    if first.chunk().size() == 0 {
+        return Err(format!("an empty buffer not marked corrupted, data {}", describe(datas)));
+    }
+    if first.type_() == spa::buffer::DataType::DmaBuf {
+        let mut frames = frames.borrow_mut();
+        let (Some(format), modifier) = (frames.format, frames.modifier) else { return Ok(()) };
+        let Some(gpu) = &mut frames.gpu else { return Ok(()) };
+        let pixels = dmabuf_of(datas, format, modifier).and_then(|dmabuf| read_dmabuf(gpu, &dmabuf));
+        let pixels = pixels.map_err(|err| {
+            format!("{err} ({:?} {}x{} modifier {modifier:#x}, data {})", format.0, format.1, format.2, describe(datas))
+        })?;
+        // What the frame needed on the GPU goes now, not when the renderer would free it on its own (never here).
+        let _ = gpu.cleanup_texture_cache();
+        frames.count += 1;
+        frames.latest = Some((VideoFormat::RGBA, format.1, format.2, pixels));
+        for name in std::mem::take(&mut frames.pending) {
+            save(&frames, &name);
+        }
+        return Ok(());
+    }
+    let Some(data) = datas.first_mut() else { return Ok(()) };
+    let (offset, stride) = (data.chunk().offset() as usize, data.chunk().stride().max(0) as usize);
+    let mut frames = frames.borrow_mut();
+    let Some((format, width, height)) = frames.format else { return Ok(()) };
+    let Some(bytes) = data.data() else { return Ok(()) };
+    if stride < width as usize * 4 || offset + stride * (height as usize).saturating_sub(1) + width as usize * 4 > bytes.len() {
+        return Err(format!("a buffer too small for {width}x{height}, data {}", describe(datas)));
+    }
+    frames.count += 1;
+    let row = width as usize * 4;
+    let mut pixels = frames.latest.take().map(|(.., p)| p).unwrap_or_default();
+    pixels.clear();
+    for y in 0..height as usize {
+        pixels.extend_from_slice(&bytes[offset + y * stride..][..row]);
+    }
+    frames.latest = Some((format, width, height, pixels));
+    for name in std::mem::take(&mut frames.pending) {
+        save(&frames, &name);
+    }
+    Ok(())
+}
+
+/// Runs a callback of the PipeWire loop. A panic cannot unwind out of one (the process would abort without saying
+/// why), and a frame that cannot be read is an error too: either ends the loop, after `error MESSAGE` on stdout.
+fn guarded(failed: &Cell<bool>, mainloop: &pw::main_loop::MainLoopRc, f: impl FnOnce() -> Result<(), String>) {
+    let error = match std::panic::catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => return,
+        Ok(Err(err)) => err,
+        Err(panic) => {
+            let message = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
+            format!("panic: {}", message.unwrap_or("?"))
+        }
+    };
+    println!("error {error}");
+    eprintln!("consumer: error {error}");
+    failed.set(true);
+    mainloop.quit();
 }
 
 fn save(frames: &Frames, name: &str) {
@@ -271,6 +368,7 @@ fn main() {
         .map(|modifier| u64::from(modifier) as i64)
         .collect();
     let frames = Rc::new(RefCell::new(Frames { gpu, out: options.out, ..Default::default() }));
+    let failed = Rc::new(Cell::new(false));
 
     let _listener = stream
         .add_local_listener::<()>()
@@ -293,44 +391,8 @@ fn main() {
             }
         })
         .process({
-            let frames = frames.clone();
-            move |stream, _| {
-                let Some(mut buffer) = stream.dequeue_buffer() else { return };
-                let datas = buffer.datas_mut();
-                if datas.first().is_some_and(|data| data.type_() == spa::buffer::DataType::DmaBuf) {
-                    let mut frames = frames.borrow_mut();
-                    let (Some(format), modifier) = (frames.format, frames.modifier) else { return };
-                    let dmabuf = dmabuf_of(datas, format, modifier);
-                    let Some(gpu) = &mut frames.gpu else { return };
-                    let pixels = read_dmabuf(gpu, &dmabuf);
-                    frames.count += 1;
-                    frames.latest = Some((VideoFormat::RGBA, format.1, format.2, pixels));
-                    for name in std::mem::take(&mut frames.pending) {
-                        save(&frames, &name);
-                    }
-                    return;
-                }
-                let Some(data) = datas.first_mut() else { return };
-                let (offset, size, stride) =
-                    (data.chunk().offset() as usize, data.chunk().size() as usize, data.chunk().stride().max(0) as usize);
-                let mut frames = frames.borrow_mut();
-                let Some((format, width, height)) = frames.format else { return };
-                let Some(bytes) = data.data() else { return };
-                if size == 0 || stride == 0 || offset + size > bytes.len() {
-                    return;
-                }
-                frames.count += 1;
-                let row = width as usize * 4;
-                let mut pixels = frames.latest.take().map(|(.., p)| p).unwrap_or_default();
-                pixels.clear();
-                for y in 0..height as usize {
-                    pixels.extend_from_slice(&bytes[offset + y * stride..][..row]);
-                }
-                frames.latest = Some((format, width, height, pixels));
-                for name in std::mem::take(&mut frames.pending) {
-                    save(&frames, &name);
-                }
-            }
+            let (frames, failed, mainloop) = (frames.clone(), failed.clone(), mainloop.clone());
+            move |stream, _| guarded(&failed, &mainloop, || take_frame(stream, &frames))
         })
         .register()
         .unwrap();
@@ -358,25 +420,31 @@ fn main() {
         let _ = tx.send("quit".into());
     });
     let _commands = rx.attach(mainloop.loop_(), {
-        let mainloop = mainloop.clone();
+        let (mainloop, failed) = (mainloop.clone(), failed.clone());
         move |line| {
-            let mut words = line.split_whitespace();
-            match (words.next(), words.next()) {
-                (Some("snap"), Some(name)) => {
-                    let mut frames = frames.borrow_mut();
-                    if frames.latest.is_some() {
-                        save(&frames, name);
-                    } else {
-                        frames.pending.push(name.to_string());
+            guarded(&failed, &mainloop, || {
+                let mut words = line.split_whitespace();
+                match (words.next(), words.next()) {
+                    (Some("snap"), Some(name)) => {
+                        let mut frames = frames.borrow_mut();
+                        if frames.latest.is_some() {
+                            save(&frames, name);
+                        } else {
+                            frames.pending.push(name.to_string());
+                        }
                     }
+                    (Some("quit"), _) => mainloop.quit(),
+                    _ => eprintln!("consumer: unknown command {line:?}"),
                 }
-                (Some("quit"), _) => mainloop.quit(),
-                _ => eprintln!("consumer: unknown command {line:?}"),
-            }
+                Ok(())
+            })
         }
     });
     mainloop.run();
 
     let _ = zbus::block_on(conn.call_method(Some(DEST), session.as_str(), Some("org.freedesktop.portal.Session"), "Close", &()));
     println!("closed");
+    if failed.get() {
+        std::process::exit(2);
+    }
 }

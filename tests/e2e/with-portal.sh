@@ -50,9 +50,14 @@ wireplumber >"target/e2e/$name-wireplumber.log" 2>&1 &
 wireplumber=$!
 # Without Xwayland, which none of these scripts needs: run-all.sh runs them beside scenarios that do, and all X11
 # displays of the container (:0 to :32) are shared.
-NO_COLOR=1 timeout 170 "$BIN/${RI3_E2E_PROGRAM:-ri3}" --backend "${RI3_E2E_BACKEND:-headless}" --headless-outputs "$2" \
-    -c "/src/tests/e2e/${4:-test.config}" --no-xwayland --exec "/src/tests/e2e/with-portal.sh inside - $3" 2>&1 </dev/null |
-    tee "target/e2e/$name-ri3.log" | grep --line-buffered -v " INFO \| WARN \| DEBUG "
+# ri3's status goes through a file, past the pipe: one the timeout ended had a script that hung.
+{
+    NO_COLOR=1 timeout 170 "$BIN/${RI3_E2E_PROGRAM:-ri3}" --backend "${RI3_E2E_BACKEND:-headless}" --headless-outputs "$2" \
+        -c "/src/tests/e2e/${4:-test.config}" --no-xwayland --exec "/src/tests/e2e/with-portal.sh inside - $3" 2>&1 </dev/null
+    echo $? >"$XDG_RUNTIME_DIR/ri3-status"
+} | tee "target/e2e/$name-ri3.log" | grep --line-buffered -v " INFO \| WARN \| DEBUG "
+status=$(cat "$XDG_RUNTIME_DIR/ri3-status" 2>/dev/null)
+[ "$status" = 0 ] || echo "FAIL ri3 exited with ${status:-no status}"
 kill "$wireplumber" "$pipewire"
 sleep 0.3
 # The portal and what D-Bus started for it end with the bus.
