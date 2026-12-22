@@ -31,7 +31,12 @@ after `presented`, for example when a terminal adds its text.
 
 `--backend headless-gpu --only ri3` draws with the GPU. Its memory cannot be watched, so the times are what ri3 says
 itself: `ri3-msg -t timings`. That works on any running ri3, also on real hardware, where it includes the wait for the
-monitor. `latency.py --here` runs the whole benchmark on the ri3 it is started in.
+monitor. `latency.py --here` runs the whole benchmark on the ri3 it is started in. A window counts as drawn there with
+its first commit of the new size, finished or not: an X11 window without `_NET_WM_SYNC_REQUEST` (xterm) whose commits
+are let through before it has drawn commits its background first and its text a frame later, and looks quicker in these
+times than with a hold long enough (2026-12-22: xterm resize 5.6 → 3.8 ms with commits let through 1.5 ms after its
+`ConfigureNotify`, where 7 % of them were half drawn). How much a change of that hold costs in pictures shows in
+`tests/visual` (CPU) and in how often such a window commits again right after its answer.
 
 The virtual machine of `tests/vm` has real display hardware as far as ri3 can tell, but no vblank, except for the
 kernel's vkms (see `second_gpu` in `scenarios.py`): that one is good for measuring how long changes wait for the
