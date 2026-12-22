@@ -172,7 +172,8 @@ portal() { # name [config [outputs]]
     } >"$out/$1" &
 }
 : >target/e2e/app-shortcuts-extra.config # included by app-shortcuts.config
-portal screencast
+# Each time the stream gets a new size, a frame goes out just as the consumer paused it (see screencast.sh).
+RI3_CAST_FRAME_ON_PAUSE=1 portal screencast
 portal screenshot screenshot.config 1920x1080,1280x720
 portal remote-desktop
 portal input-capture

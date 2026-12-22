@@ -47,7 +47,9 @@ the code that also drives real monitors (run the scenarios on it after changing 
 
 What goes through xdg-desktop-portal needs a session bus, PipeWire and the portal around ri3, which `with-portal.sh`
 starts: `screencast.sh` (sharing a window group), `screenshot.sh` (pictures and colors for apps), `app-shortcuts.sh` (keys apps have everywhere; under `ri3-session`, as it
-restarts ri3), `app-shortcuts-chromium.sh` and `app-shortcuts-electron.sh` (the same with real apps):
+restarts ri3), `app-shortcuts-chromium.sh` and `app-shortcuts-electron.sh` (the same with real apps). run-all.sh runs
+`screencast.sh` with `RI3_CAST_FRAME_ON_PAUSE=1`, so that a frame goes out each time the consumer pauses the stream for
+a new size, as a busy machine does now and then:
 
     ./dev cargo build --workspace --bins --examples
     ./dev tests/e2e/with-portal.sh debug 1280x720 /src/tests/e2e/screencast.sh

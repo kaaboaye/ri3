@@ -37,6 +37,12 @@ pub const MAX_FPS: u32 = 60;
 const REPEAT_AFTER_START: [Duration; 3] =
     [Duration::from_millis(50), Duration::from_millis(250), Duration::from_millis(1000)];
 
+/// For tests: when a consumer pauses the stream, ri3 sends one more frame (marked corrupted) and waits until
+/// PipeWire's data thread has taken it, as happens to a frame whose GPU work finished just as the consumer paused
+/// for a new size (`tests/e2e/screencast.sh`). The node is out of the graph by then, so the frame stays in its io
+/// (see [`forget_unsent_frame`]).
+const FRAME_ON_PAUSE_ENV: &str = "RI3_CAST_FRAME_ON_PAUSE";
+
 /// Byte layouts a stream can carry, as named by PipeWire (`BGRx` is B, G, R, x in memory).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
@@ -144,6 +150,8 @@ pub struct Shared {
     buffers: Vec<StreamBuffer>,
     /// Numbers the buffers, see [`StreamBuffer::serial`].
     added: u64,
+    /// The stream's io as last attached (see [`forget_unsent_frame`]), for [`FRAME_ON_PAUSE_ENV`].
+    io: *mut spa::sys::spa_io_buffers,
 }
 
 /// A buffer ri3 allocated for a stream.
@@ -260,12 +268,14 @@ impl PipeWire {
             repeats: Vec::new(),
             buffers: Vec::new(),
             added: 0,
+            io: std::ptr::null_mut(),
         }));
+        let frame_on_pause = std::env::var_os(FRAME_ON_PAUSE_ENV).is_some();
         let listener = stream
             .add_local_listener::<()>()
             .state_changed({
                 let shared = shared.clone();
-                move |stream, _, _old, new| {
+                move |stream, _, old, new| {
                     let mut shared = shared.borrow_mut();
                     let id = stream.node_id();
                     if id != pw::constants::ID_ANY {
@@ -283,6 +293,11 @@ impl PipeWire {
                         pw::stream::StreamState::Error(e) => State::Gone(e),
                     };
                     tracing::debug!(node = id, state = ?shared.state, "screen cast stream");
+                    let paused = shared.state == State::Paused && matches!(old, pw::stream::StreamState::Streaming);
+                    if frame_on_pause && paused {
+                        // Safety: the stream's own callback, with its io as last attached.
+                        unsafe { send_on_pause(stream, shared.io) };
+                    }
                 }
             })
             .param_changed({
@@ -300,6 +315,21 @@ impl PipeWire {
             .remove_buffer({
                 let shared = shared.clone();
                 move |_, _, buffer| shared.borrow_mut().buffers.retain(|b| b.raw != buffer)
+            })
+            .io_changed({
+                let shared = shared.clone();
+                move |_, _, id, area, size| {
+                    if id != spa::sys::SPA_IO_Buffers {
+                        return;
+                    }
+                    let mut io = area as *mut spa::sys::spa_io_buffers;
+                    if (size as usize) < std::mem::size_of::<spa::sys::spa_io_buffers>() {
+                        io = std::ptr::null_mut();
+                    }
+                    // Safety: PipeWire attaches the io for the new buffers; the node is not in the graph yet.
+                    unsafe { forget_unsent_frame(io) };
+                    shared.borrow_mut().io = io;
+                }
             })
             .register()
             .map_err(|e| format!("PipeWire stream listener: {e}"))?;
@@ -422,12 +452,7 @@ impl CastStream {
     /// `raw` is a buffer dequeued from this stream and not queued since.
     unsafe fn send_empty(&self, raw: *mut pw::sys::pw_buffer) {
         unsafe {
-            let spa_buffer = (*raw).buffer;
-            for i in 0..(*spa_buffer).n_datas as usize {
-                let chunk = &mut *(*(*spa_buffer).datas.add(i)).chunk;
-                chunk.size = 0;
-                chunk.flags = spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
-            }
+            mark_empty(raw);
             self.stream.queue_raw_buffer(raw);
         }
     }
@@ -698,6 +723,70 @@ fn param_changed(
         shared.needs_frame = true;
     }
     update(&buffer_params(&negotiated, planes));
+}
+
+/// Marks a dequeued buffer as holding no frame: corrupted and empty, which consumers skip.
+///
+/// # Safety
+/// `raw` is a buffer dequeued from a stream and not queued since.
+unsafe fn mark_empty(raw: *mut pw::sys::pw_buffer) {
+    // Safety: a dequeued buffer's spa_buffer has `n_datas` data blocks, each with its chunk.
+    unsafe {
+        let spa_buffer = (*raw).buffer;
+        for i in 0..(*spa_buffer).n_datas as usize {
+            let chunk = &mut *(*(*spa_buffer).datas.add(i)).chunk;
+            chunk.size = 0;
+            chunk.flags = spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
+        }
+    }
+}
+
+/// See [`FRAME_ON_PAUSE_ENV`].
+///
+/// # Safety
+/// Called from `stream`'s own callback; `io` is null or the io attached to it.
+unsafe fn send_on_pause(stream: &pw::stream::Stream, io: *mut spa::sys::spa_io_buffers) {
+    // Safety: a buffer dequeued here goes straight back.
+    unsafe {
+        let raw = stream.dequeue_raw_buffer();
+        if raw.is_null() {
+            return;
+        }
+        mark_empty(raw);
+        stream.queue_raw_buffer(raw);
+    }
+    if stream.trigger_process().is_err() || io.is_null() {
+        return;
+    }
+    let start = Instant::now();
+    // Safety: the io stays attached while this callback runs; the data thread writes its status.
+    while unsafe { std::ptr::read_volatile(&raw const (*io).status) } != spa::sys::SPA_STATUS_HAVE_DATA as i32
+        && start.elapsed() < Duration::from_millis(100)
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    tracing::debug!(taken = ?start.elapsed(), "screen cast: a frame sent as the stream paused (for tests)");
+}
+
+/// PipeWire keeps a stream's io (where the node takes the next queued frame from) from one set of buffers to the next,
+/// and attaches it again only once the new buffers are there. A frame the node took into it while it was out of the
+/// graph never went out and stays there: that happens to a frame queued just as the consumer paused the stream for a
+/// new format, and the stream's own reset of a waiting frame when its buffers are cleared misses it, as
+/// `pw_impl_port_set_param` detaches the io first. The first cycle with the new buffers would send its number, which
+/// now names a new buffer ri3 never filled: all its blocks empty and not marked corrupted (offset, stride, size and
+/// flags 0). And as a cycle takes no frame while one waits there, each frame after it would go out only with the next:
+/// a window that stopped changing stayed in the stream as it was before.
+///
+/// # Safety
+/// `io` is null or the io PipeWire attaches to the stream, with no cycle running on it.
+unsafe fn forget_unsent_frame(io: *mut spa::sys::spa_io_buffers) {
+    // Safety: see above.
+    let Some(io) = (unsafe { io.as_mut() }) else { return };
+    if io.status == spa::sys::SPA_STATUS_HAVE_DATA as i32 {
+        tracing::info!(buffer = io.buffer_id, "screen cast: a frame for replaced buffers was still waiting to go out");
+        io.buffer_id = spa::sys::SPA_ID_INVALID;
+        io.status = spa::sys::SPA_STATUS_OK as i32;
+    }
 }
 
 /// Gives a new buffer its memory: a dmabuf, or a sealed memfd, mapped here.

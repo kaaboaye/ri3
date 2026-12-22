@@ -7,7 +7,9 @@
 # for a screen cast with the test client (crates/ri3/examples/screencast_client.rs), picks the group through
 # `ri3-msg -t screencast`, and checks the frames while the group changes: tab switch, windows moved in and out,
 # its workspace hidden, the group resized. Then an output cast with persist_mode, restored without asking.
-# The frames land in target/e2e/screencast-*.png.
+# The frames land in target/e2e/screencast-*.png. run-all.sh runs it with RI3_CAST_FRAME_ON_PAUSE=1: whenever the
+# stream gets a new size, ri3 sends a frame just as the consumer paused it, which a busy machine does now and then.
+# PipeWire kept that frame across the new buffers and sent it first, naming a buffer ri3 never filled (2026-12-22).
 set -u
 
 msg=$BIN/ri3-msg
@@ -26,6 +28,8 @@ finish() {
     # A frame ri3 could not draw reaches the app as a buffer marked corrupted, which it skips: only ri3's log tells.
     unsent=$(grep -E 'screen cast frame failed|screen cast: no buffer' "$out/screencast-ri3.log" 2>/dev/null | sed 's/.* WARN //')
     [ -z "$unsent" ] || fail "ri3 could not draw or allocate frames of a cast: $unsent"
+    waiting=$(grep -c 'still waiting to go out' "$out/screencast-ri3.log")
+    echo "frames still waiting when a stream got new buffers: $waiting"
     rm -rf "$work"
     if [ "$failures" -eq 0 ]; then echo "screencast: all checks passed"; else echo "screencast: $failures check(s) failed"; fi
     exit 0
