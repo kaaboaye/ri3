@@ -15,7 +15,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | what | where | notes |
 | --- | --- | --- |
 | A resize costs ri3 10.3 M instructions with the CPU renderer, 8 M with the GPU (budget 4): pixman copying and drawing the shm buffers about half, page faults of the apps' new shm pools and their unmapping, the keeper's kernel time (a quarter with the GPU), the whole state written as JSON after every command | now (two Opus review Neon's) | Neon: 10.4 → 5.4 M with the processor, 8.7 → 5.9 M with the GPU (shm pools read with pread instead of mapped, a 32 MiB PBO ring, the keeper lets go of ended pools, a shorter saved state) |
-| Titles cut short with `…` are drawn again with Pango and Cairo at every change of their width (`text.rs`): 15% of ri3's work while two such windows are resized, more in tabs of a browser | now (Opus reviews Neon's) | short titles were already kept since 8cdfe3f: Pango and Cairo are 0% of `fast/resize` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -178,6 +177,13 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-22 A title cut off with `…` keeps its picture while its bar's width changes and pango keeps the same glyphs
+  (a container of tabs that is resized): five tabs with long titles narrowed by 240 px and back, headless-gpu,
+  instructions of ri3 322 → 271 M and 283 → 220 M in 4 px steps, 1055 → 982 M in 1 px steps; ri3's memory after five
+  such drags +3.8 → +0.3 MB. Every picture kept is checked byte for byte against one drawn anew at that width (Arabic,
+  Japanese, emoji, ligatures, italics, scales 1–2). A short right-to-left title starts 2 px further left than before.
+  From Neon's work, reviewed by Opus, who left out one Pango layout shared by all calls (1 %). `fast/resize` is
+  unchanged (10.4 M): short titles were already kept since 8cdfe3f.
 - 2026-12-22 A resized X11 window without `_NET_WM_SYNC_REQUEST` (xterm) that Xwayland draws on the GPU is held
   back until 3 ms after Xwayland's `ConfigureNotify` of its new size instead of 5 ms from the request (glamor resizes
   it in 0.2–0.5 ms): headless-gpu, xterm resize, split, to tabs 5.5 → 4.1 ms, close 6.2 → 4.6 (i3 3.9–4.3); drawn in
