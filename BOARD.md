@@ -15,7 +15,8 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | what | where | notes |
 | --- | --- | --- |
 | On a monitor, a switch of tab or workspace or a focus change often takes two refreshes (VM 60 Hz: finished after 28–29 ms, p95 44): one slow frame (a resize, 6–11 ms with the CPU) makes `pace.rs` keep the largest of the last 8 as reserve, so ri3 stops waiting for the windows' new focus 8 ms before it has to | now (Opus reviews Neon's) | measured 2026-12-21 (`monitor.sh` timings); on a GPU frames are quicker, but one slow frame does the same |
-| Titles are drawn again with Pango and Cairo whenever a window's width changes, also when the text fits before and after (`text.rs`): 1–2 M instructions of `fast/resize` (10.5 M, budget 4) | now (Neon) | |
+| A resize costs ri3 10.3 M instructions with the CPU renderer, 8 M with the GPU (budget 4): pixman copying and drawing the shm buffers about half, page faults of the apps' new shm pools and their unmapping, the keeper's kernel time (a quarter with the GPU), the whole state written as JSON after every command | now (Neon) | profiled 2026-12-22 |
+| Titles cut short with `…` are drawn again with Pango and Cairo at every change of their width (`text.rs`): 15% of ri3's work while two such windows are resized, more in tabs of a browser | now (Opus reviews Neon's) | short titles were already kept since 8cdfe3f: Pango and Cairo are 0% of `fast/resize` |
 | xterm through Xwayland finishes a resize after 8.7 ms (i3 4.2): ri3 holds a non-sync X11 window's commits up to 5 ms so Xwayland does not show it half-drawn, xterm needs about 3 | now (Neon) | a hold that learns each window's time; XDamage instead of the fixed hold was measured before: no gain |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
