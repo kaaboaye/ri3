@@ -43,11 +43,11 @@ use smithay::reexports::calloop::LoopHandle;
 use smithay::wayland::compositor::{
     Barrier, BufferAssignment, CompositorHandler, SurfaceAttributes, add_blocker, with_states,
 };
-use smithay::wayland::shell::xdg::{ToplevelState, ToplevelSurface, XdgToplevelSurfaceData};
+use smithay::wayland::shell::xdg::{ToplevelCachedState, ToplevelState, ToplevelSurface, XdgToplevelSurfaceData};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
-use smithay::utils::{Rectangle, Serial};
+use smithay::utils::{Rectangle, Serial, Size};
 
 use crate::backend::tearing::RESPONSE;
 use crate::state::Ri3;
@@ -982,8 +982,10 @@ impl Ri3 {
         } else {
             #[cfg(debug_assertions)]
             for p in layout.windows.iter().filter(|p| !layout.is_seen(p)) {
-                if let Some(toplevel) = self.windows.get(p.window).and_then(|w| w.toplevel().cloned()) {
-                    debug_assert!(!would_configure(&toplevel, p), "a hidden window was not told its place: {p:?}");
+                if let Some(window) = self.windows.get(p.window)
+                    && let Some(toplevel) = window.toplevel()
+                {
+                    debug_assert!(!would_configure(window, toplevel, p), "a hidden window was not told its place: {p:?}");
                 }
             }
         }
@@ -1043,7 +1045,7 @@ impl Ri3 {
             let workspace = workspace_of(p.con);
             let behind = |o: &Placement| layout.is_seen(o) && o.rect == p.rect && workspace_of(o.con) == workspace;
             let background_tab = needs_resize && layout.windows.iter().any(behind);
-            if let Some((_, focus)) = configure_toplevel(toplevel, p) {
+            if let Some((_, focus)) = configure_toplevel(&window, toplevel, p) {
                 if focus && !needs_resize {
                     woken.push(p.window);
                 } else if background_tab {
@@ -1122,7 +1124,7 @@ impl Ri3 {
                 (cfg.serial, cfg.focus, cfg.resized)
             } else {
                 let Some(toplevel) = window.toplevel() else { continue };
-                let Some((serial, focus)) = configure_toplevel(toplevel, p) else {
+                let Some((serial, focus)) = configure_toplevel(&window, toplevel, p) else {
                     if revealed {
                         woken.push(p.window);
                     }
@@ -1369,7 +1371,7 @@ fn has_drawn(window: &Window, toplevel: &ToplevelSurface, p: &Placement) -> bool
 
 /// Sends a toplevel its size and state if they changed. Returns the configure's serial, and whether it gains or loses
 /// the focus with it.
-fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<(Serial, bool)> {
+fn configure_toplevel(window: &Window, toplevel: &ToplevelSurface, p: &Placement) -> Option<(Serial, bool)> {
     let focused = |states: &ToplevelState| states.states.contains(xdg_toplevel::State::Activated);
     let mut focus = toplevel.with_committed_state(|state| state.map(focused)) != Some(p.focused);
     toplevel.with_pending_state(|state| {
@@ -1378,12 +1380,53 @@ fn configure_toplevel(toplevel: &ToplevelSurface, p: &Placement) -> Option<(Seri
         }
         place_toplevel(state, p);
     });
-    let serial = if toplevel.is_initial_configure_sent() {
-        toplevel.send_pending_configure()
-    } else {
-        Some(toplevel.send_configure())
-    };
-    serial.map(|serial| (serial, focus))
+    if !toplevel.is_initial_configure_sent() {
+        return Some((toplevel.send_configure(), focus));
+    }
+    if drew_its_size(window, toplevel, p, true) {
+        return None;
+    }
+    toplevel.send_pending_configure().map(|serial| (serial, focus))
+}
+
+/// Whether all that [`configure_toplevel`] would tell a floating window of `p` is a size it has: the one it drew in
+/// answer to the last configure, which it acknowledged and committed, and which its container took (a terminal rounds
+/// the size it is given to whole characters, a dialog chooses its own). Told it once more, the window would draw that
+/// size again for nothing (a toolkit draws anew for every configure).
+///
+/// With `take`, that size counts as told from now on, as if the last configure had said it (as smithay itself forgets a
+/// decoration mode the window can no longer be told): what it is told next is compared with that size, and so is what
+/// it draws (see [`has_drawn`]). It is told the size it was told before when a layout gives it that again, which it
+/// does not have, and the size it has rides along with the next configure that tells it something else, as it would
+/// have been told it.
+fn drew_its_size(window: &Window, toplevel: &ToplevelSurface, p: &Placement, take: bool) -> bool {
+    let wanted = Size::from((p.rect.width, p.rect.height));
+    if !p.floating || p.fullscreen || p.app_fullscreen || p.natural_size || window.geometry().size != wanted {
+        return false;
+    }
+    with_states(toplevel.wl_surface(), |states| {
+        let Some(role) = states.data_map.get::<XdgToplevelSurfaceData>() else { return false };
+        let mut role = role.lock().unwrap();
+        let role = &mut *role;
+        let mut cached = states.cached_state.get::<ToplevelCachedState>();
+        let Some(committed) = cached.current().last_acked.as_mut() else { return false };
+        if !role.pending_configures().is_empty() {
+            return false;
+        }
+        let Some(acked) = role.last_acked.as_mut().filter(|acked| acked.serial == committed.serial) else { return false };
+        let mut placed = role.server_pending.clone().unwrap_or_else(|| acked.state.clone());
+        place_toplevel(&mut placed, p);
+        let mut told = acked.state.clone();
+        told.size = placed.size;
+        if placed != told {
+            return false;
+        }
+        if take {
+            (acked.state.size, committed.state.size) = (placed.size, placed.size);
+            role.server_pending = Some(placed);
+        }
+        true
+    })
 }
 
 /// What a window is told of `p`: its size and state.
@@ -1420,15 +1463,16 @@ fn hidden_unchanged(previous: &Snapshot, layout: &Snapshot) -> bool {
 
 /// Whether [`configure_toplevel`] would tell `toplevel` anything for `p`, without telling it.
 #[cfg(debug_assertions)]
-fn would_configure(toplevel: &ToplevelSurface, p: &Placement) -> bool {
+fn would_configure(window: &Window, toplevel: &ToplevelSurface, p: &Placement) -> bool {
     if !toplevel.is_initial_configure_sent() || toplevel.has_pending_changes() {
         return true;
     }
-    toplevel.with_pending_state(|state| {
+    let placed = toplevel.with_pending_state(|state| {
         let mut placed = state.clone();
         place_toplevel(&mut placed, p);
         placed != *state
-    })
+    });
+    placed && !drew_its_size(window, toplevel, p, false)
 }
 
 /// The smallest rectangle around `a` and `b`.
