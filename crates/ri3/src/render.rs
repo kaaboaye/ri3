@@ -278,8 +278,8 @@ impl Scene<'_> {
         if self.config.show_marks && !t.marks.is_empty() {
             let width = self.text.width(&t.marks, font);
             let x = if align == TitleAlign::Right { TITLE_PADDING } else { r.width - width - TITLE_PADDING };
-            if let Some(text) = self.text.render(&t.marks, font, colors.text, width, text_height, origin.scale) {
-                out.push(Deco::Text(text, origin.point(r.x + x, r.y + 1), (width, text_height)));
+            if let Some((text, drawn_width)) = self.text.render(&t.marks, font, colors.text, width, text_height, origin.scale) {
+                out.push(Deco::Text(text, origin.point(r.x + x, r.y + 1), (drawn_width, text_height)));
             }
             marks_width = width + TITLE_PADDING;
         }
@@ -290,10 +290,10 @@ impl Scene<'_> {
         });
         let icon_space = icon.as_ref().map_or(0, |(_, padding)| icon_size + 2 * padding);
         let available = r.width - 2 * TITLE_PADDING - icon_space - marks_width;
-        let text_width = self.text.width(&t.text, font).min(available);
         let title_x = match align {
             TitleAlign::Left => TITLE_PADDING + icon_space,
             TitleAlign::Center | TitleAlign::Right => {
+                let text_width = self.text.width(&t.text, font).min(available);
                 let free = r.width - marks_width - icon_space - text_width;
                 let x = if align == TitleAlign::Center { (free / 2).max(TITLE_PADDING) + icon_space } else { free + marks_width - TITLE_PADDING };
                 x.max(TITLE_PADDING)
@@ -307,11 +307,10 @@ impl Scene<'_> {
             };
             out.push(Deco::Text(icon, origin.point(r.x + x, r.y + 1), (icon_size, icon_size)));
         }
-        // Size the buffer to the rendered text (with a small margin for italic overhang), not the full titlebar width:
-        // avoids re-rasterizing on every resize and skips blending empty pixels across the rest of the bar.
+        // The buffer is only as wide as the text is drawn: blending skips the rest of the bar, and the title keeps its
+        // picture while the bar's width changes (`Text::render`).
         let remaining = (r.width - TITLE_PADDING - title_x).min(available);
-        let drawn_width = if text_width > 0 { (text_width + 2).min(remaining) } else { 0 };
-        if let Some(text) = self.text.render(&t.text, font, colors.text, drawn_width, text_height, origin.scale) {
+        if let Some((text, drawn_width)) = self.text.render(&t.text, font, colors.text, remaining, text_height, origin.scale) {
             out.push(Deco::Text(text, origin.point(r.x + title_x, r.y + 1), (drawn_width, text_height)));
         }
 

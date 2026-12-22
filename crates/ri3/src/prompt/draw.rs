@@ -82,8 +82,8 @@ impl<'a> Canvas<'a> {
     }
 
     fn text_in(&mut self, string: &str, font: Option<&str>, color: [f32; 4], at: Rect) {
-        if let Some(buffer) = self.text.render(string, font, color, at.width, at.height, self.origin.scale) {
-            self.layer().texts.push((buffer, at));
+        if let Some((buffer, width)) = self.text.render(string, font, color, at.width, at.height, self.origin.scale) {
+            self.layer().texts.push((buffer, Rect::new(at.x, at.y, width, at.height)));
         }
     }
 
