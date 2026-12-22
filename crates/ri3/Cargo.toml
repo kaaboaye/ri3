@@ -44,13 +44,13 @@ foldhash = "0.2"
 # DRM connector scanning and EDID (make, model, serial) for the udev backend; same revision as smithay.
 [dependencies.smithay-drm-extras]
 git = "https://github.com/kaaboaye/smithay"
-rev = "6af72df112df1921701171c16a41b5ffd1cfd819"
+rev = "49e002ee13e702b543256a52a06da61acbd18d72"
 
 [dependencies.smithay]
 # smithay's master with fixes ri3 needs that are not upstream yet, on the branch `ri3` of this fork. What they are and how
 # to move to a newer smithay: docs/smithay.md.
 git = "https://github.com/kaaboaye/smithay"
-rev = "6af72df112df1921701171c16a41b5ffd1cfd819"
+rev = "49e002ee13e702b543256a52a06da61acbd18d72"
 default-features = false
 features = [
     "backend_drm",
