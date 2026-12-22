@@ -303,6 +303,17 @@ pub fn will_resize(surface: &X11Surface, rect: Rect) -> bool {
     rect.width > 0 && rect.height > 0 && latest_configure(surface).size != (rect.width, rect.height).into()
 }
 
+/// Whether Xwayland draws `surface` on the GPU (glamor): the last buffer it committed is a dmabuf.
+pub fn draws_on_gpu(surface: &X11Surface) -> bool {
+    use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+    use smithay::backend::renderer::{BufferType, buffer_type};
+    let Some(wl) = surface.wl_surface() else { return false };
+    with_states(&wl, |states| {
+        let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return false };
+        data.lock().unwrap().buffer().is_some_and(|b| matches!(buffer_type(b), Some(BufferType::Dma)))
+    })
+}
+
 /// What [`configure`] asked an X11 window for.
 pub struct Configured {
     pub serial: u32,
@@ -667,9 +678,9 @@ impl Ri3 {
         if hold_commits
             && visible
             && !waits_for_sync(&x11)
-            && let Some(until) = self.x11_hold_deadline(std::time::Instant::now(), output.as_deref())
+            && let Some(hold) = self.x11_hold_deadline(std::time::Instant::now(), output.as_deref())
         {
-            self.hold_x11_commits(id, until);
+            self.hold_x11_commits(id, hold, None);
         }
         if rect.width > 0 && rect.height > 0 {
             let geometry = Rectangle::new((rect.x, rect.y).into(), (rect.width, rect.height).into());
@@ -1026,6 +1037,11 @@ impl XwmHandler for Ri3 {
     ) {
         // A window's geometry, which is where its surface is.
         self.surface_gen += 1;
+        if self.holds_x11_commits()
+            && let Some(id) = self.windows.find_x11(&surface).as_ref().and_then(Windows::id_of)
+        {
+            self.x11_window_configured(id, geometry.size);
+        }
         if let Some(window) = self.windows.unmanaged.iter().find(|w| w.x11_surface() == Some(&surface)).cloned() {
             self.space.relocate_element(&window, geometry.loc);
             self.needs_redraw = true;

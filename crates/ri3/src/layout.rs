@@ -47,7 +47,7 @@ use smithay::wayland::shell::xdg::{ToplevelCachedState, ToplevelState, ToplevelS
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
-use smithay::utils::{Rectangle, Serial, Size};
+use smithay::utils::{Logical, Rectangle, Serial, Size};
 
 use crate::backend::tearing::RESPONSE;
 use crate::state::Ri3;
@@ -60,7 +60,15 @@ const TIMEOUT: Duration = Duration::from_millis(30);
 /// client finishes clearing and redrawing before Xwayland commits the buffer. On monitors in step with vblank, held
 /// up to [`X11_COMMIT_MARGIN`] before the frame deadline (costing nothing).
 const X11_HOLD_MAX: Duration = Duration::from_millis(5);
-/// Overrides [`X11_HOLD_MAX`] in milliseconds, for tests.
+/// Where holding costs, how long a resized X11 window without `_NET_WM_SYNC_REQUEST` that Xwayland draws on the GPU
+/// has to draw its new size once Xwayland says it gave it that size (`ConfigureNotify` of its frame), if that ends the
+/// hold before [`X11_HOLD_MAX`]. Xwayland with glamor resizes a window in 0.2–0.5 ms, so most of a hold counted from
+/// the configure was waiting for nothing: xterm drew its new size in time in 152 of 152 resizes with 3 ms, in 144 of
+/// 154 with 1.5 ms (2026-12-22). Xwayland that draws with the processor (shared memory buffers) takes 1–4 ms to resize a
+/// window and then draws the app's text itself: there it is held as long as before, as the recordings of tests/visual
+/// showed more frames with only xterm's background with 3 ms, for at most 1 ms sooner.
+const X11_DRAW_TIME: Duration = Duration::from_millis(3);
+/// Overrides [`X11_HOLD_MAX`] in milliseconds, for tests. It holds that long also where holding costs.
 const X11_HOLD_ENV: &str = "RI3_X11_HOLD_MS";
 /// Margin before a monitor's vblank render deadline to allow held X11 commits so Xwayland delivers the buffer in time.
 const X11_COMMIT_MARGIN: Duration = Duration::from_millis(2);
@@ -120,12 +128,14 @@ pub struct Layouts {
     last_shown_windows: Vec<(WindowId, Rect, Rect)>,
     /// X11 windows without `_NET_WM_SYNC_REQUEST` whose commits are held back (`_XWAYLAND_ALLOW_COMMITS = 0`) while
     /// they redraw a resize or initial map, and the timer that releases them.
-    x11_held_commits: Vec<WindowId>,
+    x11_held_commits: Vec<HeldX11>,
     x11_commit_timer: Option<Alarm>,
     /// Reusable set of visible window ids during [`Ri3::show_layout`].
     shown_scratch: HashSet<WindowId>,
     /// See [`X11_HOLD_MAX`].
     x11_hold: Duration,
+    /// See [`X11_DRAW_TIME`]. `None` with [`X11_HOLD_ENV`]: the hold is not shortened.
+    x11_draw_time: Option<Duration>,
     /// Windows the latest changes told something or brought into view, see [`Told`].
     answers: Answers,
     /// The monitors with an answer to an action to draw: what a window told something drew (see `backend::tearing`).
@@ -246,6 +256,24 @@ pub struct AnswerWait {
     pub worth: Duration,
 }
 
+/// How long commits of a non-sync X11 window may be held back, see [`Ri3::x11_hold_deadline`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct X11Hold {
+    /// At the latest.
+    pub until: Instant,
+    /// Holding delays the picture: a resized window is let commit [`X11_DRAW_TIME`] after Xwayland resized it.
+    pub costs: bool,
+}
+
+/// An X11 window whose commits are held back, see [`Ri3::hold_x11_commits`].
+struct HeldX11 {
+    window: WindowId,
+    /// When they are let through.
+    until: Instant,
+    /// The size it is being given: once Xwayland says it has it, the window is given [`X11_DRAW_TIME`] to draw it.
+    size: Option<Size<i32, Logical>>,
+}
+
 struct HeldCommit {
     window: WindowId,
     /// The configure the window answered.
@@ -280,9 +308,10 @@ impl Layouts {
             put_off: false,
             last_shown_windows: Vec::new(),
             x11_held_commits: Vec::new(),
-            x11_commit_timer: Alarm::new(loop_handle, Ri3::release_x11_commits),
+            x11_commit_timer: Alarm::new(loop_handle, Ri3::release_due_x11_commits),
             shown_scratch: HashSet::new(),
             x11_hold: ms(X11_HOLD_ENV).unwrap_or(X11_HOLD_MAX),
+            x11_draw_time: ms(X11_HOLD_ENV).is_none().then_some(X11_DRAW_TIME),
             answers: Answers::default(),
             answer_outputs: Vec::new(),
             layout_outputs: Vec::new(),
@@ -743,7 +772,7 @@ impl Ri3 {
 
     /// Until when commits of a non-sync X11 window on `output` may be held back (`_XWAYLAND_ALLOW_COMMITS = 0`) so
     /// the client finishes drawing its resize or initial map before Xwayland commits. `None`: do not hold.
-    pub(crate) fn x11_hold_deadline(&self, now: Instant, output: Option<&str>) -> Option<Instant> {
+    pub(crate) fn x11_hold_deadline(&self, now: Instant, output: Option<&str>) -> Option<X11Hold> {
         if self.layouts.chained {
             return None;
         }
@@ -752,21 +781,79 @@ impl Ri3 {
         // On a monitor in step with vblank, holding until shortly before the frame deadline costs nothing.
         let cap = if wait.costs { self.layouts.x11_hold } else { self.layouts.timeout };
         let until = until.min(now + cap);
-        (until > now).then_some(until)
+        (until > now).then_some(X11Hold { until, costs: wait.costs })
     }
 
-    /// Holds back Xwayland commits for `window` until `until` (or until the layout finishes or the pointer is used).
-    pub(crate) fn hold_x11_commits(&mut self, window: WindowId, until: Instant) {
+    /// Holds back Xwayland commits for `window` as `hold` says (or until the layout finishes or the pointer is used).
+    /// A window resized to `size` where holding costs may commit [`X11_DRAW_TIME`] after Xwayland resized it, if that
+    /// is sooner and Xwayland draws it on the GPU. One that is being mapped (`None`) is held as long as `hold` says: it
+    /// draws once it is mapped.
+    pub(crate) fn hold_x11_commits(&mut self, window: WindowId, hold: X11Hold, size: Option<Size<i32, Logical>>) {
         let Some(x11) = self.windows.get(window).and_then(|w| w.x11_surface()).cloned() else { return };
         if x11.set_commits_allowed(false).is_err() {
             return;
         }
-        if !self.layouts.x11_held_commits.contains(&window) {
-            self.layouts.x11_held_commits.push(window);
+        let size =
+            size.filter(|_| hold.costs && self.layouts.x11_draw_time.is_some() && crate::xwayland::draws_on_gpu(&x11));
+        let held = HeldX11 { window, until: hold.until, size };
+        match self.layouts.x11_held_commits.iter_mut().find(|h| h.window == window) {
+            Some(before) => *before = held,
+            None => self.layouts.x11_held_commits.push(held),
         }
-        if !self.layouts.x11_commit_timer.as_ref().is_some_and(|t| t.set_earlier(&self.loop_handle, until)) {
+        self.arm_x11_commit_timer();
+    }
+
+    /// Xwayland gave the frame of `window` the size `size` (`ConfigureNotify`): if that is the size its commits are held
+    /// back for, it is given [`X11_DRAW_TIME`] from now on to draw it.
+    pub(crate) fn x11_window_configured(&mut self, window: WindowId, size: Size<i32, Logical>) {
+        let Some(draw) = self.layouts.x11_draw_time else { return };
+        let until = Instant::now() + draw;
+        let held = self.layouts.x11_held_commits.iter_mut().find(|h| h.window == window && h.size == Some(size));
+        let Some(held) = held else { return };
+        held.size = None;
+        if until < held.until {
+            held.until = until;
+            self.arm_x11_commit_timer();
+        }
+    }
+
+    /// Sets the timer that releases held X11 commits to the earliest of their deadlines.
+    fn arm_x11_commit_timer(&mut self) {
+        let earliest = self.layouts.x11_held_commits.iter().map(|h| h.until).min();
+        let armed = match (&self.layouts.x11_commit_timer, earliest) {
+            (Some(timer), Some(until)) => timer.set(&self.loop_handle, until),
+            (Some(timer), None) => {
+                timer.cancel(&self.loop_handle);
+                true
+            }
+            (None, _) => earliest.is_none(),
+        };
+        if !armed {
             self.release_x11_commits();
         }
+    }
+
+    /// Allows Xwayland commits again for the X11 windows whose time is up, and those whose time is up within a quarter
+    /// of a millisecond: not worth another turn of the event loop.
+    fn release_due_x11_commits(&mut self) {
+        let due = Instant::now() + Duration::from_micros(250);
+        let mut i = 0;
+        while let Some(held) = self.layouts.x11_held_commits.get(i) {
+            if held.until > due {
+                i += 1;
+                continue;
+            }
+            let window = self.layouts.x11_held_commits.swap_remove(i).window;
+            if let Some(x11) = self.windows.get(window).and_then(|w| w.x11_surface()) {
+                let _ = x11.set_commits_allowed(true);
+            }
+        }
+        self.arm_x11_commit_timer();
+    }
+
+    /// Whether commits of any X11 window are held back.
+    pub(crate) fn holds_x11_commits(&self) -> bool {
+        !self.layouts.x11_held_commits.is_empty()
     }
 
     /// Allows Xwayland commits again for every X11 window that was held back.
@@ -774,8 +861,8 @@ impl Ri3 {
         if let Some(timer) = &self.layouts.x11_commit_timer {
             timer.cancel(&self.loop_handle);
         }
-        for id in std::mem::take(&mut self.layouts.x11_held_commits) {
-            if let Some(x11) = self.windows.get(id).and_then(|w| w.x11_surface()) {
+        for held in std::mem::take(&mut self.layouts.x11_held_commits) {
+            if let Some(x11) = self.windows.get(held.window).and_then(|w| w.x11_surface()) {
                 let _ = x11.set_commits_allowed(true);
             }
         }
@@ -861,13 +948,9 @@ impl Ri3 {
         self.layouts.waited_drew.remove(&window);
         self.layouts.late_answers.remove(&window);
         self.layouts.slow_answers.retain(|(id, _), _| *id != window);
-        self.layouts.x11_held_commits.retain(|id| *id != window);
+        self.layouts.x11_held_commits.retain(|held| held.window != window);
         self.layouts.drew_own_size.retain(|id| *id != window);
-        if self.layouts.x11_held_commits.is_empty()
-            && let Some(timer) = &self.layouts.x11_commit_timer
-        {
-            timer.cancel(&self.loop_handle);
-        }
+        self.arm_x11_commit_timer();
         if self.layouts.transactions.forget(window, Instant::now()) {
             self.finish_layout_soon();
         } else {
@@ -1209,9 +1292,9 @@ impl Ri3 {
                 if !crate::xwayland::waits_for_sync(&x11)
                     && !self.layouts.slow.contains(&p.window)
                     && crate::xwayland::will_resize(&x11, p.rect)
-                    && let Some(until) = self.x11_hold_deadline(now, output_of(layout, p.window))
+                    && let Some(hold) = self.x11_hold_deadline(now, output_of(layout, p.window))
                 {
-                    self.hold_x11_commits(p.window, until);
+                    self.hold_x11_commits(p.window, hold, Some(Size::from((p.rect.width, p.rect.height))));
                 }
                 let hidden = !p.visible && !p.dock;
                 let Some(cfg) = crate::xwayland::configure(&x11, p.rect, p.visible, hidden, p.fullscreen, p.focused) else {
