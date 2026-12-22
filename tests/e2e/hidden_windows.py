@@ -6,8 +6,10 @@ crates/ri3/src/layout.rs). What they were told last is what counts, not the layo
    after the next one is queued, and the answer of a floating window on the other monitor lays that one out anew
    right in the middle of showing the first (`finish_layout`). The window is hidden again where it was before, but it
    has to hear that it lost the focus.
+2. A window nobody sees takes itself off the screen while its last picture waits for its time (commit-timing): from
+   that request on it has to ask for a size anew, and ri3 leaves it alone until it does.
 
-    hidden_windows.py [focus]…   (all by default)
+    hidden_windows.py [focus|unmap]…   (all by default)
 """
 import json
 import os
@@ -16,7 +18,7 @@ import sys
 import time
 
 sys.path.insert(0, "/src/tests/fuzz")
-from wl import Toplevel, Wayland  # noqa: E402
+from wl import Buffer, Toplevel, Wayland  # noqa: E402
 
 M = "/src/target/debug/ri3-msg"
 ACTIVATED = 4
@@ -85,7 +87,7 @@ def open_window(conn, app_id, color):
 
 
 def main():
-    phases = sys.argv[1:] or ["focus"]
+    phases = sys.argv[1:] or ["focus", "unmap"]
     conn = Wayland(os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ["WAYLAND_DISPLAY"]))
     # The first monitor shows workspace 1, the second 2. W and U go to workspace 5 on the first, F floats on the second.
     command("workspace 5")
@@ -134,6 +136,34 @@ def main():
         check("W, on workspace 5 again, is told it lost the focus", lost, True)
         settle(conn)
         check("F has the size it drew", (f.width, f.height), (width + 60, height + 40))
+
+    if "unmap" in phases and alive():
+        print("== a window nobody sees takes itself off the screen while its last picture waits for its time")
+        command("workspace 1")
+        settle(conn)
+        timer = conn.bind("wp_commit_timing_manager_v1").get_timer(u.surface)
+        due = time.clock_gettime_ns(time.CLOCK_MONOTONIC) + 2_000_000_000
+        seconds = due // 1_000_000_000
+        timer.set_timestamp(seconds >> 32, seconds & 0xFFFFFFFF, due % 1_000_000_000)
+        u.attach(Buffer(conn, u.width, u.height, 0x66BB6A))
+        u.surface.commit()
+        # Its role starts anew with this request, while the commit waits behind the one before.
+        u.unmap()
+        conn.flush()
+        told = u.configures
+        settle(conn, 0.1)
+        # Another layout that changes nothing for the windows nobody sees: the title of F.
+        f.toplevel.set_title("hidden-f again")
+        conn.flush()
+        settle(conn, 0.5)
+        check("ri3 is still there", alive(), True)
+        check("U is not told anything while it is on its way off the screen", u.configures, told)
+        gone = until(conn, lambda: "hidden-u" not in windows(), 4.0)
+        check("U is gone once its pictures had their time", gone, True)
+        u.remap()
+        conn.flush()
+        back = until(conn, lambda: u.configures > told and "hidden-u" in windows())
+        check("U asks again and is told its place", back, True)
 
     print(f"== {fails} failures")
     return 1 if fails else 0

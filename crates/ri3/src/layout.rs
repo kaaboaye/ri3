@@ -1078,7 +1078,14 @@ impl Ri3 {
                 if let Some(window) = self.windows.get(p.window)
                     && let Some(toplevel) = window.toplevel()
                 {
-                    debug_assert!(!would_configure(window, toplevel, p), "a hidden window was not told its place: {p:?}");
+                    // A window that took itself off the screen (a commit without a buffer) has to ask for its size anew
+                    // from that request on, while the commit may still wait for the one before it (its buffer, its time,
+                    // its turn to draw): it is told nothing until it asks, as a new window.
+                    let leaving = self.windows.has_content(p.window) && !toplevel.is_initial_configure_sent();
+                    debug_assert!(
+                        leaving || !would_configure(window, toplevel, p),
+                        "a hidden window was not told its place: {p:?}"
+                    );
                 }
             }
         }
