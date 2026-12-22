@@ -14,6 +14,8 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
+| At every start smithay's X11 window manager takes `_XSETTINGS_S0` from xsettingsd when xsettingsd had it first, and xsettingsd exits ("took a selection from us"): every other restart, GTK apps on X11 lose its settings | now (Opus) | found 2026-12-22 while following a restart |
+| A new input device (VM scenario `tablet`) holds the event loop for 124–233 ms inside smithay's libinput handling (`a turn of the event loop took long`): the whole desktop stands still when a mouse, keyboard or headset is plugged in | now (Neon) | |
 | A resize costs ri3 10.3 M instructions with the CPU renderer, 8 M with the GPU (budget 4): pixman copying and drawing the shm buffers about half, page faults of the apps' new shm pools and their unmapping, the keeper's kernel time (a quarter with the GPU), the whole state written as JSON after every command | now (two Opus review Neon's) | Neon: 10.4 → 5.4 M with the processor, 8.7 → 5.9 M with the GPU (shm pools read with pread instead of mapped, a 32 MiB PBO ring, the keeper lets go of ended pools, a shorter saved state) |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
@@ -48,10 +50,6 @@ tell the developer what to try, remove the worktree.
 
 - To try on the real GPU: the render-node renderer for the monitors and GBM in a thread after a restart (another
   ~18 ms in the VM, but a GPU path only restarts would take).
-- At every start smithay's X11 window manager takes `_XSETTINGS_S0` from xsettingsd when xsettingsd had it first, and
-  xsettingsd exits ("took a selection from us"): every other restart, GTK apps on X11 lose its settings.
-- A new input device (VM scenario `tablet`) holds the event loop for 124–233 ms inside smithay's libinput handling
-  (`a turn of the event loop took long`).
 - ri3-session gives up on Xwayland when a ready ri3 has not taken it back within a second of the old one's end (a slow
   start after a crash).
 - `configure_hidden_now`, run for a deferred `hidden_pending` while a transaction is in flight, may tell a window that
