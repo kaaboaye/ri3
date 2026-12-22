@@ -516,6 +516,8 @@ impl CastStream {
 
 impl Drop for CastStream {
     fn drop(&mut self) {
+        // The io goes with the stream's port, maybe without a word: nothing looks at it from here on.
+        self.shared.borrow_mut().io = std::ptr::null_mut();
         // Disconnecting first lets `remove_buffer` unmap our buffers while the listener still runs.
         let _ = self.stream.disconnect();
         self.listener.take();
@@ -759,7 +761,8 @@ unsafe fn send_on_pause(stream: &pw::stream::Stream, io: *mut spa::sys::spa_io_b
         return;
     }
     let start = Instant::now();
-    // Safety: the io stays attached while this callback runs; the data thread writes its status.
+    // Safety: `io` is attached (PipeWire says when it detaches it, and a stream that is dropped forgets it first); the
+    // data thread writes its status.
     while unsafe { std::ptr::read_volatile(&raw const (*io).status) } != spa::sys::SPA_STATUS_HAVE_DATA as i32
         && start.elapsed() < Duration::from_millis(100)
     {
