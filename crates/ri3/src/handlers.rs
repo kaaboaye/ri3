@@ -135,8 +135,13 @@ impl CompositorHandler for Ri3 {
         self.toplevel_announced(surface);
         if let Some(window) = &window {
             // What fills a window that has not drawn a larger size yet, from the buffer before it goes back, and a new
-            // window of the same app before its first picture.
-            if let Some(color) = crate::render::note_background(surface)
+            // window of the same app before its first picture. Not from a buffer that went back while its layout
+            // waited (`Backend::release_held_shm_buffer`): the client may draw into it again, and the color sampled
+            // before stays.
+            let released = with_renderer_surface_state(surface, |state| state.buffer().is_some_and(|b| b.is_released()))
+                .unwrap_or(false);
+            if !released
+                && let Some(color) = crate::render::note_background(surface)
                 && root == *surface
             {
                 self.windows.note_app_background(window, color);

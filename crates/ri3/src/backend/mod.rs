@@ -32,7 +32,10 @@ use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement
 use smithay::utils::{Buffer, Physical, Point, Rectangle, Size, Transform};
 use smithay::backend::renderer::utils::{RendererSurfaceStateUserData, import_surface, release_pending_shm_buffer};
 use smithay::backend::renderer::{BufferType, buffer_type};
-use smithay::wayland::compositor::{TraversalAction, get_role, is_sync_subsurface, with_states, with_surface_tree_upward};
+use smithay::wayland::compositor::{
+    BufferAssignment, SurfaceAttributes, TraversalAction, get_role, is_sync_subsurface, with_states,
+    with_surface_tree_upward,
+};
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::seat::CURSOR_IMAGE_ROLE;
 use smithay::wayland::selection::data_device::DND_ICON_ROLE;
@@ -222,6 +225,20 @@ impl Backend {
         }
     }
 
+    /// Whether a window's new size that its layout holds back is copied while the layout waits for other windows
+    /// ([`Self::release_held_shm_buffer`]). Where the GPU draws: a buffer of another size takes a new texture whenever
+    /// it is copied. Not where the processor draws (pixman): there the copy of another size takes the memory of the
+    /// copy the window showed, once the layout is shown and nothing shows that anymore. Made while that is still shown,
+    /// it took new memory: ri3 had up to 950 more page faults and 1 ms more of the processor's time for a layout that
+    /// opens or closes a window (`latency.py`), and the picture was finished no sooner.
+    pub fn copies_new_sizes_early(&self) -> bool {
+        match self {
+            Backend::Headless(b) => !b.is_cpu(),
+            Backend::Nested(_) => false,
+            Backend::Winit(_) | Backend::Udev(_) => true,
+        }
+    }
+
     /// Copies what a surface and its synchronized subsurfaces just committed in shared memory into the renderer's
     /// textures (only the damage), and gives the client those buffers back at once instead of when it commits the
     /// next ones (see [`release_shm`]). Hidden windows too: weston and wlroots copy only what they draw, but a window
@@ -249,13 +266,26 @@ impl Backend {
         let _ = self.with_renderer(Job(surface));
     }
 
-    /// Copies the shared memory buffer of a window's first picture that its layout holds back, and gives it back to
-    /// the client at once instead of when the layout is shown: the window gets its turn to draw the next picture before
-    /// that (`layout::draw_ahead`), and draws it into the same buffer instead of taking new memory for it (GTK 3 a new
-    /// pool, foot a second buffer it keeps). Only where clients get their buffers back at their commit
-    /// ([`Self::releases_shm_early`]); the copy is the one the commit would make when the layout is shown.
+    /// Copies the shared memory buffer of a commit that its layout holds back, and gives it back to the client at once
+    /// instead of when the layout is shown. A new window's first picture: the window gets its turn to draw the next
+    /// picture before that (`layout::draw_ahead`), and draws it into the same buffer instead of taking new memory for it
+    /// (GTK 3 a new pool, foot a second buffer it keeps). A window's new size while the layout waits for other windows
+    /// ([`Self::copies_new_sizes_early`]): the copy is made while ri3 waits for them, not after the last one drew. Only
+    /// where clients get their buffers back at their commit ([`Self::releases_shm_early`]); the copy is the one the
+    /// commit would make when the layout is shown.
     pub fn release_held_shm_buffer(&mut self, surface: &WlSurface) {
         if !self.releases_shm_early() {
+            return;
+        }
+        // Not the renderer for a GPU buffer (Chromium, Xwayland on a GPU), which it leaves alone.
+        let shm = with_states(surface, |states| {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            matches!(
+                &attributes.pending().buffer,
+                Some(BufferAssignment::NewBuffer(buffer)) if matches!(buffer_type(buffer), Some(BufferType::Shm))
+            )
+        });
+        if !shm {
             return;
         }
         struct Job<'a>(&'a WlSurface);

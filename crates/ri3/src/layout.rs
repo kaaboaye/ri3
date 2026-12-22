@@ -708,6 +708,11 @@ impl Ri3 {
             }
         }
         self.window_ready(window);
+        if answer && !first_picture && !self.layouts.finishing && self.backend.copies_new_sizes_early() {
+            // The layout still waits for other windows: what this one drew is copied now, while ri3 waits, not after the
+            // last one drew. The last one's is copied as the layout is shown (`finish_layout`), which comes next anyway.
+            self.backend.release_held_shm_buffer(surface);
+        }
         true
     }
 
