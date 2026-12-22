@@ -14,7 +14,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| A resize costs ri3 10.3 M instructions with the CPU renderer, 8 M with the GPU (budget 4): pixman copying and drawing the shm buffers about half, page faults of the apps' new shm pools and their unmapping, the keeper's kernel time (a quarter with the GPU), the whole state written as JSON after every command | now (Neon) | profiled 2026-12-22 |
+| A resize costs ri3 10.3 M instructions with the CPU renderer, 8 M with the GPU (budget 4): pixman copying and drawing the shm buffers about half, page faults of the apps' new shm pools and their unmapping, the keeper's kernel time (a quarter with the GPU), the whole state written as JSON after every command | now (two Opus review Neon's) | Neon: 10.4 → 5.4 M with the processor, 8.7 → 5.9 M with the GPU (shm pools read with pread instead of mapped, a 32 MiB PBO ring, the keeper lets go of ended pools, a shorter saved state) |
 | Titles cut short with `…` are drawn again with Pango and Cairo at every change of their width (`text.rs`): 15% of ri3's work while two such windows are resized, more in tabs of a browser | now (Opus reviews Neon's) | short titles were already kept since 8cdfe3f: Pango and Cairo are 0% of `fast/resize` |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
