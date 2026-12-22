@@ -48,6 +48,9 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
+- A consumer that pauses a screen cast and resumes it without a new size (OBS hides and shows a source) can get every
+  frame one cycle late: a frame queued just as it paused waits in the stream's io, and ri3 clears that only when new
+  buffers come (`forget_unsent_frame`). Not reproduced; from PipeWire 1.6's code (2026-12-22).
 - When xterm (X11) is resized, one frame sometimes shows its whole tile filled with the background, without contents;
   also on `main` (tests/visual, `x11` "resize", 2026-12-21).
 - After a restart ri3 stood 0.75–1.3 s before its event loop in all 40 restarts in the developer's log since
@@ -171,17 +174,19 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
-- 2026-12-22 e2e `screencast` on the GPU no longer passes when its client dies. The panic seen twice
-  (`EGLImageCreationFailed` at 1276x696) was the test client importing a buffer ri3 marks corrupted when it could not
-  draw a frame (offset and stride 0); one such buffer forced at that size gives exactly that panic. Chromium and OBS
-  skip those, and now the client does too; a frame it cannot read ends it with `error …` and its data blocks, a panic
-  in a PipeWire callback is reported instead of aborting, and it frees each frame's GPU memory. The scenario fails at
-  once with the client's error, and when ri3's log has cast frames it could not draw or allocate; run-all.sh records
-  how a portal scenario ended (124: timeout). Found on the way, in ri3: a frame drawn just before the stream took a new
-  size went into the new buffer at the same address (PipeWire reuses them) with the old stride, which PipeWire ≥ 1.4.8
-  refused; buffers now have serials and such frames are dropped, and a buffer without memory is sent marked corrupted.
-  Not the driver (every width 1–1400 at that modifier imports). What made ri3 give a frame back in the two failed runs
-  is unknown; the scenario now says it. By Opus.
+- 2026-12-22 A screen cast that gets a new size no longer sends, now and then, a first buffer ri3 never filled (all its
+  data blocks empty and not marked corrupted). PipeWire 1.6 keeps a frame queued just as the consumer paused the stream
+  for the new format in the stream's io and attaches that io unchanged to the new buffers, so the frame's number named a
+  new, unfilled buffer, and every frame after it went out one cycle late: a window that stopped changing stayed in the
+  stream as it was before. Chromium imports such a GPU buffer, fails, drops that memory layout and renegotiates; OBS skips
+  it but kept the late frames. ri3 clears such a frame when the new buffers come. Seen twice in full GPU runs under load
+  (the test client's `EGLImageCreationFailed` at 1276x696, then "empty buffer not marked corrupted");
+  `RI3_CAST_FRAME_ON_PAUSE=1` forces it at every new size, and run-all.sh runs `screencast` so. The scenario no longer
+  passes when its client dies (a write to the dead client ended it with SIGPIPE and run-all.sh said all passed); the
+  client skips buffers marked corrupted, as Chromium and OBS do, and reports any frame it cannot read. Found on the way:
+  a frame drawn just before a new size went into a new buffer at the same address with the old stride (PipeWire ≥ 1.4.8
+  refuses that); buffers have serials now and such frames are dropped, and a buffer without memory goes out marked
+  corrupted. The 422x696 in the log is the group's real size while the scenario's new window stands beside it. By Opus.
 - 2026-12-22 A small change of the picture (a key typed, a clock, a cursor) no longer costs ri3 the same work for every
   window on the monitor: per frame (`frame_cost.sh --small`, headless-gpu) alone 135 k → 120 k instructions, among 5
   windows 242 k → 170 k, among 10 396 k → 229 k, a video frame 217 k → 196 k. smithay's damage tracker takes the frame
