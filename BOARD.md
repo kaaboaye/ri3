@@ -16,7 +16,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | --- | --- | --- |
 | A resize costs ri3 10.3 M instructions with the CPU renderer, 8 M with the GPU (budget 4): pixman copying and drawing the shm buffers about half, page faults of the apps' new shm pools and their unmapping, the keeper's kernel time (a quarter with the GPU), the whole state written as JSON after every command | now (Neon) | profiled 2026-12-22 |
 | Titles cut short with `…` are drawn again with Pango and Cairo at every change of their width (`text.rs`): 15% of ri3's work while two such windows are resized, more in tabs of a browser | now (Opus reviews Neon's) | short titles were already kept since 8cdfe3f: Pango and Cairo are 0% of `fast/resize` |
-| xterm through Xwayland finishes a resize after 8.7 ms (i3 4.2): ri3 holds a non-sync X11 window's commits up to 5 ms so Xwayland does not show it half-drawn, xterm needs about 3 | now (Opus reviews Neon's) | Neon: xterm draws within 0.5–1.5 ms of its ConfigureNotify; holding from there instead of 5 ms from the request: 6.2 → 4.1 ms with the GPU. XDamage instead of the fixed hold was measured before: no gain |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -35,7 +34,8 @@ tell the developer what to try, remove the worktree.
    between takes a refresh and the processor), so it is not the default: it needs the real GPU with tearing to decide.
    The finished picture of resizes is 7–12 ms (i3 4–8): the Wayland apps draw their new size in that time (foot 5–6 ms,
    GTK 6–11 ms; xterm under i3 redraws in the X server in about 3), ri3's own part is 1–2 ms (in Now). xterm through
-   Xwayland: in Now. Quicker than i3 by now: finished picture of tab and workspace switches, xfce4-terminal. GTK on X11
+   Xwayland: as quick as i3 with the GPU (4.1 ms), 9 ms with the processor, where Xwayland resizes and copies it
+   itself in 3–5 ms. Quicker than i3 by now: finished picture of tab and workspace switches, xfce4-terminal. GTK on X11
    draws a new focus in 4–15 ms, which is GTK and XRender, not ri3 (measured). XDamage instead of the fixed hold of at
    most 5 ms was measured: no gain.
 2. Color management and HDR. Needs the developer's eyes: no test shows how it looks on a real HDR monitor.
@@ -62,7 +62,8 @@ tell the developer what to try, remove the worktree.
   frame one cycle late: a frame queued just as it paused waits in the stream's io, and ri3 clears that only when new
   buffers come (`forget_unsent_frame`). Not reproduced; from PipeWire 1.6's code (2026-12-22).
 - When xterm (X11) is resized, one frame sometimes shows its whole tile filled with the background, without contents;
-  also on `main` (tests/visual, `x11` "resize", 2026-12-21).
+  also on `main` (tests/visual, `x11` "resize", 2026-12-21). Not the 5 ms hold: it shows with the full hold too, and
+  a shorter one shows it more often (Opus, 2026-12-22).
 - Opening xfce4-terminal costs ri3 39 M instructions instead of 32 since a new window counts as an action (2026-12-21):
   more pictures, finished 15 ms sooner (57 ms, i3 61 ms and 71 M). Still less than i3; worth a look with the open work.
 - A window ri3 once took for slow (its answer later than the layout's 30 ms) gets its turns only in step with the monitor
@@ -177,6 +178,13 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-22 A resized X11 window without `_NET_WM_SYNC_REQUEST` (xterm) that Xwayland draws on the GPU is held
+  back until 3 ms after Xwayland's `ConfigureNotify` of its new size instead of 5 ms from the request (glamor resizes
+  it in 0.2–0.5 ms): headless-gpu, xterm resize, split, to tabs 5.5 → 4.1 ms, close 6.2 → 4.6 (i3 3.9–4.3); drawn in
+  time in 152 of 152 resizes. Where Xwayland draws with the processor and on monitors in step with vblank it is held
+  as before. From Neon's work, reviewed by Opus, who left out the rest: 1.5 ms and a time learnt per window let 10 of
+  154 resizes show xterm half-drawn and more frames with only its background (6–8 of 60 operations, main 1–5); the
+  GPU times of `latency.py` count such a commit as drawn (now said in tests/perf/README.md).
 - 2026-12-22 A change of focus, tab or workspace whose next vblank no frame can reach any more waits for the windows
   until the refresh after it, instead of drawing at once and showing their answer a refresh later (`Pace::answer_deadline`,
   from Neon's work, reviewed by Opus). monitor.sh, VM 60 Hz, two runs of 90 changes each: finished picture foot
