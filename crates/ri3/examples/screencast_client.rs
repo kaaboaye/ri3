@@ -9,7 +9,8 @@
 //! `snap NAME WxH frames=N top=RRGGBB:FRACTION second=…`, where `frames` counts all frames received so far;
 //! with `--dmabuf` it takes frames in GPU buffers, like Chromium, and reads them back with the GPU;
 //! `quit` closes the session. Exits with 1 if the portal refused. A frame it cannot read ends it with
-//! `error MESSAGE` (what the frame's buffer said) and exit status 2.
+//! `error MESSAGE` (what the frame's buffer said) and exit status 2. With `SCREENCAST_CLIENT_TRACE` set it describes
+//! every buffer it takes on stderr.
 
 #[path = "common/portal.rs"]
 mod portal;
@@ -195,6 +196,9 @@ struct Frames {
 fn take_frame(stream: &pw::stream::Stream, frames: &RefCell<Frames>) -> Result<(), String> {
     let Some(mut buffer) = stream.dequeue_buffer() else { return Ok(()) };
     let datas = buffer.datas_mut();
+    if std::env::var_os("SCREENCAST_CLIENT_TRACE").is_some() {
+        eprintln!("consumer: buffer {}", describe(datas));
+    }
     let Some(first) = datas.first() else { return Ok(()) };
     // Like Chromium and OBS: a buffer the producer marked as broken holds no frame (ri3 sends those when it could
     // not draw one). One left empty without saying so is an error: ri3 never sends it.

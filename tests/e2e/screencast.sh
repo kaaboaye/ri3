@@ -64,9 +64,13 @@ client_gone() {
     finish
 }
 
+# Sends the client a command. A write to a client that has ended kills the writer (SIGPIPE): a subshell, not the
+# script, which says then why the client ended (it ended without a word on 2026-12-22).
+tell_client() { (echo "$1" >&3) 2>/dev/null; }
+
 # Ends the client and checks that it read every frame.
 quit_client() {
-    echo quit >&3
+    tell_client quit
     exec 3>&-
     wait_for "grep -q '^closed' $work/client.out" 50 || fail "the client did not close"
     wait "$client_pid" || fail "the client ended with $?: $(grep '^error' "$work/client.out")"
@@ -74,7 +78,7 @@ quit_client() {
 
 snap() { # name → saves the latest frame; sets size, color (the most common one) and frames
     answers=$(grep -c "^snap $1 " "$work/client.out")
-    echo "snap $1" >&3
+    tell_client "snap $1"
     wait_for "[ \$(grep -c '^snap $1 ' $work/client.out) -gt $answers ] || ! client_alive" 50
     client_alive || client_gone
     [ "$(grep -c "^snap $1 " "$work/client.out")" -gt "$answers" ] || { size=none color=none frames=0; return; }

@@ -23,7 +23,11 @@ if [ "$1" = inside ]; then
     # When it ends before the script, the log says how (once it ended in the middle of screencast.sh).
     { $PORTAL; echo "xdg-desktop-portal ended with $? at $(date +%T.%N)"; } >"/src/target/e2e/$name-xdp.log" 2>&1 &
     gdbus wait --session --timeout 10 org.freedesktop.portal.Desktop
+    # Scripts end with 0 after their checks, failed or not: anything else is a failure, or a signal that ended them in
+    # the middle without a word (SIGPIPE ended screencast.sh so on 2026-12-22).
     "$3"
+    script_status=$?
+    [ "$script_status" = 0 ] || echo "FAIL $name.sh ended with $script_status"
     # The portal on the bus is still one of $PORTAL, else somebody else ended it in the middle (a script that ends it
     # starts it again, app-shortcuts.sh; one that D-Bus starts for the next call has none of the settings above).
     owner=$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
