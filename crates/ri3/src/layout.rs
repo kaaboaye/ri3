@@ -138,6 +138,13 @@ pub struct Layouts {
     /// [`Ri3::configure_hidden_soon`]), at the latest when this fires.
     hidden_timer: Option<Alarm>,
     hidden_pending: bool,
+    /// The layout the windows nobody sees were told last ([`Ri3::configure_hidden`]): those it hides have its place and
+    /// state, unless `hidden_stale`.
+    hidden_told: Rc<Snapshot>,
+    /// A window `hidden_told` hides was told something else since: it had the focus or a size in a layout that was not
+    /// shown on its own (one that showed it, laid out anew while it was being shown), or it came back after a restart
+    /// into the place it had.
+    hidden_stale: bool,
     /// Starts the queued layout once the windows had their time to draw the one before, see [`Ri3::paced_until`].
     pace_timer: Option<Alarm>,
     /// When the layout in flight started.
@@ -282,6 +289,8 @@ impl Layouts {
             shown: Rc::default(),
             hidden_timer: Alarm::new(loop_handle, Ri3::configure_hidden_now),
             hidden_pending: false,
+            hidden_told: Rc::default(),
+            hidden_stale: false,
             pace_timer: Alarm::new(loop_handle, Ri3::start_layouts),
             started: Instant::now(),
             waited_drew: HashMap::new(),
@@ -327,6 +336,12 @@ impl Layouts {
     /// have not drawn their answer yet, see [`Answers::owed`].
     pub fn answers_owed(&self, output: Option<&str>, now: Instant) -> bool {
         self.answers.owed(output, now)
+    }
+
+    /// A window came back after a restart into the place the layout has for it, without being told it: if nobody sees
+    /// it, the next layout shown tells it.
+    pub fn window_back(&mut self) {
+        self.hidden_stale = true;
     }
 }
 
@@ -450,6 +465,7 @@ impl Ri3 {
             self.sync_xdg_sessions();
         } else if !self.layouts.transactions.is_in_flight() {
             // Nothing moved, but an X11 client may have changed its own geometry: put it back.
+            let layout = self.layouts.transactions.latest().clone();
             self.configure_windows(&layout, &layout, Instant::now());
             self.configure_hidden(&layout);
         }
@@ -982,7 +998,6 @@ impl Ri3 {
                 self.layouts.layout_outputs.push(output.name.clone());
             }
         }
-        let hidden_unchanged = hidden_unchanged(&self.layouts.shown, &layout);
         self.layouts.shown = layout.clone();
         // Back to front, floating windows above the tiling ones of every output.
         let mut shown = std::mem::take(&mut self.layouts.shown_scratch);
@@ -1049,10 +1064,13 @@ impl Ri3 {
         if layout.outputs.iter().any(|o| o.items.iter().any(wants_icons)) {
             self.icons.start(&self.loop_handle);
         }
-        // The windows nobody sees were told the layout before (unless that is still to come): one that changes nothing for
+        // The windows nobody sees were told a layout before (unless that is still to come): one that changes nothing for
         // them (a new focus among the visible ones) has nothing to tell them, and going through them (each window's state
-        // and its workspace) cost a change of focus with 45 windows elsewhere a twentieth of its work.
-        if self.layouts.hidden_pending || !hidden_unchanged {
+        // and its workspace) cost a change of focus with 45 windows elsewhere a twentieth of its work. What they were
+        // told last counts, not the layout shown before: a layout that is laid out anew while it is being shown
+        // (`finish_layout`) is never shown on its own, and what it told its windows would otherwise stay with them.
+        let layouts = &self.layouts;
+        if layouts.hidden_pending || layouts.hidden_stale || !hidden_unchanged(&layouts.hidden_told, &layout) {
             self.configure_hidden_soon();
         } else {
             #[cfg(debug_assertions)]
@@ -1102,7 +1120,9 @@ impl Ri3 {
 
     /// Tells Wayland windows that nobody sees right now (background tabs, other workspaces) their new size and state
     /// once the visible layout is shown, so they never compete with visible windows on the same client thread.
-    fn configure_hidden(&mut self, layout: &Snapshot) {
+    fn configure_hidden(&mut self, layout: &Rc<Snapshot>) {
+        self.layouts.hidden_told = layout.clone();
+        self.layouts.hidden_stale = false;
         let (mut woken, mut background) = (Vec::new(), Vec::new());
         for p in &layout.windows {
             if layout.is_seen(p) {
@@ -1205,6 +1225,11 @@ impl Ri3 {
                     }
                     continue;
                 };
+                // Seen now, it was told something that the windows nobody sees were not, see `Layouts::hidden_stale`.
+                let told = &self.layouts.hidden_told;
+                if told.placement(p.window).is_some_and(|old| !told.is_seen(old)) {
+                    self.layouts.hidden_stale = true;
+                }
                 let content = self.windows.has_content(p.window);
                 let size_changed = !self.windows.is_unborn(p) && !(content && has_drawn(&window, toplevel, p));
                 (u32::from(serial), focus, size_changed)
@@ -1530,8 +1555,8 @@ fn place_toplevel(state: &mut ToplevelState, p: &Placement) {
     }
 }
 
-/// Whether `layout` tells the windows nobody sees nothing that `previous`, the layout on screen before, did not: each of
-/// them was hidden there as well, in the same place and state. The windows are mostly in the same order in both.
+/// Whether `layout` tells the windows nobody sees nothing that `previous`, the layout they were told last, did not: each
+/// of them was hidden there as well, in the same place and state. The windows are mostly in the same order in both.
 fn hidden_unchanged(previous: &Snapshot, layout: &Snapshot) -> bool {
     layout.windows.iter().enumerate().all(|(i, p)| {
         layout.is_seen(p) || {
