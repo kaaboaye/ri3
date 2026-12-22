@@ -15,7 +15,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | what | where | notes |
 | --- | --- | --- |
 | On a monitor, a switch of tab or workspace or a focus change often takes two refreshes (VM 60 Hz: finished after 28–29 ms, p95 44): one slow frame (a resize, 6–11 ms with the CPU) makes `pace.rs` keep the largest of the last 8 as reserve, so ri3 stops waiting for the windows' new focus 8 ms before it has to | now (Opus reviews Neon's) | measured 2026-12-21 (`monitor.sh` timings); on a GPU frames are quicker, but one slow frame does the same |
-| A debug check of ri3 panicked once in e2e `agent-mcp` (GPU, heavy load): "a hidden window was not told its place" (`ee3603a`, windows nobody sees told a layout only when it changes something for them); in release builds such a window may miss a configure | now (Opus) | |
 | Titles are drawn again with Pango and Cairo whenever a window's width changes, also when the text fits before and after (`text.rs`): 1–2 M instructions of `fast/resize` (10.5 M, budget 4) | now (Neon) | |
 | xterm through Xwayland finishes a resize after 8.7 ms (i3 4.2): ri3 holds a non-sync X11 window's commits up to 5 ms so Xwayland does not show it half-drawn, xterm needs about 3 | now (Neon) | a hold that learns each window's time; XDamage instead of the fixed hold was measured before: no gain |
 
@@ -48,6 +47,9 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
+- `configure_hidden_now`, run for a deferred `hidden_pending` while a transaction is in flight, may tell a window that
+  this layout is about to show its old hidden state (no focus, the old size); likelier under load. Older than
+  2026-12-22's fix of what windows nobody sees are told; found by reading.
 - A consumer that pauses a screen cast and resumes it without a new size (OBS hides and shows a source) can get every
   frame one cycle late: a frame queued just as it paused waits in the stream's io, and ri3 clears that only when new
   buffers come (`forget_unsent_frame`). Not reproduced; from PipeWire 1.6's code (2026-12-22).
@@ -171,6 +173,15 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-22 Windows nobody sees are compared with what they were told last, not with the layout shown before (fix of
+  ee3603a; debug builds stopped on its check in `agent-mcp` under load). A layout that `finish_layout` lays out anew
+  while showing it (a floating window that drew another size, a window that left) is never shown on its own, and a
+  window on another workspace it gave the focus or a size kept that (release: it went on thinking it had the focus;
+  keys never went to it). The same for a window that came back after a restart while a layout was in flight (no size
+  at all) and for a queued layout told at once (`immediate_resize`). A hidden window taking itself off the screen while
+  its commit waits (GPU, commit-timing, fifo) is told nothing, as before; the debug check no longer stops there. A
+  change of focus by the pointer with 45 windows elsewhere costs what it did (321.0 k → 321.4 k instructions; 383.4 k
+  without skipping). New e2e `hidden-windows` (fails on main). By Opus.
 - 2026-12-22 A layout that resizes several windows no longer waits after the last one drew while ri3 uploads all their
   shm buffers: where the GPU draws, each window but the last has its new size uploaded as ri3 holds its commit back and
   gets the buffer back at once (smithay `release_pending_shm_buffer` now takes surfaces that show a buffer of another
