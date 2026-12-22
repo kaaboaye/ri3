@@ -1304,7 +1304,8 @@ impl Ri3 {
     /// Opens the input devices `ri3-session` kept, in a thread of their own: libinput reads its quirks and has every
     /// device opened through ri3-session (some take it a while), which the apps need not wait for after a restart. What
     /// is typed meanwhile waits in the devices and is handled once they are open and the desktop is back (see
-    /// `crate::handover`). Should the thread fail, they are opened here.
+    /// `crate::handover`). Having handed them over, the thread closes what ri3 read them through before libinput did
+    /// (see [`close_spare_devices`]). Should the thread fail, they are opened here.
     pub fn start_input(&mut self) -> Result<(), BoxError> {
         let Backend::Udev(udev) = &mut self.backend else { return Ok(()) };
         let Some(kept) = udev.session.kept().cloned() else { return Ok(()) };
@@ -1322,8 +1323,9 @@ impl Ri3 {
         udev.opening_input = true;
         udev.paused_while_opening = false;
         let thread = std::thread::Builder::new().name("ri3-input".into()).spawn(move || {
-            let opened = open_input(kept, &seat);
+            let (opened, spare) = open_input(kept.clone(), &seat).unzip();
             let _ = done.send(opened);
+            close_spare_devices(&kept, spare.unwrap_or_default());
         });
         if thread.is_err() {
             self.loop_handle.remove(token);
@@ -1360,8 +1362,12 @@ impl Ri3 {
     fn open_input_here(&mut self) -> Result<(), BoxError> {
         let Backend::Udev(udev) = &mut self.backend else { return Ok(()) };
         let Some(kept) = udev.session.kept().cloned() else { return Ok(()) };
-        let opened = open_input(kept, &udev.session.seat()).ok_or("libinput could not use the seat")?;
-        self.use_input(opened)
+        let (opened, spare) = open_input(kept.clone(), &udev.session.seat()).ok_or("libinput could not use the seat")?;
+        let used = self.use_input(opened);
+        // Not here: closing them can take a second.
+        let closing = std::thread::Builder::new().name("ri3-input".into());
+        let _ = closing.spawn(move || close_spare_devices(&kept, spare));
+        used
     }
 
     /// Takes over what [`open_input`] opened: tells about each device, watches them from now on.
@@ -2325,18 +2331,16 @@ struct OpenedInput {
 // interface is reference counted without atomics), and the thread that made them keeps none.
 unsafe impl Send for OpenedInput {}
 
-/// Opens the input devices `ri3-session` kept for `seat`.
-fn open_input(kept: std::sync::Arc<super::seat::KeptSeat>, seat: &str) -> Option<OpenedInput> {
+/// Opens the input devices `ri3-session` kept for `seat`. Also returns ri3's own descriptors of them, to be closed by
+/// [`close_spare_devices`].
+fn open_input(kept: std::sync::Arc<super::seat::KeptSeat>, seat: &str) -> Option<(OpenedInput, Vec<OwnedFd>)> {
     let started = Instant::now();
     let mut libinput = Libinput::new_with_udev::<LibinputSessionInterface<Seat>>(Seat::Kept(kept.clone()).into());
     if libinput.udev_assign_seat(seat).is_err() {
         tracing::error!(seat, "libinput could not use the seat");
         return None;
     }
-    if started.elapsed() > Duration::from_millis(100) {
-        tracing::info!(after = ?started.elapsed(), "the input devices are open");
-    }
-    kept.missed().look_again();
+    let spare = kept.missed().look_again();
     // Only devices so far: everything else comes once libinput reads the devices (`Libinput::dispatch`).
     let devices = (&mut libinput)
         .filter_map(|event| match event {
@@ -2346,7 +2350,32 @@ fn open_input(kept: std::sync::Arc<super::seat::KeptSeat>, seat: &str) -> Option
             _ => None,
         })
         .collect();
-    Some(OpenedInput { libinput, devices })
+    // All the time until the event loop can have them.
+    if started.elapsed() > crate::stall::LONG {
+        tracing::info!(after = ?started.elapsed(), "the input devices are open");
+    }
+    Some((OpenedInput { libinput, devices }, spare))
+}
+
+/// Closes ri3's own descriptors of the input devices, through which it read what they had to say before libinput had
+/// them (`MissedInput`). For the devices libinput leaves alone (a sound card's jacks, the PC speaker: 15 of the 26 on the
+/// developer's desktop, which libinput opens and closes again) they are the last ones open, and the last close of an
+/// input device waits for the kernel to make sure that nobody reads it anymore: two RCU grace periods, 30 to 70 ms each
+/// on that desktop, 4 to 7 in the VM. Closed before the devices went to the event loop, as they were, they held up the
+/// input after every restart there for 0.8 to 1.5 s. Now it is done after that, and only once ri3-session has handled
+/// ri3's closing of those devices (it answered a question asked after it): otherwise ri3-session's descriptor might be
+/// the last, and ri3-session would wait in its place, passing nothing on to the apps.
+fn close_spare_devices(kept: &super::seat::KeptSeat, spare: Vec<OwnedFd>) {
+    if spare.is_empty() {
+        return;
+    }
+    let started = Instant::now();
+    kept.heard_so_far();
+    let count = spare.len();
+    drop(spare);
+    if started.elapsed() > crate::stall::LONG {
+        tracing::info!(count, after = ?started.elapsed(), "closed what ri3 read the input devices through");
+    }
 }
 
 /// Has the event loop handle what the input devices say.

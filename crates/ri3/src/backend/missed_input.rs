@@ -144,20 +144,27 @@ impl MissedInput {
         }
     }
 
-    /// Finds keys that went down while libinput opened the devices. From now on libinput tells about new ones.
-    pub fn look_again(&mut self) {
+    /// Finds keys that went down while libinput opened the devices. From now on libinput tells about new ones. Returns
+    /// ri3's own descriptors of the devices, which have done their job: closing them can take long (see
+    /// `crate::backend::udev::close_spare_devices`).
+    #[must_use]
+    pub fn look_again(&mut self) -> Vec<OwnedFd> {
         let at = Duration::from(Clock::<Monotonic>::new().now()).as_micros() as u64;
+        let mut spare = Vec::new();
         for (name, device, before) in std::mem::take(&mut self.opened) {
             // Events that wait now are libinput's, and looking would lose them.
-            let Some(now) = (!has_unread(&device)).then(|| keys_down(&device)).flatten() else { continue };
-            let new = (0..KEYS_END).chain(MOUSE_BUTTONS).filter(|key| is_down(&now, *key) && !is_down(&before, *key));
-            for key in new {
-                self.events.push(Event { at, device: name.clone(), kind: EV_KEY, code: key, value: 1 });
-                if MODIFIERS.contains(&key) {
-                    self.hold(&name, &device, key);
+            if let Some(now) = (!has_unread(&device)).then(|| keys_down(&device)).flatten() {
+                let new = (0..KEYS_END).chain(MOUSE_BUTTONS).filter(|key| is_down(&now, *key) && !is_down(&before, *key));
+                for key in new {
+                    self.events.push(Event { at, device: name.clone(), kind: EV_KEY, code: key, value: 1 });
+                    if MODIFIERS.contains(&key) {
+                        self.hold(&name, &device, key);
+                    }
                 }
             }
+            spare.push(device);
         }
+        spare
     }
 
     /// All events in their order, and the modifiers that are still down. Every key and button goes up again, except for
@@ -304,5 +311,18 @@ mod tests {
         assert_eq!(finish(vec![], &[SHIFT]), [(SHIFT, 1)], "nothing else happened");
         // Released between the last event and the look at the device.
         assert_eq!(finish(vec![key(1, SHIFT, 1), key(2, 30, 1)], &[]), [(SHIFT, 1), (30, 1), (30, 0), (SHIFT, 0)]);
+    }
+
+    /// The last close of an input device can take long, so the one who opened the devices does it, when it suits.
+    #[test]
+    fn a_second_look_leaves_closing_to_the_caller() {
+        let device = || -> OwnedFd { std::fs::File::open("/dev/null").unwrap().into() };
+        let opened = (0..3).map(|n| (format!("event{n}"), device(), [0; 96])).collect();
+        let mut missed = MissedInput { events: Vec::new(), held: Vec::new(), opened };
+        let spare = missed.look_again();
+        assert_eq!(spare.len(), 3);
+        assert!(missed.opened.is_empty());
+        // Still open: a character device that tells no keys.
+        assert!(spare.iter().all(|fd| fcntl_getfl(fd).is_ok()));
     }
 }

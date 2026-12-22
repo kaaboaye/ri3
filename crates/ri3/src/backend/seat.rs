@@ -212,6 +212,12 @@ impl KeptSeat {
         Ok(device)
     }
 
+    /// Returns once the keeper has handled everything this ri3 said before: asks something without an effect, the seat's
+    /// state (answered alike by the ri3-session of every version).
+    pub fn heard_so_far(&self) {
+        let _ = self.ask(&ToSeat::Take);
+    }
+
     pub fn missed(&self) -> std::sync::MutexGuard<'_, MissedInput> {
         self.missed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
