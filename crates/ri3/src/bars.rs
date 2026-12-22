@@ -20,6 +20,7 @@ use ri3_config::config::{BarColorClass, BarConfig, BarHiddenState, BarMode, BarP
 use ri3_ipc::{EventType, reply};
 use serde::{Deserialize, Serialize};
 use smithay::input::keyboard::ModifiersState;
+use smithay::reexports::calloop::channel;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, Mode, PostAction};
@@ -106,6 +107,36 @@ fn command_line(pid: Pid) -> String {
 fn is_ri3_bar(pid: Pid) -> bool {
     std::fs::read_to_string(format!("/proc/{}/comm", pid.as_raw_nonzero())).is_ok_and(|name| name.trim() == "i3bar")
         || command_line(pid).contains("ri3-bar")
+}
+
+/// The running ri3-bars of the ri3 with this IPC socket, but `ended` ones. Goes through every process: 6 to 20 ms with
+/// the developer's 600, over 100 ms while agents' tests run (reading a command line waits for that process's memory map,
+/// up to 48 ms each was seen), 2 ms in the VM. A thread of its own does it, so that the event loop goes on meanwhile,
+/// and when it takes long, the log says which processes held it up.
+fn running_bars(socket: &str, ended: &[Pid]) -> Vec<Pid> {
+    let started = Instant::now();
+    let processes = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    let pids = processes.filter_map(|entry| Pid::from_raw(entry.file_name().to_str()?.parse().ok()?));
+    let (mut found, mut count, mut slowest) = (Vec::new(), 0, Vec::<(Duration, Pid)>::new());
+    for pid in pids {
+        let looked = Instant::now();
+        // Not `ri3-bar.config` in an editor: the socket is in no other command line.
+        if is_ri3_bar(pid) && command_line(pid).contains(socket) && !ended.contains(&pid) {
+            found.push(pid);
+        }
+        count += 1;
+        slowest.push((looked.elapsed(), pid));
+        slowest.sort_unstable_by_key(|(took, _)| std::cmp::Reverse(*took));
+        slowest.truncate(3);
+    }
+    let took = started.elapsed();
+    if took > crate::stall::LONG {
+        let name = |pid: Pid| std::fs::read_to_string(format!("/proc/{}/comm", pid.as_raw_nonzero())).unwrap_or_default();
+        let slowest: Vec<String> =
+            slowest.iter().map(|(took, pid)| format!("{} {} {took:.1?}", pid.as_raw_nonzero(), name(*pid).trim())).collect();
+        tracing::info!(?took, processes = count, slowest = %slowest.join(", "), "looking for stray bars took long");
+    }
+    found
 }
 
 /// Whether a process runs this version of ri3-bar, which waits for the next ri3. Other bars end with ri3.
@@ -297,7 +328,7 @@ impl Ri3 {
         }
         let strays: Vec<Pid> = inherited.iter().filter_map(|bar| Pid::from_raw(bar.pid)).collect();
         // The previous ri3 saved its bars as it left, so there are none it did not know of. Looking for them goes through
-        // every process (17 ms with 600 of them), which waits until the desktop is back.
+        // every process (see `running_bars`), which waits until the desktop is back.
         let planned = self.keeper.as_ref().is_some_and(|k| k.waits);
         if planned && self.handover.is_some() && !spawned && strays.is_empty() {
             self.bars.unknown_unchecked = true;
@@ -307,22 +338,55 @@ impl Ri3 {
     }
 
     /// Ends bars of this ri3's socket that it does not run, and saves the ones it does.
-    fn end_stray_bars(&mut self, mut strays: Vec<Pid>) {
+    fn end_stray_bars(&mut self, strays: Vec<Pid>) {
+        for pid in &strays {
+            let _ = kill_process_group(*pid, Signal::TERM);
+        }
         if self.keeper.is_some() {
             // After several crashes ri3 starts without knowing anything, and a ri3 that crashed right after starting a bar
             // may not have saved it.
-            let unknown: Vec<Pid> = self.unknown_bars().into_iter().filter(|pid| !strays.contains(pid)).collect();
-            strays.extend(unknown);
-        }
-        for pid in strays {
-            let _ = kill_process_group(pid, Signal::TERM);
+            self.look_for_unknown_bars(strays);
         }
         // So the next ri3 knows about them in any case.
         self.save();
     }
 
+    /// Ends the running ri3-bars of this ri3's socket that it does not know of, but `ended` ones, once a thread of their
+    /// own found them (see [`running_bars`]).
+    fn look_for_unknown_bars(&mut self, ended: Vec<Pid>) {
+        let socket = self.ipc_socket.display().to_string();
+        let (found, bars) = channel::channel();
+        let inserted = self.loop_handle.insert_source(bars, |event, _, state| {
+            if let channel::Event::Msg(bars) = event {
+                state.end_unknown_bars(bars);
+            }
+        });
+        let Ok(token) = inserted else { return self.end_unknown_bars(running_bars(&socket, &ended)) };
+        let looking = std::thread::Builder::new().name("ri3-bars".into());
+        let (socket_there, ended_there) = (socket.clone(), ended.clone());
+        if looking.spawn(move || drop(found.send(running_bars(&socket_there, &ended_there)))).is_err() {
+            self.loop_handle.remove(token);
+            self.end_unknown_bars(running_bars(&socket, &ended));
+        }
+    }
+
+    /// Ends the bars [`running_bars`] found, unless this ri3 started or took them over meanwhile.
+    fn end_unknown_bars(&mut self, bars: Vec<Pid>) {
+        let socket = self.ipc_socket.display().to_string();
+        for pid in bars {
+            let known = self.bars.processes.iter().any(|bar| bar.pid == pid);
+            // A process number that came free and was taken again is no bar of this ri3.
+            if known || !is_ri3_bar(pid) || !command_line(pid).contains(&socket) {
+                continue;
+            }
+            tracing::info!(pid = pid.as_raw_nonzero().get(), "ending a bar of this ri3 that it does not know of");
+            let _ = kill_process_group(pid, Signal::TERM);
+        }
+    }
+
     /// After a restart, once the desktop is back: see [`Ri3::start_bars`].
     pub fn look_for_stray_bars(&mut self) {
+        let _step = crate::stall::step("looking for stray bars");
         if std::mem::take(&mut self.bars.unknown_unchecked) {
             self.end_stray_bars(Vec::new());
         }
@@ -399,17 +463,6 @@ impl Ri3 {
         self.spawn_bar(&bar, &program);
         // So the next ri3 knows about it.
         self.save();
-    }
-
-    /// Running ri3-bars for this ri3 that it did not start.
-    fn unknown_bars(&self) -> Vec<Pid> {
-        let socket = self.ipc_socket.display().to_string();
-        let processes = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-        let pids = processes.filter_map(|entry| Pid::from_raw(entry.file_name().to_str()?.parse().ok()?));
-        // Not `ri3-bar.config` in an editor: the socket is in no other command line.
-        let is_ours = |pid: &Pid| command_line(*pid).contains(&socket);
-        let known = |pid: &Pid| self.bars.processes.iter().any(|bar| bar.pid == *pid);
-        pids.filter(|pid| is_ri3_bar(*pid) && is_ours(pid) && !known(pid)).collect()
     }
 
     /// Before a restart: stops the bars that would end with ri3 anyway.
@@ -581,5 +634,25 @@ mod tests {
         });
         assert_eq!(probes, 2);
         assert_eq!(saved.iter().map(|b| b.pid).collect::<Vec<_>>(), vec![10]);
+    }
+
+    #[test]
+    fn running_bars_are_found_by_their_socket() {
+        let socket = format!("/tmp/ri3-test-{}/ipc-socket", std::process::id());
+        // A process whose command line looks like a bar's, as a crashed ri3 may have left one.
+        let mut bar = std::process::Command::new("sleep")
+            .arg0(format!("ri3-bar --bar_id=bar-0 --socket={socket}"))
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_child(&bar);
+        let found = running_bars(&socket, &[]);
+        let not_ended = running_bars(&socket, &[pid]);
+        let other = running_bars("/tmp/another-ri3/ipc-socket", &[]);
+        let _ = bar.kill();
+        let _ = bar.wait();
+        assert_eq!(found, vec![pid]);
+        assert!(not_ended.is_empty());
+        assert!(!other.contains(&pid));
     }
 }

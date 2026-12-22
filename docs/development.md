@@ -93,8 +93,10 @@ To keep monitors from blanking for 1–2 seconds during a restart, `ri3-session`
 What holds the desktop up shows in ri3's log, at any time and not only at a restart: a turn of the event loop that took
 over 100 ms (`a turn of the event loop took long`, with the step it spent most of that in: Wayland clients, X11 events,
 a message from ri3-session, the handover, drawing, …), a wait for Xwayland on one of ri3's own connections that long
-(`waited long for Xwayland`, with what it asked), and the same of ri3-session (`ri3-session: waited … for Xwayland`).
-It costs a reading of the clock where a step begins and ends (`crate::stall`).
+(`waited long for Xwayland`, with what it asked), the same of ri3-session (`ri3-session: waited … for Xwayland`), and a
+look through every process for bars of this ri3 it does not know of that took long (`looking for stray bars took long`,
+with the processes that held it up; a thread of its own does that, after a restart once the desktop is back). It costs a reading of the clock where a step begins
+and ends (`crate::stall`).
 
 ri3 gives a client its shared memory buffer back once it has a copy (see above), so the buffer `ri3-session` replays to
 the new `ri3` is one the client may be drawing into again. Mostly the new `ri3` shows a window only once it has redrawn
