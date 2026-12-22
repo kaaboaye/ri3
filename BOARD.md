@@ -17,7 +17,6 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 | A layout that resizes several windows shows 1–2 ms after the last of them drew, on every kind of app: their held buffers are all copied only then (`finish_layout`), not while ri3 waits for the slowest (`hold_for_layout` copies early only a new window's first picture) | now (Opus reviews Neon's) | measured 2026-12-21 (`latency.py --details`: `shown` minus the last `drew`) |
 | On a monitor, a switch of tab or workspace or a focus change often takes two refreshes (VM 60 Hz: finished after 28–29 ms, p95 44): one slow frame (a resize, 6–11 ms with the CPU) makes `pace.rs` keep the largest of the last 8 as reserve, so ri3 stops waiting for the windows' new focus 8 ms before it has to | now (Neon) | measured 2026-12-21 (`monitor.sh` timings); on a GPU frames are quicker, but one slow frame does the same |
 | `floating enable` changes the layout twice: the window's answer (a terminal rounding its size to whole characters) makes a second layout right after the first (`window_drew`), 2–3.6 ms more, gtk3-demo's float finished 12.7 ms vs 8.1 on i3 | now (Opus reviews Neon's) | measured 2026-12-21 (`--details`: `changes=2`) |
-| e2e `screencast` on the GPU: the test client could not import a frame after the stream got a new size (`EGLImageCreationFailed`, 1276x696, AMD modifier) and aborted, and the scenario ended without failing (only `panics:` in the summary); seen twice in full runs | now (Opus, second round) | could be ri3's buffers after renegotiation, which real apps sharing a window would get too |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -172,6 +171,17 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+- 2026-12-22 e2e `screencast` on the GPU no longer passes when its client dies. The panic seen twice
+  (`EGLImageCreationFailed` at 1276x696) was the test client importing a buffer ri3 marks corrupted when it could not
+  draw a frame (offset and stride 0); one such buffer forced at that size gives exactly that panic. Chromium and OBS
+  skip those, and now the client does too; a frame it cannot read ends it with `error …` and its data blocks, a panic
+  in a PipeWire callback is reported instead of aborting, and it frees each frame's GPU memory. The scenario fails at
+  once with the client's error, and when ri3's log has cast frames it could not draw or allocate; run-all.sh records
+  how a portal scenario ended (124: timeout). Found on the way, in ri3: a frame drawn just before the stream took a new
+  size went into the new buffer at the same address (PipeWire reuses them) with the old stride, which PipeWire ≥ 1.4.8
+  refused; buffers now have serials and such frames are dropped, and a buffer without memory is sent marked corrupted.
+  Not the driver (every width 1–1400 at that modifier imports). What made ri3 give a frame back in the two failed runs
+  is unknown; the scenario now says it. By Opus.
 - 2026-12-22 A small change of the picture (a key typed, a clock, a cursor) no longer costs ri3 the same work for every
   window on the monitor: per frame (`frame_cost.sh --small`, headless-gpu) alone 135 k → 120 k instructions, among 5
   windows 242 k → 170 k, among 10 396 k → 229 k, a video frame 217 k → 196 k. smithay's damage tracker takes the frame
