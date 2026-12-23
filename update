@@ -7,6 +7,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 ./dev cargo build --release --workspace --bins </dev/null
+# The ri3-dev image can be newer than this system. dist/ then stays as it is: what is in there has to start at the next
+# login, too.
+missing=$(cd target/release && ldd ri3 ri3-session ri3-bar ri3-nagbar ri3-msg ri3-compat ri3-agent | grep 'not found' || true)
+if [[ -n "${missing}" ]]; then
+    echo "dist/ is unchanged. Missing on this system (update it, or build with an older ri3-dev image):"$'\n'"${missing}" >&2
+    exit 1
+fi
 mkdir -p dist
 changed=()
 for name in ri3 ri3-session ri3-bar ri3-nagbar ri3-msg ri3-compat ri3-agent; do
@@ -18,8 +25,6 @@ for name in ri3 ri3-session ri3-bar ri3-nagbar ri3-msg ri3-compat ri3-agent; do
     fi
 done
 echo "dist/: ${changed[*]:-nothing} changed"
-missing=$(ldd dist/ri3 | grep 'not found' || true)
-[[ -z "${missing}" ]] || echo "Missing on this system:"$'\n'"${missing}"
 
 [[ "${1:-}" == "--no-restart" || ${#changed[@]} -eq 0 ]] && exit
 for pid in $(pgrep -u "$(id -u)" -x ri3-session || true); do
