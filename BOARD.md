@@ -14,9 +14,7 @@ i3 is the floor, not the target: each action costs what it has to, better than i
 
 | what | where | notes |
 | --- | --- | --- |
-| At every start smithay's X11 window manager takes `_XSETTINGS_S0` from xsettingsd when xsettingsd had it first, and xsettingsd exits ("took a selection from us"): every other restart, GTK apps on X11 lose its settings | now (Opus) | found 2026-12-22 while following a restart |
-| A new input device (VM scenario `tablet`) holds the event loop for 124–233 ms inside smithay's libinput handling (`a turn of the event loop took long`): the whole desktop stands still when a mouse, keyboard or headset is plugged in | now (Neon) | |
-| A resize costs ri3 10.3 M instructions with the CPU renderer, 8 M with the GPU (budget 4): pixman copying and drawing the shm buffers about half, page faults of the apps' new shm pools and their unmapping, the keeper's kernel time (a quarter with the GPU), the whole state written as JSON after every command | now (two Opus review Neon's) | Neon: 10.4 → 5.4 M with the processor, 8.7 → 5.9 M with the GPU (shm pools read with pread instead of mapped, a 32 MiB PBO ring, the keeper lets go of ended pools, a shorter saved state) |
+| nothing | | |
 
 tests/visual records every frame ri3 draws and finds flashes, flicker, half-drawn and stretched frames: nothing about
 speed is merged before its recording was looked at. Rule for all of them: what only makes the headless benchmark quicker does not count. The measure is
@@ -34,7 +32,7 @@ tell the developer what to try, remove the worktree.
    monitor with vblank (the VM: vkms 60 Hz, no tearing) its finished picture came 5 ms later on average (the picture in
    between takes a refresh and the processor), so it is not the default: it needs the real GPU with tearing to decide.
    The finished picture of resizes is 7–12 ms (i3 4–8): the Wayland apps draw their new size in that time (foot 5–6 ms,
-   GTK 6–11 ms; xterm under i3 redraws in the X server in about 3), ri3's own part is 1–2 ms (in Now). xterm through
+   GTK 6–11 ms; xterm under i3 redraws in the X server in about 3), ri3's own part is 1–2 ms. xterm through
    Xwayland: as quick as i3 with the GPU (4.1 ms), 9 ms with the processor, where Xwayland resizes and copies it
    itself in 3–5 ms. Quicker than i3 by now: finished picture of tab and workspace switches, xfce4-terminal. GTK on X11
    draws a new focus in 4–15 ms, which is GTK and XRender, not ri3 (measured). XDamage instead of the fixed hold of at
@@ -142,10 +140,16 @@ tell the developer what to try, remove the worktree.
 
 ## Decided
 
+- 2026-12-23 With the developer: no more hunting for speed for its own sake. ri3 works on what the developer notices and
+  on what the hourly and nightly checks find. Left out, both written and tested by Neon but not worth their size:
+  a resize for fewer instructions (10.4 → 5.4 M with the processor, 8.7 → 5.9 M with the GPU; i3 takes 30 M, and nothing
+  was shown sooner; it read shared memory with `pread`, with a 32 MiB upload buffer), and input devices opened and closed
+  in a thread for good: only a drawing tablet stops ri3 for long when plugged in (100–200 ms, libwacom reads its whole
+  database each time), a touchpad for 1–5 ms.
 - 2026-12-21 Decided by the lead: a forged `XdndFinished` after a drop onto an X11 window stays possible. X11 does not
   say who sent a client message, so any X11 app can end such a drop early (with a "move", the Wayland source may then
   delete what was dragged before the copy is done); any X11 app can already read the others' keys and windows, which is
-  worse. Xwayland's own memory is Xwayland's (not fuzzed by ri3). The security scan and the bug hunts are in Done.
+  worse. Xwayland's own memory is Xwayland's (not fuzzed by ri3). 
 - 2026-12-20 Decided by the lead, as the developer asked not to be asked: no more MCP rounds with GPT Astra (her findings
   were real, but each round added less and the tool descriptions cost every agent ~10k tokens); the MCP gets fixes from
   real use. Not done: a line about ri3 in the developer's private agent instructions, `kvm.enable_pmu=1` on the host
@@ -175,6 +179,13 @@ tell the developer what to try, remove the worktree.
 
 ## Done lately
 
+Older entries: `git log -p BOARD.md`.
+
+- 2026-12-23 xsettingsd (theme and fonts of X11 GTK apps) lives on when ri3 restarts: smithay's X11 window manager took
+  its selection at every start, and xsettingsd ends when it loses it. ri3 is no XSETTINGS manager any more, as i3 is
+  none. Checked with the real xsettingsd over two restarts and a crash (e2e `restart`).
+- 2026-12-23 Under ri3-session ri3 keeps no descriptor of an input device that was plugged in later, or opened again
+  after a switch of the console (VM `tablet`).
 - 2026-12-22 A title cut off with `…` keeps its picture while its bar's width changes and pango keeps the same glyphs
   (a container of tabs that is resized): five tabs with long titles narrowed by 240 px and back, headless-gpu,
   instructions of ri3 322 → 271 M and 283 → 220 M in 4 px steps, 1055 → 982 M in 1 px steps; ri3's memory after five
@@ -457,337 +468,3 @@ tell the developer what to try, remove the worktree.
   needed. New suite baseline; --profile also samples ri3-session. Works with the ri3-session of the last login and the
   other way round (e2e restart-windows-old, and the restart scenarios with RI3_PROGRAM set to main's ri3). The
   ri3-session part takes effect at the next login.
-- 2026-12-20 Dragging and the mouse: a floating window dragged with the mouse is laid out once per picture instead of
-  at every mouse event, and the window under it no longer gets an enter and a leave at every event (i3 grabs the
-  pointer meanwhile); one resized with the mouse waits for the size before. The tree looks containers up without
-  SipHash and no longer searches it for fullscreen windows per window and per mouse event (a layout of 50 windows 530 →
-  15 µs). In the VM, paired with main: drag-floating ri3's own work 140 → 46 ms/s, the terminal's 43 → 1, wakeups 4150
-  → 1140; pointer-terminal 87 → 77 (Xorg 76), pointer-desktop 53 → 35. smithay upgrades only the focused client's
-  pointers at each motion. ri3-bar draws into the buffer it had (idle 2.2 → 2.0 wakeups a second). llvmpipe's time
-  during a drag went up in the VM, but already with the commit that only made look-ups cheaper: not more work (see
-  tests/perf/README.md). The first step of a drag was drawn up to a frame late because its layout was put off: fixed,
-  found with the new drag and resize of `tests/visual/record.py --mouse`.
-- 2026-12-20 Layouts waiting for windows: X11 apps that announce `_NET_WM_SYNC_REQUEST` and never answer no longer
-  stay at their old size for half a second at every resize: after one missed answer they are asked but not waited for
-  until they answer again (smithay fork; e2e `x11-sync`: 502 → 4–7 ms). A window a layout waits for that draws without
-  pause and answers late (video, a game) draws two pictures at once, then at its monitor's pace until shortly before it
-  was last ready, so its answer comes as soon as before: for a client 20 ms late, pictures per answer 82 → 22, CPU over
-  40 resizes client 291 → 140 ms, ri3 1195 → 645 ms (e2e `waited-frames`). e2e `fences`' flake was the test's twice
-  (a hold that outlasted 2 s on a busy machine, `hold` reaching the client after the resize). Resizing next to xterm
-  is 8.8 ms (p95 9.9) now; the 38 ms predated holding xterm's commits. Perf suite: 0 problems.
-- 2026-12-20 X11 drags and clipboard against buggy and hostile apps (GPT-6 Sol): an X11 owner that never sent the last
-  INCR chunk kept a Wayland app's paste open for good, an X11 reader that never took its data kept the Wayland writer
-  open; both now close after 5 s without progress on either side (as wlroots), and the timer goes with the transfer, so
-  a paste wakes nothing later. Forged `XdndEnter/Position/Leave/Drop` from another window or not at the drag's target
-  are ignored, `XdndTypeList` is read up to 256 types. Regressions in `tests/fuzz/x11_transfers.py` and e2e `drag`.
-- 2026-12-20 The agent at a window with a typed secret: `wait_for_window`, `expect_focus` and a batch's `if: window` find
-  it by its title as soon as its page is gone, as `windows` shows it (it timed out after a login); a title that may hold
-  the secret never matches, not even by how long the wait took. A picture needs no new look at the pages while nothing
-  was drawn and the guards and the focus are the same (debug: 27 → 13 ms after a login, 51 → 40 ms while covered).
-  "went away with its app" names the window as the tree does. e2e `agent`'s flake was ri3's: an input action's events
-  went to the apps only at the end of the loop's turn, after its reply; now before it (a test forcing the order failed
-  4 of 4 times before).
-- 2026-12-20 Checked again from Later: the accessibility bus after logging in to X first, then to ri3, is the session's
-  own (fixed 2026-12-18; the VM scenario `display_manager_after_x11` now covers the developer's way through LightDM);
-  a window hidden by an empty buffer stays hidden across a restart (fixed 2026-12-18, e2e `restart-windows`).
-  Chromium's "press Esc" off center in tabs is Chromium 159's race: ri3 gives the whole monitor in its first configure
-  (checked in e2e `fullscreen-state`); `--enable-features=AsyncFullscreenWindowState` makes Chromium wait for it.
-- 2026-12-20 MCP round 8: typed text is checked exactly (the check had left out all but letters and digits, so
-  `-27.50` that a digits-only field made `2750`, or `!?!` it refused, let Return through); `verify: "formatted"` lets
-  a field add spaces, brackets and separators between what was typed, never drop a character; `verify: false` skips.
-  Every `set_text` (and Return after text in a browser) says `verified`: `exact`, `formatted`, `unreadable`,
-  `skipped`. `settle_reason` only where the picture did not settle. Finding and clicking on long pages: the search
-  ends at the best possible match, and a browser is asked once for all elements of a role (`Collection.GetMatches`):
-  a click at the end of the Wikipedia article "Wrocław" 925–1474 → 91–309 ms, `wait_for_element absent` there no
-  longer times out. `timings: "summary"`. Test: e2e `agent-mcp8` (71 failures with main before).
-- 2026-12-20 MCP round 7: letters the layout lacks, typed into an X11 app, came as digits (`Zażółć` → `Za1234`): ri3
-  put its keymap back right after the keys, and an X11 app looks a key up in the X server's keymap only when it
-  handles it. Now the temporary keymap stays until the X11 window answered two `_NET_WM_PING` sent after the keys;
-  text that needs it is refused (`x11_unsupported`) where a window cannot answer (xterm). The developer's `wtype` into
-  an X11 window typed digits even for ASCII, for the same reason and because Xwayland did not load its keymap (no
-  `interpret`, so `xkbcomp` left out the compatibility map); both fixed, a real keyboard never waits. Return goes only
-  where a browser field shows exactly the text expected (no more `contains`), and `set_text` checks the value it set by
-  default (`verify: false` turns it off, `verified: false` where it cannot be read). One wait for the renderer for the
-  same keys (a screenshot after a `wait_for_idle` that gave up waited 2 s more). `elapsed_ms` in every reply, step
-  times with `timings: true`. `zoom` in Chromium was not slower (p50 ~1 ms); screenshots take 11–15 ms while a window
-  with a typed secret is guarded (Later). Test: e2e `agent-mcp7` (47 failures with main before).
-- 2026-12-20 The four e2e failures once in 8–13 full runs: two were ri3's. A Wayland window that got `floating enable,
-  resize set …, move position …` before it drew (`for_window`, or a window shown again by session management) was
-  given the size of its first picture and centered, whatever the commands said; now a size or a place a command (or
-  the mouse) gave it stays. An agent's input into a window whose app ended in the same turn of the event loop got a
-  `window_gone` without the window's name. Two were tests that stopped another scenario's portal (`pkill -f`) or
-  deleted its locker's unlock file; ri3's lock was right.
-- 2026-12-20 X11 clipboard transfers in pieces (INCR) and XDND drags, also from a buggy or hostile X11 client
-  (`tests/fuzz/x11_transfers.py`, run by `tests/check.sh`; e2e `drag`): pasting a few MB from an X11 app into a Wayland
-  one ended after 96–164 KiB (each piece was acknowledged twice, the second time erasing the next one), now 3 MB
-  arrive in 0.11 s byte for byte (Wayland → X11 0.06 s); an X11 owner that vanished in the middle left the Wayland
-  app waiting forever, now it ends within 2 ms; an X11 app that never takes the pieces made ri3 hold the whole
-  clipboard (12 MiB → +14.7 MiB), now it waits for it (+2.3 MiB); a forged `XdndDrop` of another X11 client ended
-  the real drag without its data. All in the smithay fork.
-- 2026-12-20 MCP round 6: `set_text` on a field that does not take the focus (a disabled one) typed into the field
-  focused before and said it worked; now `focus_element` and `set_text` go on only once the tree shows the focus on
-  the element (else `disabled`, `not_focusable` or `focus_unconfirmed`, no key sent), and `click_element`,
-  `select_option` refuse a disabled element. The end of a long real Wikipedia article is found (its content is in a
-  container the size of the window at the top of the page, which Chromium does not mark showing; `elements` ~1 s,
-  `wait_for_element` 96 ms). Pinned AT-SPI actions work in Chromium Incognito (frame "TITLE (Incognito)"). After
-  `Ctrl+L` into a browser `type` waits until it acted on it, and Return right after typing waits until the field shows
-  the text, else `text_unconfirmed` and no Return (it had gone into the page's field). Only a wait whose condition did
-  not hold at its start confirms the renderer, or one with `confirm_renderer: true`; a skipped step says why
-  (`condition_false`, `tree_incomplete`). A new floating window that sticks out of its monitor is fit onto it, its
-  title at the top: GTK put a Save As that kept its size from a larger monitor 68 px above the screen, as it would under
-  i3 (an allowed difference in i3diff, in docs/moving-from-i3.md). Test: e2e `agent-mcp6` (31 failures with the
-  ri3-agent before).
-- 2026-12-20 The tests that failed in full runs and passed alone (13 full runs, 5 on the GPU, before 0–3 failures
-  each): three were ri3's. A command of the user (a key, `i3-msg`, an agent's `i3_command`) is saved at once, also
-  right after another save, so a crash right after two `mark`s no longer loses the second (e2e `restart`; drags and
-  what apps do still wait 100 ms). A killed agent session whose supervisor's main thread ended while another thread
-  had not counts as stopping, so a new session of that name waits for it instead of ending at once (e2e `session`).
-  `--no-xwayland` leaves the agent sessions of that ri3 without X11 too, and the portal scenarios run without it: a
-  full run had taken all 33 X display numbers, so `a11y`'s session got no Xwayland. The rest were tests that assumed a
-  pace instead of waiting for a condition (`agent-mcp`, `immediate-resize`, `fcitx`).
-- 2026-12-20 The bar died at a restart (07:00, session locked, monitors off): after a restart `ri3-session` gives
-  each window, panel and lock surface of an app that stays its size again and acks it for the app, but waited at most
-  1 s; a surface whose size came later was let go unacked, and the bar's next commit with a buffer was a protocol
-  error. Now such a surface is marked late and `ri3-session` holds back its buffers (and a lock surface's commits)
-  until its size comes; normal windows could have lost their app the same way, a locker would have left a black
-  locked screen. ri3 says Ready only once its input devices are open (that 1 s started too early). Works from the next
-  login: `ri3-session` is not replaced by a restart. And ri3 starts a bar that ended by itself again (at most every 5 s,
-  not after 3 ends in a minute, then a message), unlike i3; a bar taken over from the previous ri3 is started again
-  even when it was killed by hand, as ri3 cannot see how it ended. Tests: e2e `restart-bar`, `bar-ends`, VM
-  `restart_late_bar`.
-- 2026-12-20 X11 clients fuzzed through Xwayland (`tests/fuzz/x11_clients.py`: ICCCM and EWMH properties with
-  garbage, map and destroy storms, reused XIDs, override-redirect, client messages, selections): a negative minimum
-  size in `WM_NORMAL_HINTS` (smithay fork) and a minimum of `i32::MAX` on a floating window (ri3-tree) panicked ri3;
-  both fixed, the cases run in `tests/check.sh`.
-- 2026-12-20 `immediate_resize` made right: the empty part of a resized window is filled with its own background color,
-  sampled when it committed (no smeared gradient), and its contents stay at the edge that did not move (no flicker);
-  X11 commits are held there too; hidden windows get their new size after the visible ones drew. Measured against the
-  waiting layout on a monitor with vblank it made the finished picture later, so the default stays (see Next 1). A new
-  window slower than 30 ms is shown in its app's background color instead of black. Nothing slower than `main`.
-- 2026-12-20 Wayland protocols fuzzed from a client (`tests/fuzz/wayland.py`: 57 globals, every request, seeds and
-  shortest cases replayed): four ways one app could take the whole desktop down are fixed, a screencopy region of
-  `width=INT_MAX` (overflow), an icon changed after it was set, a virtual keyboard map shorter than it says (SIGBUS in
-  xkbcommon's mmap) and a layer size above `i32::MAX` (the last three in the smithay fork); and an agent session's app no
-  longer gets `security-context`, through which it could have made a socket of its own.
-- 2026-12-20 The proofs of the security scan are e2e tests (`portal-direct`: six direct calls to the portal backend
-  get `AccessDenied`; `agent-origin`), and an app of an agent session started more than 64 processes deep was taken for
-  the user's and saw the host's screencopy (the walk up its parents stopped after 64): it now goes up to the end.
-- 2026-12-20 What the bug hunts left open: bars at scale 1.25 reach the edge (smithay's layer map rounded the output
-  size down where the space rounds up); an X11 window gone right after it was paired, or withdrawn while fullscreen, no
-  longer leaves a pending pairing or its fullscreen state behind (smithay); `[criteria] focus prev sibling` onto a
-  hidden workspace moves the tree's focus as in i3 but gives the keyboard to no hidden window; i3diff seeds up to 6000,
-  outputs.py seeds 20020 and 28573 (workspaces of new monitors in creation order, scratchpad windows rescaled once per
-  output change); GTK 4 in the dev image and in `restart-apps`; a frame that found the GPU taken by another VT while
-  drawing is no warning. `restart-apps` losing keys after a restart during a drag was the test.
-- 2026-12-20 Monitors that come and go, and restarts with real apps (`tests/fuzz/outputs.py`: plugging, unplugging,
-  wlr-randr, DPMS, windows, commands and restarts at random, compared with i3 on Xvfb with RandR monitors; e2e
-  `restart-apps`: foot, xterm, xfce4-terminal, GTK on Wayland and X11, Chromium, two monitors, restarts with a menu, a
-  dialog, a drag, fullscreen open): 11 bugs fixed. Workspaces assigned to a list of outputs start on the right one when
-  several monitors come at once (a dock); a monitor turned upright turns its workspaces; wlr-randr and kanshi settings
-  survive a restart; an app's windows do not trade places or come back as new after a restart when one was hidden; a
-  workspace taken over by a new monitor leaves no second one with its number; tiles reach the edge at scale 1.25; a
-  floating window in a tabbed or stacked container no longer shrinks by 22 px at each redraw; a window assigned to a
-  workspace opens next to its focused parent (i3diff seed 2722). Seed 3031 is an i3 bug (`kill client` closes one window).
-- 2026-12-20 MCP round 5: a batch pinned to a window with `allow_dialogs` acts only in dialogs of that window (transient
-  for it, also through another dialog), not in those of another window of the same app (it renamed the file in the Save
-  As of a second Mousepad window); keys into a browser are waited for 5 ms each as a queue, kept across `wait_for_idle`
-  and confirmed by a wait for their result (no jump at 400 keys: 398 keys 1925 ms, 402 keys 1943 ms; an ordinary batch
-  of a dozen keys into Chromium 6 s → 0.27 s, a regression of round 4); `select_option` refuses a disabled option at
-  once; the accessibility tree is read what is on the screen first, so a visible element of a large page is found;
-  typing over a selection with emoji is confirmed (Chromium's selection ends are wrong after a character outside the
-  BMP); batch steps with real conditions (`if`); `document: true` in every selector. `zoom` was not slower.
-- 2026-12-20 ri3 against the real i3 on random commands and windows (`tests/fuzz/i3diff.py`, seeds 1–3600: 2396 the
-  same to the end, 1202 up to an allowed difference, each with the line of i3 that explains it): over 30 differences fixed,
-  among them a panic when a tab closed while its layout waited, a dialog of a window in the scratchpad that opened in
-  the hidden scratchpad, an X11 dialog shown again that crept down by its titlebar, `window::focus` and `mode` events
-  in i3's order, `for_window` rules that match a title set after the window opened, gaps of a workspace named by number,
-  and the tree laid out in the middle of a command where i3 does it (`move` then `resize set` in pixels). The allowed
-  differences Neon added were reviewed: two were bugs of the tool, the rest narrowed. `tests/fuzz/cases/` replays the 11
-  shortest cases.
-- 2026-12-19 Less work than before where the efficiency suite found ri3 doing more than i3: no frame for a commit
-  that changes nothing on the screen (Chromium redraws a corner of its shadow after each change of focus: frames a second
-  28.7 → 20.3 switching the focus, pointer over windows 29 → 20 redraws a second), and drawing with the processor copies
-  opaque windows instead of blending them (foot, millions of instructions: tab switch 10.1 → 3.0, workspace 10.3 → 3.3,
-  open 30.8 → 21.3). Both in the smithay fork. `pointer-terminal-125` was no regression (the same wakeups, noisy CPU
-  time); `terminal-flood` and `pointer-desktop-1000` are out of `known` since shm buffers go back at once.
-- 2026-12-19 MCP round 4: a batch pinned to a window with `allow_dialogs` acts where the focus is, in that window or
-  its dialogs, never behind them (it typed a Save As name into the document); `settled: true` after thousands of keys
-  to Chromium only once its renderer surely took them (`renderer_unconfirmed` otherwise); AT-SPI places of pages at the
-  session's scale; typing over a selection is confirmed (was `renderer_busy` after 1.5 s, now 0.2–0.4 s); `<select>`
-  values. New: `wait_for_state`, `wait_for_element` with `absent`, `select_option`, `scroll_into_view`, `elements` of
-  only the page, `optional` steps, `compact` by default. Typing into a browser lost 3–4 ms in round 3: back.
-- 2026-12-19 Layouts, tabs and new windows catch up with i3 (finished picture, ms, i3 | before | now): xfce4-terminal
-  resize 31.8 | 25.0 | 9.7, switch tab 10.0 | 8.9 | 5.8, to tabs 28.2 | 28.5 | 13.0, workspace 22.1 | 7.6 | 4.8; foot open
-  17.8 | 34.7 | 20.7; gtk3-demo open 21.1 | 37.9 | 22.4. What windows draw in answer to a key or command tears for up to
-  eight frames and comes in one frame for all of them; hidden windows learn they lost the focus after the layout is shown
-  (X11 ones before, or GTK showed its unfocused look when its tab came back); where a window has not drawn its new size
-  yet, its background color fills the rest instead of stretched edges; `immediate_resize enabled` shows layouts at once
-  like X11. Also: the VM's `restart_apps` and `crash` read the last ri3's log and went on before the new one ran (fixed
-  in the test); `./dev` has a 512 MB /dev/shm (screenshot, rofi and move ran out of Docker's 64 with grim's buffers).
-- 2026-12-19 Apps do as little under ri3 as under i3: ri3 copies what changed of an app's shared-memory buffer when it
-  is committed and gives the buffer back at once (like weston, wlroots and mutter); before, the buffer came back only
-  with the next one, so GTK 3 and foot took a new buffer, mapped and cleared, for nearly every frame (2000 page faults
-  for a focus change, under i3 below 1). xfce4-terminal, the whole desktop in M instructions (i3 / before / now): focus
-  50 / 65 / 50, switch tab 95 / 119 / 79, switch workspace 104 / 91 / 64; a tab switch's finished picture 18.5 →
-  9.2 ms. Opening a window still costs GTK's Wayland start-up (theme, cursors, keymap), not ri3. smithay fork.
-- 2026-12-19 MCP round 3: a picture with `settled: true` from Chromium is no longer older than the keys typed (its
-  browser process answered before the renderer had taken them: settling now watches the renderer, and big bursts into
-  a browser field are checked by the field's character count through AT-SPI, from the count before typing); when that
-  cannot be confirmed, `settled: false` with a reason, quickly (a field with `maxlength` took 6 s); a batch stops with
-  `window_gone` when the window it typed into goes (the rest went into another window), not when a dialog closes or
-  the focus just moves; `target_window_id` pins a batch also for the pointer; an X11 app that quits no longer makes
-  the batch wait 10 s; `wait_for_element`, `wait_for_value`, `compact`, a batch checked before it runs.
-- 2026-12-18 A Vulkan app (vkcube) could stall for good: a FIFO barrier released by a frame drawn at the end of a loop
-  turn was let in by an idle callback that calloop had already run, and nothing woke the loop again; the hidden
-  windows' 1 Hz timer used to hide it. Released barriers are now let in at the start of the next turn, and the loop is
-  woken once if a frame released any (no timer). e2e `pacing` has a test for it.
-- 2026-12-18 ri3 does less for each operation: IPC events are built only for types somebody subscribed to and written
-  straight into the buffer, in i3's key order (checked against i3 4.25.1, a golden test keeps it); no allocations in
-  criteria matching, tree walks, titles and decorations; fewer GL calls (no redundant `eglMakeCurrent`, cached FBOs, no
-  fences within one context, GL state kept, smithay fork). ri3 now allocates 21–88 % less than i3 for every operation
-  (switch workspace 2306 → 288, i3 638); on the GPU swap 0.70 → 0.56 ms CPU, switch workspace −7 to −19 %.
-- 2026-12-18 Idle means no wakeups, like i3: ri3, ri3-session, ri3-bar and Xwayland 0 a second (were 1.2, 0.4, 0, 0).
-  The hidden windows' timer fires only for a frame callback or FIFO barrier that waits; the session no longer pings ri3
-  every 5 s: ri3 tells it when one turn of its loop takes over 3 s (also for keys), and a stopped or ended ri3 is seen
-  through SIGCHLD (signalfd) and a pidfd; an older ri3 is still pinged. `latency.py --check` has an idle wakeup budget.
-  The live session's ri3-session predates any hang watch: from the next login on.
-- 2026-12-18 A wait of the agent for an app's answer no longer keeps the session's event loop turning: `wait_for_idle`
-  on an app that answers 1.5 s late cost 86 000 turns and 1.5 s of a core, now 11 turns and nothing measurable. The
-  waits' timer is due when something can change by time alone (the timeout, the end of the quiet, input that stops
-  counting as recent), answers are events. `ri3-msg -t frames` says how many turns the event loop made (`turns`);
-  e2e `agent-timers` fails above 50 a second while it waits.
-- 2026-12-18 Moving the mouse costs ri3 much less (reported with a video): a move only commits the cursor plane, no
-  longer the whole picture, with the cursor's buffers cached (smithay fork); focus that follows the mouse changes
-  colours without a layout transaction; no allocations per motion event; nothing saved while the mouse moves. In the VM
-  (ri3's CPU, 2.7 s of motion): 1000 Hz inside a window 84 → 59 ms, across windows 172 → 80 ms, under ri3-session
-  across windows 245 → 143 ms; the efficiency suite's `pointer-terminal-1000` 128 → 41 ms a second.
-- 2026-12-18 MCP: the accessibility tree (AT-SPI: list, click and fill elements by name in GTK, Chromium and Qt) and
-  typing secrets that the agent never sees (`type` with `from_command`, e.g. `op read`), after eight rounds of security
-  review: a secret needs a target (the page's exact host, or a window), goes one character at a time with the field
-  checked after each, never into X11 windows; errors say nothing of the page; while a secret may show, the windows of
-  that process are masked in every picture (also `grim` in the session) and their titles hidden, without making
-  anything wait (the first screenshot after logging in takes 25 ms).
-- 2026-12-18 A standing efficiency suite (`tests/perf/suite.sh`, in the VM on the real `udev` backend): 21 everyday
-  workloads (moving the mouse inside a window, across windows and over the desktop at 125 and 1000 Hz, typing,
-  scrolling, a screen cast, a video windowed and fullscreen, dragging and resizing, switching workspaces, 50 windows,
-  two monitors) for ri3 and for i3 on Xorg; CPU of all threads, wakeups, page faults, memory, frames, primary-plane
-  redraws and pixels (`ri3-msg -t frames`). `--check` fails against i3, against budgets from the cost of a unit of work
-  and against the baseline; `--quick` after changes to drawing, input or frame timing, the whole suite every night.
-- 2026-12-18 MCP round 2: input goes at the pace of the app that takes it (each app confirms what it took; at most 128
-  events ahead), so a batch of 5000 keys no longer kills a GTK app (1000 did, in 150 ms); a window that goes away fails
-  the batch with `window_gone` and a picture instead of reporting success; text outside the BMP (emoji) waits for the
-  text field, Chromium cut it to 16 bits when it came as keys; `wait_for_idle`, and Return after typing waits until a
-  GTK dialog takes it (saving worked 1 time in 8, now 6 in 6); `settle: "input"` for a quick picture (72 ms instead
-  of 287 for ten actions and a screenshot).
-- 2026-12-18 Portals RemoteDesktop and InputCapture (libei, for remote desktop tools and sharing a mouse and keyboard
-  between machines), after six rounds of security review: a banner with `[Stop]` while a session runs, `Super+Escape`
-  ends it, nothing is captured while a key is held, remembered grants are signed and can be revoked, and a granted app
-  cannot bring the desktop down (ri3's copy of `reis` in vendor/reis takes no file descriptors from clients and bounds
-  what a client may queue). An app that keeps asking cannot take the desktop either, for every portal: one question at
-  a time, refusals silence it for longer each time, Escape always refuses, Shift+Escape blocks the app until ri3
-  restarts.
-- 2026-12-18 The benchmark counts work, not only time: CPU time over all threads, instructions, cycles, cache and TLB
-  misses, page faults, context switches, wakeups, allocations and memory, per operation and when idle, for ri3 with
-  ri3-session and for i3 with its X server (`RI3_PERF=1 ./dev`, `./health --counters`). ri3 is not quicker by using
-  more cores: it needs about half the instructions of i3 with Xvfb. `latency.py --check` against tests/perf/baseline.json.
-- 2026-12-18 Restarts and saving: the layout is saved right after a change (at most ten times a second while dragging),
-  not half a second later, so a crash no longer forgets it; a restart no longer holds the old picture for a second; a
-  window that showed an empty buffer comes back with its contents; a stale accessibility bus from an X11 login is
-  replaced at the first ri3 login. Gone from the log: `surface missing from known popups` (smithay fork), the zbus
-  `NameLost` warning after agent sessions, calloop's `event for non-existent source` everywhere (timers are moved, not
-  removed: also those of the agent's waits and of screen casts, after `./health` found it again while an agent tried
-  the MCP; e2e `agent-timers`). Taken out still only where that is rare: a tray menu's hover, a dropped tab, an IPC
-  client that stopped reading.
-- 2026-12-18 MCP and `ri3-agent` quicker: a screenshot 272 → 13 ms, zoom 259 → 2, a batch of 500 actions 373 → 11 ms
-  (keymap cached, IPC connections reused, the picture read straight from the session's framebuffer). `settled: true`
-  now means a frame drawn after the action and quiet after it, no longer idle time from before. Batches can wait and
-  check: `wait_for_window`, `expect_focus`, `wait_for_change`. `RI3_AGENT_TIMINGS_FILE` times each phase of a call.
-- 2026-12-18 Browser tabs dragged out of Chromium become windows of their own and tile where they are dropped
-  (xdg-toplevel-drag), drawing tablets with pressure and tilt (tablet-v2; a tablet clicks like a mouse in apps without
-  tablet support), and GTK 4, Qt 6 and Firefox put their windows back where they were after a restart
-  (xdg-session-management).
-- 2026-12-18 X11 as on i3: dock windows (polybar, tint2, xfce4-panel) go to the dock area of their monitor and come
-  back after it sleeps, `_NET_WM_VISIBLE_NAME`, X11 window icons from `_NET_WM_ICON` in titlebars (fetched off the main
-  thread, only when shown), no defunct `Xwayland` child under ri3-session (smithay fork). tests/e2e/ewmh finds no
-  difference from i3 left. A running X11 bar becomes a dock once it restarts.
-- 2026-12-18 ri3's portals (screen casting, screenshots, global shortcuts) answer only xdg-desktop-portal, not any program
-  on the session bus: a security scan showed a screenshot without asking, a screen cast from forged `restore_data` and
-  another app's global shortcut.
-- 2026-12-18 `fullscreen` (mod+f) keeps Chromium's tabs and address bar, as on i3: a Wayland window that a command made
-  fullscreen covers the monitor without being told so; F11 or a video's fullscreen button is the app's own (the real
-  state), Esc there returns to the command's. Kept over restarts. X11 windows as before.
-- 2026-12-18 X11 apps answer about as quick as on i3 (xterm, finished picture): focus 17.5 → 1.9 ms (i3 1.4), workspace
-  17.5 → 4 (2.6), tab 11.5 → 3.6 (3.6), split and float 22 → 8 (4.5), close 35 → 9 (5.4), open 50 → 20 (18). ri3 waits
-  for X11 windows to draw a new focus like for Wayland ones, configures a new X11 window to its place before it is
-  mapped (like i3), and holds back what an app without `_NET_WM_SYNC_REQUEST` commits while it redraws, a few ms at
-  most (smithay fork). A closing X11 window no longer costs a frame. tests/e2e/ewmh waits for i3 to take a window.
-- 2026-12-18 A change of focus, tab or workspace shows complete in its first frame: ri3 waits for the windows' new
-  state until the last moment before the monitor's refresh (half a refresh at most where the frame tears). Finished
-  picture headless 17 → 2–4 ms (i3 1.4–3.5), on a monitor in the VM 37 → 22–27 ms. Frames are drawn just before the
-  refresh also after a pause, each monitor at its own pace, titlebars are drawn quicker, GTK 3 knows its monitor's
-  scale at once. The first change on a monitor is still 21 ms against i3's 8 in the VM (vblank, software rendering):
-  only tearing on the real GPU can close that, the VM cannot show it. `tests/perf/monitor.sh` measures from a key
-  press to the monitor, for ri3 and for i3 on Xorg.
-- 2026-12-18 X11 windows no longer flash black or show stretched stripes where they grow or open (xterm, GTK and
-  Chromium on X11; on i3 the X server painted their background there): three fixes in the smithay fork, apps that say
-  when they have drawn (GTK, Qt, Chromium, Firefox) are shown at a new size only then, and layouts wait for X11 windows
-  like for Wayland ones. A stuck Xwayland can no longer hold ri3 up at a resize either.
-- 2026-12-18 A restart no longer closes Chromium (it happened now and then): ri3-session answered a window's newest
-  size itself and then let through the app's own answer to an older one, which smithay took for an error; and it
-  brought Chromium's windows back in another order (icons), so ri3 mixed them up. ri3 drops such answers now, also
-  under the ri3-session of the current login; ri3-session itself is fixed from the next login. Windows also keep
-  their icons over a restart.
-- 2026-12-18 X11 pagers, wmctrl and xdotool get i3's answers (desktops, sticky, closing, moving; compared step by
-  step with the real i3), floating windows move by their own header bar, night light (wlsunset, gammastep), workspaces
-  for other bars (waybar), Flatpak apps see only their own windows (`sandbox_allow` to allow more), capture of single
-  windows (`grim -T`), touchpad gestures, wayvnc, games that ask may tear when fullscreen, dialogs float, the bell
-  marks a window urgent, fifo and commit-timing. Workspaces for other bars, Flatpak isolation, pointer-warp and wl_fixes
-  from the next login (they need the new ri3-session). Programs of agent sessions that reach the user's desktop get
-  none of the protocols that watch or act for the user.
-- 2026-12-18 Tearing for single changes (`tearing_on_input`, on by default): the first change after a key or mouse
-  button press on a quiet monitor flips without waiting for vblank, like i3 without a compositor; anything that keeps
-  changing stays in step. smithay's fork got the asynchronous flip (docs/smithay.md). Needs the developer's eyes: the
-  VM's GPUs cannot flip asynchronously. Commands start without a shell when they need none (1.5–2.5 ms per window).
-- 2026-12-18 README for people who see ri3 for the first time: what it is, screenshots, how it compares with i3, how to
-  try it, honest limits. The rest of the docs split into running, configuring, troubleshooting and development
-  (docs/development.md holds what README.md held for agents). Written by Gemini, checked against the code.
-- 2026-12-17 ri3 builds on a fork of smithay (kaaboaye/smithay, branch `ri3`: today's master and two fixes,
-  docs/smithay.md). Pasting 64 kB or more from a Wayland app into an X11 GTK 3 app works (it got nothing); smithay's
-  hang when an X11 window is unmapped is fixed there instead of staying on an older smithay. Reported by ttser's agent.
-- 2026-12-17 A stuck Xwayland no longer stops ri3 (it is ended, X11 apps lose their windows, a message says so);
-  ri3-session replaces a ri3 that stops answering for 15 s (from the next login on); logging never blocks; no double bar
-  after a crash right at the start.
-- 2026-12-17 MCP and `ri3-agent`: `batch` (a list of actions in one call, ends with a screenshot), error codes,
-  `session_status` and `wait_for_control`, `type` with `from_command` (e.g. `op read`) so secrets never reach the model,
-  emoji in Chromium through text-input.
-- 2026-12-17 Text could not be selected (and so not copied) in GTK 3 apps such as xfce4-terminal with `primary_selection
-  disabled`: ri3 took the selection away. Now apps just do not get the protocol, like in sway. Windows of one size float
-  also when they tell their size with their first picture (GTK 4; ttser's correction window). Reported by ttser's agent,
-  with its patch.
-- 2026-12-17 Portals GlobalShortcuts (keys that work everywhere, press and release: push-to-talk; the user agrees on the
-  screen or with `bindsym KEY global APP SHORTCUT`), Screenshot and PickColor. Arch's Chromium needs a desktop file named
-  `org.chromium.Chromium.desktop` for them, see docs/running.md.
-- 2026-12-17 A program that stops reading ri3's events (a paused `i3-msg -m`, a hung i3ipc script, a stopped bar) froze
-  the whole desktop; it is dropped after 10 s now, like in i3. A hanging systemd or D-Bus no longer keeps the monitors black
-  at login. Found by the bug hunter.
-- 2026-12-17 **Windows react as quickly as on i3**: nearly every change shows within 10 ms, also next to an app that needs
-  150 ms to draw (it took up to 170 ms before). Windows are cut off at their tile. `tests/perf/latency.py` compares with the
-  real i3, `ri3-msg -t timings` shows the running desktop. Still behind i3: see "Later".
-- 2026-12-17 Agent sessions are ordinary windows on the current workspace, with a desktop of 1280×800 that is scaled into them;
-  looking does not stop the agent. `type` loses and mixes nothing, sessions leave the user's services alone, `i3_command`.
-- 2026-12-17 **Apps died at a restart after the monitor had been asleep** (all GTK ones, Chromium, Thunderbird), and the bar
-  was missing after waking up. `ri3-session` brought the unplugged monitor back for the apps, and bars were never told that
-  their monitor went. VM scenario `asleep`. Under a `ri3-session` from before this, ri3 refuses to restart then.
-- 2026-12-17 The picture of what is dragged, drag and drop from and to X11 apps, Escape cancels it. Input methods
-  (fcitx5 tried) and text from dictation tools: [docs/configuring.md](docs/configuring.md#input-methods-dictation-and-programs-that-type)
-  says how. Remote desktops get all keys, Super+Escape takes them back; for X11 ones from the next login on.
-- 2026-12-17 ri3 and ri3-session used 60% of a core together while Thunderbird was open: it repeats a request after every
-  answer, and ri3 always answered. `tests/e2e/stubborn.sh`.
-- 2026-12-17 A restart keeps the picture on the monitors; the next ri3 gets ready while the old one runs. Complete from the
-  next login on, because `ri3-session` holds the seat now.
-- 2026-12-17 Clicks and menus were 10 px off in windows with a margin for their shadow, such as Chromium's.
-- 2026-12-17 Fullscreen of windows in tabs, stacks and splits (black before); apps can make themselves fullscreen (YouTube's
-  `f`, F11). Confirmed by the developer.
-- 2026-12-17 Automatic login starts ri3. Screen locking, screenshots, suspend lock in the developer's config.
-- 2026-12-17 `wl-paste` and clipboard managers hung under `ri3-session`.
-- 2026-12-17 A guide for AI agents on a ri3 desktop; nm-applet's icon; stricter clippy pass.
