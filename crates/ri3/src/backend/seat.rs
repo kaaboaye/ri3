@@ -50,6 +50,8 @@ pub struct KeptSeat {
     asking: Mutex<()>,
     /// What input devices had to say since the previous ri3 ended.
     missed: Mutex<MissedInput>,
+    /// Devices are still opened for the first time, see [`KeptSeat::look_again`].
+    recording_missed: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -91,6 +93,7 @@ impl Seat {
             events: Mutex::new(sender),
             asking: Mutex::new(()),
             missed: Mutex::default(),
+            recording_missed: AtomicBool::new(true),
         };
         match seat.ask(&ToSeat::Take) {
             Ok((FromSeat::Taken { active, name }, _)) => {
@@ -205,7 +208,7 @@ impl KeptSeat {
         let (FromSeat::Opened { id }, Some(device)) = self.ask(&ToSeat::Open { path: name.into() })? else {
             return Err(Errno::PROTO.into());
         };
-        if name.starts_with("/dev/input/") {
+        if name.starts_with("/dev/input/") && self.recording_missed.load(Ordering::Relaxed) {
             self.missed().take_from(path, &device);
         }
         self.devices.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(device.as_raw_fd(), id);
@@ -220,6 +223,15 @@ impl KeptSeat {
 
     pub fn missed(&self) -> std::sync::MutexGuard<'_, MissedInput> {
         self.missed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// [`MissedInput::look_again`], once libinput has the devices. What is opened later (a device plugged in, all of them
+    /// after a switch of the console) is libinput's alone: nothing was missed there, and nobody would close a descriptor
+    /// kept of it.
+    #[must_use]
+    pub fn look_again(&self) -> Vec<OwnedFd> {
+        self.recording_missed.store(false, Ordering::Relaxed);
+        self.missed().look_again()
     }
 
     /// The monitors show this ri3's picture: the keeper can forget about the one before.

@@ -2341,7 +2341,7 @@ fn open_input(kept: std::sync::Arc<super::seat::KeptSeat>, seat: &str) -> Option
         tracing::error!(seat, "libinput could not use the seat");
         return None;
     }
-    let spare = kept.missed().look_again();
+    let spare = kept.look_again();
     // Only devices so far: everything else comes once libinput reads the devices (`Libinput::dispatch`).
     let devices = (&mut libinput)
         .filter_map(|event| match event {

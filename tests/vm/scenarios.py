@@ -1044,6 +1044,8 @@ def tablet(run):
         "non-tablet client gets emulated right click on stylus button",
         lambda: "button 273 pressed" in plain() and "button 273 released" in plain(),
     )
+    kept = lambda: run.sh("ls -l /proc/$(pgrep -x ri3)/fd | grep -c '/dev/input/.*(deleted)'", root=True)
+    run.eventually("ri3 keeps nothing open of the unplugged tablet", kept, "0")
     run.stop()
 
 
