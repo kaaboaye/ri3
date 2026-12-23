@@ -70,6 +70,29 @@ XTERM=$!
 sleep 1.5
 defunct_xwayland() { ps -o state= -o comm= --ppid "$(ri3_pid)" 2>/dev/null | grep -c '^Z.*Xwayland'; }
 check "no defunct Xwayland child" "$(defunct_xwayland)" 0
+# An XSETTINGS manager, which many i3 setups start for the theme and fonts of their X11 apps: it keeps its selection
+# while ri3 restarts, as under i3, which never takes it (xsettingsd ends when it loses it). It started after Xwayland,
+# so after each restart it was there before the new ri3 became the X11 window manager.
+wm_started() { grep -c "Xwayland is ready" "$E/restart.log"; }
+if command -v xsettingsd >/dev/null; then
+    echo 'Net/ThemeName "ri3-restart"' >"$work/xsettingsd.conf"
+    xsettingsd -c "$work/xsettingsd.conf" 2>"$E/restart-xsettingsd.log" &
+    XSETTINGSD=$!
+else
+    echo "skip xsettingsd is not installed (./dev build-image)"
+fi
+xsettings() { # description [how often the window manager started before]: whether X11 apps get xsettingsd's settings
+    [ -n "${XSETTINGSD:-}" ] || return 0
+    # Waits until the new ri3 has become the window manager, and until xsettingsd's settings are there.
+    for _ in $(seq 100); do
+        [ "$(wm_started)" -gt "${2:-0}" ] && python3 /src/tests/e2e/xsettings.py | grep -q ri3-restart && break
+        sleep 0.1
+    done
+    sleep 0.3 # what would take the selection from xsettingsd now has
+    check "$1" "$(python3 /src/tests/e2e/xsettings.py | cut -d' ' -f3-); $(kill -0 "$XSETTINGSD" 2>/dev/null && echo runs)" \
+        "Net/ThemeName=ri3-restart; runs"
+}
+xsettings "xsettingsd manages XSETTINGS"
 A=/src/target/debug/ri3-agent
 $A session start keep >/dev/null; sleep 1.5
 $A --session keep launch "foot -T inside sh -c 'cat >$work/agent'" >/dev/null; sleep 1
@@ -81,8 +104,10 @@ sleep 0.5
 tree >"$E/restart-tree-1"
 old=$(ri3_pid)
 
+started=$(wm_started)
 $M restart >/dev/null
 wait_restart "$old"
+xsettings "and keeps it over a restart" "$started"
 tree >"$E/restart-tree-2"
 check "the same tree" "$(diff "$E/restart-tree-1" "$E/restart-tree-2" && echo same)" same
 check "the same binding mode" "$($M -t get_binding_state | python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])')" resize
@@ -112,9 +137,11 @@ open east "sleep 100" 404020
 /src/target/debug/examples/protocols_client vpointer abs 250 500 >/dev/null
 check "the pointer focused a window" "$(focused)" west
 old=$(ri3_pid)
+started=$(wm_started)
 $M restart >/dev/null
 wait_restart "$old"
 check "which is focused after a restart right away" "$(focused)" west
+xsettings "xsettingsd keeps XSETTINGS over a second restart" "$started"
 
 # A crash right after a layout change (no delay waiting for a save timer), also when it came right after another one:
 # what a command did is saved at once, not after the 100 ms between saves of what keeps changing (a drag).
@@ -122,9 +149,11 @@ $M 'mark --add before' >/dev/null
 $M 'mark --add instant' >/dev/null
 $M -t get_tree >"$work/tree-3"
 old=$(ri3_pid)
+started=$(wm_started)
 kill -ABRT "$old"
 layout <"$work/tree-3" >"$E/restart-tree-3"
 wait_restart "$old"
+xsettings "xsettingsd keeps XSETTINGS over a crash" "$started"
 check "the user is told" "$(pkill -x ri3-nagbar -P "$(ri3_pid)" && echo yes)" yes
 sleep 0.5 # the bar takes some space until it is closed
 tree >"$E/restart-tree-4"
@@ -136,6 +165,7 @@ check "and can be closed" "$(kill -0 $XTERM 2>/dev/null || echo closed)" closed
 $A session stop keep >/dev/null
 check "sessions can be stopped" "$(tree | grep -c 'keep (')$(ls "$XDG_RUNTIME_DIR/ri3" | grep -c keep)" 00
 
+[ -n "${XSETTINGSD:-}" ] && kill "$XSETTINGSD" 2>/dev/null
 echo "== $fails failures"
 rm -rf "$work"
 $M exit >/dev/null

@@ -43,6 +43,10 @@ RUN pacman -S --noconfirm --needed perf heaptrack && pacman -Scc --noconfirm
 # A Wayland GTK 4 client for restart and output tests.
 RUN pacman -S --noconfirm --needed gtk4 && pacman -Scc --noconfirm
 
+# The XSETTINGS manager many i3 setups start for their X11 apps: ri3 has to leave it its selection, also across restarts
+# (tests/e2e/restart.sh).
+RUN pacman -S --noconfirm --needed xsettingsd && pacman -Scc --noconfirm
+
 ARG UID=1000
 ARG GID=1000
 RUN groupadd -g ${GID} dev && useradd -m -u ${UID} -g ${GID} dev \
