@@ -46,6 +46,8 @@ tell the developer what to try, remove the worktree.
 
 ## Later
 
+- An X11 window of a fixed size wider than the monitor (2000 px on 1280) floats at x 0, on i3 at -2 (`i3diff.py`, seed
+  45, 2026-12-24).
 - To try on the real GPU: the render-node renderer for the monitors and GBM in a thread after a restart (another
   ~18 ms in the VM, but a GPU path only restarts would take).
 - ri3-session gives up on Xwayland when a ready ri3 has not taken it back within a second of the old one's end (a slow
@@ -141,9 +143,10 @@ tell the developer what to try, remove the worktree.
 ## Decided
 
 - 2026-12-23 With the developer: no more hunting for speed for its own sake. ri3 works on what the developer notices and
-  on what the hourly and nightly checks find. Left out, both written and tested by Neon but not worth their size:
+  on what the hourly and nightly checks find. Left out, all written and tested by Neon but not worth their size:
   a resize for fewer instructions (10.4 → 5.4 M with the processor, 8.7 → 5.9 M with the GPU; i3 takes 30 M, and nothing
-  was shown sooner; it read shared memory with `pread`, with a 32 MiB upload buffer), and input devices opened and closed
+  was shown sooner; it read shared memory with `pread`, with a 32 MiB upload buffer), a saved state without default values (a change of focus for 0.61 instead of 0.75 M, 10 µs,
+  after the picture; reviewed and safe), and input devices opened and closed
   in a thread for good: only a drawing tablet stops ri3 for long when plugged in (100–200 ms, libwacom reads its whole
   database each time), a touchpad for 1–5 ms.
 - 2026-12-21 Decided by the lead: a forged `XdndFinished` after a drop onto an X11 window stays possible. X11 does not
@@ -181,6 +184,9 @@ tell the developer what to try, remove the worktree.
 
 Older entries: `git log -p BOARD.md`.
 
+- 2026-12-24 A window in the scratchpad keeps its size over a restart. A terminal lost what it rounds its size by at
+  every restart (foot 8 px of height each time), as no layout reaches the scratchpad and its container was compared with
+  the window's place from before.
 - 2026-12-23 xsettingsd (theme and fonts of X11 GTK apps) lives on when ri3 restarts: smithay's X11 window manager took
   its selection at every start, and xsettingsd ends when it loses it. ri3 is no XSETTINGS manager any more, as i3 is
   none. Checked with the real xsettingsd over two restarts and a crash (e2e `restart`).
