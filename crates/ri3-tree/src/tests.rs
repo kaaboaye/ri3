@@ -1664,6 +1664,29 @@ fn a_floating_window_in_a_stacked_container_keeps_its_size_when_it_draws_it() {
 }
 
 #[test]
+fn a_window_in_the_scratchpad_that_rounds_its_size_keeps_it_when_it_draws_it_again() {
+    // A terminal (whole characters) lost a few pixels at every restart, when each window draws once more.
+    let (mut tree, _) = tree_with_output();
+    let w = tree.manage(window(1));
+    tree.window_drew(w, 500, 600);
+    tree.run_command_str("floating enable, resize set 500 600", &Owner::User);
+    tree.render(&[]);
+    tree.run_command_str("move scratchpad", &Owner::User);
+    tree.render(&[]);
+    let laid_out = tree.get(w).window_rect;
+    let drawn = (laid_out.width - 4, laid_out.height - 7);
+    let fc = tree.floating_con_of(w).unwrap();
+    assert!(tree.window_drew(w, drawn.0, drawn.1));
+    let after = tree.get(fc).rect;
+    for _ in 0..3 {
+        tree.render(&[]);
+        assert!(!tree.window_drew(w, drawn.0, drawn.1));
+        assert_eq!(tree.get(fc).rect, after);
+        assert_eq!((tree.get(w).window_rect.width, tree.get(w).window_rect.height), drawn);
+    }
+}
+
+#[test]
 fn a_command_that_sizes_and_places_a_window_that_has_not_drawn_yet_is_not_undone_by_its_first_picture() {
     // A Wayland window made floating before it drew anything chooses its size with its first picture, and is centered
     // then. A size and a place a command gave it meanwhile stay: e2e session-management (once in 13 full runs: a window

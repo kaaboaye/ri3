@@ -214,7 +214,13 @@ impl Tree {
             }
             self.floating_keep_inside(fc, area);
         }
-        natural || place || self.get(fc).rect != before
+        let resized = self.get(fc).rect != before;
+        if resized {
+            // The next answer is compared with the window's place in this container. No layout reaches the scratchpad, so
+            // a window there lost what it rounds its size by at every restart.
+            self.render_con(fc);
+        }
+        natural || place || resized
     }
 
     /// A command (or the mouse) gave the floating container `fc` its size (`size`), or its place: windows in it that
