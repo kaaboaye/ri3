@@ -4865,6 +4865,25 @@ pub fn browser_field_snapshot(session: &str) -> Option<FieldSnapshot> {
     })
 }
 
+/// After a shortcut into a browser's address bar: waits until that has the focus, at most `patience`. A quiet browser
+/// may not have acted on the shortcut yet, and text typed then goes into its page. Whether it came is checked before
+/// Return (see [`browser_field_shows`]).
+pub fn wait_for_address_bar(session: &str, patience: Duration) {
+    zbus::block_on(async {
+        let budget = patience + VERIFY_DEADLINE;
+        let Ok(mut a11y) = SessionA11y::connect_with_budget(session, false, budget, CALL_TIMEOUT).await else { return };
+        let Some(window) = a11y.windows.iter().find(|w| w.focused).cloned() else { return };
+        if !crate::domain::is_browser_app_id(window.app_id.as_deref()) {
+            return;
+        }
+        let Ok(Some((bus, path, _))) = a11y.frame_for_window(&window).await else { return };
+        let until = Instant::now() + patience;
+        while !browser_focus(&a11y, &bus, &path).await.is_some_and(|(.., own_control)| own_control) && Instant::now() < until {
+            std::thread::sleep(WAIT_POLL);
+        }
+    })
+}
+
 /// The window with the focus if it is a browser's (and no secret was typed into it), and its text field with the focus
 /// (not a password field).
 async fn browser_text_field(a11y: &mut SessionA11y) -> Option<(WindowInfo, String, String)> {
@@ -4932,12 +4951,15 @@ async fn browser_focus(a11y: &SessionA11y, bus: &str, path: &str) -> Option<(Str
 /// `text_unconfirmed` if it does not: the keys went elsewhere, or the field did not take all of them or changed them,
 /// and Return would submit what the field has. Does not look (`None`) where the focus is not in a browser, and does not
 /// read (`Verified::Unreadable`, and does not fail) where it is not in a text field (keys a page takes itself), in a
-/// password field, in a window a secret was typed into, or without an accessibility tree.
+/// password field, in a window a secret was typed into, or without an accessibility tree. `address_bar`: the text came
+/// right after a shortcut into the address bar, so that no text field with the focus is a failure too: the browser did
+/// not act on the shortcut, and the text went nowhere.
 pub fn browser_field_shows(
     session: &str,
     typed: &str,
     expected: Option<&FieldExpectation>,
     verify: Verify,
+    address_bar: bool,
     patience: Duration,
 ) -> Result<Option<Verified>, Failure> {
     zbus::block_on(async {
@@ -4958,7 +4980,7 @@ pub fn browser_field_shows(
         let Ok(Some((fbus, fpath, _))) = a11y.frame_for_window(&window).await else { return unread };
         let until = Instant::now() + patience;
         // A field that gets the focus a moment later (the address bar after Ctrl+L) counts too.
-        let field_grace = Instant::now() + Duration::from_millis(150);
+        let field_grace = Instant::now() + Duration::from_millis(if address_bar { 1000 } else { 150 });
         let mut seen: Option<String> = None;
         // Since when the field has had the same text, other than what it had before the keys: it took them then.
         let mut still: Option<(String, Instant)> = None;
@@ -5002,7 +5024,18 @@ pub fn browser_field_shows(
             }
             std::thread::sleep(WAIT_POLL);
         }
-        let Some(text) = seen else { return unread };
+        let Some(text) = seen else {
+            if !address_bar {
+                return unread;
+            }
+            return Err(Failure::new(
+                "text_unconfirmed",
+                "Return was not pressed: after a shortcut into the address bar no text field of the browser has the \
+                 focus, so it did not act on the shortcut (or its page took it), and the text went elsewhere or nowhere; \
+                 look with a screenshot, click into the address bar and type it again, or use verify: false where the \
+                 page takes these keys itself",
+            ));
+        };
         Err(Failure::new(
             "text_unconfirmed",
             format!(

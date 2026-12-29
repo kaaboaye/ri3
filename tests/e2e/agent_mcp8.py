@@ -167,6 +167,9 @@ def verify(mcp):
 
 
 PAGE_ONE = "<!doctype html><meta charset=utf-8><title>address-one</title><p>one</p>"
+PAGE_KEEPS = """<!doctype html><meta charset=utf-8><title>address-keeps</title><p>keeps</p><script>
+onkeydown = e => { if (e.ctrlKey) e.preventDefault(); if (e.key == 'Enter') document.title = 'address-return' }
+</script>"""
 PAGE_TWO = "<!doctype html><meta charset=utf-8><title>address-two</title><p>two</p>"
 
 
@@ -176,9 +179,9 @@ def address(mcp):
     print("== address: the address bar's completion")
     url_one = base.serve(PAGE_ONE)
     win = r5.open_page(mcp, PAGE_TWO, "address-two", "two")
-    # Typed once, so that Chromium completes it; a fresh Chromium takes keys only after a click.
+    # Typed once, so that Chromium completes it. No click before it: a fresh Chromium 159 took no keys without one.
     r = mcp.call("batch", screenshot=False, actions=[
-        {"action": "left_click", "coordinate": [640, 500]}, {"action": "key", "text": "ctrl+l"}, {"action": "type", "text": url_one + "\n"},
+        {"action": "key", "text": "ctrl+l"}, {"action": "type", "text": url_one + "\n"},
         {"action": "wait_for_window", "title": "address-one - Chromium", "timeout": 10}])
     check("to page one by its address", (r.get("success"), r.get("code")), (True, None))
     # Part of its port: only the completion makes it an address that opens.
@@ -197,6 +200,25 @@ def address(mcp):
               (True, "exact"))
         completed += wait_for(lambda: find_win(mcp, title="address-one - Chromium") is not None, 10)
     check("and it went to page one", completed, 3)
+    # A page that keeps Ctrl+L for itself: the text went nowhere, which was `success` with `verified: unreadable`.
+    keeps = base.serve(PAGE_KEEPS)
+    mcp.call("batch", screenshot=False, actions=[
+        {"action": "key", "text": "ctrl+l"}, {"action": "type", "text": keeps + "\n"},
+        {"action": "wait_for_window", "title": "address-keeps - Chromium", "timeout": 10},
+        {"action": "wait_for_idle"}, {"action": "left_click", "coordinate": [640, 500]}, {"action": "wait_for_idle"}])
+    r = mcp.call("batch", screenshot=False, actions=[
+        {"action": "key", "text": "ctrl+l"}, {"action": "type", "text": url_one + "\n"}])
+    print(f"     {r}")
+    check("no address bar after Ctrl+L: refused", (r.get("success"), r.get("code")), (False, "text_unconfirmed"))
+    check("and no Return", find_win(mcp, title="address-keeps - Chromium") is not None, True)
+    r = mcp.call("type", text="ls")
+    r = mcp.call("key", text="Return")
+    check("also with Return on its own", (r.get("success"), r.get("code")), (False, "text_unconfirmed"))
+    r = mcp.call("batch", screenshot=False, actions=[
+        {"action": "key", "text": "ctrl+l"}, {"action": "type", "text": "ls\n", "verify": False}])
+    check("verify: false lets it through", r.get("success"), True)
+    wait_for(lambda: find_win(mcp, title="address-return - Chromium") is not None, 5)
+    check("and the page got Return", find_win(mcp, title="address-return - Chromium") is not None, True)
     mcp.call("i3_command", command=f"[con_id={win}] kill")
     wait_for(lambda: find_win(mcp, contains="address-") is None, 10)
 

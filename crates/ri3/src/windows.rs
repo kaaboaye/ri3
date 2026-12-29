@@ -23,7 +23,7 @@ use smithay::wayland::shell::xdg::dialog::ToplevelDialogHint;
 use smithay::wayland::shell::xdg::{SurfaceCachedState, ToplevelSurface, XdgToplevelSurfaceData};
 use smithay::xwayland::X11Surface;
 
-use crate::focus::KeyboardFocusTarget;
+use crate::focus::{KeyboardFocusTarget, Withheld};
 use crate::state::Ri3;
 
 /// The tree's id for a window, stored in the smithay `Window`'s user data.
@@ -54,6 +54,8 @@ pub struct Windows {
     pub unmanaged: Vec<Window>,
     /// What has keyboard focus, to avoid re-sending focus.
     pub keyboard_focus: Option<KeyboardFocusTarget>,
+    /// The keyboard focus of a window that has not drawn yet, which it does not know of (see [`crate::focus`]).
+    pub withheld: Option<Withheld>,
     /// The background color of each app's last picture (by app id or X11 class), for a new window of it that has not
     /// drawn yet (see `crate::render`).
     app_backgrounds: HashMap<String, [f32; 4]>,
@@ -88,6 +90,11 @@ impl Windows {
         let &id = self.by_surface.get(&surface.id())?;
         let window = self.by_id.get(&id)?;
         window.wl_surface().is_some_and(|s| *s == *surface).then_some(id)
+    }
+
+    /// Whether `surface` is that of a managed Wayland window that has not drawn anything yet.
+    pub fn is_undrawn(&self, surface: &WlSurface) -> bool {
+        self.id_by_surface(surface).is_some_and(|id| !self.has_content(id))
     }
 
     /// Whether every managed window already has contents on screen.
@@ -487,6 +494,7 @@ impl Ri3 {
         let Some(toplevel) = window.toplevel() else { return };
         if has_buffer() {
             if self.windows.with_content.insert(id) {
+                self.give_withheld_focus(surface);
                 self.float_fixed_size(id, toplevel);
             }
             self.window_drew(window);

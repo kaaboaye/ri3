@@ -127,7 +127,9 @@ step in. It looks the same to you whatever they do with that window, also while 
   order, so type the digits without separators. `"verify": false` does not check at all. What pressed Return says how
   the field was checked in `verified`: `exact`, `formatted`, `contains` (the focus came to the field only while typing,
   so what it had before is not known: it contains the text), `unreadable` (there was no text to read, e.g. keys a page
-  takes itself, or a window a secret was typed into: not checked) or `skipped` (`verify: false`); outside a browser
+  takes itself, or a window a secret was typed into: not checked) or `skipped` (`verify: false`); after Ctrl+L, Alt+D
+  or Ctrl+T it is `text_unconfirmed` too where no text field has the focus, as the text was meant for the address bar;
+  outside a browser
   there is none. A compact batch keeps such a step in `results` unless it was `exact` or `skipped`. After
   many keys into a browser it also waits for its renderer as a picture does (below, at most 2 s); if that was not enough
   it says `"renderer_unconfirmed": true`, and the next picture does too, at once: the 2 s are for those keys, whoever

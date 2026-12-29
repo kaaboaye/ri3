@@ -167,6 +167,8 @@ pub struct Layouts {
     /// Windows that drew more than [`WAITED_AT_ONCE`] other pictures before they answered the last layouts that waited
     /// for them, and how long after they started they were not ready yet: when they were let draw the last of them.
     late_answers: HashMap<WindowId, LateAnswers>,
+    /// The new window whose first picture waits for the one that shows its focus.
+    first_focus: Option<WindowId>,
 }
 
 /// How long after the last layouts that waited for a window it was not ready to answer yet, see
@@ -245,6 +247,10 @@ struct FocusTold {
     /// How quick it has to be to be waited for, see [`AnswerWait::worth`].
     worth: Duration,
 }
+
+/// How long a new window's first picture waits for the one that shows its focus, where waiting delays it: a terminal draws
+/// its cursor anew within 1 ms.
+const FIRST_FOCUS: Duration = Duration::from_millis(3);
 
 /// How long a new layout may wait for windows to draw a new focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +331,7 @@ impl Layouts {
             waited_drew: HashMap::new(),
             waited_timer: Alarm::new(loop_handle, Ri3::let_waited_draw_due),
             late_answers: HashMap::new(),
+            first_focus: None,
         }
     }
 
@@ -697,6 +704,12 @@ impl Ri3 {
         if no_buffer {
             self.keep_contents(&window);
         }
+        // Already now, not once the layout that waits for other windows is shown: what a new window draws for the focus (a
+        // terminal its cursor) is shown with its first picture then.
+        let hears_of_focus = new_buffer && self.is_focus_withheld(surface);
+        if hears_of_focus {
+            self.give_withheld_focus(surface);
+        }
         if let Some(serial) = serial {
             self.answered_focus(id, serial.into());
         }
@@ -706,19 +719,19 @@ impl Ri3 {
         // A window that has nothing on screen yet is ready with its first buffer. Others may keep theirs, for
         // example at their minimum size: acknowledging is enough.
         let Some(serial) = serial.filter(|_| new_buffer || self.windows.has_content(id)) else { return };
-        self.hold_for_layout(id, serial.into(), surface);
+        self.hold_for_layout(id, serial.into(), surface, hears_of_focus);
     }
 
     /// A commit of an X11 window has the size it was asked for with the configure `serial` (see `crate::xwayland`).
     pub fn x11_window_answered(&mut self, window: WindowId, serial: u32, surface: &WlSurface) {
-        if !self.hold_for_layout(window, serial, surface) {
+        if !self.hold_for_layout(window, serial, surface, false) {
             self.window_answered(window);
         }
     }
 
     /// Holds back a commit that answers the configure `serial` of `window` if the layout in flight waits for it or
-    /// holds it back. Returns whether it did.
-    fn hold_for_layout(&mut self, window: WindowId, serial: u32, surface: &WlSurface) -> bool {
+    /// holds it back. Returns whether it did. `hears_of_focus`: the window hears only now that it has the focus.
+    fn hold_for_layout(&mut self, window: WindowId, serial: u32, surface: &WlSurface, hears_of_focus: bool) -> bool {
         if !self.layouts.transactions.includes(window, serial) {
             return false;
         }
@@ -737,12 +750,15 @@ impl Ri3 {
             }
         }
         let first_picture = !self.windows.has_content(window) && answer;
+        // What it drew for the focus took the turn to draw it got with its first picture: it gets another for its contents.
+        let drew_focus = self.layouts.first_focus.take_if(|id| *id == window).is_some();
         let barrier = Barrier::new(false);
         add_blocker(surface, barrier.clone());
         let fences = self.fences.pending_for(surface);
+        let drawn = fences.is_empty();
         self.layouts.held.push(HeldCommit { window, serial, fences, barrier, client });
         self.layouts.answers.held(window);
-        if first_picture {
+        if first_picture || drew_focus {
             // Its buffer goes back before its turn to draw the next picture, which can then go into the same one.
             self.backend.release_held_shm_buffer(surface);
             draw_ahead(surface);
@@ -751,6 +767,16 @@ impl Ri3 {
             if let Err(err) = self.display_handle.flush_clients() {
                 tracing::debug!(?err, "could not flush clients after draw_ahead");
             }
+        }
+        let now = Instant::now();
+        let wait = || self.answer_wait(now, output_of(self.layouts.transactions.latest(), window));
+        if first_picture && hears_of_focus && drawn && let Some(wait) = wait() {
+            let until = if wait.costs { wait.until.min(now + FIRST_FOCUS) } else { wait.until };
+            self.layouts.transactions.await_first_focus(window, until);
+            self.layouts.first_focus = Some(window);
+            self.arm_layout_timer();
+            self.window_answered(window);
+            return true;
         }
         self.window_ready(window);
         if answer && !first_picture && !self.layouts.finishing && self.backend.copies_new_sizes_early() {
@@ -944,6 +970,7 @@ impl Ri3 {
         }
         self.pace_layouts();
         self.layouts.slow.remove(&window);
+        self.layouts.first_focus.take_if(|id| *id == window);
         self.layouts.focus_told.remove(&window);
         self.layouts.waited_drew.remove(&window);
         self.layouts.late_answers.remove(&window);
@@ -968,6 +995,7 @@ impl Ri3 {
     /// Applies all held commits and shows the layout they belong to.
     fn finish_layout(&mut self) {
         self.layouts.finishing = false;
+        self.layouts.first_focus = None;
         self.release_x11_commits();
         if let Some(timer) = &self.layouts.timer {
             timer.cancel(&self.loop_handle);
@@ -1545,8 +1573,8 @@ impl Ri3 {
 
 /// A new window's first picture waits for the other windows of its layout, and with it the window's turn to draw the
 /// next one (its frame callback). It gets that turn at once instead: what it draws meanwhile, often its contents, such
-/// as a terminal's text, is shown with the layout in place of the first picture, not a frame later. Only once, so a
-/// window that draws all the time does not spin while it waits.
+/// as a terminal's text, is shown with the layout in place of the first picture, not a frame later. Only once, and
+/// once more after it drew its focus, so a window that draws all the time does not spin while it waits.
 fn draw_ahead(surface: &WlSurface) {
     let callbacks = with_states(surface, |states| {
         std::mem::take(&mut states.cached_state.get::<SurfaceAttributes>().pending().frame_callbacks)

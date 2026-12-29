@@ -240,8 +240,8 @@ def focused_selection_fd(primary, closed, backend="headless"):
         keyboard = sender.bind("wl_seat").get_keyboard()
         keyboard.on["enter"] = lambda serial, *_: serials.append(serial)
         Toplevel(sender, "fuzz-sender", "fuzz-sender")
-        sender.roundtrip()
-        if not serials:
+        # A window hears of the focus once it has drawn.
+        if not sender.dispatch_until(lambda: bool(serials), 2):
             raise AssertionError("selection source received no keyboard serial")
         protocol = "zwp_primary_selection_device_manager_v1" if primary else "wl_data_device_manager"
         manager = sender.bind(protocol)
@@ -267,8 +267,7 @@ def focused_selection_fd(primary, closed, backend="headless"):
         target_device = manager.get_device(receiver.bind("wl_seat")) if primary else manager.get_data_device(receiver.bind("wl_seat"))
         target_device.on["data_offer"] = lambda offer: offers.append(offer)
         Toplevel(receiver, "fuzz-receiver", "fuzz-receiver")
-        receiver.roundtrip()
-        if not offers:
+        if not receiver.dispatch_until(lambda: bool(offers), 2):
             raise AssertionError("selection target received no offer")
         if closed:
             read, fd = os.pipe()

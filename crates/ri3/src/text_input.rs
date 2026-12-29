@@ -136,7 +136,8 @@ impl Ri3 {
             .get_keyboard()
             .and_then(|keyboard| keyboard.current_focus())
             .filter(|_| (self.input_method.is_connected() || self.agent_name.is_some()) && !self.lock.locked)
-            .and_then(|target| target.wl_surface().map(|surface| surface.into_owned()));
+            .and_then(|target| target.wl_surface().map(|surface| surface.into_owned()))
+            .filter(|surface| !self.is_focus_withheld(surface));
         if focus == self.text_fields.focus {
             return;
         }

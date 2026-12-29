@@ -99,6 +99,8 @@ impl Ri3 {
                 self.key_from_input_method(&event.device(), event.key_code(), event.state(), Event::time(&event));
             }
             InputEvent::Keyboard { event } => {
+                // Its keys mean something only with its keymap: they are not kept for later.
+                self.give_focus_now();
                 self.use_virtual_keyboard(&event.device());
                 self.handle_key(event.key_code(), event.state(), Event::time(&event));
             }

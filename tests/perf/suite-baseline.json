@@ -5,6 +5,7 @@
   "cast-typing": "as typing, and the shared picture is put together from all of it",
   "dual-idle": "1.4 to 2.8 wakeups a second, at times over the budget of 2: at each change of the bar's clock ri3 wakes for the commit and, in the VM, once to four times more for each monitor's frame, waiting for llvmpipe's threads (a GPU's work the kernel waits for); ri3-session twice",
   "many-switch": "two screens per switch (as switch-workspaces), 10 ms of ri3's own work each",
+  "open-close": "a new window hears of the focus with its first picture since 2026-12-29 (Chromium 159 forgot one that came before), so foot draws its cursor and its text one after the other: 22 to 27 megapixels a second, 20 before (budget 21.7). Headless it opens in as many frames and as fast as before",
   "pointer-across-1000": "crossing windows: 60 to 75 ms a second of ri3's own work in a quiet VM (over 90 while the host is busy; 95 to 135 before 2026-12-21), within the budget of 86 when quiet, and 20 redraws a second of 0.8 megapixels (31 until commits that change nothing made no frame): xfce4-terminal and Chromium draw their whole window again for a change of focus; ri3's own part, the borders and titles, is 30 kilopixels",
   "pointer-across-125": "the same at 125 Hz: 40 to 65 ms a second (budget 42; 70 to 80 before 2026-12-21)",
   "pointer-chromium-1000": "the mouse over Chromium: about 80 ms a second (Xorg about 90), and 6 to 12 megapixels a second redrawn where links change",
@@ -853,7 +854,7 @@
     "input_hz": 10.093,
     "noisy": 0,
     "pointer_motions": 0.0,
-    "primary_redraws": 10.082,
+    "primary_redraws": 11.8,
     "processes": {
      "chromium": 0.775,
      "i3status": 0.01,
@@ -865,7 +866,7 @@
      "xdg-desktop-portal": 0.0,
      "xfce4-terminal": 0.0
     },
-    "redrawn_mpx": 20.482,
+    "redrawn_mpx": 23.8,
     "render_ms": 3.914,
     "runs": 4,
     "runs.wm.own_cpu_ms": [

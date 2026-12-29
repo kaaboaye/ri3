@@ -41,6 +41,8 @@ const BROWSER_SUBMIT_PATIENCE: Duration = Duration::from_secs(2);
 /// [`shortcut_guard`]), and for so long without anything drawn.
 const SHORTCUT_PATIENCE: f64 = 1.0;
 const SHORTCUT_QUIET: f64 = 0.03;
+/// Typing right after a shortcut into the address bar (Ctrl+L) waits so long for that to have the focus.
+const ADDRESS_BAR_PATIENCE: Duration = Duration::from_secs(1);
 
 thread_local! {
     /// Whether the last input was typed text.
@@ -50,6 +52,8 @@ thread_local! {
     static TYPED_TEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// Whether the last input was a key combination with Ctrl, Alt or Super (a shortcut).
     static SHORTCUT: Cell<bool> = const { Cell::new(false) };
+    /// Whether that shortcut, or the one right before the text typed last, puts the focus into a browser's address bar.
+    static ADDRESS_BAR: Cell<bool> = const { Cell::new(false) };
     /// What the browser's text field has to show after the text typed since the last other input, or what the last
     /// `set_text` set, where that is known: Return checks it (see [`submit_guard`]).
     static EXPECTED: std::cell::RefCell<Option<FieldExpectation>> = const { std::cell::RefCell::new(None) };
@@ -203,7 +207,8 @@ pub const ACTIONS: &[Action] = &[
                       text_unconfirmed and Return is not pressed (a field that drops characters: maxlength, digits \
                       only, a page that stops keys). The reply of what pressed Return says how the field was checked: \
                       verified exact, formatted, contains (the focus came to the field while typing: it contains the \
-                      text), unreadable (no text to read; not checked) or skipped.",
+                      text), unreadable (no text to read; not checked) or skipped. After Ctrl+L, Alt+D or Ctrl+T it fails with \
+                      text_unconfirmed, Return not pressed, also where no text field has the focus at all.",
         params: || json!({
             "text": { "type": "string" },
             "verify": verify_param("Return after the text checks that the browser's text field shows"),
@@ -615,6 +620,12 @@ pub fn run(session: &str, name: &str, params: &Value) -> Reply {
         }
         TYPED.set(typed);
         SHORTCUT.set(name == "key" && ok && is_shortcut(params["text"].as_str().unwrap_or("")));
+        // Text typed after it is in the address bar too, until a line end or a tab.
+        let stays = plain && !(ok && params["text"].as_str().is_some_and(|text| text.contains(['\n', '\r', '\t'])));
+        ADDRESS_BAR.set(match name {
+            "key" => ok && focuses_address_bar(params["text"].as_str().unwrap_or("")),
+            _ => stays && ADDRESS_BAR.get(),
+        });
     }
     reply
 }
@@ -624,6 +635,12 @@ fn is_shortcut(combo: &str) -> bool {
     let mut parts: Vec<String> = combo.split('+').map(|p| p.trim().to_ascii_lowercase()).collect();
     parts.pop();
     parts.iter().any(|m| matches!(m.as_str(), "ctrl" | "control" | "alt" | "super" | "mod1" | "mod4" | "meta" | "cmd" | "logo" | "win"))
+}
+
+/// Whether a key combination puts the focus into a browser's address bar, also that of a new tab.
+fn focuses_address_bar(combo: &str) -> bool {
+    let combo = combo.split('+').map(|p| p.trim().to_ascii_lowercase()).collect::<Vec<_>>().join("+");
+    matches!(combo.as_str(), "ctrl+l" | "control+l" | "alt+d" | "mod1+d" | "ctrl+t" | "control+t")
 }
 
 fn run_action(session: &str, name: &str, params: &Value) -> Reply {
@@ -667,6 +684,9 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
                 let waited = shortcut_guard(session)?;
                 if waited["success"] != true {
                     return Ok(waited);
+                }
+                if ADDRESS_BAR.get() && verify != Verify::Off {
+                    crate::a11y::wait_for_address_bar(session, ADDRESS_BAR_PATIENCE);
                 }
             }
             // What the field had before, for Return after it.
@@ -797,7 +817,7 @@ fn submit_guard(session: &str, typed: &str, expected: Option<&FieldExpectation>,
     if typed.is_empty() && expected.is_none() {
         return Ok(json!({ "success": true }));
     }
-    match crate::a11y::browser_field_shows(session, typed, expected, verify, BROWSER_SUBMIT_PATIENCE) {
+    match crate::a11y::browser_field_shows(session, typed, expected, verify, ADDRESS_BAR.get(), BROWSER_SUBMIT_PATIENCE) {
         Ok(Some(verified)) => Ok(json!({ "success": true, "verified": verified.as_str() })),
         Ok(None) => Ok(json!({ "success": true })),
         Err(failure) => Ok(failure.reply()),
@@ -2517,6 +2537,16 @@ mod tests {
         }
         for combo in ["Return", "shift+Tab", "a", "ctrl", "F6"] {
             assert!(!is_shortcut(combo), "{combo}");
+        }
+    }
+
+    #[test]
+    fn shortcuts_of_the_address_bar() {
+        for combo in ["ctrl+l", "Ctrl+T", "alt+d", "control+L"] {
+            assert!(focuses_address_bar(combo), "{combo}");
+        }
+        for combo in ["l", "ctrl+f", "ctrl+shift+l", "ctrl+k"] {
+            assert!(!focuses_address_bar(combo), "{combo}");
         }
     }
 

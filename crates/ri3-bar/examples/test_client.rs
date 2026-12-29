@@ -5,8 +5,9 @@
 //!                                    `locked` and every key (`key <text>`); once UNLOCK_FILE exists, unlock
 //!                                    through the protocol, print `unlocked` and exit
 //!     test_client power on|off|get   set (or show) every output's power mode, print `power <output> on|off`
-//!     test_client keys TITLE         a window that prints what its keyboard does: `focus` with the keys held then,
-//!                                    `key <keysym>`, `up <keysym>` and `leave`
+//!     test_client keys TITLE [MS]    a window that prints what its keyboard does: `focus` with the keys held then,
+//!                                    `key <keysym>`, `up <keysym>` and `leave`; with MS it draws its first picture that
+//!                                    late and prints `drawn`
 //!     test_client pointer TITLE      a window that prints when the pointer enters it (`enter`) and leaves (`leave`)
 //!     test_client inhibit TITLE      a window with an idle inhibitor, until killed
 //!     test_client fixed TITLE        a window of one size only, which it names with its first picture (GTK 4 does)
@@ -109,6 +110,8 @@ struct App {
     // window
     window: Option<Window>,
     says_keys: bool,
+    /// How late the first picture is drawn (`keys`).
+    first_draw: Option<Duration>,
     activation: Option<ActivationState>,
     says_sizes: bool,
     says_activated: bool,
@@ -171,6 +174,7 @@ fn main() {
         lock_surfaces: Vec::new(),
         window: None,
         says_keys: false,
+        first_draw: None,
         activation: None,
         says_sizes: false,
         says_activated: false,
@@ -208,6 +212,7 @@ fn main() {
         }
         (Some("keys"), Some(title)) => {
             app.says_keys = true;
+            app.first_draw = args.get(2).map(|ms| Duration::from_millis(ms.parse().unwrap_or_else(|_| usage())));
             app.start_window(&globals, &qh, title);
         }
         (Some("pointer"), Some(title)) => {
@@ -531,6 +536,16 @@ impl WindowHandler for App {
             return;
         }
         let surface = window.wl_surface().clone();
+        if let Some(late) = self.first_draw.take() {
+            self.loop_handle
+                .insert_source(Timer::from_duration(late), move |_, _, app| {
+                    say("drawn");
+                    app.fill(&surface, w, h, 0xff_20_80_20);
+                    TimeoutAction::Drop
+                })
+                .expect("timer");
+            return;
+        }
         if self.spins {
             surface.frame(qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
         }

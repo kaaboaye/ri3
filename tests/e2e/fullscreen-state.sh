@@ -12,8 +12,9 @@ check() { # description got want
 }
 tree() { $M -t get_tree | python3 /src/tests/e2e/places.py; }
 run() { $M "$1" >/dev/null; }
-# The client prints each configure it gets: `<w>x<h>`, and ` fullscreen` if it is told so.
-told() { tail -n 1 "$DIR/sizes"; }
+# The client prints each configure it gets: `<w>x<h>`, and ` fullscreen` if it is told so. And `focus`, not looked at.
+sizes() { tr -d '\0' <"$DIR/sizes" | grep -v focus; } # emptied while the client writes it, it begins with zeros
+told() { sizes | tail -n 1; }
 # What the client is told after doing something: an order to it (`enter`, `leave`) or a command to ri3.
 after() { # order|command what
     : >"$DIR/sizes"
@@ -21,7 +22,7 @@ after() { # order|command what
     # Generous: right after a restart, on a busy machine, the answer may take seconds.
     for _ in $(seq 100); do [ -s "$DIR/sizes" ] && break; sleep 0.1; done
     sleep 0.2
-    tr '\n' ',' <"$DIR/sizes"
+    sizes | tr '\n' ','
 }
 restart() { # afterwards told() is what the new ri3 told the window
     : >"$DIR/sizes"

@@ -522,6 +522,12 @@ impl Ri3 {
             }
             self.sync_focus_serial();
             let Some(piece) = self.agent.typing.queue.pop_front() else { break };
+            // A new window gets its keys with its first picture (see [`crate::focus`]); a keymap of this text's own would
+            // be gone by then.
+            if self.windows.withheld.is_some() && !hurry {
+                self.agent.typing.queue.push_front(piece);
+                return self.look_again();
+            }
             // The app takes what it got before first; an answer goes on.
             if self.agent.acks.backlogged() && !hurry {
                 self.agent.typing.queue.push_front(piece);

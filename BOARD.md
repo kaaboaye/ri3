@@ -184,6 +184,12 @@ tell the developer what to try, remove the worktree.
 
 Older entries: `git log -p BOARD.md`.
 
+- 2026-12-29 Keys reach a new Chromium window without a click. Chromium 159 forgets a keyboard focus it gets before its
+  first picture, and ri3 gave it right away: now a new window hears of it with its first picture, and gets what was
+  typed since (e2e `browser`). `type` after Ctrl+L waits for the address bar, and where none gets the focus Return is
+  not pressed and it fails with `text_unconfirmed`, instead of `success` with `verified: unreadable` (`agent-mcp8`).
+- 2026-12-29 The dev image links ri3 with the libdisplay-info of the developer's Manjaro (.so.3), so it can be rebuilt
+  again; tests fit its newer Xvfb and xfce4-terminal.
 - 2026-12-24 A window in the scratchpad keeps its size over a restart. A terminal lost what it rounds its size by at
   every restart (foot 8 px of height each time), as no layout reaches the scratchpad and its container was compared with
   the window's place from before.

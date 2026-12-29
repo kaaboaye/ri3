@@ -167,6 +167,16 @@ impl<L> Transactions<L> {
         t.due().is_none_or(|due| due <= now)
     }
 
+    /// A new window drew its first picture and only now hears that it has the focus: the layout waits until `until` for the
+    /// picture that shows it, instead of a frame without it and one more with it. For a window the transaction
+    /// [includes](Transactions::includes), in place of [`Transactions::drew`].
+    pub fn await_first_focus(&mut self, window: WindowId, until: Instant) {
+        if let Some(wait) = self.in_flight.as_mut().and_then(|t| t.windows.get_mut(&window)) {
+            wait.expect = Expect::Answer(until);
+            wait.ready = false;
+        }
+    }
+
     /// Stops waiting for a window that went away. Returns whether the transaction can complete now.
     pub fn forget(&mut self, window: WindowId, now: Instant) -> bool {
         let Some(t) = &mut self.in_flight else { return false };
@@ -305,6 +315,22 @@ mod tests {
         t.complete();
         assert_eq!(*t.current(), "first");
         assert_eq!(t.take_next(), Some("third"));
+    }
+
+    #[test]
+    fn a_new_window_draws_its_focus_with_its_first_picture() {
+        let mut t = Transactions::new("old");
+        start(&mut t, "new", &[(A, 1), (B, 2)]);
+        t.drew(A, 1, now());
+        let until = now() + Duration::from_millis(50);
+        t.await_first_focus(B, until);
+        assert_eq!((t.missing(), t.unanswered(), t.due()), (vec![], vec![B], Some(until)), "its size is there");
+        assert!(t.drew(B, 2, now()), "the next picture is the answer");
+        // One that does not answer holds nothing up, also where another window is waited for longer.
+        let mut t = Transactions::new("old");
+        start(&mut t, "new", &[(A, 1), (B, 2)]);
+        t.await_first_focus(B, now());
+        assert!(t.drew(A, 1, now() + Duration::from_millis(1)));
     }
 
     #[test]

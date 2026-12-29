@@ -473,6 +473,7 @@ where
         if state.toplevel_drag_check_data_device(resource, &request) {
             return;
         }
+        state.focus_before_new_keyboard(client, &request);
         data.request(state, client, resource, request, dhandle, data_init);
     }
 

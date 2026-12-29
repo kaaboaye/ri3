@@ -98,8 +98,10 @@ $T fullscreen client <"$DIR/orders" >"$DIR/sizes" &
 exec 3>"$DIR/orders"
 for _ in $(seq 50); do tree | grep -q client && break; sleep 0.1; done
 sleep 0.3
-size=$(tail -n 1 "$DIR/sizes")
-answers() { tr '\n' ',' <"$DIR/sizes"; }
+# Also `focus`, once the client drew its first picture: not looked at.
+sizes() { tr -d '\0' <"$DIR/sizes" | grep -v focus; } # emptied while the client writes it, it begins with zeros
+size=$(sizes | tail -n 1)
+answers() { sizes | tr '\n' ','; }
 order() { # order: what the client is told next
     : >"$DIR/sizes"
     echo "$1" >&3
