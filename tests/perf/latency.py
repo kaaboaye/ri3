@@ -211,7 +211,7 @@ class Desktop:
             mine = mine.get(self.which, "")
             file.write(CONFIG + (f"ipc-socket {path}\n" if self.which == "i3" else "") + self.options.config + f"\n{mine}\n")
         if self.which == "i3":
-            self.run(["Xvfb", ":77", "-screen", "0", f"{self.options.size}x24", "-fbdir", self.directory])
+            self.run(["Xvfb", ":77", "-screen", "0", f"{self.options.size}x24", "-crtcs", f"1@{self.options.size}", "-fbdir", self.directory])
             while not os.path.exists("/tmp/.X11-unix/X77"):
                 time.sleep(0.05)
             self.run(["dbus-run-session", "--", "i3", "-c", config], DISPLAY=":77", WAYLAND_DISPLAY="")

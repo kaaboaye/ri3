@@ -36,6 +36,8 @@ EXPECTED_LOG = [
     "Received an event for non-existent source",
     # The bus connection closes while zbus listens on it, at the end.
     "Failed to parse `NameLost` signal",
+    # An app's own, in ri3's log: xfce4-terminal says so since 2026-12 where no session manager runs.
+    "Failed to connect to session manager",
     # About vkms.
     "failed to create signaled syncobj", "this GPU cannot render; its monitors are drawn by the primary GPU",
 ]

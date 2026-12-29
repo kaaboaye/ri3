@@ -47,6 +47,12 @@ RUN pacman -S --noconfirm --needed gtk4 && pacman -Scc --noconfirm
 # (tests/e2e/restart.sh).
 RUN pacman -S --noconfirm --needed xsettingsd && pacman -Scc --noconfirm
 
+# ri3 runs on the developer's Manjaro, whose libdisplay-info is older than Arch's: ri3 is linked with that one (.so.3),
+# while weston keeps the .so.4 it came with. Change it when `./update` says that a library is missing on the host.
+RUN curl -fsSo /tmp/ldi.tar.zst \
+        https://archive.archlinux.org/packages/l/libdisplay-info/libdisplay-info-0.3.0-1-x86_64.pkg.tar.zst \
+    && tar -C / -xf /tmp/ldi.tar.zst usr/include usr/lib && rm /tmp/ldi.tar.zst
+
 ARG UID=1000
 ARG GID=1000
 RUN groupadd -g ${GID} dev && useradd -m -u ${UID} -g ${GID} dev \

@@ -213,7 +213,8 @@ steps() {
 # The real i3, on a virtual X server of its own. Far from the displays the Xwaylands of other scenarios take.
 for n in $(seq 90 120); do
     [ -e "/tmp/.X$n-lock" ] && continue
-    Xvfb ":$n" -screen 0 2304x768x24 >/dev/null 2>&1 &
+    # Its monitor's size again: Xvfb 26.1 keeps the pointer within 1280 pixels otherwise.
+    Xvfb ":$n" -screen 0 2304x768x24 -crtcs 1@2304x768 >/dev/null 2>&1 &
     xvfb=$!
     # A busy machine may need seconds; the display counts only once its socket is there.
     for _ in $(seq 100); do [ -e "/tmp/.X11-unix/X$n" ] && break; kill -0 $xvfb 2>/dev/null || break; sleep 0.1; done
