@@ -10,7 +10,7 @@ import threading
 import time
 import traceback
 
-from vm import DIR, KEYS, Vm
+from vm import DIR, KEYS, SOUND, Vm
 
 OUT = "/src/target/vm"
 CONFIG = """
@@ -810,8 +810,90 @@ def gamma(run):
               f"{len(seen)} looks: {[r for r in seen if r != night][:3]}")
     run.sh("pkill -x wlsunset")
     run.eventually("and they go with wlsunset", ramps, "linear")
+
+    # ri3's own night light.
+    run.msg("night_light enable 3500")
+    run.eventually("night_light makes the monitor warmer", warm)
+    own = ramps()
+    run.msg(f"exec '{client} gamma Virtual-3 warm >/tmp/gamma-over'")
+    run.eventually("a program's ramps come first", ramps, [65535, 52428, 39321])
+    run.sh("pkill -f 'protocols_client gamma Virtual-3 warm'")
+    run.eventually("the night light comes back after it", ramps, own)
+    desktops = run.log().count("desktop is back")
+    run.msg("restart")
+    run.eventually("a restart", lambda: run.log().count("desktop is back") > desktops, timeout=8)
+    run.eventually("keeps the night light", ramps, own)
+    run.msg("night_light toggle")
+    run.eventually("off", ramps, "linear")
     run.stop()
     run.sh(f"echo 0 >{gpu}/enabled", root=True)
+
+
+def sound(run):
+    """The bar's sound controls with sound cards: volumes stay with the card's port, and with the checkbox everything is
+    muted when the headphones that play are unplugged."""
+    vm = run.vm
+    run.start(BAR + "bindsym $mod+p bar controls toggle", program="ri3-session")
+    run.sh("systemctl --user start pipewire.socket wireplumber")
+
+    def sinks():
+        """(default, id, name, volume) of the outputs."""
+        listed = (run.sh("wpctl status 2>/dev/null") + "Sinks:").split("Sinks:")[1].split("Sources:")[0]
+        return re.findall(r"^ │ +(\*?) +(\d+)\. (.*?) +\[vol: ([^\]]*)\]", listed, re.M)
+
+    usb = lambda: next((s for s in sinks() if "USB" in s[2]), ("", "", "", ""))
+    other = lambda: next((s for s in sinks() if "USB" not in s[2]), ("", "", "", ""))
+    shot = lambda name: vm.shot(0, f"{OUT}/sound-{name}.png")
+    run.eventually("a sound card", lambda: len(sinks()), 1, timeout=10)
+    # The bar is there before the card.
+    vm.command("device_add", driver="usb-audio", id="headphones", bus="usb.0", audiodev="none")
+    run.eventually("headphones are plugged in", lambda: len(sinks()), 2, timeout=10)
+    run.sh(f"wpctl set-default {usb()[1]}; wpctl set-volume {usb()[1]} 0.4")
+    run.eventually("and in use", lambda: usb()[0], "*")
+    time.sleep(0.3)
+    vm.key("meta_l-p")
+    time.sleep(0.5)
+    shot("panel")
+    vm.key("right")
+    vm.key("right")
+    run.eventually("the arrows turn them up", lambda: usb()[3], "0.50")
+    vm.key("spc")
+    run.eventually("space mutes them", lambda: usb()[3], "0.50 MUTED")
+    vm.key("spc")
+    run.eventually("and unmutes", lambda: usb()[3], "0.50")
+    volumes = lambda: run.sh("pw-dump | jq -c '.[].info.params.Route[]?.props.channelVolumes'").split("\n")
+    run.check("the card's port has the volume", any("0.125" in v for v in volumes()), volumes())
+    run.sh(f"wpctl set-volume {usb()[1]} 0.7")
+    time.sleep(0.3)
+    vm.key("right")
+    run.eventually("the panel follows other programs", lambda: usb()[3], "0.75")
+
+    # From the output in use (the second) up to the heading, which folds out the checkbox below the outputs.
+    setting = lambda: run.sh("wpctl settings device.routes.mute-on-alsa-playback-removed 2>/dev/null | grep -o 'Value: [a-z]*'")
+    for key in ("up", "up", "ret"):
+        vm.key(key)
+    time.sleep(0.3)
+    for key in ("down", "down", "down", "spc"):
+        vm.key(key)
+    run.eventually("the checkbox", setting, "Value: true")
+    shot("outputs")
+    vm.key("meta_l-p")
+    run.sh("head -c 20000000 /dev/zero >/tmp/silence")
+    run.msg("""'exec pw-cat --playback --raw --rate 48000 --channels 2 --format s16 /tmp/silence'""")
+    run.eventually("something plays", lambda: "active" in run.sh("wpctl status 2>/dev/null"), timeout=5)
+    time.sleep(0.5)
+    vm.command("device_del", id="headphones")
+    run.eventually("the headphones are gone", lambda: len(sinks()), 1, timeout=10)
+    run.eventually("the other output is muted", lambda: "MUTED" in other()[3], timeout=5)
+    vm.key("meta_l-p")
+    time.sleep(0.5)
+    shot("unplugged")
+    vm.key("spc")
+    run.eventually("space on it unmutes", lambda: "MUTED" in other()[3], False)
+    time.sleep(0.3)
+    shot("unmuted")
+    run.sh("wpctl settings -d device.routes.mute-on-alsa-playback-removed; wpctl settings -d device.routes.mute-on-bluetooth-playback-removed")
+    run.stop()
 
 
 def cursor_motion(run):
@@ -1882,7 +1964,7 @@ def accessibility_bus(run):
 
 SCENARIOS = [xwayland_stuck, hung, hung_x11, desktop, monitors, drag, input_method, shortcuts, hotplug, monitors_restart,
              power, asleep,
-             vt_switch, lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, cursor_motion, quiet_frames,
+             vt_switch, lock, scanout, tearing_control, fullscreen, tearing, second_gpu, gamma, sound, cursor_motion, quiet_frames,
              gestures,
              tablet, crash, restart, restart_late_bar, restart_apps, restart_apps_old, restart_input, restart_plain,
              restart_away,
@@ -1896,7 +1978,7 @@ def main():
     if unknown := set(wanted) - set(names):
         sys.exit(f"no such scenario: {', '.join(unknown)} (there are: {', '.join(names)})")
     started = time.monotonic()
-    qemu = Vm.start()
+    qemu = Vm.start(extra=SOUND)
     run = None
     try:
         run = Run(Vm())

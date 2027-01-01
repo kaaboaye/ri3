@@ -8,7 +8,7 @@ ri3 loads an existing `~/.config/i3/config` as-is, speaks i3's IPC and i3bar pro
 
 ## Features
 
-- **i3 4.25 interface compatibility.** Config syntax and semantics (driven at runtime by i3's own parser specs), the command language (`for_window`, `assign`, marks, scratchpad), the IPC protocol (`i3-msg`, `i3ipc` libraries) and the `i3bar` protocol (`i3status` via `ri3-bar`, plus StatusNotifierItem tray icons). The parser is checked with test cases ported from i3's own test suite, and the rest by end-to-end scenarios (`tests/e2e`).
+- **i3 4.25 interface compatibility.** Config syntax and semantics (driven at runtime by i3's own parser specs), the command language (`for_window`, `assign`, marks, scratchpad), the IPC protocol (`i3-msg`, `i3ipc` libraries) and the `i3bar` protocol (`i3status` via `ri3-bar`, plus StatusNotifierItem tray icons and controls of its own for sound, network, Bluetooth and the session). The parser is checked with test cases ported from i3's own test suite, and the rest by end-to-end scenarios (`tests/e2e`).
 - **Wayland and X11 apps.** Built on smithay (DRM/KMS, libinput, `systemd-logind`/`seatd`), with Xwayland started on demand for X11 clients. Monitors and input devices are configured with sway's `output` and `input` syntax.
 - **Hot reload without losing windows.** `ri3-session` proxies Wayland connections and holds the seat while `ri3` restarts or upgrades. Applications stay open, windows return to their layout, and monitors keep their picture without re-syncing.
 - **Computer use for AI agents.** `ri3-agent session start NAME` opens a separate 1280x800 desktop as an ordinary tiled window on your workspace without stealing focus. Each session has its own Wayland socket, pointer, keyboard focus, clipboard and private D-Bus bus, and keeps rendering while hidden or locked. Agents drive it via the `ri3-agent` CLI or stdio MCP server (`ri3-agent mcp`) with `screenshot`, `zoom`, mouse/keyboard actions, `launch`, `i3_command`, `batch` and secret typing (`type --command`). Clicking, typing or scrolling in the window hands control to you until you leave it or go idle for two minutes.
@@ -80,7 +80,7 @@ Log out and pick **ri3** on the login screen (or try it from a text console firs
 
 - [Installing and running](docs/running.md) — prerequisites, running from a VT or display manager, hot reload (`ri3-session` and `./update`), environment variables and portal setup.
 - [Moving from i3](docs/moving-from-i3.md) — reusing `~/.config/i3/config`, X11-to-Wayland tool replacements, output naming, HiDPI scaling and locking.
-- [Configuring ri3](docs/configuring.md) — monitors, input devices, remote desktops, idle/locking, screenshots, input methods, agent sessions, tray and desktop portals.
+- [Configuring ri3](docs/configuring.md) — monitors, input devices, remote desktops, idle/locking, screenshots, input methods, agent sessions, the bar's sound and network controls, tray and desktop portals.
 - [Troubleshooting](docs/troubleshooting.md) — log locations, hang/crash recovery, blurry X11 apps, tray/portal checks and `ri3-msg -t timings`.
 - [Protocol support](docs/protocols.md) — implemented and missing Wayland protocols, X11/EWMH properties and portals.
 - [Guide for AI agents](docs/for-agents.md) — self-contained reference shipped inside `ri3` (`ri3 --guide`, `$RI3_DOCS`) for agents operating on a ri3 desktop.

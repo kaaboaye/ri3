@@ -125,6 +125,9 @@ run a11y 1280x720 test.config
 # The tray's icons come over D-Bus.
 wrapper="dbus-run-session --"
 run tray 1280x720 tray.config $(agent tray)
+# Sound, network, Bluetooth and the rest at the end of the bar.
+wrapper="tests/e2e/with-services.sh dbus-run-session --"
+run controls 1280x720 controls.config $(agent controls)
 wrapper=""
 RI3_LAYOUT_TIMEOUT_MS=2000 run transactions 1280x720 transactions.config
 run answers 1280x720 test.config

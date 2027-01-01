@@ -54,13 +54,25 @@ pub struct Font {
 
 impl Font {
     pub fn new(spec: Option<&str>) -> Font {
-        let description = font_description(spec);
+        Font::from_description(font_description(spec))
+    }
+
+    fn from_description(description: pango::FontDescription) -> Font {
         let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).expect("cairo surface");
         let measure = cairo::Context::new(&surface).expect("cairo context");
         let layout = pangocairo::functions::create_layout(&measure);
         layout.set_font_description(Some(&description));
         let height = layout.pixel_size().1;
         Font { description, height, measure }
+    }
+
+    /// The same font in another weight and size.
+    pub fn variant(&self, bold: bool, size: f64) -> Font {
+        let mut description = self.description.clone();
+        description.set_weight(if bold { pango::Weight::Bold } else { pango::Weight::Normal });
+        let scaled = (f64::from(description.size()) * size).round() as i32;
+        if description.is_size_absolute() { description.set_absolute_size(f64::from(scaled)) } else { description.set_size(scaled) }
+        Font::from_description(description)
     }
 
     /// Measures for drawing at `scale`: hinted glyphs are not exactly twice as wide at scale 2.

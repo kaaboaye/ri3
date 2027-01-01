@@ -30,6 +30,10 @@ SHIFTED = {"_": "-", "+": "=", "?": "/", ">": ".", "<": ",", ":": ";", '"': "'",
            "}": "]", **dict(zip("!@#$%^&*()", "1234567890"))}
 
 
+# A sound card, and a USB controller to plug another one into (scenarios.py, `sound`).
+SOUND = ["-audiodev", "none,id=none", "-device", "intel-hda", "-device", "hda-output,audiodev=none", "-device", "qemu-xhci,id=usb"]
+
+
 def connect(name, timeout=10):
     """A connection to one of QEMU's sockets, once it exists."""
     deadline = time.monotonic() + timeout
@@ -300,7 +304,7 @@ class Vm:
 def main():
     command, args = sys.argv[1] if len(sys.argv) > 1 else "", sys.argv[2:]
     if command == "start":
-        qemu = Vm.start()
+        qemu = Vm.start(extra=SOUND)
         try:
             started = time.monotonic()
             Vm().wait_boot()

@@ -56,6 +56,8 @@ fn message_type(name: &str) -> Option<u32> {
         "timings" => Ri3Timings,
         // ri3 extension: frames sent to each monitor, and how many ri3 drew anew.
         "frames" => Ri3Frames,
+        // ri3 extension: night light, staying awake, screen casts: what the bar's controls show.
+        "desktop" => Ri3Desktop,
         _ => return None,
     };
     Some(t as u32)

@@ -9,6 +9,7 @@ mod bindings;
 mod closing;
 mod config;
 mod crash;
+mod desktop;
 mod drag;
 mod eis;
 mod environment;

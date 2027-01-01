@@ -29,6 +29,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
 use crate::app::App;
+use crate::controls::Symbol;
 use crate::layout::BarLayout;
 use crate::tray::Command;
 
@@ -44,6 +45,8 @@ pub struct OutputBar {
     pub size: Option<(i32, i32)>,
     /// What was drawn last, for clicks.
     pub layout: BarLayout,
+    /// The symbols of ri3's controls on it.
+    pub symbols: Vec<Symbol>,
 }
 
 /// What the surfaces are created with; they are recreated when it changes.
@@ -182,6 +185,9 @@ impl App {
         if self.menu.take_if(|m| !stays(&m.output)).is_some() {
             self.tray.send(Command::CloseMenu);
         }
+        if self.controls.panel.as_ref().is_some_and(|p| !stays(&p.output)) {
+            self.forget_panel();
+        }
         self.wl.bars.retain(|b| stays(&b.output));
         for (name, rect) in wanted {
             if let Some(bar) = self.wl.bars.iter_mut().find(|b| b.output == name) {
@@ -203,7 +209,7 @@ impl App {
             let resolution = self.wl.resolution(layer.wl_surface(), 1.0);
             layer.commit();
             let layout = BarLayout::default();
-            self.wl.bars.push(OutputBar { output: name, rect, layer, resolution, size: None, layout });
+            self.wl.bars.push(OutputBar { output: name, rect, layer, resolution, size: None, layout, symbols: Vec::new() });
         }
         self.update_tray();
     }
@@ -225,12 +231,18 @@ impl App {
         bar.resolution.attach(&mut self.wl.pool, bar.layer.wl_surface(), (width, height), &mut image)?;
         bar.layer.commit();
         bar.layout = layout;
+        bar.symbols = self.controls.symbols(&output);
         Ok(())
     }
 
     /// The compositor draws `surface` at another scale now.
     fn set_scale(&mut self, surface: &wl_surface::WlSurface, scale: f64) {
-        let Some(i) = self.bar_for_surface(surface) else { return self.set_menu_scale(surface, scale) };
+        let Some(i) = self.bar_for_surface(surface) else {
+            if !self.set_panel_scale(surface, scale) {
+                self.set_menu_scale(surface, scale);
+            }
+            return;
+        };
         if std::mem::replace(&mut self.wl.bars[i].resolution.scale, scale) == scale {
             return;
         }
@@ -252,7 +264,9 @@ impl CompositorHandler for App {
         }
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
+        self.panel_frame(surface);
+    }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
@@ -276,6 +290,10 @@ impl LayerShellHandler for App {
             && self.menu.take_if(|m| m.output == bar.output).is_some()
         {
             self.tray.send(Command::CloseMenu);
+        }
+        let of_it = |output: &str| self.wl.bars.iter().any(|b| &b.layer == layer && b.output == output);
+        if self.controls.panel.as_ref().is_some_and(|p| of_it(&p.output)) {
+            self.forget_panel();
         }
         self.wl.bars.retain(|b| &b.layer != layer);
     }
@@ -331,7 +349,9 @@ impl PointerHandler for App {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for event in events {
             let Some(bar) = self.bar_for_surface(&event.surface) else {
-                self.menu_pointer(event);
+                if !self.panel_pointer(event) {
+                    self.menu_pointer(event);
+                }
                 continue;
             };
             let (x, y) = event.position;

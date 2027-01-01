@@ -122,6 +122,7 @@ impl SessionLockHandler for Ri3 {
         self.arm_hidden_frames();
         self.needs_redraw = true;
         self.confirm_lock();
+        self.tell_desktop();
     }
 
     fn unlock(&mut self) {
@@ -130,6 +131,7 @@ impl SessionLockHandler for Ri3 {
         self.lock.locker = None;
         self.lock.pending = None;
         self.lock.surfaces.clear();
+        self.tell_desktop();
         // The keyboard goes back to the tree's focus, the pointer to what is under it.
         self.windows.keyboard_focus = None;
         self.apply_layout();
@@ -268,12 +270,12 @@ impl Ri3 {
 
     /// Recomputes whether a visible window inhibits idle. Runs after every dispatch.
     pub fn update_idle_inhibit(&mut self) {
-        if self.lock.inhibitors.is_empty() && !self.lock.idle.is_inhibited() {
+        if self.lock.inhibitors.is_empty() && !self.desktop.stay_awake && !self.lock.idle.is_inhibited() {
             return;
         }
         self.lock.inhibitors.retain(|s| s.is_alive());
         // Nothing of an app is visible behind the lock screen, so a paused movie does not keep the monitor on.
-        let inhibited = !self.lock.locked && self.lock.inhibitors.iter().any(|surface| {
+        let inhibited = !self.lock.locked && (self.desktop.stay_awake || self.lock.inhibitors.iter().any(|surface| {
             let mut root = surface.clone();
             while let Some(parent) = get_parent(&root) {
                 root = parent;
@@ -284,7 +286,7 @@ impl Ri3 {
                         .layer_for_surface(&root, smithay::desktop::WindowSurfaceType::TOPLEVEL)
                         .is_some()
                 })
-        });
+        }));
         if inhibited != self.lock.idle.is_inhibited() {
             tracing::debug!(inhibited, "idle inhibition changed");
             self.lock.idle.set_is_inhibited(inhibited);

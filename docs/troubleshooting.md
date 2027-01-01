@@ -89,7 +89,7 @@ busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher 
     org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems
 ```
 
-Applications may register with status `Passive` and intentionally hide their icon (for example, `nm-applet` without NetworkManager or `blueman-applet` without a Bluetooth adapter). Remember that X11 XEmbed tray icons are not supported; apps must use StatusNotifierItem (`libappindicator`).
+Applications may register with status `Passive` and intentionally hide their icon (for example, `blueman-applet` without a Bluetooth adapter). `nm-applet` is [not started](configuring.md#sound-network-bluetooth-and-session-controls) while the bar has network controls of its own. Remember that X11 XEmbed tray icons are not supported; apps must use StatusNotifierItem (`libappindicator`).
 
 ## Desktop portals not answering
 

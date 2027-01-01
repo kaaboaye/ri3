@@ -63,7 +63,7 @@ For building and starting ri3, see [running.md](running.md).
   Kernel connector names always take precedence: `HDMI-A-1` refers to the first HDMI connector even though `amdgpu` uses that name for the second. Monitors behind a DisplayPort MST hub or on a secondary GPU require the kernel name.
 - **i3 helper stand-ins:** ri3 prepends `$XDG_RUNTIME_DIR/ri3/bin-<WAYLAND_DISPLAY>` to `PATH` for everything it launches, providing compatible versions of `i3-msg`, `i3-nagbar`, `i3bar`, `i3-sensible-terminal`, `i3-sensible-editor` and `i3-sensible-pager`. i3 itself does not need to be installed; `$TERMINAL` works as in i3.
   - `i3lock` forwards to `swaylock` with matching flags (if `swaylock` is missing, it shows a warning that the screen is **not** locked).
-  - `nm-applet` automatically receives `--indicator` so its tray icon appears.
+  - `nm-applet` is not started while the bar has [controls of its own](configuring.md#sound-network-bluetooth-and-session-controls), unless it is called with `--indicator`; otherwise it receives `--indicator` so its tray icon appears.
   - `pasystray` is only launched if built with libappindicator (see [configuring.md](configuring.md#tray)).
 - **Config errors:** Errors show up in a red `ri3-nagbar` banner at the top with a button to edit the config. ri3 continues running with the valid directives.
 - **A bar that ends by itself starts again:** i3 leaves the desktop without a bar when i3bar crashes, until the next reload or restart. ri3 starts it again after a few seconds (at most every 5 seconds), unless it was asked to end (`kill` with `TERM`, `INT` or `HUP`, or an exit code of 0). After three ends within a minute it stays ended and a banner says so; `ri3-msg reload` starts it again.
@@ -89,7 +89,8 @@ For building and starting ri3, see [running.md](running.md).
 | `dex --autostart --environment i3` | Same |
 | `polkit-gnome`, `dunst`, `playerctl`, `pactl`, `blueman` | Same |
 | `i3status \| script`, `killall -SIGUSR1 i3status` | Same |
-| Tray applets | `nm-applet` and `blueman-applet` work; `pasystray` needs libappindicator ([tray](configuring.md#tray)) |
+| `pasystray`, `nm-applet`, `pavucontrol` for everyday things | The bar's own [controls](configuring.md#sound-network-bluetooth-and-session-controls) for sound, network, Bluetooth and the session |
+| Other tray applets | Work if they use StatusNotifierItem (`blueman-applet`, [tray](configuring.md#tray)) |
 
 ## Scaling
 

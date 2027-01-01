@@ -57,7 +57,7 @@ ri3 is a Cargo workspace designed to keep compile times short. Heavy dependencie
 | `ri3-msg` | `i3-msg`-compatible IPC client | none |
 | `ri3-compat` | Stand-ins for i3 config helpers (`i3-sensible-*`, `i3lock`, tray wrappers) | none |
 | `ri3-agent` | Computer use CLI and stdio MCP server | none |
-| `ri3-bar` | `i3bar` layer-shell panel (workspaces, binding mode, i3bar protocol, SNI tray) and `ri3-nagbar` | `sctk`, `pango`, `zbus` |
+| `ri3-bar` | `i3bar` layer-shell panel (workspaces, binding mode, i3bar protocol, SNI tray, sound, network and session controls) and `ri3-nagbar` | `sctk`, `pango`, `zbus`, `pipewire` |
 
 ### Compositor backends
 

@@ -444,6 +444,9 @@ impl App {
 
 impl PopupHandler for App {
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup, configure: PopupConfigure) {
+        if self.controls.panel.as_ref().is_some_and(|p| p.is(popup)) {
+            return self.panel_configured(configure.width, configure.height);
+        }
         let Some(menu) = &mut self.menu else { return };
         let Some(i) = menu.levels.iter().position(|l| &l.popup == popup) else { return };
         let level = &mut menu.levels[i];
@@ -454,6 +457,9 @@ impl PopupHandler for App {
 
     /// A click elsewhere, or another window got the focus.
     fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
+        if self.controls.panel.as_ref().is_some_and(|p| p.is(popup)) {
+            return self.close_panel();
+        }
         if self.menu.as_ref().is_some_and(|m| m.levels.iter().any(|l| &l.popup == popup)) {
             self.close_menu();
         }
@@ -475,10 +481,14 @@ impl KeyboardHandler for App {
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, event: KeyEvent) {
         self.tray.serial = serial;
-        self.menu_key(event.keysym);
+        if !self.panel_key(&event, self.controls.ctrl) {
+            self.menu_key(event.keysym);
+        }
     }
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        self.menu_key(event.keysym);
+        if !self.panel_key(&event, self.controls.ctrl) {
+            self.menu_key(event.keysym);
+        }
     }
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
     fn update_modifiers(
@@ -487,9 +497,10 @@ impl KeyboardHandler for App {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: Modifiers,
+        modifiers: Modifiers,
         _: RawModifiers,
         _: u32,
     ) {
+        self.controls.ctrl = modifiers.ctrl;
     }
 }

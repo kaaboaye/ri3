@@ -22,6 +22,9 @@ futures-channel = "0.3"
 futures-core = "0.3"
 zbus = { version = "6", default-features = false, features = ["default-rt", "service", "proxy", "tracing"] }
 
+# Sound: volumes and devices (same version and features as the compositor).
+pipewire = { version = "0.10", features = ["v0_3_49"] }
+
 [dev-dependencies]
 # Protocols the test clients in examples/ speak beyond smithay-client-toolkit (same versions it uses).
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }

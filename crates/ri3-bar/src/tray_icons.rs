@@ -175,10 +175,17 @@ impl App {
         });
     }
 
-    /// A press on bar number `bar` while a menu is open closes it. Returns whether that is all it does: a press
-    /// on the menu's own icon.
+    /// A press on bar number `bar` while a menu or the controls' panel is open closes it. Returns whether that is all it
+    /// does: a press on its own icon.
     pub fn press_closes_menu(&mut self, bar: usize, x: f64) -> bool {
         let hit = self.wl.bars[bar].layout.hit(x as i32);
+        if let Some(panel) = &self.controls.panel {
+            let bar = &self.wl.bars[bar];
+            let own = panel.output == bar.output
+                && matches!(hit, Hit::Control(i) if panel.entry.is_none() || bar.symbols.get(i).map(|s| s.entry) == panel.entry);
+            self.close_panel();
+            return own;
+        }
         let Some(item) = self.menu.as_ref().map(|m| m.item) else { return false };
         self.close_menu();
         matches!(hit, Hit::Tray(i) if self.tray.position(item) == Some(i))

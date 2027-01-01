@@ -1965,6 +1965,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "pangocairo",
+ "pipewire",
  "ri3-icons",
  "ri3-ipc",
  "rustix 1.1.6",

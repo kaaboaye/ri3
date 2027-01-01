@@ -48,7 +48,7 @@ pub enum Effect {
     Exit,
     Reload,
     Restart,
-    /// Forwarded to bars over IPC (`bar mode|hidden_state`).
+    /// Forwarded to bars over IPC (`bar mode|hidden_state|controls`).
     Bar {
         command: Command,
     },
@@ -66,6 +66,15 @@ pub enum Effect {
     ShortcutsInhibitor {
         window: WindowId,
         enable: bool,
+    },
+    /// Warmer colors on all monitors (`night_light …`).
+    NightLight {
+        action: ri3_config::command::ToggleAction,
+        kelvin: Option<u32>,
+    },
+    /// No idle timeouts (`stay_awake …`).
+    StayAwake {
+        action: ri3_config::command::ToggleAction,
     },
     /// Press a shortcut of an app (`global <app_id> <shortcut_id>`).
     AppShortcut {
@@ -183,7 +192,7 @@ impl Tree {
     fn run_op(&mut self, op: &Command, ctx: &Ctx, out: &mut CommandOutcome) {
         match op {
             Command::AppendLayout { .. } => out.error("append_layout is not supported by ri3"),
-            Command::BarHiddenState { .. } | Command::BarMode { .. } => {
+            Command::BarControls { .. } | Command::BarHiddenState { .. } | Command::BarMode { .. } => {
                 self.effect(Effect::Bar { command: op.clone() }, out)
             }
             Command::Border { action, width } => self.cmd_border(ctx, *action, *width, out),
@@ -237,6 +246,9 @@ impl Tree {
             Command::MoveWindowToPosition { x, x_unit, y, y_unit } => {
                 self.cmd_move_window_to_position(ctx, (*x, *x_unit), (*y, *y_unit), out)
             }
+            Command::NightLight { action, kelvin } => {
+                self.effect(Effect::NightLight { action: *action, kelvin: *kelvin }, out)
+            }
             Command::Nop { .. } => out.ok(),
             Command::OutputPower { output, power } => {
                 self.effect(Effect::OutputPower { output: output.clone(), power: *power }, out)
@@ -260,6 +272,7 @@ impl Tree {
             },
             Command::ShortcutsInhibitor { enable } => self.cmd_shortcuts_inhibitor(ctx, *enable, out),
             Command::Split { direction } => self.cmd_split(ctx, *direction, out),
+            Command::StayAwake { action } => self.effect(Effect::StayAwake { action: *action }, out),
             Command::Sticky { action } => self.cmd_sticky(ctx, *action, out),
             Command::Swap { target } => self.cmd_swap(ctx, target, out),
             Command::TitleFormat { format } => self.cmd_title_format(ctx, format.as_deref(), out),

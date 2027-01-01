@@ -68,6 +68,8 @@ pub enum MessageType {
     Ri3Timings = 0x7269_0020,
     /// ri3 extension: frames sent to each monitor since ri3 started, and how many of them ri3 drew anew (JSON out).
     Ri3Frames = 0x7269_0021,
+    /// ri3 extension: what the bar's controls show of the desktop, [`reply::DesktopState`] (JSON out).
+    Ri3Desktop = 0x7269_0022,
     /// ri3 extension for tests: plugs in or unplugs a monitor of the headless backend (JSON in, JSON out).
     Ri3HeadlessOutputs = 0x7269_0030,
 }
@@ -97,6 +99,7 @@ impl MessageType {
             0x7269_0014 => Ri3InputCapture,
             0x7269_0020 => Ri3Timings,
             0x7269_0021 => Ri3Frames,
+            0x7269_0022 => Ri3Desktop,
             0x7269_0030 => Ri3HeadlessOutputs,
             _ => return None,
         })
@@ -116,6 +119,8 @@ pub enum EventType {
     Tick = EVENT_MASK | 7,
     /// sway's `bar_state_update`: a `hide` mode bar's modifier was pressed or released.
     BarStateUpdate = EVENT_MASK | 20,
+    /// ri3 extension: a new [`reply::DesktopState`].
+    Ri3Desktop = EVENT_MASK | 30,
 }
 
 impl EventType {
@@ -136,6 +141,7 @@ impl EventType {
             EventType::Shutdown => "shutdown",
             EventType::Tick => "tick",
             EventType::BarStateUpdate => "bar_state_update",
+            EventType::Ri3Desktop => "ri3_desktop",
         }
     }
 
@@ -150,6 +156,7 @@ impl EventType {
             EventType::Shutdown,
             EventType::Tick,
             EventType::BarStateUpdate,
+            EventType::Ri3Desktop,
         ]
         .into_iter()
         .find(|e| e.name() == name)

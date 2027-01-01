@@ -7,7 +7,9 @@
 //! `i3bar_command` setups keep working.
 
 mod app;
+mod clipboard;
 mod config;
+mod controls;
 mod draw;
 mod ipc;
 mod layout;
@@ -112,9 +114,10 @@ fn main() {
     let (globals, mut queue) = registry_queue_init::<App>(&conn).unwrap_or_else(|e| fail(e));
     let qh = queue.handle();
     let wl = wayland::Wl::new(&globals, &qh).unwrap_or_else(|e| fail(e));
+    let clipboard = clipboard::Clipboard::new(&globals, &qh);
     let mut event_loop: EventLoop<'static, App> = EventLoop::try_new().unwrap_or_else(|e| fail(e));
     let mut app =
-        App::new(event_loop.handle(), conn.clone(), socket, ipc, config.clone(), args.transparency, wl, outputs, workspaces);
+        App::new(event_loop.handle(), conn.clone(), socket, ipc, config.clone(), args.transparency, wl, clipboard, outputs, workspaces);
     app.set_binding_mode(binding_mode);
     // Learn the outputs' names before placing bars on them.
     for _ in 0..2 {

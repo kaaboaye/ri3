@@ -388,6 +388,13 @@ impl Loader {
                     text(0)
                 ))),
             },
+            "cfg_system_controls" => match input::parse_flag(&text(0)) {
+                Some(on) => config.system_controls = on,
+                None => problems.push(Problem::Error(format!(
+                    "invalid system_controls \"{}\", expected enabled or disabled",
+                    text(0)
+                ))),
+            },
             "cfg_primary_selection" => match input::parse_flag(&text(0)) {
                 Some(on) => config.primary_selection = on,
                 None => problems.push(Problem::Error(format!(

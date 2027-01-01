@@ -220,6 +220,46 @@ Each session gets its own directory at `$XDG_RUNTIME_DIR/ri3/session-NAME`, with
 
 For the full CLI and MCP reference, see [for-agents.md](for-agents.md).
 
+## Sound, network, Bluetooth and session controls
+
+`ri3-bar` has controls of its own at its right end, on every monitor. The symbols show the output and its volume, the microphone, the network and Bluetooth; each is there only if the computer has it. Clicking one opens a panel for everything:
+
+| Part | What it does |
+| --- | --- |
+| **Output, Input** | Every device with its own volume, also before you switch to it. A click on a name uses it; the symbol in the heading mutes the one in use. `›` beside "Output" has a checkbox for WirePlumber's "mute all outputs when headphones disconnect" (off unless you turn it on; needs WirePlumber 0.5.11) |
+| **Playing now** | Each app's volume (click its symbol to mute it) and, by the button beside it, the output it plays on |
+| **Ethernet, Wi-Fi** | The address; networks around, with the password typed in place; a button when a network wants a sign-in |
+| **Bluetooth** | Connects paired devices and shows their battery; `Pair a new device…` looks for new ones |
+| **Tailscale** | On and off, if `tailscaled` runs (below) |
+| **Night light, Stay awake** | Warmer colors on all monitors; no idle timeout (also `night_light` and `stay_awake`, below) |
+| **Lock, Power** | Locks the way `loginctl lock-session` does (see [Locking](#locking-idle-and-monitor-power)); suspend, log out, restart and power off, the last three asked twice |
+
+On the bar, the wheel over the output or the microphone changes its volume by 2% and a middle click mutes it. The microphone is highlighted while an app listens to it, and a monitor symbol appears while the screen is shared; the panel says who listens and can stop the sharing.
+
+With the keyboard: arrows or `h` `j` `k` `l` move and change volumes by 5%, `Enter` uses a device or folds a row out, `Space` or `m` switches or mutes, `Escape` closes.
+
+```
+# Opens and closes the panel on the focused monitor (also `open`, `close`, and a bar id at the end)
+bindsym $mod+a bar controls toggle
+
+# Warmer colors, 4500 K unless given; `enable`, `disable` and `toggle`. Not where wlsunset or gammastep control the monitor
+bindsym $mod+n night_light toggle 3800
+
+# No idle timeout: the screen is not locked or turned off by itself
+bindsym $mod+c stay_awake toggle
+
+# No controls on the bar (the default is enabled)
+system_controls disabled
+```
+
+`night_light` and `stay_awake` last until you log out, also across restarts of ri3. `ri3-msg -t desktop` prints both, whether the screen is locked, and running screen casts.
+
+**What it needs:** PipeWire with WirePlumber, NetworkManager, BlueZ, logind. What does not run has no controls. Networks that need more than a password (802.1X, WEP, hidden ones) and VPNs are set up with `nmtui`, `nmcli` or `nm-connection-editor`; once saved, such a Wi-Fi network can be chosen in the panel.
+
+**nm-applet** is not started while the bar has these controls. To have it anyway (it also asks for the secrets of VPNs), start it with `exec nm-applet --indicator`.
+
+**Tailscale** only lets root change its state, and a user it was told about. The first time you use the switch the panel asks how: `Disconnect once…` (or `Connect once…`) asks for an administrator's password for this time, `Always allow…` gives your user the right with `tailscale set --operator=USER`. Any program you run can then change Tailscale's settings; the checkbox `Switch without a password` takes it back. The password goes to your polkit agent's own window, never to the bar. Without an agent the panel shows the command for a terminal.
+
 ## Tray
 
 `ri3-bar` implements `StatusNotifierItem` (SNI) and provides the `org.kde.StatusNotifierWatcher` registry itself—no separate tray daemon is needed, and applets may start before or after the bar. X11 XEmbed tray icons are not supported.
@@ -228,9 +268,9 @@ For the full CLI and MCP reference, see [for-agents.md](for-agents.md).
 
 | Applet | Behavior on ri3 |
 | --- | --- |
-| `nm-applet` | `exec nm-applet` works as-is: ri3's stand-in adds `--indicator` automatically |
+| `nm-applet` | Not started while the bar has [network controls of its own](#sound-network-bluetooth-and-session-controls). With `system_controls disabled`, `exec nm-applet` works as-is: ri3's stand-in adds `--indicator`; with it in the config it starts always |
 | `blueman-applet` | `exec blueman-applet` works out of the box |
-| `pasystray` | Requires a build with `libappindicator-gtk3`. Distribution packages built without it (such as Arch's) crash on Wayland, so ri3 skips starting them. Either rebuild `pasystray` with `libappindicator-gtk3`, or bind volume keys to `wpctl`/`pactl` and use `pavucontrol` |
+| `pasystray` | Requires a build with `libappindicator-gtk3`. Distribution packages built without it (such as Arch's) crash on Wayland, so ri3 skips starting them. The bar's own sound controls do the same |
 
 If an expected icon does not appear, see [troubleshooting.md](troubleshooting.md#missing-tray-icons).
 

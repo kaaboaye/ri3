@@ -90,6 +90,15 @@ pub struct BarLayout {
     pub mode: Option<Button>,
     pub status: Option<StatusLayout>,
     pub tray: Option<TrayLayout>,
+    /// ri3's controls at the right end.
+    pub controls: Vec<ControlLayout>,
+}
+
+/// One symbol of ri3's controls: its stretch of the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlLayout {
+    pub x: i32,
+    pub width: i32,
 }
 
 /// The tray, if it has icons.
@@ -120,6 +129,8 @@ pub struct Input<'a> {
     pub tray_icons: usize,
     pub tray_icon_size: i32,
     pub tray_padding: i32,
+    /// Widths of the symbols of ri3's controls.
+    pub controls: &'a [i32],
 }
 
 /// What a click hit.
@@ -132,6 +143,8 @@ pub enum Hit {
     /// The status line, but between blocks.
     Status,
     Tray(usize),
+    /// One of ri3's controls.
+    Control(usize),
     Nothing,
 }
 
@@ -257,9 +270,20 @@ pub fn layout(input: &Input, measure: &dyn Measure) -> BarLayout {
     }
 
     let mut tray_width = 0;
+    // The controls are at the very end, where they stay when tray icons come and go.
+    let controls: i32 = input.controls.iter().sum();
+    let tray_right = input.bar_width - controls;
+    if controls > 0 {
+        tray_width = controls + TRAY_LOFF + SB_HOFF;
+        let mut x = tray_right;
+        for &width in input.controls {
+            result.controls.push(ControlLayout { x, width });
+            x += width;
+        }
+    }
     if input.tray_icons > 0 {
         let step = input.tray_icon_size + input.tray_padding;
-        let left = input.bar_width - input.tray_icons as i32 * step;
+        let left = tray_right - input.tray_icons as i32 * step;
         tray_width = input.bar_width - left + TRAY_LOFF + SB_HOFF;
         let icons = (0..input.tray_icons).map(|i| left + i as i32 * step).collect();
         result.tray = Some(TrayLayout { icons, size: input.tray_icon_size, padding: input.tray_padding });
@@ -284,6 +308,9 @@ pub fn layout(input: &Input, measure: &dyn Measure) -> BarLayout {
 impl BarLayout {
     /// What is at `x` on the bar.
     pub fn hit(&self, x: i32) -> Hit {
+        if let Some(i) = self.controls.iter().position(|c| x >= c.x && x < c.x + c.width) {
+            return Hit::Control(i);
+        }
         // The space after an icon belongs to it, so the last one can be hit at the screen's edge.
         if let Some(tray) = &self.tray
             && let Some(i) = tray.icons.iter().position(|&left| x >= left && x < left + tray.size + tray.padding)
@@ -327,6 +354,7 @@ mod tests {
         blocks: &[],
         separator_symbol: None,
         tray_icons: 0,
+        controls: &[],
         tray_icon_size: 0,
         tray_padding: 0,
     };

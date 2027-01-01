@@ -138,6 +138,8 @@ struct Saved {
     /// hardware the monitors stay as they were set across a restart, as under i3 with xrandr.
     #[serde(default)]
     output_changes: Vec<String>,
+    #[serde(default)]
+    desktop: crate::desktop::Desktop,
 }
 
 #[derive(Serialize)]
@@ -159,6 +161,7 @@ struct SavedRef<'a> {
     lost_output: bool,
     app_shortcuts: SavedShortcuts,
     output_changes: Vec<String>,
+    desktop: &'a crate::desktop::Desktop,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,6 +378,7 @@ impl Ri3 {
         // A bit further, as a crash loses the last ones.
         while u32::from(SERIAL_COUNTER.next_serial()) < saved.serial.saturating_add(10_000) {}
         self.lock.locked = saved.locked;
+        self.desktop = saved.desktop;
         self.sessions.adopt(saved.sessions);
         self.env_before = saved.env_before;
         if let Some(keeper) = &mut self.keeper {
@@ -666,6 +670,7 @@ impl Ri3 {
                 key_locks: self.seat.get_keyboard().map(|k| k.modifier_state()).map(|m| (m.num_lock, m.caps_lock)),
                 app_shortcuts: self.app_shortcuts.save(),
                 output_changes: self.output_management.changes.iter().map(|c| c.to_line()).collect(),
+                desktop: &self.desktop,
             };
             serde_json::to_writer(&mut buffer, &saved).expect("plain data");
         }

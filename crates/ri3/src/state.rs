@@ -187,6 +187,8 @@ pub struct Ri3 {
     pub pacing: crate::pacing::Pacing,
     /// Night light: programs' gamma ramps for the monitors.
     pub gamma: crate::gamma::GammaControls,
+    /// What the bar's controls switch: night light, staying awake.
+    pub desktop: crate::desktop::Desktop,
     /// Workspaces for other bars and pagers.
     pub ext_workspaces: crate::ext_workspace::ExtWorkspaces,
     /// The window list for launchers and taskbars.
@@ -536,6 +538,7 @@ impl Ri3 {
             protocols,
             pacing,
             gamma: Default::default(),
+            desktop: Default::default(),
             ext_workspaces: Default::default(),
             foreign_toplevels,
             screencopy,
@@ -770,6 +773,8 @@ impl Ri3 {
                     self.shortcuts.decide(window, enable);
                     self.save_soon();
                 }
+                Effect::NightLight { action, kelvin } => self.night_light_command(action, kelvin),
+                Effect::StayAwake { action } => self.stay_awake_command(action),
                 Effect::AppShortcut { app_id, shortcut } => {
                     self.press_shortcut(&app_id, &shortcut, self.app_shortcuts.running());
                 }

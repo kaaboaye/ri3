@@ -69,6 +69,7 @@ state INITIAL:
   'tearing_on_input'                       -> TEARING_ON_INPUT
   'immediate_resize'                       -> IMMEDIATE_RESIZE
   'sandbox_allow'                          -> SANDBOX_ALLOW
+  'system_controls'                        -> SYSTEM_CONTROLS
 
 # We ignore comments and 'set' lines (variables).
 state IGNORE_LINE:
@@ -887,6 +888,12 @@ state INPUT_BLOCK_VALUE:
 state PRIMARY_SELECTION:
   value = word
       -> call cfg_primary_selection($value)
+
+# ri3 extension (not in i3): whether bars have ri3's own controls (sound, network, Bluetooth, …) at their right end.
+# system_controls enabled|disabled
+state SYSTEM_CONTROLS:
+  value = word
+      -> call cfg_system_controls($value)
 
 state TEARING_ON_INPUT:
   value = word

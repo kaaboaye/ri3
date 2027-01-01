@@ -13,7 +13,9 @@ use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use wayland_client::Connection;
 
+use crate::clipboard::Clipboard;
 use crate::config::{ButtonColors, Colors, workspace_label};
+use crate::controls::Controls;
 use crate::draw::{self, Label};
 use crate::ipc::{Events, Ipc};
 use crate::layout::{self, BarLayout, Hit};
@@ -52,6 +54,9 @@ pub struct App {
     pub tray: TrayIcons,
     /// The tray menu on the screen.
     pub menu: Option<OpenMenu>,
+    /// Sound, network and the rest.
+    pub controls: Controls,
+    pub clipboard: Clipboard,
     pub wl: Wl,
     pub exit: bool,
 }
@@ -66,6 +71,7 @@ impl App {
         config: BarConfig,
         transparency: bool,
         wl: Wl,
+        clipboard: Clipboard,
         outputs: Vec<reply::Output>,
         workspaces: Vec<reply::Workspace>,
     ) -> App {
@@ -89,6 +95,8 @@ impl App {
             status_source: None,
             tray: TrayIcons::default(),
             menu: None,
+            controls: Controls::default(),
+            clipboard,
             wl,
             exit: false,
         }
@@ -106,6 +114,7 @@ impl App {
         if restart_status {
             self.start_status();
         }
+        self.update_controls();
         self.update_surfaces();
         self.redraw();
     }
@@ -119,6 +128,7 @@ impl App {
                 self.config.hidden_state == BarHiddenState::Show
                     || self.visible_by_modifier
                     || self.menu.is_some()
+                    || self.controls.panel.is_some()
                     || self.workspaces.iter().any(|w| w.urgent)
                     || self.blocks.iter().any(|b| b.urgent)
                     || (self.binding_mode.is_some() && self.config.binding_mode_indicator)
@@ -209,6 +219,7 @@ impl App {
         {
             self.apply_config(config);
         }
+        self.fetch_desktop();
         match self.ipc.request_json(MessageType::GetBindingState, b"") {
             Ok(mode) => self.set_binding_mode(mode),
             Err(err) => self.lost_ipc(&err),
@@ -243,7 +254,12 @@ impl App {
             let update: reply::BarStateUpdate = serde_json::from_slice(payload).unwrap_or_default();
             if update.id == self.config.id {
                 self.visible_by_modifier = update.visible_by_modifier;
+                if let Some(action) = update.controls {
+                    return self.panel_command(action);
+                }
             }
+        } else if is(EventType::Ri3Desktop) {
+            return self.desktop_changed(serde_json::from_slice(payload).unwrap_or_default());
         }
         self.update_surfaces();
         self.redraw();
@@ -325,6 +341,7 @@ impl App {
 
     pub fn shutdown(&mut self) {
         self.drop_menu();
+        self.controls.panel = None;
         self.stop_status();
     }
 
@@ -342,6 +359,8 @@ impl App {
         let widths: Vec<i32> = labels.iter().map(|l| self.font.text_width(l, true)).collect();
         let mode = self.binding_mode.as_ref().filter(|_| self.config.binding_mode_indicator);
         let tray = if self.tray_output() == Some(output) { self.tray.icons() } else { Vec::new() };
+        let symbols = self.controls.symbols(output);
+        let symbol_widths: Vec<i32> = symbols.iter().map(|s| draw::symbol_width(s, &self.font)).collect();
         let input = layout::Input {
             bar_width: width,
             padding_left: self.config.padding.x,
@@ -354,6 +373,7 @@ impl App {
             tray_icons: tray.len(),
             tray_icon_size: self.tray_icon_size(),
             tray_padding: self.config.tray_padding as i32,
+            controls: &symbol_widths,
         };
         let bar_layout = layout::layout(&input, &self.font);
         let c = &self.colors;
@@ -385,6 +405,8 @@ impl App {
             blocks: &self.blocks,
             separator_symbol: self.config.separator_symbol.as_deref(),
             tray,
+            symbols: &symbols,
+            icons: &self.controls.icons,
         };
         let image = draw::draw(&scene)?;
         Ok((bar_layout, image))
@@ -407,6 +429,12 @@ impl App {
         if let Hit::Tray(index) = hit {
             if !release {
                 self.tray_click(bar, index, button, (x, y));
+            }
+            return;
+        }
+        if let Hit::Control(index) = hit {
+            if !release {
+                self.symbol_click(&output, index, button);
             }
             return;
         }

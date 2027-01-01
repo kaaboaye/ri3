@@ -310,7 +310,9 @@ step in. It looks the same to you whatever they do with that window, also while 
 | keys an app gets in every window | `bindsym KEY global APP_ID SHORTCUT_ID` in the config, or the app asks the user; `ri3-msg -t shortcuts` lists and changes them | grabbing keys: X11 apps only get those typed into X11 apps |
 | menus | `rofi` (2.0 or later), `fuzzel` | `dmenu` runs on X11 |
 | record or share the screen | the desktop portal (Chromium, Firefox, OBS), `wf-recorder` | `ffmpeg -f x11grab`, `simplescreenrecorder` |
-| tray icons | StatusNotifierItem (`nm-applet --indicator`) | X11 tray icons |
+| tray icons | StatusNotifierItem (`blueman-applet`) | X11 tray icons |
+| volume, Wi-Fi, Bluetooth | `wpctl`, `nmcli`, `bluetoothctl`; the user has a panel for it on the bar (`ri3-msg bar controls toggle`) | `alsamixer` on the PipeWire device |
+| night light, no idle timeout | `ri3-msg night_light toggle`, `ri3-msg stay_awake toggle`; `ri3-msg -t desktop` shows both | `redshift` |
 
 X11 apps run through Xwayland (`DISPLAY` is set), so X11 tools start and may even succeed without any effect on the
 screen. Do not conclude from them that a window or monitor is missing.

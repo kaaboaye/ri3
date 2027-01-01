@@ -41,14 +41,20 @@ tell the developer what to try, remove the worktree.
 
 ## Waiting for the developer
 
-- A control tray next to the clock (reported 2027-01-01): audio outputs and inputs, volumes, Wi-Fi, Bluetooth and the
-  rest. Four mockups were shown in the developer's thread: A a mixer in one column, B a menu per icon, C two panes, D a
-  board of which app plays where. Nothing is implemented before one is chosen.
-- Otherwise nothing to decide. Just use ri3 and say when something is slower than on i3, flickers or breaks; only the real
+- Nothing to decide. Just use ri3 and say when something is slower than on i3, flickers or breaks; only the real
   hardware shows: waking up from sleep, a second monitor, sharing a window in a call, tearing after a key.
 
 ## Later
 
+- A fresh build of ri3 fails in today's `ri3-dev` image (2027-01-01): it has libdisplay-info 0.4, as the developer's Arch
+  does now, and `libdisplay-info-sys` 0.3 refuses it. `./update` in the main checkout still works, as `target/` has that
+  crate built from before; after `cargo clean` it will not. Needs `libdisplay-info` 0.4 in the fork's `smithay-drm-extras`.
+- In the `ri3-dev` image of 2026-12-31 some e2e scenarios with Chromium fail when all run side by side, and pass alone:
+  `app-shortcuts-chromium` and `agent-mcp4` each time, `agent-mcp`, `agent-mcp5` and `input` now and then (2027-01-01, the
+  same without the bar's controls).
+- The bar's controls, seen only with pretended devices: Bluetooth headsets in call mode and the way back to stereo, pairing
+  with a PIN, a sign-in page of a network. To try when the developer has one of them at hand.
+- The bar's controls, ideas left out: hiding devices one never uses, a headset's other profiles, VPNs of NetworkManager.
 - An X11 window of a fixed size wider than the monitor (2000 px on 1280) floats at x 0, on i3 at -2 (`i3diff.py`, seed
   45, 2026-12-24).
 - To try on the real GPU: the render-node renderer for the monitors and GBM in a thread after a restart (another
@@ -187,6 +193,12 @@ tell the developer what to try, remove the worktree.
 
 Older entries: `git log -p BOARD.md`.
 
+- 2027-01-01 The bar has controls for sound, network, Bluetooth and the session at its right end (reported 2027-01-01,
+  design A of four mockups; docs/configuring.md): volumes of all devices before switching to them, where an app plays,
+  Wi-Fi with its password, pairing, Tailscale with a request for the rights it needs, night light and staying awake (also
+  as commands), and a checkbox for WirePlumber's muting when headphones disconnect. nm-applet is not started next to it.
+  Tested with PipeWire and pretended services (e2e `controls`) and with sound cards in the VM (`sound`): only there did it
+  show that PipeWire tells of a card's new routes without sending them, and a volume then went to the wrong place.
 - 2026-12-29 Keys reach a new Chromium window without a click. Chromium 159 forgets a keyboard focus it gets before its
   first picture, and ri3 gave it right away: now a new window hears of it with its first picture, and gets what was
   typed since (e2e `browser`). `type` after Ctrl+L waits for the address bar, and where none gets the focus Return is

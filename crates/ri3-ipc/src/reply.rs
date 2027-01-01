@@ -206,6 +206,9 @@ pub struct BarConfig {
     pub binding_mode_indicator: bool,
     pub verbose: bool,
     pub colors: BarColors,
+    /// ri3 extension (`system_controls`): the bar has ri3's controls at its right end.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ri3_controls: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -238,6 +241,7 @@ impl Default for BarConfig {
             binding_mode_indicator: true,
             verbose: false,
             colors: BarColors::default(),
+            ri3_controls: false,
         }
     }
 }
@@ -248,4 +252,37 @@ impl Default for BarConfig {
 pub struct BarStateUpdate {
     pub id: String,
     pub visible_by_modifier: bool,
+    /// ri3 extension (`bar controls …`): open or close the panel of the bar's controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<PanelAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PanelAction {
+    Open,
+    Close,
+    Toggle,
+}
+
+/// What the bar's controls show of the desktop (ri3 extension): the reply to `RI3_DESKTOP` and the `ri3_desktop` event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopState {
+    /// The night light's color temperature in kelvin while it is on.
+    pub night_light: Option<u32>,
+    /// A monitor here can show other colors.
+    pub has_night_light: bool,
+    pub stay_awake: bool,
+    pub locked: bool,
+    /// The running screen casts.
+    pub casts: Vec<DesktopCast>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopCast {
+    /// To stop it with `{"action": "stop", "cast": ID}` in a screen cast message.
+    pub id: u64,
+    /// What is shared, as the share picker calls it.
+    pub what: String,
 }

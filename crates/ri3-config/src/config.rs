@@ -119,6 +119,8 @@ pub struct Config {
     /// their new size (their old contents cut off at their place, the rest filled with each window's background color
     /// until they commit), as on X11. Disabled (the default), the layout waits for them (at most 30 ms).
     pub immediate_resize: bool,
+    /// `system_controls` (ri3 extension): bars have ri3's own controls (sound, network, Bluetooth, …) at their right end.
+    pub system_controls: bool,
     /// `sandbox_allow APP_ID WHAT` (ri3 extension): what apps in a sandbox may use beyond their own windows, by
     /// their app id. One of [`SANDBOX_CAPABILITIES`].
     pub sandbox_allow: Vec<(String, String)>,
@@ -168,6 +170,7 @@ impl Default for Config {
             primary_selection: true,
             tearing_on_input: true,
             immediate_resize: false,
+            system_controls: true,
             sandbox_allow: Vec::new(),
             outputs: Vec::new(),
             inputs: Vec::new(),

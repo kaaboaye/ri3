@@ -56,10 +56,10 @@ fn config_trace(input: &str) -> String {
 
 /// ri3's config extensions (see the end of `INITIAL` in `specs/config.spec`) add these tokens to the top-level
 /// state, so i3's error messages for unknown directives list them too.
-const RI3_TOP_LEVEL_TOKENS: &str = ", 'output', 'input', 'primary_selection', 'tearing_on_input', 'immediate_resize', 'sandbox_allow'";
+const RI3_TOP_LEVEL_TOKENS: &str = ", 'output', 'input', 'primary_selection', 'tearing_on_input', 'immediate_resize', 'sandbox_allow', 'system_controls'";
 
 /// ri3's command extensions (see the end of `INITIAL` in `specs/commands.spec`).
-const RI3_COMMAND_TOKENS: &str = ", 'output', 'shortcuts_inhibitor', 'global'";
+const RI3_COMMAND_TOKENS: &str = ", 'output', 'shortcuts_inhibitor', 'global', 'night_light', 'stay_awake'";
 
 /// i3's expected output, adjusted for ri3's config extensions.
 fn with_ri3_extensions(expected: &str) -> String {

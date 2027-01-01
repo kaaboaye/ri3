@@ -76,8 +76,15 @@ impl Ri3 {
         }
         if let (true, Some(output)) = (control.applied, control.output.upgrade()) {
             self.gamma.tables.remove(&output.name());
-            self.backend.set_gamma(&output, None);
+            self.set_own_gamma(&output);
         }
+    }
+
+    /// What a monitor shows that no program controls: linear ramps, or ri3's own night light.
+    fn set_own_gamma(&mut self, output: &Output) {
+        let size = self.backend.gamma_size(output).unwrap_or(0);
+        let ramps = self.desktop.night_light.filter(|_| size > 0).map(|kelvin| crate::desktop::ramps(kelvin, size));
+        self.backend.set_gamma(output, ramps.as_deref());
     }
 
     /// Monitors were set up anew: the controls of those that are gone fail.
@@ -88,6 +95,11 @@ impl Ri3 {
             control.resource.failed();
         }
         self.gamma.tables.retain(|name, _| outputs.iter().any(|o| o.name() == *name));
+        // A monitor that was plugged in now, too.
+        if self.desktop.night_light.is_some() {
+            self.reset_unclaimed_gamma();
+        }
+        self.tell_desktop();
     }
 
     /// The monitors are ri3's (again) after another VT or the previous ri3 had them: what programs set goes back on them.
@@ -100,12 +112,13 @@ impl Ri3 {
         }
     }
 
-    /// Monitors that no program controls get linear ramps, unless they have them. Once the desktop is complete.
+    /// Monitors that no program controls get linear ramps or those of the night light, unless they have them. Once the
+    /// desktop is complete.
     pub fn reset_unclaimed_gamma(&mut self) {
         let claimed: Vec<Output> = self.gamma.controls.iter().filter_map(|c| c.output.upgrade()).collect();
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
             if !claimed.contains(&output) {
-                self.backend.set_gamma(&output, None);
+                self.set_own_gamma(&output);
             }
         }
     }

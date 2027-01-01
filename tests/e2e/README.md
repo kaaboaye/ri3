@@ -112,6 +112,9 @@ but an app's late answer. `session.sh` (what an agent session starts,
 shares and leaves behind) runs on a session bus whose `$XDG_DATA_HOME` has services that must not be started; run-all.sh
 sets both up.
 
+`controls.sh` (the bar's sound, network, Bluetooth and session controls) runs in `with-services.sh`: a real PipeWire and
+WirePlumber with pretended devices, and `services_mock.py` for NetworkManager, BlueZ, logind and tailscaled.
+
 `tray.sh` (tray icons and their menus) also needs a private session bus, which `dbus-run-session` in front of
 `target/debug/ri3` gives it. Its items are `crates/ri3-bar/examples/tray_item.rs`, plus the real nm-applet where the
 image has it.

@@ -39,6 +39,7 @@ fn defaults_are_i3_defaults() {
     assert_eq!(config.default_border, Border { style: BorderStyle::Normal, width: 2 });
     assert!(config.tearing_on_input);
     assert!(!config.immediate_resize);
+    assert!(config.system_controls);
     assert!(config.show_marks && config.focus_follows_mouse);
     assert_eq!(config.focus_wrapping, FocusWrapping::On);
     assert_eq!(config.tiling_drag, TilingDrag::Modifier);
@@ -74,6 +75,7 @@ default_orientation vertical
 workspace_layout stacking
 tearing_on_input disabled
 immediate_resize enabled
+system_controls disabled
 focus_follows_mouse no
 mouse_warping none
 focus_wrapping workspace
@@ -103,6 +105,7 @@ ipc_kill_timeout 2500
     assert_eq!(config.workspace_layout, WorkspaceLayout::Stacked);
     assert!(!config.tearing_on_input);
     assert!(config.immediate_resize);
+    assert!(!config.system_controls);
     assert!(!config.focus_follows_mouse);
     assert_eq!(config.mouse_warping, MouseWarping::None);
     assert_eq!(config.focus_wrapping, FocusWrapping::Workspace);

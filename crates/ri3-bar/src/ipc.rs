@@ -61,6 +61,7 @@ impl Events {
         }
         // Optional: plain i3 does not know it.
         subscribe(&[EventType::BarStateUpdate])?;
+        subscribe(&[EventType::Ri3Desktop])?;
         stream.set_nonblocking(true)?;
         Ok(Events { stream, decoder: Decoder::default() })
     }

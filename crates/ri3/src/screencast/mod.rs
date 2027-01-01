@@ -142,6 +142,11 @@ impl ScreenCast {
         self.casts.iter().filter_map(con).collect()
     }
 
+    /// The running casts and what each shows.
+    pub fn shared(&self) -> impl Iterator<Item = (u64, String)> + '_ {
+        self.casts.iter().map(|cast| (cast.id, cast.label.clone()))
+    }
+
     pub fn is_casting(&self) -> bool {
         !self.casts.is_empty()
     }
@@ -395,6 +400,7 @@ impl Ri3 {
         });
         // From now on layouts include what the cast shows.
         self.apply_layout();
+        self.tell_desktop();
         // Gives up on a stream PipeWire never sets up.
         let timeout = Timer::from_duration(START_TIMEOUT);
         let _ = self.loop_handle.insert_source(timeout, |_, _, state| {
@@ -547,6 +553,7 @@ impl Ri3 {
             }
             self.screencast.cursor_theme = None;
         }
+        self.tell_desktop();
     }
 
     /// Something on screen or in a window changed (called whenever outputs need a redraw): casts have to be

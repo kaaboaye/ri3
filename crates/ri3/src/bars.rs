@@ -50,6 +50,11 @@ pub struct Bars {
 }
 
 impl Bars {
+    /// Whether the `hide` mode bar `id` is shown because its modifier is held.
+    pub fn is_shown_by_modifier(&self, id: &str) -> bool {
+        self.shown_by_modifier.iter().any(|shown| shown == id)
+    }
+
     pub fn saved_refs(&self) -> Vec<SavedBarRef<'_>> {
         self.processes
             .iter()
@@ -212,6 +217,7 @@ pub fn bar_reply(bar: &BarConfig) -> reply::BarConfig {
         strip_workspace_name: bar.strip_workspace_name,
         binding_mode_indicator: bar.binding_mode_indicator,
         verbose: bar.verbose,
+        ri3_controls: false,
         colors: reply::BarColors {
             background: hex(c.background),
             statusline: hex(c.statusline),
@@ -273,6 +279,11 @@ fn x11_modifiers(mods: &ModifiersState) -> u32 {
 }
 
 impl Ri3 {
+    /// The bar's config as i3 gives it, and whether it has ri3's controls.
+    fn bar_reply(&self, bar: &BarConfig) -> reply::BarConfig {
+        reply::BarConfig { ri3_controls: self.config.config.system_controls, ..bar_reply(bar) }
+    }
+
     /// The `GET_BAR_CONFIG` reply: all bar ids, or one bar's config (`{"id": null}` if there is no such bar).
     pub fn bar_config_reply(&self, id: &str) -> Vec<u8> {
         let bars = &self.config.config.bars;
@@ -281,7 +292,7 @@ impl Ri3 {
             serde_json::to_vec(&bars.iter().map(|b| &b.id).collect::<Vec<_>>())
         } else {
             match bars.iter().find(|b| b.id == id) {
-                Some(bar) => serde_json::to_vec(&bar_reply(bar)),
+                Some(bar) => serde_json::to_vec(&self.bar_reply(bar)),
                 None => serde_json::to_vec(&serde_json::json!({ "id": null })),
             }
         };
@@ -292,7 +303,7 @@ impl Ri3 {
         if !self.ipc_clients.has_subscribers(EventType::BarconfigUpdate) {
             return;
         }
-        let json = serde_json::to_vec(&bar_reply(&self.config.config.bars[index])).expect("bar config serializes");
+        let json = serde_json::to_vec(&self.bar_reply(&self.config.config.bars[index])).expect("bar config serializes");
         self.broadcast_json(EventType::BarconfigUpdate, &json);
     }
 
@@ -523,6 +534,7 @@ impl Ri3 {
                 };
                 std::mem::replace(&mut bar.hidden_state, new) != new
             }),
+            I3Command::BarControls { action, bar_id } => self.bar_controls_command(*action, bar_id.as_deref()),
             _ => {}
         }
     }
@@ -557,7 +569,7 @@ impl Ri3 {
                 } else {
                     self.bars.shown_by_modifier.retain(|id| *id != bar.id);
                 }
-                updates.push(reply::BarStateUpdate { id: bar.id.clone(), visible_by_modifier: visible });
+                updates.push(reply::BarStateUpdate { id: bar.id.clone(), visible_by_modifier: visible, controls: None });
             }
         }
         if !updates.is_empty() && self.ipc_clients.has_subscribers(EventType::BarStateUpdate) {

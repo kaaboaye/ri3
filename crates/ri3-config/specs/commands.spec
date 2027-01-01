@@ -48,6 +48,8 @@ state INITIAL:
   'output' -> OUTPUT
   'shortcuts_inhibitor' -> SHORTCUTS_INHIBITOR
   'global' -> GLOBAL
+  'night_light' -> NIGHT_LIGHT
+  'stay_awake' -> STAY_AWAKE
 
 state CRITERIA:
   ctype = 'class'       -> CRITERION
@@ -536,6 +538,20 @@ state BAR:
       -> BAR_HIDDEN_STATE
   'mode'
       -> BAR_MODE
+  # ri3 extension (not in i3)
+  'controls'
+      -> BAR_CONTROLS
+
+# bar controls open|close|toggle [<bar_id>]
+state BAR_CONTROLS:
+  action = 'open', 'close', 'toggle'
+      -> BAR_CONTROLS_ID
+
+state BAR_CONTROLS_ID:
+  bar_id = word
+      ->
+  end
+      -> call cmd_bar_controls($action, $bar_id)
 
 state BAR_HIDDEN_STATE:
   bar_value = 'hide', 'show', 'toggle'
@@ -576,6 +592,24 @@ state OUTPUT_POWER:
 state SHORTCUTS_INHIBITOR:
   action = 'enable', 'disable'
       -> call cmd_shortcuts_inhibitor($action)
+
+# ri3 extension (not in i3): warmer colors on all monitors.
+# night_light enable|disable|toggle [<kelvin>]
+state NIGHT_LIGHT:
+  action = 'enable', 'disable', 'toggle'
+      -> NIGHT_LIGHT_KELVIN
+
+state NIGHT_LIGHT_KELVIN:
+  kelvin = number
+      ->
+  end
+      -> call cmd_night_light($action, &kelvin)
+
+# ri3 extension (not in i3): no idle timeout (locking, turning the monitors off) while it is on.
+# stay_awake enable|disable|toggle
+state STAY_AWAKE:
+  action = 'enable', 'disable', 'toggle'
+      -> call cmd_stay_awake($action)
 
 # ri3 extension (not in i3): press a shortcut an app registered with the GlobalShortcuts portal.
 # global <app_id> <shortcut_id>

@@ -30,6 +30,11 @@ fn examples() -> Vec<(&'static str, Command)> {
             C::BarHiddenState { state: BarHiddenStateChange::Set(BarHiddenState::Show), bar_id: Some("bar-1".into()) },
         ),
         ("bar mode invisible", C::BarMode { mode: BarModeChange::Set(BarMode::Invisible), bar_id: None }),
+        ("bar controls toggle", C::BarControls { action: PanelAction::Toggle, bar_id: None }),
+        ("bar controls open top", C::BarControls { action: PanelAction::Open, bar_id: Some("top".into()) }),
+        ("night_light toggle", C::NightLight { action: ToggleAction::Toggle, kelvin: None }),
+        ("night_light enable 3500", C::NightLight { action: ToggleAction::Enable, kelvin: Some(3500) }),
+        ("stay_awake disable", C::StayAwake { action: ToggleAction::Disable }),
         ("bar mode toggle top", C::BarMode { mode: BarModeChange::Toggle, bar_id: Some("top".into()) }),
         ("border pixel 3", C::Border { action: BorderAction::Set(BorderStyle::Pixel), width: Some(3) }),
         ("border normal", C::Border { action: BorderAction::Set(BorderStyle::Normal), width: None }),
@@ -185,7 +190,7 @@ fn examples_cover_every_function_of_the_spec() {
         .filter(|func| !func.starts_with("cmd_criteria_"))
         .collect();
     assert_eq!(spec.difference(&covered).collect::<Vec<_>>(), Vec::<&&str>::new());
-    assert_eq!(spec.len(), 54);
+    assert_eq!(spec.len(), 57);
 }
 
 #[test]

@@ -9,6 +9,9 @@ use ri3_bar::paint::{Rgba, device};
 use ri3_icons::Image;
 
 use crate::config::{ButtonColors, Colors};
+use crate::controls::icons::IconCache;
+use crate::controls::panel::draw::Palette;
+use crate::controls::{Symbol, symbol_colors};
 use crate::layout::{BarLayout, Button, Measure, SEP_VOFF};
 use crate::protocol::Block;
 
@@ -59,6 +62,23 @@ pub struct Scene<'a> {
     pub separator_symbol: Option<&'a str>,
     /// The tray's icons; items without one leave a gap.
     pub tray: Vec<Option<&'a cairo::ImageSurface>>,
+    /// ri3's controls.
+    pub symbols: &'a [Symbol],
+    pub icons: &'a IconCache,
+}
+
+/// Space beside a symbol of ri3's controls, and between it and its text.
+pub const SYMBOL_PADDING: i32 = 6;
+pub const SYMBOL_GAP: i32 = 5;
+
+/// How wide a symbol of ri3's controls is: always with room for "100%", so that the bar does not move with every step.
+pub fn symbol_width(symbol: &Symbol, font: &Font) -> i32 {
+    let text = symbol.text.as_ref().map_or(0, |text| SYMBOL_GAP + font.text_width("100%", false).max(font.text_width(text, false)));
+    symbol_size(font) + 2 * SYMBOL_PADDING + text
+}
+
+fn symbol_size(font: &Font) -> i32 {
+    (font.height - 2).max(8)
 }
 
 /// i3bar's `draw_button`: a 1 px border inset by 1 px from the bar's edges, the label centred.
@@ -147,6 +167,22 @@ pub fn draw(scene: &Scene) -> Result<cairo::ImageSurface, cairo::Error> {
             if let Some(surface) = surface {
                 icon(&cr, surface, *x, tray.padding, tray.size, 1.0);
             }
+        }
+    }
+    let palette = Palette::new(c, scene.focused);
+    for (place, symbol) in scene.layout.controls.iter().zip(scene.symbols) {
+        let (background, color) = symbol_colors(symbol.look, &palette, bar_fg);
+        if let Some(background) = background {
+            rect(&cr, background, place.x, 0, place.width, scene.height);
+        }
+        let size = symbol_size(scene.font);
+        if let Some(image) = scene.icons.get(symbol.icon, physical_size(size, size, scene.scale).0 as u32, color) {
+            icon(&cr, &image, place.x + SYMBOL_PADDING, (scene.height - size) / 2, size, 1.0);
+        }
+        if let Some(text) = &symbol.text {
+            let x = place.x + SYMBOL_PADDING + size + SYMBOL_GAP;
+            let y = scene.height / 2 - scene.font.height / 2;
+            scene.font.draw(&cr, text, false, color, (x, y), place.x + place.width - x);
         }
     }
     drop(cr);

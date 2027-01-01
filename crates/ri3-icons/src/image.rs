@@ -98,6 +98,11 @@ impl Image {
         Image::from_rgba(w, h, &rgba, size)
     }
 
+    /// From an SVG file's contents.
+    pub fn from_svg(data: &[u8], size: u32) -> Option<Image> {
+        from_svg(data, size)
+    }
+
     /// From a PNG file's contents.
     pub fn from_png(data: &[u8], size: u32) -> Option<Image> {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(data));

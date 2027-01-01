@@ -98,6 +98,9 @@ pub enum Command {
     /// `bar mode dock|hide|invisible|toggle [<bar_id>]`; no id means all bars. `toggle` switches between dock and
     /// hide.
     BarMode { mode: BarModeChange, bar_id: Option<String> },
+    /// `bar controls open|close|toggle [<bar_id>]` (ri3 extension): the panel of the bar's controls; no id means the bar
+    /// on the focused output.
+    BarControls { action: PanelAction, bar_id: Option<String> },
     /// `border normal|pixel|toggle [<width>]`, `border none`, `border 1pixel`. `width: None` uses the configured
     /// default width for the style (or 2 for normal, 1 for pixel); `toggle` cycles normal → pixel → none.
     Border { action: BorderAction, width: Option<i32> },
@@ -167,6 +170,8 @@ pub enum Command {
     /// `move [window|container] [to] [absolute] position <x> [px|ppt] <y> [px|ppt]`: ppt is relative to the
     /// output size.
     MoveWindowToPosition { x: i64, x_unit: Unit, y: i64, y_unit: Unit },
+    /// `night_light enable|disable|toggle [<kelvin>]` (ri3 extension): warmer colors on all monitors.
+    NightLight { action: ToggleAction, kelvin: Option<u32> },
     /// `nop [<comment>]`: does nothing.
     Nop { comment: Option<String> },
     /// `output <name|*> power on|off|toggle` (ri3 extension, sway's syntax; `dpms` is accepted for `power`):
@@ -195,6 +200,8 @@ pub enum Command {
     Shmlog { argument: ShmlogArgument },
     /// `split h|v|t|horizontal|vertical|toggle`.
     Split { direction: SplitDirection },
+    /// `stay_awake enable|disable|toggle` (ri3 extension): idle timeouts do not pass while it is on.
+    StayAwake { action: ToggleAction },
     /// `sticky enable|disable|toggle`.
     Sticky { action: ToggleAction },
     /// `swap [container] [with] id|con_id|mark <arg>`.
@@ -242,6 +249,13 @@ pub enum Unit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarHiddenStateChange {
     Set(BarHiddenState),
+    Toggle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelAction {
+    Open,
+    Close,
     Toggle,
 }
 
@@ -458,6 +472,14 @@ impl Command {
                 },
                 bar_id: optional(1),
             },
+            "cmd_bar_controls" => Command::BarControls {
+                action: match str_arg(call, 0) {
+                    Some("open") => PanelAction::Open,
+                    Some("close") => PanelAction::Close,
+                    _ => PanelAction::Toggle,
+                },
+                bar_id: optional(1),
+            },
             "cmd_bar_mode" => Command::BarMode {
                 mode: match str_arg(call, 0) {
                     Some("dock") => BarModeChange::Set(BarMode::Dock),
@@ -566,6 +588,11 @@ impl Command {
                 y: long_arg(call, 2),
                 y_unit: unit(3),
             },
+            "cmd_night_light" => {
+                let kelvin = u32::try_from(long_arg(call, 1)).ok().filter(|&k| k > 0);
+                Command::NightLight { action: toggle_action(0), kelvin }
+            }
+            "cmd_stay_awake" => Command::StayAwake { action: toggle_action(0) },
             "cmd_nop" => Command::Nop { comment: optional(0) },
             "cmd_open" => Command::Open,
             "cmd_output_power" => Command::OutputPower { output: kernel_name(&text(0)), power: toggle_action(1) },
