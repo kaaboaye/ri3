@@ -41,7 +41,10 @@ tell the developer what to try, remove the worktree.
 
 ## Waiting for the developer
 
-- Nothing to decide. Just use ri3 and say when something is slower than on i3, flickers or breaks; only the real
+- A control tray next to the clock (reported 2027-01-01): audio outputs and inputs, volumes, Wi-Fi, Bluetooth and the
+  rest. Four mockups were shown in the developer's thread: A a mixer in one column, B a menu per icon, C two panes, D a
+  board of which app plays where. Nothing is implemented before one is chosen.
+- Otherwise nothing to decide. Just use ri3 and say when something is slower than on i3, flickers or breaks; only the real
   hardware shows: waking up from sleep, a second monitor, sharing a window in a call, tearing after a key.
 
 ## Later
