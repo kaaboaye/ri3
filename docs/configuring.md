@@ -222,7 +222,7 @@ For the full CLI and MCP reference, see [for-agents.md](for-agents.md).
 
 ## Sound, network, Bluetooth and session controls
 
-`ri3-bar` has controls of its own at its right end, on every monitor. The symbols show the output and its volume, the microphone, the network and Bluetooth; each is there only if the computer has it. Clicking one opens a panel for everything:
+`ri3-bar` has a button of its own at its right end, on every monitor. It shows the output and its volume, and beside it only what there is to tell: the microphone while an app listens to it (highlighted) or while it is muted, the network on Wi-Fi or without a connection, Bluetooth while something is connected, and a monitor while the screen is shared. A click anywhere on it opens a panel for everything:
 
 | Part | What it does |
 | --- | --- |
@@ -234,7 +234,7 @@ For the full CLI and MCP reference, see [for-agents.md](for-agents.md).
 | **Night light, Stay awake** | Warmer colors on all monitors; no idle timeout (also `night_light` and `stay_awake`, below) |
 | **Lock, Power** | Locks the way `loginctl lock-session` does (see [Locking](#locking-idle-and-monitor-power)); suspend, log out, restart and power off, the last three asked twice |
 
-On the bar, the wheel over the output or the microphone changes its volume by 2% and a middle click mutes it. The microphone is highlighted while an app listens to it, and a monitor symbol appears while the screen is shared; the panel says who listens and can stop the sharing.
+On the bar, the wheel changes the output's volume by 2% and a middle click mutes it; over the microphone, while it is there, they do the same for the microphone. The panel says who listens and can stop the sharing.
 
 With the keyboard: arrows or `h` `j` `k` `l` move and change volumes by 5%, `Enter` uses a device or folds a row out, `Space` or `m` switches or mutes, `Escape` closes.
 

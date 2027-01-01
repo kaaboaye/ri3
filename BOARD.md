@@ -50,7 +50,7 @@ tell the developer what to try, remove the worktree.
   does now, and `libdisplay-info-sys` 0.3 refuses it. `./update` in the main checkout still works, as `target/` has that
   crate built from before; after `cargo clean` it will not. Needs `libdisplay-info` 0.4 in the fork's `smithay-drm-extras`.
 - In the `ri3-dev` image of 2026-12-31 some e2e scenarios with Chromium fail when all run side by side, and pass alone:
-  `app-shortcuts-chromium` and `agent-mcp4` each time, `agent-mcp`, `agent-mcp5` and `input` now and then (2027-01-01, the
+  `app-shortcuts-chromium` and `agent-mcp4` each time, `agent-mcp`, `agent-mcp5`, `a11y` and `input` now and then (2027-01-01, the
   same without the bar's controls).
 - The bar's controls, seen only with pretended devices: Bluetooth headsets in call mode and the way back to stereo, pairing
   with a PIN, a sign-in page of a network. To try when the developer has one of them at hand.
@@ -193,6 +193,9 @@ tell the developer what to try, remove the worktree.
 
 Older entries: `git log -p BOARD.md`.
 
+- 2027-01-01 The bar's controls are one button (reported the same day: the separate symbols all opened the same panel):
+  always the volume, at the very end, and beside it only what there is to tell (a microphone in use or muted, Wi-Fi or no
+  connection, a connected Bluetooth device, a shared screen).
 - 2027-01-01 The bar has controls for sound, network, Bluetooth and the session at its right end (reported 2027-01-01,
   design A of four mockups; docs/configuring.md): volumes of all devices before switching to them, where an app plays,
   Wi-Fi with its password, pairing, Tailscale with a request for the rights it needs, night light and staying awake (also

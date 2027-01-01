@@ -36,10 +36,11 @@ open_panel() { $M -q bar controls open; check "the panel" open opened; }
 close_panel() { $M -q bar controls close; check "closed" closed opened; }
 # Goes down N rows from the output in use, where the keyboard starts.
 down() { for _ in $(seq "$1"); do keys Down; done; }
-SPEAKER=1160 MIC=1212 NETWORK=1239 BLUETOOTH=1266 BAR=708
+# The volume is at the very end, what comes and goes left of it.
+SPEAKER=1241 MIC=1195 BAR=708
 
 background=1a1a1a accent=f91880
-check "symbols at the end of the bar" $accent pixel 1139 708
+check "the volume at the end of the bar" $accent pixel 1220 708
 shot bar
 
 echo "== volume on the bar"
@@ -52,10 +53,27 @@ $A middle_click $SPEAKER $BAR >/dev/null
 check "a middle click mutes" "1.00 [MUTED]" volume @DEFAULT_SINK@
 $A scroll $SPEAKER $BAR down 1 >/dev/null
 check "turning it unmutes" 0.98 volume @DEFAULT_SINK@
+# The clock ends where the button begins: its left end tells how much is in there.
+clock() {
+    shot now
+    python3 - <<END
+import sys
+sys.path.insert(0, "/src/tests/e2e")
+import png
+_, _, bpp, rows = png.read("$E/controls-now.png")
+pink = bytes.fromhex("$accent")
+print(next((x for x in range(900, 1280) if any(rows[y][x * bpp : x * bpp + 3] == pink for y in range(702, 714))), -1))
+END
+}
+ALONE=1074 # only the volume: nothing is connected or listening, and the cable works
+BESIDE=$((ALONE - 27)) # one symbol beside it
+check "nothing beside the volume while there is nothing to tell" $ALONE clock
+wpctl set-mute @DEFAULT_SOURCE@ 1
+check "a muted microphone shows" $BESIDE clock
+shot muted
 $A middle_click $MIC $BAR >/dev/null
-check "the microphone, too" "1.00 [MUTED]" volume @DEFAULT_SOURCE@
-$A middle_click $MIC $BAR >/dev/null
-check "and back" 1.00 volume @DEFAULT_SOURCE@
+check "a middle click on it unmutes" 1.00 volume @DEFAULT_SOURCE@
+check "and it is gone" $ALONE clock
 
 echo "== devices"
 $A left_click $SPEAKER $BAR >/dev/null
@@ -133,11 +151,19 @@ check "and off" false muting
 close_panel
 
 echo "== Wi-Fi"
-$A left_click $NETWORK $BAR >/dev/null
-check "the network symbol opens it" open opened
+open_panel
+down 3
+keys Return
+sleep 0.2
 shot ethernet
 close_panel
 do_ unplug
+check "no connection shows on the bar" $BESIDE clock
+shot offline
+$A left_click $MIC $BAR >/dev/null
+check "a click on it opens the same panel" open opened
+$A left_click $SPEAKER $BAR >/dev/null
+check "and one anywhere on the button closes it" closed opened
 open_panel
 # The other output, the input, Wi-Fi: Ethernet without a cable has nothing to do.
 down 3
@@ -178,8 +204,11 @@ close_panel
 do_ portal off
 
 echo "== Bluetooth"
-$A left_click $BLUETOOTH $BAR >/dev/null
-check "the Bluetooth symbol opens it" open opened
+open_panel
+# Outputs 2, input 1, Ethernet, Wi-Fi, Bluetooth.
+down 5
+keys Return
+sleep 0.2
 # The last rows are the buttons and Tailscale, above them the one to pair, above it the headphones.
 $A left_click 950 591 >/dev/null
 check "a click connects" "connect /org/bluez/hci0/dev_1" called
@@ -195,6 +224,8 @@ shot question
 # Yes is the button at the right, right above Tailscale.
 $A left_click 1160 616 >/dev/null
 check "paired after the question" yes sh -c "grep -q '^paired' $SERVICES/calls && echo yes"
+check "connected devices show on the bar" $BESIDE clock
+shot bluetooth
 check "and connected" yes sh -c "grep -q '^connect .*dev_[0-9][0-9]' $SERVICES/calls && echo yes"
 close_panel
 check "looking for devices ends with the panel" StopDiscovery sh -c "grep Discovery $SERVICES/calls | tail -n 1"
@@ -299,25 +330,15 @@ kill $terminal
 echo "== PipeWire goes away and comes back"
 # Only its own: other scenarios run beside this one.
 kill $(cat "$SERVICES/pipewire.pids")
-# The clock moves to the right then, and leaves this place empty.
-left_of_clock() { # whether anything is there
-    shot now
-    python3 - <<END
-import sys
-sys.path.insert(0, "/src/tests/e2e")
-import png
-_, _, bpp, rows = png.read("$E/controls-now.png")
-pink = bytes.fromhex("$accent")
-print("text" if any(rows[y][x * bpp : x * bpp + 3] == pink for y in range(702, 714) for x in range(992, 1080)) else "empty")
-END
-}
-check "its symbols go" empty left_of_clock
+# Bluetooth stays there, the network takes the place of the volume (72 pixels): something has to open the panel.
+check "its symbols go" $((BESIDE + 72 - 27)) clock
 "$SERVICES/start-pipewire"
-check "and are back" text left_of_clock
+check "and are back" $BESIDE clock
 sleep 0.5
-turned=$(volume @DEFAULT_SINK@ | awk '{ printf "%.2f", $1 - 0.02 }')
+wpctl set-volume @DEFAULT_SINK@ 0.6
+sleep 0.3
 $A scroll $SPEAKER $BAR down 1 >/dev/null
-check "and work" "$turned" volume @DEFAULT_SINK@
+check "and work" 0.58 volume @DEFAULT_SINK@
 
 echo "$fails failure(s)"
 $M -q exit

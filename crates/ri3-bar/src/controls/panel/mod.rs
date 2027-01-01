@@ -19,7 +19,6 @@ use wayland_client::Proxy;
 use wayland_client::protocol::{wl_keyboard, wl_surface::WlSurface};
 use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, ConstraintAdjustment, Gravity};
 
-use super::Entry;
 use super::audio::Id;
 use super::bluetooth::Answer;
 use super::network::possible_password;
@@ -41,8 +40,8 @@ const NOTCH: f64 = 15.0;
 pub struct Panel {
     /// The i3 name of the output whose bar it belongs to.
     pub output: String,
-    /// The symbol it was opened with.
-    pub entry: Option<Entry>,
+    /// Opened with the button on the bar, which looks pressed then.
+    pub clicked: bool,
     /// Its bar is above fullscreen windows while it is open.
     raised: bool,
     popup: Popup,
@@ -155,7 +154,7 @@ impl App {
 
     /// Opens the panel at the bar of `output` (the focused one without a name), with a section folded out. Opened with the
     /// keyboard, the keyboard starts on the output in use.
-    pub fn open_panel(&mut self, output: Option<&str>, entry: Option<Entry>, section: Option<Section>, keyboard: bool) {
+    pub fn open_panel(&mut self, output: Option<&str>, section: Option<Section>, keyboard: bool) {
         self.close_panel();
         self.drop_menu();
         if !self.controls.enabled {
@@ -174,7 +173,7 @@ impl App {
         let keep = std::mem::take(&mut self.controls.ui);
         self.controls.ui = Ui { open: section, refused: keep.refused, asking: keep.asking, message: keep.message, ..Ui::default() };
         self.controls.ui.follow(&self.controls.model);
-        if let Err(err) = self.try_open_panel(output, entry, keyboard) {
+        if let Err(err) = self.try_open_panel(output, keyboard) {
             eprintln!("ri3-bar: cannot open the controls: {err}");
             return self.close_panel();
         }
@@ -184,12 +183,12 @@ impl App {
             let row = panel.rows.iter().position(chosen).map(|row| Stop { row, button: None });
             panel.focus_on(row.or_else(|| layout::step(&panel.rows, None, Way::Down)));
         }
-        // Its symbol looks pressed.
+        // Its button looks pressed.
         self.redraw();
     }
 
-    /// `raised`: a fullscreen window may hide the bar, so that it has to come to the front with its panel.
-    fn try_open_panel(&mut self, output: String, entry: Option<Entry>, raised: bool) -> Result<()> {
+    /// With a key (`raised`) a fullscreen window may hide the bar, which then has to come to the front with its panel.
+    fn try_open_panel(&mut self, output: String, raised: bool) -> Result<()> {
         let bar = self.wl.bars.iter().find(|b| b.output == output).ok_or("the bar is gone")?;
         let fonts = self.controls.fonts.as_ref().ok_or("no fonts")?;
         let (wm_base, seat) = (self.wl.wm_base.as_ref().ok_or("no popups")?, self.wl.seat.as_ref().ok_or("no seat")?);
@@ -214,7 +213,7 @@ impl App {
         self.clipboard.listen(&self.wl.qh, Some(&seat));
         self.controls.panel = Some(Panel {
             output,
-            entry,
+            clicked: !raised,
             raised,
             popup,
             resolution,

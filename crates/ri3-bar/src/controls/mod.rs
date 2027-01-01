@@ -1,5 +1,5 @@
-//! ri3's own controls at the right end of the bar: sound, network, Bluetooth and the session. Symbols on the bar say how
-//! things are; a click opens one panel for all of it ([`panel`]).
+//! ri3's own controls at the right end of the bar: sound, network, Bluetooth and the session. One button shows the volume
+//! and what else there is to tell; a click opens one panel for all of it ([`panel`]).
 //!
 //! What they show comes from PipeWire, NetworkManager, BlueZ, tailscaled and ri3 itself, as events: nothing is asked for
 //! again and again. Each service that is not there just has no controls.
@@ -41,7 +41,7 @@ const HOLD: Duration = Duration::from_millis(400);
 /// How long a screen locker may take.
 const LOCK_TIME: Duration = Duration::from_secs(3);
 
-/// A symbol on the bar.
+/// A symbol in the button on the bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entry {
     Sharing,
@@ -98,46 +98,52 @@ pub struct Controls {
     watch: Option<Watch>,
 }
 
-/// The symbols for what there is.
-pub fn symbols(model: &Model, open: Option<Entry>) -> Vec<Symbol> {
+/// What the button on the bar shows: always the output with its volume, and beside it only what says something now. The
+/// output is at the end, where it stays when others come and go.
+pub fn symbols(model: &Model, open: bool) -> Vec<Symbol> {
     let mut symbols = Vec::new();
     let mut add = |entry, icon, text, look| {
-        let look = if open == Some(entry) { Look::Live } else { look };
-        symbols.push(Symbol { entry, icon, text, look });
+        // All of it is one button.
+        symbols.push(Symbol { entry, icon, text, look: if open { Look::Live } else { look } });
     };
     if !model.desktop.casts.is_empty() {
         add(Entry::Sharing, Icon::Monitor, None, Look::Live);
     }
-    if let Some(output) = model.audio.output().or(model.audio.outputs.first()) {
-        let text = if output.muted { "mute".to_string() } else { percent(output.volume) };
-        add(Entry::Output, output_icon(output), Some(text), if output.muted { Look::Dim } else { Look::Normal });
-    }
-    if let Some(input) = model.audio.input().or(model.audio.inputs.first()) {
-        let look = match input.muted {
-            _ if !model.audio.listeners.is_empty() => Look::Live,
-            true => Look::Dim,
-            false => Look::Normal,
-        };
-        add(Entry::Input, if input.muted { Icon::MicrophoneMuted } else { Icon::Microphone }, None, look);
+    let output = model.audio.output().or(model.audio.outputs.first());
+    if let Some(bluetooth) = &model.bluetooth {
+        if bluetooth.devices.iter().any(|d| d.connected) {
+            add(Entry::Bluetooth, Icon::Bluetooth, None, Look::Normal);
+        } else if output.is_none() && model.network.is_none() {
+            // Something has to open the panel.
+            add(Entry::Bluetooth, if bluetooth.powered { Icon::Bluetooth } else { Icon::BluetoothOff }, None, Look::Dim);
+        }
     }
     if let Some(network) = &model.network {
         let (icon, look) = match (network.primary, &network.wifi) {
             _ if network.portal.is_some() => (Icon::Warning, Look::Normal),
             (Primary::Wifi, Some(wifi)) => (Icon::Wifi(wifi.bars), Look::Normal),
-            (Primary::Wired | Primary::Other, _) => (Icon::Ethernet, Look::Normal),
-            (_, Some(wifi)) if network.wired.as_ref().is_none_or(|w| !w.cable) => {
+            (Primary::Wired | Primary::Wifi | Primary::Other, _) => (Icon::Ethernet, Look::Normal),
+            (Primary::None, Some(wifi)) if network.wired.as_ref().is_none_or(|w| !w.cable) => {
                 (if wifi.enabled && !wifi.blocked { Icon::Wifi(0) } else { Icon::WifiOff }, Look::Dim)
             }
-            _ => (Icon::Ethernet, Look::Dim),
+            (Primary::None, _) => (Icon::Ethernet, Look::Dim),
         };
-        if network.wired.is_some() || network.wifi.is_some() {
+        // A cable that works is nothing to tell.
+        let telling = network.portal.is_some() || matches!(network.primary, Primary::Wifi | Primary::None);
+        if (telling || output.is_none()) && (network.wired.is_some() || network.wifi.is_some()) {
             add(Entry::Network, icon, None, look);
         }
     }
-    if let Some(bluetooth) = &model.bluetooth {
-        let connected = bluetooth.devices.iter().any(|d| d.connected);
-        let icon = if bluetooth.powered { Icon::Bluetooth } else { Icon::BluetoothOff };
-        add(Entry::Bluetooth, icon, None, if connected { Look::Normal } else { Look::Dim });
+    if let Some(input) = model.audio.input().or(model.audio.inputs.first()) {
+        let listened_to = !model.audio.listeners.is_empty();
+        if listened_to || input.muted {
+            let icon = if input.muted { Icon::MicrophoneMuted } else { Icon::Microphone };
+            add(Entry::Input, icon, None, if listened_to { Look::Live } else { Look::Dim });
+        }
+    }
+    if let Some(output) = output {
+        let text = if output.muted { "mute".to_string() } else { percent(output.volume) };
+        add(Entry::Output, output_icon(output), Some(text), if output.muted { Look::Dim } else { Look::Normal });
     }
     symbols
 }
@@ -148,7 +154,8 @@ impl Controls {
         if !self.enabled {
             return Vec::new();
         }
-        symbols(&self.model, self.panel.as_ref().filter(|p| p.output == output).and_then(|p| p.entry))
+        // Opened with a key nothing was pressed, and the panel shows by itself.
+        symbols(&self.model, self.panel.as_ref().is_some_and(|p| p.output == output && p.clicked))
     }
 
     pub fn send_sound(&mut self, command: Sound) {
@@ -320,7 +327,7 @@ impl App {
                 // refused shows the next time.
                 let silent = matches!(result, Err(Refusal::NoAgent | Refusal::Failed));
                 if asked && silent && self.controls.panel.is_none() {
-                    self.open_panel(None, None, Some(Section::Tailscale), false);
+                    self.open_panel(None, Some(Section::Tailscale), false);
                 }
             }
         }
@@ -386,28 +393,18 @@ impl App {
         self.set_volume(id, next);
     }
 
-    /// A press of X11 `button` on a symbol of the bar on `output`.
+    /// A press of X11 `button` on the button on the bar of `output`, at one of its symbols. It opens the panel wherever it is
+    /// pressed; the wheel and the middle button are for the output, over the microphone for that.
     pub fn symbol_click(&mut self, output: &str, index: usize, button: u32) {
         let Some(symbol) = self.controls.symbols(output).into_iter().nth(index) else { return };
         let audio = &self.controls.model.audio;
         let device = match symbol.entry {
-            Entry::Output => audio.output().or(audio.outputs.first()),
             Entry::Input => audio.input().or(audio.inputs.first()),
-            _ => None,
+            _ => audio.output().or(audio.outputs.first()),
         };
         let device = device.map(|d| (d.id, d.muted));
         match (button, device) {
-            (1 | 3, _) => {
-                let section = match symbol.entry {
-                    Entry::Network => {
-                        let wired = self.controls.model.network.as_ref().is_some_and(|n| n.wired.as_ref().is_some_and(|w| w.connected));
-                        Some(if wired { Section::Ethernet } else { Section::Wifi })
-                    }
-                    Entry::Bluetooth => Some(Section::Bluetooth),
-                    _ => None,
-                };
-                self.open_panel(Some(output), Some(symbol.entry), section, false);
-            }
+            (1 | 3, _) => self.open_panel(Some(output), None, false),
             (2, Some((id, muted))) => self.controls.send_sound(Sound::Mute(id, !muted)),
             (4 | 5, Some((id, _))) => self.turn_volume(id, button == 4),
             _ => {}
@@ -421,7 +418,7 @@ impl App {
             PanelAction::Close => self.close_panel(),
             PanelAction::Toggle if open => self.close_panel(),
             _ if open => {}
-            _ => self.open_panel(None, None, None, true),
+            _ => self.open_panel(None, None, true),
         }
     }
 
@@ -457,51 +454,76 @@ pub fn symbol_colors(look: Look, palette: &Palette, bar_fg: Rgba) -> (Option<Rgb
 #[cfg(test)]
 mod tests {
     use super::audio::{Device, Kind};
-    use super::bluetooth::Bluetooth;
+    use super::bluetooth::{Bluetooth, Kind as PeerKind, Peer};
     use super::network::{Network, Wifi, Wired};
     use super::*;
+    use ri3_ipc::reply::DesktopCast;
 
     fn device(volume: f32, muted: bool) -> Device {
         Device { id: 1, name: "LG".into(), detail: String::new(), kind: Kind::Monitor, volume, muted, default: true, call_mode: false }
     }
 
     fn shown(model: &Model) -> Vec<(Entry, Icon, Option<String>, Look)> {
-        symbols(model, None).into_iter().map(|s| (s.entry, s.icon, s.text, s.look)).collect()
+        symbols(model, false).into_iter().map(|s| (s.entry, s.icon, s.text, s.look)).collect()
     }
 
-    #[test]
-    fn a_symbol_for_each_service() {
+    fn entries(model: &Model) -> Vec<Entry> {
+        symbols(model, false).into_iter().map(|s| s.entry).collect()
+    }
+
+    /// Everything there, and nothing going on.
+    fn quiet() -> Model {
         let mut model = Model::default();
-        assert_eq!(shown(&model), [], "nothing there, nothing shown");
         model.audio.outputs = vec![device(0.2, false)];
         model.audio.inputs = vec![Device { kind: Kind::Microphone, ..device(1.0, false) }];
-        model.network = Some(Network { primary: Primary::Wired, wired: Some(Wired { connected: true, cable: true, ..Wired::default() }), ..Network::default() });
+        let wired = Some(Wired { connected: true, cable: true, ..Wired::default() });
+        model.network = Some(Network { primary: Primary::Wired, wired, ..Network::default() });
         model.bluetooth = Some(Bluetooth { powered: true, ..Bluetooth::default() });
-        assert_eq!(shown(&model), [
-            (Entry::Output, Icon::SpeakerLow, Some("20%".into()), Look::Normal),
-            (Entry::Input, Icon::Microphone, None, Look::Normal),
-            (Entry::Network, Icon::Ethernet, None, Look::Normal),
-            (Entry::Bluetooth, Icon::Bluetooth, None, Look::Dim),
-        ]);
+        model
     }
 
     #[test]
-    fn muted_listened_to_and_open() {
-        let mut model = Model::default();
-        model.audio.outputs = vec![device(0.2, true)];
-        model.audio.inputs = vec![device(1.0, true)];
-        let looks = |model: &Model, open| symbols(model, open).into_iter().map(|s| s.look).collect::<Vec<_>>();
-        assert_eq!(looks(&model, None), [Look::Dim, Look::Dim]);
+    fn only_the_volume_while_there_is_nothing_to_tell() {
+        assert_eq!(shown(&Model::default()), [], "nothing there, nothing shown");
+        let mut model = quiet();
+        assert_eq!(shown(&model), [(Entry::Output, Icon::SpeakerLow, Some("20%".into()), Look::Normal)]);
+        model.audio.outputs[0].muted = true;
+        assert_eq!(shown(&model), [(Entry::Output, Icon::SpeakerMuted, Some("mute".into()), Look::Dim)]);
+    }
+
+    #[test]
+    fn what_goes_on_comes_before_it() {
+        let mut model = quiet();
         model.audio.listeners = vec!["Chromium".into()];
-        assert_eq!(looks(&model, None), [Look::Dim, Look::Live], "a muted microphone that is listened to");
-        assert_eq!(looks(&model, Some(Entry::Output)), [Look::Live, Look::Live]);
+        assert_eq!(shown(&model)[0], (Entry::Input, Icon::Microphone, None, Look::Live));
+        model.audio.inputs[0].muted = true;
+        assert_eq!(shown(&model)[0], (Entry::Input, Icon::MicrophoneMuted, None, Look::Live), "listened to, but muted");
+        model.audio.listeners.clear();
+        assert_eq!(shown(&model)[0], (Entry::Input, Icon::MicrophoneMuted, None, Look::Dim));
+        let peer = Peer {
+            path: "/d".into(), name: "Ears".into(), kind: PeerKind::Audio, paired: true, connected: true, battery: None, busy: false, failed: None,
+        };
+        model.bluetooth.as_mut().unwrap().devices = vec![peer];
+        model.network.as_mut().unwrap().primary = Primary::None;
+        model.desktop.casts = vec![DesktopCast { id: 1, what: "workspace 3".into() }];
+        assert_eq!(entries(&model), [Entry::Sharing, Entry::Bluetooth, Entry::Network, Entry::Input, Entry::Output]);
+        assert!(symbols(&model, true).iter().all(|s| s.look == Look::Live), "one button");
+    }
+
+    #[test]
+    fn something_to_click_without_sound() {
+        let mut model = quiet();
+        model.audio = Audio::default();
+        assert_eq!(entries(&model), [Entry::Network]);
+        model.network = None;
+        assert_eq!(shown(&model), [(Entry::Bluetooth, Icon::Bluetooth, None, Look::Dim)]);
     }
 
     #[test]
     fn wifi_symbols() {
         let icon = |wifi: Wifi, primary| {
             let network = Network { primary, wifi: Some(wifi), ..Network::default() };
-            let symbol = symbols(&Model { network: Some(network), ..Model::default() }, None).remove(0);
+            let symbol = symbols(&Model { network: Some(network), ..Model::default() }, false).remove(0);
             (symbol.icon, symbol.look)
         };
         let on = Wifi { enabled: true, bars: 3, ..Wifi::default() };

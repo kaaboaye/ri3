@@ -180,9 +180,7 @@ impl App {
     pub fn press_closes_menu(&mut self, bar: usize, x: f64) -> bool {
         let hit = self.wl.bars[bar].layout.hit(x as i32);
         if let Some(panel) = &self.controls.panel {
-            let bar = &self.wl.bars[bar];
-            let own = panel.output == bar.output
-                && matches!(hit, Hit::Control(i) if panel.entry.is_none() || bar.symbols.get(i).map(|s| s.entry) == panel.entry);
+            let own = panel.output == self.wl.bars[bar].output && matches!(hit, Hit::Control(_));
             self.close_panel();
             return own;
         }
