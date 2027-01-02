@@ -93,7 +93,6 @@ impl Ri3 {
     }
 
     pub(super) fn launch_status(&mut self, id: Option<u64>) -> Value {
-        let protected = self.protected(&serde_json::Value::Null);
         let Some(launch) = self.agent.launches.launches.iter().find(|l| Some(l.id) == id) else {
             return error("not_found", "no such launch");
         };
@@ -102,7 +101,7 @@ impl Ri3 {
             let window = self.tree.get(ri3_tree::ConId(id)).window.as_ref();
             window.is_some_and(|w| w.x11_id.is_some() || w.id.is_some_and(|id| self.windows.has_content(id)))
         };
-        let mut windows = self.windows_list(false, &protected);
+        let mut windows = self.windows_list();
         windows.retain(|window| window["id"].as_u64().is_some_and(|id| !launch.windows.contains(&id) && has_drawn(id)));
         let state = launch.state.lock().unwrap();
         let output: Vec<u8> = state.output.iter().copied().collect();

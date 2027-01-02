@@ -22,7 +22,6 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 const ACTION_DEADLINE: Duration = Duration::from_secs(8);
 const VERIFY_DEADLINE: Duration = Duration::from_secs(3);
 const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
-const VERIFY_CALL_TIMEOUT: Duration = Duration::from_millis(1000);
 const DEFAULT_MAX_ELEMENTS: usize = 100;
 const MAX_ELEMENTS_LIMIT: usize = 500;
 const DEFAULT_MAX_DEPTH: usize = 20;
@@ -224,11 +223,6 @@ impl WindowInfo {
         })
     }
 
-    /// The windows of a `windows` reply.
-    pub fn list(reply: &Value) -> Vec<WindowInfo> {
-        reply["windows"].as_array().into_iter().flatten().filter_map(WindowInfo::from_value).collect()
-    }
-
     fn summary(&self) -> Value {
         json!({ "id": self.id, "app_id": self.app_id, "title": self.title })
     }
@@ -332,79 +326,12 @@ impl Pinned {
     }
 }
 
-/// Focused element and its containing browser document(s), used to verify domain/field before typing secrets.
-#[derive(Debug, Clone)]
-pub struct FocusedDocument {
-    pub element_id: String,
-    /// AT-SPI ID of the outermost (top-level) containing document node, when inside a browser document.
-    pub top_document_id: Option<String>,
-    /// What holds that document in the tree (a browser's web view): a new page takes its place there.
-    pub top_document_holder: Option<String>,
-    pub editable: bool,
-    pub password: bool,
-    /// Document URLs from innermost containing document up to the top-level tab document.
-    pub document_urls: Vec<String>,
-    /// Compositor keyboard/text-input focus serial observed before walking AT-SPI.
-    pub focus_serial: Option<u64>,
-}
-
-/// A window a secret was typed into, as ri3 keeps it (see `secret.rs`): pictures and the window's text stay hidden
-/// until its page is gone ([`page_gone`]), the window closed, or the agent unlocked them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Guard {
-    pub serial: u64,
-    pub window: u64,
-    /// AT-SPI ids of the document and the field the secret went into; none outside a browser.
-    pub doc: Option<String>,
-    pub element: Option<String>,
-    /// What held the document (see [`FocusedDocument::top_document_holder`]).
-    pub holder: Option<String>,
-    /// The process of the window, when the guard was made: the guard is for all its windows.
-    pub pid: Option<u32>,
-}
-
-/// The guards in a reply to `status`.
-pub fn guards(status: &Value) -> Vec<Guard> {
-    guards_in(status, "secret_guards")
-}
-
-/// The guards ri3 lifted as their pages were gone, in a reply to `status`.
-pub fn retired_guards(status: &Value) -> Vec<Guard> {
-    guards_in(status, "retired_guards")
-}
-
-fn guards_in(status: &Value, key: &str) -> Vec<Guard> {
-    let guard = |g: &Value| {
-        Some(Guard {
-            serial: g["serial"].as_u64()?,
-            window: g["window"].as_u64()?,
-            doc: g["page"]["doc"].as_str().map(String::from),
-            element: g["page"]["element"].as_str().map(String::from),
-            holder: g["page"]["holder"].as_str().map(String::from),
-            pid: g["pid"].as_u64().map(|pid| pid as u32),
-        })
-    };
-    status[key].as_array().into_iter().flatten().filter_map(guard).collect()
-}
-
-/// The guards that concern the window `id`: of it, or of another window of the same process (a page can open a window
-/// of its own and show the secret there).
-pub fn guards_of(guards: &[Guard], windows: &[WindowInfo], id: u64) -> Vec<Guard> {
-    let pid = |id: u64| windows.iter().find(|w| w.id == id).and_then(|w| w.pid);
-    let concerns = |g: &&Guard| g.window == id || pid(id).is_some_and(|p| g.pid.or_else(|| pid(g.window)) == Some(p));
-    guards.iter().filter(concerns).cloned().collect()
-}
-
 /// Connects to the agent session's isolated AT-SPI bus and enforces session PID isolation and action budgets.
 pub struct SessionA11y {
     pub screen: (i32, i32),
     pub scale: f64,
     pub supervisor_pid: Option<i32>,
     pub focus_serial: Option<u64>,
-    /// How often the picture changed, as ri3 said before the look (see [`Look::drawn`]).
-    pub drawn: Option<u64>,
-    pub guards: Vec<Guard>,
-    pub retired: Vec<Guard>,
     pub windows: Vec<WindowInfo>,
     atspi: Connection,
     verified_buses: HashMap<String, Option<u32>>,
@@ -422,19 +349,8 @@ impl SessionA11y {
         budget: Duration,
         call_timeout: Duration,
     ) -> Result<SessionA11y, Failure> {
-        Self::connect_to(session, require_control, budget, call_timeout, true).await
-    }
-
-    /// `enable`: also switch accessibility on, which a session with a secret's guard has on already.
-    async fn connect_to(
-        session: &str,
-        require_control: bool,
-        budget: Duration,
-        call_timeout: Duration,
-        enable: bool,
-    ) -> Result<SessionA11y, Failure> {
         let deadline = Instant::now() + budget;
-        let status = to_session(session, json!({ "action": "status", "own_titles": true }))?;
+        let status = to_session(session, json!({ "action": "status" }))?;
         if status["success"] != true {
             let code = status["code"].as_str().unwrap_or("failed");
             let msg = status["error"].as_str().unwrap_or("session status failed");
@@ -454,16 +370,13 @@ impl SessionA11y {
         };
         let supervisor_pid = status["supervisor_pid"].as_i64().map(|p| p as i32);
         let focus_serial = status["focus_serial"].as_u64();
-        let drawn = status["drawn"].as_u64();
-        let guards = guards(&status);
-        let retired = retired_guards(&status);
         let screen = status["screen"]
             .as_array()
             .and_then(|a| Some((a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32)))
             .unwrap_or((1280, 800));
         let scale = status["scale"].as_f64().unwrap_or(1.0);
 
-        let win_reply = to_session(session, json!({ "action": "windows", "own_titles": true }))?;
+        let win_reply = to_session(session, json!({ "action": "windows" }))?;
         if win_reply["success"] != true {
             return Err(Failure::new("failed", "could not list session windows"));
         }
@@ -479,8 +392,7 @@ impl SessionA11y {
             .map_err(|e| Failure::new("a11y_unavailable", format!("cannot connect to the session D-Bus: {e}")))?;
 
         // Ensure AT-SPI is enabled on this isolated session bus (never touches the user's bus).
-        if enable
-            && let Ok(props) = Proxy::new(&session_bus, "org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties").await {
+        if let Ok(props) = Proxy::new(&session_bus, "org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties").await {
             let _: zbus::Result<()> = props.call("Set", &("org.a11y.Status", "IsEnabled", zbus::Variant::from(true))).await;
             let _: zbus::Result<()> =
                 props.call("Set", &("org.a11y.Status", "ScreenReaderEnabled", zbus::Variant::from(true))).await;
@@ -506,9 +418,6 @@ impl SessionA11y {
             scale,
             supervisor_pid,
             focus_serial,
-            drawn,
-            guards,
-            retired,
             windows,
             atspi,
             verified_buses: HashMap::new(),
@@ -516,18 +425,16 @@ impl SessionA11y {
         })
     }
 
-    /// Refreshes window list, focus serial, and secret guards from ri3 without reconnecting to D-Bus.
+    /// Refreshes window list and focus serial from ri3 without reconnecting to D-Bus.
     fn refresh(&mut self, session: &str) -> Result<(), Failure> {
-        let status = to_session(session, json!({ "action": "status", "own_titles": true }))?;
+        let status = to_session(session, json!({ "action": "status" }))?;
         if status["success"] != true {
             let code = status["code"].as_str().unwrap_or("failed");
             let msg = status["error"].as_str().unwrap_or("session status failed");
             return Err(Failure::new(static_code(code), msg));
         }
         self.focus_serial = status["focus_serial"].as_u64();
-        self.guards = guards(&status);
-        self.retired = retired_guards(&status);
-        let win_reply = to_session(session, json!({ "action": "windows", "own_titles": true }))?;
+        let win_reply = to_session(session, json!({ "action": "windows" }))?;
         if win_reply["success"] == true {
             self.windows = win_reply["windows"]
                 .as_array()
@@ -541,11 +448,6 @@ impl SessionA11y {
 
     fn is_expired(&self) -> bool {
         Instant::now() >= self.deadline
-    }
-
-    /// The guards that concern `window`: of it, or of another window of its process, which a page can open and fill.
-    fn guards_of(&self, window: &WindowInfo) -> Vec<Guard> {
-        guards_of(&self.guards, &self.windows, window.id)
     }
 
     /// Returns the PID of `bus_name` on the AT-SPI bus only if that process belongs to this agent session (either it
@@ -644,7 +546,7 @@ impl SessionA11y {
             let same_pid: Vec<&WindowInfo> = self.windows.iter().filter(|w| w.pid == Some(pid)).collect();
             // An untitled one (a GTK question) by what is left (see `bind_frame`).
             if same_pid.len() > 1 && window.title.as_deref().unwrap_or("").is_empty() {
-                let Some((fbus, fpath)) = self.bound_frame(window, true).await? else { return Ok(None) };
+                let Some((fbus, fpath)) = self.bound_frame(window).await? else { return Ok(None) };
                 let origin = self.get_extents(&fbus, &fpath).await.map(|(x, y, _, _)| (x, y)).unwrap_or((0, 0));
                 return Ok(Some((fbus, fpath, Placement { frame_origin: origin, web: None })));
             }
@@ -699,12 +601,6 @@ impl SessionA11y {
         Ok(Some((fbus, fpath, Placement { frame_origin: origin, web: None })))
     }
 
-    /// The AT-SPI frame of a window a secret is typed into, only if it is bound to that window beyond doubt (see
-    /// [`bind_frame`]). `None`: the window's process has no accessibility tree.
-    async fn secret_frame(&mut self, window: &WindowInfo) -> Result<Option<(String, String)>, Failure> {
-        self.bound_frame(window, false).await
-    }
-
     /// The frame a pinned batch looks for elements in (see [`Pinned`]): only the one bound to the window beyond doubt
     /// ([`bind_frame`]), also for an untitled dialog that is the only untitled window of its process. Elsewhere the
     /// best match ([`SessionA11y::frame_for_window`]).
@@ -712,7 +608,7 @@ impl SessionA11y {
         if Pinned::from_params(params).is_none() {
             return self.frame_for_window(window).await;
         }
-        let Some((fbus, fpath)) = self.bound_frame(window, true).await? else { return Ok(None) };
+        let Some((fbus, fpath)) = self.bound_frame(window).await? else { return Ok(None) };
         let origin = self.get_extents(&fbus, &fpath).await.map(|(x, y, _, _)| (x, y)).unwrap_or((0, 0));
         Ok(Some((fbus, fpath, Placement { frame_origin: origin, web: None })))
     }
@@ -732,8 +628,8 @@ impl SessionA11y {
         }
     }
 
-    /// The live frame of `window`'s process bound to it (see [`bind_frame`]); `untitled`: also where it has no title.
-    async fn bound_frame(&mut self, window: &WindowInfo, untitled: bool) -> Result<Option<(String, String)>, Failure> {
+    /// The live frame of `window`'s process bound to it (see [`bind_frame`]), also where it has no title.
+    async fn bound_frame(&mut self, window: &WindowInfo) -> Result<Option<(String, String)>, Failure> {
         let mut frames = Vec::new();
         for (bus, app_path, app_pid) in self.session_apps().await? {
             if Some(app_pid) != window.pid {
@@ -750,7 +646,7 @@ impl SessionA11y {
         if self.is_expired() {
             return Err(Failure::new("timeout", "timed out looking for the window in the accessibility tree"));
         }
-        bind_frame(&self.windows, window, frames, untitled)
+        bind_frame(&self.windows, window, frames)
     }
 
     /// Maps an AT-SPI element rect (in AT-SPI desktop coordinates) into screenshot pixels of the session.
@@ -851,7 +747,7 @@ impl SessionA11y {
         // (A window the batch may not touch at all is refused by `check_pin` with `focus_changed`.)
         if let Some(pin) = Pinned::from_params(params)
             && self.pin_allows(pin, &win)
-            && self.bound_frame(&win, true).await? != Some((fb.clone(), fp.clone()))
+            && self.bound_frame(&win).await? != Some((fb.clone(), fp.clone()))
         {
             return Err(Failure::new("ambiguous_window", "the element's window cannot be told apart from another one"));
         }
@@ -1814,8 +1710,6 @@ pub fn elements(session: &str, params: &Value) -> Reply {
     zbus::block_on(async {
         let mut a11y = SessionA11y::connect(session, false).await?;
         let window = a11y.target_window(opts.window_id)?;
-        // The page's text may show a secret typed into it (see `Guard`), before and after the walk.
-        check_pages_gone(&mut a11y, session, &window).await?;
         let Some((fbus, fpath, frame_origin)) = a11y.frame_for_window(&window).await? else {
             return Ok(json!({
                 "success": true,
@@ -1862,13 +1756,6 @@ pub fn elements(session: &str, params: &Value) -> Reply {
         });
         if let Some(url) = walk.doc_url {
             reply["url"] = json!(url);
-        }
-        a11y.deadline = Instant::now() + VERIFY_DEADLINE;
-        check_pages_gone(&mut a11y, session, &window).await?;
-        // Their pages were gone before and after the walk.
-        let serials: Vec<u64> = a11y.guards_of(&window).iter().map(|g| g.serial).collect();
-        if !serials.is_empty() {
-            to_session(session, json!({ "action": "secret_guard_lift", "serials": serials }))?;
         }
         Ok(reply)
     })
@@ -2505,11 +2392,11 @@ async fn is_disabled(a11y: &SessionA11y, node: &NodeData) -> bool {
 /// Refuses an element that is disabled with the code `disabled`: acting on it would do nothing, and keys meant for it
 /// would go to whatever still has the focus (round 6: `set_text` on a disabled field replaced the text of the field
 /// before it).
-async fn refuse_disabled(a11y: &SessionA11y, window: &WindowInfo, node: &NodeData, what: &str) -> Result<(), Failure> {
+async fn refuse_disabled(a11y: &SessionA11y, node: &NodeData, what: &str) -> Result<(), Failure> {
     if !is_disabled(a11y, node).await {
         return Ok(());
     }
-    let element = if a11y.guards_of(window).is_empty() && !node.name.is_empty() {
+    let element = if !node.name.is_empty() {
         format!("the {} {:?}", node.role, node.name)
     } else {
         format!("the {}", node.role)
@@ -2556,7 +2443,7 @@ async fn focus_confirmed(
     node: &NodeData,
     what: &str,
 ) -> Result<&'static str, Failure> {
-    refuse_disabled(a11y, window, node, what).await?;
+    refuse_disabled(a11y, node, what).await?;
     if holds_focus(a11y, node).await {
         return Ok("none");
     }
@@ -2590,7 +2477,7 @@ async fn focus_confirmed(
         std::thread::sleep(FOCUS_POLL);
     }
     let states = a11y.get_states(&node.bus, &node.path).await;
-    refuse_disabled(a11y, window, &NodeData { states, ..node.clone() }, what).await?;
+    refuse_disabled(a11y, &NodeData { states, ..node.clone() }, what).await?;
     if !states.has(STATE_FOCUSABLE) && !states.is_editable() {
         return Err(Failure::new("not_focusable", format!("the {} did not take the focus (it is not focusable); {what}", node.role)));
     }
@@ -2605,13 +2492,8 @@ pub fn click_element(session: &str, params: &Value) -> Reply {
     zbus::block_on(async {
         let mut a11y = SessionA11y::connect(session, true).await?;
         let (window, node) = resolve_element(&mut a11y, params, Prefer::Interactive, Access::Write).await?;
-        refuse_disabled(&a11y, &window, &node, "nothing was clicked").await?;
-        let tainted = !a11y.guards_of(&window).is_empty();
-        let summary = if tainted {
-            json!({ "id": node.id, "role": node.role, "rect": node.rect })
-        } else {
-            json!({ "id": node.id, "role": node.role, "name": node.name, "rect": node.rect })
-        };
+        refuse_disabled(&a11y, &node, "nothing was clicked").await?;
+        let summary = summary(&node);
 
         if node.interfaces.iter().any(|i| i == IFACE_ACTION)
             && let Some(action_idx) = pick_click_action(&node.role, &node.actions)
@@ -2640,7 +2522,7 @@ pub fn focus_element(session: &str, params: &Value) -> Reply {
     zbus::block_on(async {
         let mut a11y = SessionA11y::connect(session, true).await?;
         let (window, node) = resolve_element(&mut a11y, params, Prefer::Interactive, Access::Write).await?;
-        let summary = summary(&a11y, &window, &node);
+        let summary = summary(&node);
         let method = focus_confirmed(&mut a11y, session, params, &window, &node, "the focus was not moved there").await?;
         Ok(json!({ "success": true, "method": method, "element": summary }))
     })
@@ -2661,9 +2543,8 @@ thread_local! {
 /// Waits until the field shows what `set_text` set (see [`shows_expected`]), and says how. `Verified::Unreadable` where
 /// its text cannot be read; `text_unconfirmed` where it shows something else (round 6: past `maxlength` or into a page
 /// that stops the keys, it said it succeeded, and Return then submitted the field as it was; round 7: `!?!` into a field
-/// that stops keys left it empty, which has the same letters and digits). `tainted`: the window may show a secret, so
-/// the failure does not say what the field shows.
-async fn verify_set(a11y: &mut SessionA11y, expected: &FieldExpectation, tainted: bool) -> Result<Verified, Failure> {
+/// that stops keys left it empty, which has the same letters and digits).
+async fn verify_set(a11y: &mut SessionA11y, expected: &FieldExpectation) -> Result<Verified, Failure> {
     let (bus, path) = &expected.element;
     let started = Instant::now();
     a11y.deadline = a11y.deadline.max(started + SET_PATIENCE + Duration::from_millis(500));
@@ -2695,7 +2576,7 @@ async fn verify_set(a11y: &mut SessionA11y, expected: &FieldExpectation, tainted
                     if formatted { ", not even formatted" } else { " exactly" },
                     text.chars().count(),
                     expected.value.chars().count(),
-                    if tainted { String::new() } else { field_shows(&text) },
+                    field_shows(&text),
                     if formatted { "" } else { "verify: \"formatted\" for a field that formats it (a phone number), " },
                 ),
             ));
@@ -2721,17 +2602,12 @@ async fn outside_page(a11y: &SessionA11y, bus: &str, path: &str) -> bool {
 }
 
 /// `set_text`'s reply once the field shows the text, with how that was checked (`verified`, see [`Verified`]).
-async fn set_verified(
-    a11y: &mut SessionA11y,
-    expected: &FieldExpectation,
-    tainted: bool,
-    mut reply: Value,
-) -> Reply {
+async fn set_verified(a11y: &mut SessionA11y, expected: &FieldExpectation, mut reply: Value) -> Reply {
     let verified = if expected.verify == Verify::Off {
         Verified::Skipped
     } else {
         SET_EXPECTATION.set(Some(expected.clone()));
-        verify_set(a11y, expected, tainted).await?
+        verify_set(a11y, expected).await?
     };
     reply["verified"] = json!(verified.as_str());
     Ok(reply)
@@ -2739,8 +2615,8 @@ async fn set_verified(
 
 /// Sets text in an editable field via AT-SPI `EditableText.SetTextContents` (falling back to focus + select-all + type
 /// for toolkits like Chromium that do not implement `EditableText`), and checks the field shows it as `verify` says
-/// (`verified` in the reply, see [`Verified`]). Refuses password fields so secrets always go through `type` with
-/// `from_command`.
+/// (`verified` in the reply, see [`Verified`]). Refuses password fields,
+/// whose text it cannot check.
 pub fn set_text(session: &str, params: &Value) -> Reply {
     let Some(text) = params["text"].as_str() else {
         return Err(Failure::from("set_text needs text"));
@@ -2755,7 +2631,7 @@ pub fn set_text(session: &str, params: &Value) -> Reply {
         if node.role == "password text" {
             return Err(Failure::new(
                 "invalid_params",
-                "refusing set_text on a password field; use focus_element and type with from_command and expect_domain",
+                "set_text is not for password fields; use focus_element and type (from_command for a secret)",
             ));
         }
         let has_editable_iface = node.interfaces.iter().any(|i| i == IFACE_EDITABLE_TEXT);
@@ -2765,14 +2641,8 @@ pub fn set_text(session: &str, params: &Value) -> Reply {
         if !is_editable {
             return Err(Failure::new("not_editable", format!("element ({}) is not an editable text field", node.role)));
         }
-        refuse_disabled(&a11y, &window, &node, "nothing was typed").await?;
-        // The name is the page's text, which may show a secret typed into it.
-        let tainted = !a11y.guards_of(&window).is_empty();
-        let summary = if tainted {
-            json!({ "id": node.id, "role": node.role, "rect": node.rect })
-        } else {
-            json!({ "id": node.id, "role": node.role, "name": node.name, "rect": node.rect })
-        };
+        refuse_disabled(&a11y, &node, "nothing was typed").await?;
+        let summary = summary(&node);
 
         let expected = FieldExpectation {
             element: (node.bus.clone(), node.path.clone()),
@@ -2784,7 +2654,7 @@ pub fn set_text(session: &str, params: &Value) -> Reply {
 
         if has_editable_iface && let Ok(true) = a11y.set_text_contents(&node.bus, &node.path, text).await {
             let reply = json!({ "success": true, "method": "editable_text", "element": summary });
-            return set_verified(&mut a11y, &expected, tainted, reply).await;
+            return set_verified(&mut a11y, &expected, reply).await;
         }
 
         // Fallback for toolkits without EditableText (such as Chromium web inputs): focus, and only once the tree shows
@@ -2813,7 +2683,7 @@ pub fn set_text(session: &str, params: &Value) -> Reply {
                 return Ok(typed);
             }
         }
-        set_verified(&mut a11y, &expected, tainted, json!({ "success": true, "method": "type", "element": summary })).await
+        set_verified(&mut a11y, &expected, json!({ "success": true, "method": "type", "element": summary })).await
     })
 }
 
@@ -3101,7 +2971,6 @@ async fn find_first_matching(
 #[derive(Debug, Clone)]
 pub struct BrowserFieldBaseline {
     dbus_address: String,
-    window_id: u64,
     bus: String,
     path: String,
     pub initial_count: usize,
@@ -3206,9 +3075,9 @@ async fn get_or_connect_confirm_atspi(
 }
 
 /// Captures the focused editable non-password field and its current `CharacterCount` in a multi-process browser
-/// before typing. Returns `None` immediately (~0.15 ms, zero D-Bus) for non-browsers or secret-protected windows.
+/// before typing. Returns `None` immediately (~0.15 ms, zero D-Bus) for non-browsers.
 pub fn capture_browser_field_baseline(session: &str) -> Option<BrowserFieldBaseline> {
-    let status = to_session(session, json!({ "action": "status", "own_titles": true })).ok()?;
+    let status = to_session(session, json!({ "action": "status" })).ok()?;
     if status["success"] != true || status["user_in_control"] == true {
         return None;
     }
@@ -3218,18 +3087,7 @@ pub fn capture_browser_field_baseline(session: &str) -> Option<BrowserFieldBasel
         return None;
     }
     let dbus_address = status["dbus_address"].as_str().filter(|s| !s.is_empty())?.to_string();
-    let window_pid = focused["pid"].as_u64().map(|p| p as u32);
     let focus_serial = status["focus_serial"].as_u64();
-    let active_guards = guards(&status);
-    let retired = retired_guards(&status);
-    let guarded = active_guards
-        .iter()
-        .chain(retired.iter())
-        .any(|g| g.window == window_id || (window_pid.is_some() && g.pid == window_pid));
-    if guarded {
-        return None;
-    }
-
     zbus::block_on(async {
         let (atspi, cached_elem) = get_or_connect_confirm_atspi(&dbus_address, Some(window_id)).await?;
         let supervisor_pid = status["supervisor_pid"].as_i64().map(|p| p as i32);
@@ -3243,9 +3101,6 @@ pub fn capture_browser_field_baseline(session: &str) -> Option<BrowserFieldBasel
             scale,
             supervisor_pid,
             focus_serial,
-            drawn: None,
-            guards: active_guards,
-            retired,
             windows: Vec::new(),
             atspi,
             verified_buses: HashMap::new(),
@@ -3269,7 +3124,7 @@ pub fn capture_browser_field_baseline(session: &str) -> Option<BrowserFieldBasel
         }
 
         if target.is_none() {
-            let win_reply = to_session(session, json!({ "action": "windows", "own_titles": true })).ok()?;
+            let win_reply = to_session(session, json!({ "action": "windows" })).ok()?;
             if win_reply["success"] != true {
                 return None;
             }
@@ -3280,9 +3135,6 @@ pub fn capture_browser_field_baseline(session: &str) -> Option<BrowserFieldBasel
                 .filter_map(WindowInfo::from_value)
                 .collect();
             let window = a11y.target_window(Some(window_id)).ok()?;
-            if !a11y.guards_of(&window).is_empty() || !guards_of(&a11y.retired, &a11y.windows, window.id).is_empty() {
-                return None;
-            }
             let (fbus, fpath, _) = match a11y.frame_for_window(&window).await {
                 Ok(Some(f)) => f,
                 _ => {
@@ -3335,7 +3187,6 @@ pub fn capture_browser_field_baseline(session: &str) -> Option<BrowserFieldBasel
         }
         Some(BrowserFieldBaseline {
             dbus_address,
-            window_id,
             bus,
             path,
             initial_count: count as usize,
@@ -3353,8 +3204,8 @@ pub fn capture_browser_field_baseline(session: &str) -> Option<BrowserFieldBasel
 /// Checks immediately first: if it already matches, returns `CaughtUp { waited: false }` with zero sleep. Otherwise
 /// polls up to `budget` (with `SessionA11y.deadline` strictly after `budget` so the final read never expires mid-call),
 /// breaking early with `Stalled` if the count stops changing for [`STAGNANT_POLLS`] consecutive observations while
-/// `ri3` reports no input/drawing activity (e.g. `maxlength` or `preventDefault`). Never inspects secret-protected
-/// windows or password fields; the field's text is only compared, never given out.
+/// `ri3` reports no input/drawing activity (e.g. `maxlength` or `preventDefault`). Never inspects
+/// password fields; the field's text is only compared, never given out.
 pub fn confirm_browser_typed(
     session: &str,
     baseline: &BrowserFieldBaseline,
@@ -3363,21 +3214,10 @@ pub fn confirm_browser_typed(
     had_backlog_hint: bool,
     pre_waited_ms: u64,
 ) -> BrowserTypedOutcome {
-    let Ok(status) = to_session(session, json!({ "action": "status", "own_titles": true })) else {
+    let Ok(status) = to_session(session, json!({ "action": "status" })) else {
         return BrowserTypedOutcome::Unavailable;
     };
     if status["success"] != true || status["user_in_control"] == true {
-        return BrowserTypedOutcome::Unavailable;
-    }
-    let focused_id = status["focused"]["id"].as_u64();
-    let window_pid = status["focused"]["pid"].as_u64().map(|p| p as u32);
-    let active_guards = guards(&status);
-    let retired = retired_guards(&status);
-    let guarded = active_guards
-        .iter()
-        .chain(retired.iter())
-        .any(|g| g.window == baseline.window_id || focused_id == Some(g.window) || (window_pid.is_some() && g.pid == window_pid));
-    if guarded {
         return BrowserTypedOutcome::Unavailable;
     }
     let typed_chars = typed.chars().count();
@@ -3395,9 +3235,6 @@ pub fn confirm_browser_typed(
             scale: 1.0,
             supervisor_pid: None,
             focus_serial: None,
-            drawn: None,
-            guards: Vec::new(),
-            retired: Vec::new(),
             windows: Vec::new(),
             atspi,
             verified_buses: HashMap::new(),
@@ -3530,7 +3367,7 @@ fn confirms(params: &Value, counts: bool, held_at_first_look: bool) -> bool {
 
 /// Waits until an AT-SPI element matching `id` or `role`/`name` exists in the focused (or specified) window, or with
 /// `absent` until there is none: a search of the whole tree found none, the element is gone, or the window it was asked
-/// for closed. Refuses immediately with `secret_protected` if the window may still show a secret.
+/// for closed.
 pub fn wait_for_element(session: &str, params: &Value) -> Reply {
     let id = params["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let role = params["role"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
@@ -3570,8 +3407,6 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
                 }
                 Err(e) => return Err(e),
             };
-            // Never inspect or leak existence of elements on a secret-protected window.
-            check_pages_gone(&mut a11y, session, &window).await?;
 
             let found = if let Some(ref id_str) = id {
                 let Some((bus, path)) = decode_id(id_str) else {
@@ -3580,12 +3415,11 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
                 match a11y.window_for_node(&bus, &path, window_id, params).await {
                     Ok((w, place)) => {
                         a11y.check_pin(params, &w, Access::Read)?;
-                        check_pages_gone(&mut a11y, session, &w).await?;
                         let node = read_node(&a11y, &w, place, &bus, &path, DEFAULT_MAX_TEXT).await;
                         complete = node.is_some() || a11y.attached(&bus, &path).await == Some(false);
                         node.filter(|n| include_hidden || n.states.is_visible()).map(|n| (w, n))
                     }
-                    Err(err) if matches!(err.code, "secret_protected" | "ambiguous_window" | "invalid_params") => {
+                    Err(err) if matches!(err.code, "ambiguous_window" | "invalid_params") => {
                         return Err(err);
                     }
                     // Gone, or no longer in a window of the session; unclear only if there was no answer in time.
@@ -3645,13 +3479,6 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
                     if confirmed {
                         confirm_renderer(session, &win);
                     }
-                    a11y.refresh(session)?;
-                    a11y.deadline = Instant::now() + VERIFY_DEADLINE;
-                    check_pages_gone(&mut a11y, session, &win).await?;
-                    let serials: Vec<u64> = a11y.guards_of(&win).iter().map(|g| g.serial).collect();
-                    if !serials.is_empty() {
-                        to_session(session, json!({ "action": "secret_guard_lift", "serials": serials }))?;
-                    }
                     let waited_ms = started.elapsed().as_millis() as u64;
                     return Ok(json!({
                         "success": true,
@@ -3700,16 +3527,13 @@ pub fn wait_for_element(session: &str, params: &Value) -> Reply {
 }
 
 /// Waits until an AT-SPI element's text or value satisfies `equals`, `not_equals`, `contains`, `length`, `min_length`
-/// or `non_empty`. Refuses immediately with `secret_protected` for protected windows and password fields.
+/// or `non_empty`.
 pub fn wait_for_value(session: &str, params: &Value) -> Reply {
     let id = params["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let role = params["role"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
     let name = params["name"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
     if id.is_none() && role.is_none() && name.is_none() {
         return Err(Failure::from("wait_for_value needs id, or role and/or name"));
-    }
-    if role.as_deref().is_some_and(|r| r.contains("password")) {
-        return Err(Failure::new("secret_protected", "cannot inspect the value or text of a password field"));
     }
     let cond = ValueCondition::from_params(params)?;
     let timeout_s = parse_wait_timeout(&params["timeout"])?;
@@ -3727,43 +3551,30 @@ pub fn wait_for_value(session: &str, params: &Value) -> Reply {
             let remaining = overall_deadline.saturating_duration_since(now);
             a11y.deadline = now + remaining.clamp(Duration::from_millis(500), ACTION_DEADLINE);
 
-            let window = match a11y.action_window(params, Access::Read) {
-                Ok(w) => w,
-                Err(_) if now < overall_deadline => {
-                    std::thread::sleep(WAIT_POLL.min(remaining));
-                    a11y.refresh(session)?;
-                    continue;
+            if let Err(err) = a11y.action_window(params, Access::Read) {
+                if now >= overall_deadline {
+                    return Err(err);
                 }
-                Err(e) => return Err(e),
-            };
-            check_pages_gone(&mut a11y, session, &window).await?;
+                std::thread::sleep(WAIT_POLL.min(remaining));
+                a11y.refresh(session)?;
+                continue;
+            }
 
             let resolved = match resolve_element(&mut a11y, params, Prefer::Value, Access::Read).await {
                 Ok(pair) => Some(pair),
-                Err(err) if matches!(err.code, "invalid_params" | "ambiguous_window" | "secret_protected" | "focus_changed" | "window_gone") => {
+                Err(err) if matches!(err.code, "invalid_params" | "ambiguous_window" | "focus_changed" | "window_gone") => {
                     return Err(err);
                 }
                 Err(_) => None,
             };
 
             if let Some((win, node)) = resolved {
-                check_pages_gone(&mut a11y, session, &win).await?;
-                if node.role == "password text" {
-                    return Err(Failure::new("secret_protected", "cannot inspect the value or text of a password field"));
-                }
                 let (text, len) = read_element_value(&a11y, &node, cond.needs_full_text()).await;
                 let matched = cond.matches(&text, len);
                 let held_at_first = *first_look.get_or_insert(matched);
                 if matched {
-                    a11y.refresh(session)?;
-                    a11y.deadline = Instant::now() + VERIFY_DEADLINE;
-                    check_pages_gone(&mut a11y, session, &win).await?;
                     if confirms(params, cond.is_exact(), held_at_first) {
                         confirm_renderer(session, &win);
-                    }
-                    let serials: Vec<u64> = a11y.guards_of(&win).iter().map(|g| g.serial).collect();
-                    if !serials.is_empty() {
-                        to_session(session, json!({ "action": "secret_guard_lift", "serials": serials }))?;
                     }
                     let preview = truncate_text(&text, DEFAULT_MAX_TEXT);
                     let truncated = len > preview.chars().count();
@@ -3792,10 +3603,6 @@ pub fn wait_for_value(session: &str, params: &Value) -> Reply {
             }
 
             if Instant::now() >= overall_deadline {
-                a11y.refresh(session)?;
-                a11y.deadline = Instant::now() + VERIFY_DEADLINE;
-                let check_win = last_len.as_ref().map_or(&window, |(w, _)| w);
-                check_pages_gone(&mut a11y, session, check_win).await?;
                 let observed = match last_len {
                     Some((_, len)) => format!("; last observed length={len}"),
                     None => "; element not found".to_string(),
@@ -3829,13 +3636,9 @@ pub const WAITABLE_STATES: &[(&str, u32)] = &[
     ("visible", STATE_SHOWING),
 ];
 
-/// Short summary of an element for replies: without its name where its window may show a secret.
-fn summary(a11y: &SessionA11y, window: &WindowInfo, node: &NodeData) -> Value {
-    if a11y.guards_of(window).is_empty() {
-        json!({ "id": node.id, "role": node.role, "name": node.name, "rect": node.rect })
-    } else {
-        json!({ "id": node.id, "role": node.role, "rect": node.rect })
-    }
+/// Short summary of an element for replies.
+fn summary(node: &NodeData) -> Value {
+    json!({ "id": node.id, "role": node.role, "name": node.name, "rect": node.rect })
 }
 
 /// Waits until an element (by `id` or `role`/`name`) has `state` (`value`: true, the default) or has not (false):
@@ -3863,11 +3666,10 @@ pub fn wait_for_state(session: &str, params: &Value) -> Reply {
             let now = Instant::now();
             a11y.deadline = now + overall_deadline.saturating_duration_since(now).clamp(Duration::from_millis(500), ACTION_DEADLINE);
             let resolved = match a11y.action_window(params, Access::Read) {
-                Ok(window) => {
-                    check_pages_gone(&mut a11y, session, &window).await?;
+                Ok(_) => {
                     match resolve_element(&mut a11y, params, Prefer::Interactive, Access::Read).await {
                         Ok(pair) => Some(pair),
-                        Err(err) if matches!(err.code, "invalid_params" | "ambiguous_window" | "secret_protected") => {
+                        Err(err) if matches!(err.code, "invalid_params" | "ambiguous_window") => {
                             return Err(err);
                         }
                         Err(_) => None,
@@ -3879,14 +3681,13 @@ pub fn wait_for_state(session: &str, params: &Value) -> Reply {
             let held = resolved.as_ref().is_some_and(|(_, node)| node.states.has(bit) == wanted);
             let confirmed = confirms(params, true, *first_look.get_or_insert(held));
             if let Some((window, node)) = resolved {
-                check_pages_gone(&mut a11y, session, &window).await?;
                 if node.states.has(bit) == wanted {
                     if confirmed {
                         confirm_renderer(session, &window);
                     }
                     return Ok(json!({
                         "success": true,
-                        "element": summary(&a11y, &window, &node),
+                        "element": summary(&node),
                         "state": state_name,
                         "value": wanted,
                         "states": node.states.names(),
@@ -3993,10 +3794,9 @@ pub fn select_option(session: &str, params: &Value) -> Reply {
     }
     zbus::block_on(async {
         let mut a11y = SessionA11y::connect(session, true).await?;
-        let (window, node) = resolve_element(&mut a11y, params, Prefer::Choice, Access::Write).await?;
-        refuse_disabled(&a11y, &window, &node, "nothing was chosen").await?;
+        let (_, node) = resolve_element(&mut a11y, params, Prefer::Choice, Access::Write).await?;
+        refuse_disabled(&a11y, &node, "nothing was chosen").await?;
         let options = list_options(&a11y, &node.bus, &node.path).await;
-        let tainted = !a11y.guards_of(&window).is_empty();
         let pick = match (&wanted_name, wanted_index) {
             (_, Some(index)) => options.iter().find(|o| o.ordinal as u64 == index),
             (Some(name), None) => {
@@ -4011,24 +3811,23 @@ pub fn select_option(session: &str, params: &Value) -> Reply {
         };
         let Some(option) = pick else {
             let mut message = format!("no such option in the {} ({} options", node.role, options.len());
-            if !tainted && !options.is_empty() {
+            if !options.is_empty() {
                 let names: Vec<&str> = options.iter().take(20).map(|o| o.name.as_str()).collect();
                 message.push_str(&format!(": {}", names.join(", ")));
             }
             message.push(')');
             return Err(Failure::new("not_found", message));
         };
-        let mut reply = json!({ "success": true, "element": summary(&a11y, &window, &node), "option": option.name, "index": option.ordinal });
-        if tainted {
-            reply["option"] = Value::Null;
-        }
+        let mut reply = json!({ "success": true, "element": summary(&node), "option": option.name, "index": option.ordinal });
         if option_chosen(&a11y, &node, option).await {
             reply["method"] = json!("none");
             return Ok(reply);
         }
         if option_disabled(&a11y, &options, option).await {
-            let which = if tainted { "that option".to_string() } else { format!("the option {:?}", option.name) };
-            return Err(Failure::new("disabled", format!("{which} is disabled, so it cannot be chosen; nothing was done")));
+            return Err(Failure::new(
+                "disabled",
+                format!("the option {:?} is disabled, so it cannot be chosen; nothing was done", option.name),
+            ));
         }
         let has = |ifaces: &[String], iface: &str| ifaces.iter().any(|i| i == iface);
         let option_ifaces = a11y.get_interfaces(&option.bus, &option.path).await;
@@ -4100,7 +3899,7 @@ pub fn scroll_into_view(session: &str, params: &Value) -> Reply {
         let mut params = params.clone();
         params["include_hidden"] = json!(true);
         let (window, node) = resolve_element(&mut a11y, &params, Prefer::Interactive, Access::Write).await?;
-        let mut reply = json!({ "success": true, "element": summary(&a11y, &window, &node) });
+        let mut reply = json!({ "success": true, "element": summary(&node) });
         if on_screen(node.rect, node.states, a11y.screen) {
             reply["method"] = json!("none");
             return Ok(reply);
@@ -4179,30 +3978,26 @@ fn pick_unique_frame(candidates: &[FrameCandidate]) -> Result<Option<(String, St
     }
 }
 
-/// Binds a window (a secret goes into, or a pinned batch acts in) to one of the live AT-SPI frames `(bus, path, name)`
+/// Binds a window (a pinned batch acts in) to one of the live AT-SPI frames `(bus, path, name)`
 /// of its process: only if no other window of that process in the session has the same title, and exactly one frame
 /// has that title as its name; where none has, the one frame named like it with something added ([`named_like`]: an
 /// Incognito window's), among those named like none of the process's windows, and that no other of them is named like
 /// as closely. Two browser windows of one process with the same title, or a frame whose name could not be read, are
 /// refused rather than guessed. `None`: the process has no frames, so no accessibility tree to check.
 ///
-/// A window without a title only with `untitled`, and only if it is the one untitled window of its process and exactly
+/// A window without a title only if it is the one untitled window of its process and exactly
 /// one frame is left once those named like its other windows are set aside: GTK's questions have no title, and the
 /// name of their kind ("Question") in AT-SPI. A frame of a window the compositor does not show leaves two, and refuses.
 fn bind_frame(
     windows: &[WindowInfo],
     window: &WindowInfo,
     frames: Vec<(String, String, Option<String>)>,
-    untitled: bool,
 ) -> Result<Option<(String, String)>, Failure> {
     if frames.is_empty() {
         return Ok(None);
     }
     let ambiguous = || Failure::new("ambiguous_window", "the window cannot be told apart from another one");
     let title = window.title.as_deref().unwrap_or("");
-    if title.is_empty() && !untitled {
-        return Err(ambiguous());
-    }
     let titles: Vec<&str> =
         windows.iter().filter(|w| w.pid == window.pid).map(|w| w.title.as_deref().unwrap_or("")).collect();
     let twins = titles.iter().filter(|t| **t == title).count();
@@ -4319,315 +4114,6 @@ fn match_window_for_frame(
         "ambiguous_window",
         "multiple windows belong to this application without a unique title match",
     ))
-}
-
-/// One step observed while walking from the focused element up to the active window frame.
-#[derive(Debug, Clone)]
-struct AncestorStep {
-    bus: String,
-    path: String,
-    role: String,
-    document_url: Option<String>,
-}
-
-/// Fail-closed validation of an ancestor walk from the focused element to `(expected_frame_bus, expected_frame_path)`.
-/// Rejects broken parent chains, cycles, wrong frames, and any document ancestor lacking a verifiable URL.
-/// Returns `(document_urls, outermost_document_id)`.
-fn validate_ancestor_chain(
-    steps: &[AncestorStep],
-    expected_frame: (&str, &str),
-    reached_frame: bool,
-) -> Result<(Vec<String>, Option<String>), Failure> {
-    if !reached_frame || steps.is_empty() {
-        return Err(Failure::new(
-            "domain_mismatch",
-            "incomplete accessibility ancestor chain: could not verify containment up to the active window frame",
-        ));
-    }
-    let last = steps.last().expect("non-empty");
-    if (last.bus.as_str(), last.path.as_str()) != expected_frame {
-        return Err(Failure::new(
-            "domain_mismatch",
-            "focused element is not anchored to the active window frame",
-        ));
-    }
-    let mut urls = Vec::new();
-    let mut top_doc_id: Option<String> = None;
-    let mut saw_document = false;
-    for (idx, step) in steps.iter().enumerate() {
-        if is_document_role(&step.role) {
-            saw_document = true;
-            top_doc_id = Some(encode_id(&step.bus, &step.path));
-            let Some(url) = step.document_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-                return Err(Failure::new(
-                    "domain_mismatch",
-                    "a containing browser document has no verifiable URL",
-                ));
-            };
-            if !urls.iter().any(|u| u == url) {
-                urls.push(url.to_string());
-            }
-        } else if idx == 0
-            && let Some(url) = step.document_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && !urls.iter().any(|u| u == url)
-        {
-            urls.push(url.to_string());
-        }
-    }
-    // An element outside any document ancestor (e.g. browser address bar or non-browser widget) has no document URLs.
-    if !saw_document {
-        urls.clear();
-        top_doc_id = None;
-    }
-    Ok((urls, top_doc_id))
-}
-
-/// Walks upward from `(ebus, epath)` to `(fbus, fpath)`, verifying every ancestor node belongs to this session and
-/// collecting every containing document URL and the outermost document ID.
-async fn walk_ancestors_to_frame(
-    a11y: &mut SessionA11y,
-    ebus: &str,
-    epath: &str,
-    fbus: &str,
-    fpath: &str,
-    role0: &str,
-    ifaces0: &[String],
-) -> Result<(Vec<String>, Option<String>, Option<String>), Failure> {
-    let mut chain: Vec<AncestorStep> = Vec::new();
-    let mut parent_seen: HashSet<(String, String)> = HashSet::new();
-    let mut cur_bus = ebus.to_string();
-    let mut cur_path = epath.to_string();
-    let mut reached_frame = false;
-
-    for step in 0..MAX_DEPTH_LIMIT {
-        if a11y.is_expired() {
-            return Err(Failure::new("timeout", "timed out walking accessibility ancestors to verify domain"));
-        }
-        if !parent_seen.insert((cur_bus.clone(), cur_path.clone())) {
-            return Err(Failure::new("domain_mismatch", "cycle detected in accessibility ancestor chain"));
-        }
-        if a11y.session_pid_for_bus(&cur_bus).await.is_none() {
-            return Err(Failure::new("domain_mismatch", "ancestor node does not belong to this session"));
-        }
-        let cur_role = if step == 0 {
-            role0.to_string()
-        } else {
-            let Some(r) = a11y.get_role_name(&cur_bus, &cur_path).await else {
-                return Err(Failure::new("domain_mismatch", "could not read ancestor role in accessibility tree"));
-            };
-            r
-        };
-        let is_doc = is_document_role(&cur_role);
-        let doc_url = if is_doc || step == 0 {
-            let cur_ifaces = if step == 0 {
-                ifaces0.to_vec()
-            } else {
-                let Some(ifs) = a11y.get_interfaces_strict(&cur_bus, &cur_path).await else {
-                    return Err(Failure::new("domain_mismatch", "could not read interfaces of containing document"));
-                };
-                ifs
-            };
-            if cur_ifaces.iter().any(|i| i == IFACE_DOCUMENT) {
-                a11y.get_document_url(&cur_bus, &cur_path).await
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let at_frame = cur_bus == fbus && cur_path == fpath;
-        chain.push(AncestorStep {
-            bus: cur_bus.clone(),
-            path: cur_path.clone(),
-            role: cur_role,
-            document_url: doc_url,
-        });
-        if at_frame {
-            reached_frame = true;
-            break;
-        }
-        let Some((pbus, ppath)) = a11y.get_parent(&cur_bus, &cur_path).await else {
-            return Err(Failure::new(
-                "domain_mismatch",
-                "incomplete accessibility ancestor chain: could not read Parent up to the window frame",
-            ));
-        };
-        if ppath == ATSPI_NULL_PATH || ppath == REGISTRY_ROOT {
-            return Err(Failure::new(
-                "domain_mismatch",
-                "incomplete accessibility ancestor chain: reached null/root before the active window frame",
-            ));
-        }
-        cur_bus = pbus;
-        cur_path = ppath;
-    }
-
-    let (urls, top_doc_id) = validate_ancestor_chain(&chain, (fbus, fpath), reached_frame)?;
-    // The step after the outermost document.
-    let at = chain.iter().rposition(|step| is_document_role(&step.role));
-    let holder = at.and_then(|i| chain.get(i + 1)).map(|step| encode_id(&step.bus, &step.path));
-    Ok((urls, top_doc_id, holder))
-}
-
-/// AT-SPI verifier kept open while a secret is typed one character at a time: before the first character and after
-/// each one it checks the compositor's focus, that the same element still has the focus, every document it is in up to
-/// the window's frame, and how many characters the element has (so that each character is seen to arrive in it).
-pub struct SecretVerifier {
-    a11y: SessionA11y,
-    window_id: u64,
-    frame_bus: String,
-    frame_path: String,
-    elem_bus: String,
-    elem_path: String,
-}
-
-impl SecretVerifier {
-    /// Looks at the focused window from scratch: its frame (bound to it beyond doubt), the focused element in it, and
-    /// every document that element is in.
-    pub fn open(session: &str, expected_window_id: u64) -> Result<(SecretVerifier, FocusedDocument), Failure> {
-        zbus::block_on(async {
-            let mut a11y = SessionA11y::connect_with_budget(session, true, VERIFY_DEADLINE, VERIFY_CALL_TIMEOUT).await?;
-            let window = a11y.target_window(None)?;
-            if window.id != expected_window_id {
-                return Err(Failure::new("focus_changed", "another window has the focus now"));
-            }
-            let Some((fbus, fpath)) = a11y.secret_frame(&window).await? else {
-                return Err(Failure::new("a11y_unavailable", "the focused window has no accessibility tree"));
-            };
-            let mut visited = 0usize;
-            let mut seen = HashSet::new();
-            let focused = find_focused_node(&a11y, &fbus, &fpath, 0, &mut visited, &mut seen).await;
-            if a11y.is_expired() {
-                return Err(Failure::new("timeout", "timed out looking for the focused element"));
-            }
-            let Some((ebus, epath)) = focused else {
-                return Err(Failure::new("not_focused", "no element of the focused window has the focus"));
-            };
-            let focus_serial = a11y.focus_serial;
-            let doc = describe_focused(&mut a11y, (&ebus, &epath), (&fbus, &fpath), focus_serial).await?;
-            let verifier = SecretVerifier {
-                a11y,
-                window_id: expected_window_id,
-                frame_bus: fbus,
-                frame_path: fpath,
-                elem_bus: ebus,
-                elem_path: epath,
-            };
-            Ok((verifier, doc))
-        })
-    }
-
-    /// Looks again at the same element: the compositor's status (`user_in_control`, focused window, `focus_serial`, read
-    /// first, so that a change while AT-SPI is asked makes ri3 refuse the next character), that the element still has
-    /// the focus, and every document it is in.
-    pub fn reverify(&mut self, session: &str) -> Result<FocusedDocument, Failure> {
-        let status = to_session(session, json!({ "action": "status" }))?;
-        if status["success"] != true {
-            let code = status["code"].as_str().unwrap_or("failed");
-            return Err(Failure::new(static_code(code), "session status check failed"));
-        }
-        if status["user_in_control"] == true {
-            return Err(Failure::new("user_in_control", "the user is in control of the session"));
-        }
-        if status["focused"]["id"].as_u64() != Some(self.window_id) {
-            return Err(Failure::new("focus_changed", "another window has the focus now"));
-        }
-        let focus_serial = status["focus_serial"].as_u64();
-        self.a11y.deadline = Instant::now() + VERIFY_DEADLINE;
-        let element = (self.elem_bus.as_str(), self.elem_path.as_str());
-        let frame = (self.frame_bus.as_str(), self.frame_path.as_str());
-        zbus::block_on(describe_focused(&mut self.a11y, element, frame, focus_serial))
-    }
-
-    /// How many characters the element has. Nothing of the text is read, also not in a password field.
-    pub fn char_count(&mut self) -> Option<i32> {
-        self.a11y.deadline = Instant::now() + VERIFY_DEADLINE;
-        zbus::block_on(self.a11y.get_character_count(&self.elem_bus, &self.elem_path))
-    }
-}
-
-/// What a focused element is: editable, a password field, and the URLs of all documents it is in, up to the window's
-/// frame. Fails if it no longer has the focus or the chain of its parents does not end at the frame.
-async fn describe_focused(
-    a11y: &mut SessionA11y,
-    (ebus, epath): (&str, &str),
-    (fbus, fpath): (&str, &str),
-    focus_serial: Option<u64>,
-) -> Result<FocusedDocument, Failure> {
-    let Some(states) = a11y.get_states_strict(ebus, epath).await else {
-        return Err(Failure::new("not_focused", "the focused element is gone"));
-    };
-    if states.is_defunct() || !states.is_focused() {
-        return Err(Failure::new("not_focused", "the element no longer has the focus"));
-    }
-    let Some(role) = a11y.get_role_name(ebus, epath).await else {
-        return Err(Failure::new("a11y_unavailable", "could not read the role of the focused element"));
-    };
-    let Some(ifaces) = a11y.get_interfaces_strict(ebus, epath).await else {
-        return Err(Failure::new("a11y_unavailable", "could not read the interfaces of the focused element"));
-    };
-    let editable = (states.is_editable() || ifaces.iter().any(|i| i == IFACE_EDITABLE_TEXT) || is_editable_role(&role))
-        && !states.has(STATE_READ_ONLY);
-    let password = role == "password text";
-    let (urls, top_doc_id, holder) = walk_ancestors_to_frame(a11y, ebus, epath, fbus, fpath, &role, &ifaces).await?;
-    Ok(FocusedDocument {
-        element_id: encode_id(ebus, epath),
-        top_document_id: top_doc_id,
-        top_document_holder: holder,
-        editable,
-        password,
-        document_urls: urls,
-        focus_serial,
-    })
-}
-
-/// Checks a window `expect_window` names, as far as AT-SPI tells: it shows no web page (a browser needs `expect_domain`),
-/// and with `expect_password` its focused element is a password field. An app without an accessibility tree (a terminal)
-/// passes unless a password field is expected; one whose tree cannot be bound to the window beyond doubt does not.
-pub fn verify_non_browser_window_a11y(session: &str, window_id: u64, expect_password: bool) -> Result<(), Failure> {
-    zbus::block_on(async {
-        let mut a11y = match SessionA11y::connect_with_budget(session, true, VERIFY_DEADLINE, VERIFY_CALL_TIMEOUT).await {
-            Ok(a) => a,
-            Err(err) if expect_password || err.code == "user_in_control" => return Err(err),
-            // A session without an accessibility bus: the app id was checked against browsers.
-            Err(_) => return Ok(()),
-        };
-        let window = a11y.target_window(Some(window_id))?;
-        let Some((fbus, fpath)) = a11y.secret_frame(&window).await? else {
-            if expect_password {
-                return Err(Failure::new("a11y_unavailable", "the window has no accessibility tree to find a password field"));
-            }
-            return Ok(());
-        };
-        let mut visited = 0usize;
-        let mut seen = HashSet::new();
-        // Only a search that saw all of the window says there is no web page in it.
-        match find_top_document(&a11y, &fbus, &fpath, 0, &mut visited, &mut seen).await {
-            Scan::Absent => {}
-            Scan::Found(_) => {
-                return Err(Failure::new("invalid_params", "expect_window cannot be used for a web page; use expect_domain or expect_url"));
-            }
-            Scan::Unknown => {
-                return Err(Failure::new("a11y_unavailable", "the window's accessibility tree could not be searched in full"));
-            }
-        }
-        if expect_password {
-            let mut fvisited = 0usize;
-            let mut fseen = HashSet::new();
-            let Some((ebus, epath)) = find_focused_node(&a11y, &fbus, &fpath, 0, &mut fvisited, &mut fseen).await else {
-                return Err(Failure::new("not_focused", "no element of the window has the focus"));
-            };
-            let role = a11y.get_role_name(&ebus, &epath).await;
-            let states = a11y.get_states_strict(&ebus, &epath).await;
-            let is_password = role.as_deref() == Some("password text")
-                && states.is_some_and(|st| st.is_focused() && !st.is_defunct() && !st.has(STATE_READ_ONLY));
-            if !is_password {
-                return Err(Failure::new("not_password_field", "the focused element is not a password field"));
-            }
-        }
-        Ok(())
-    })
 }
 
 /// How `set_text`, and Return right after `type` or `set_text`, check what a text field shows (`verify`).
@@ -4884,14 +4370,11 @@ pub fn wait_for_address_bar(session: &str, patience: Duration) {
     })
 }
 
-/// The window with the focus if it is a browser's (and no secret was typed into it), and its text field with the focus
+/// The window with the focus if it is a browser's, and its text field with the focus
 /// (not a password field).
 async fn browser_text_field(a11y: &mut SessionA11y) -> Option<(WindowInfo, String, String)> {
     let window = a11y.windows.iter().find(|w| w.focused).cloned()?;
-    if !crate::domain::is_browser_app_id(window.app_id.as_deref())
-        || !a11y.guards_of(&window).is_empty()
-        || !guards_of(&a11y.retired, &a11y.windows, window.id).is_empty()
-    {
+    if !crate::domain::is_browser_app_id(window.app_id.as_deref()) {
         return None;
     }
     let Ok(Some((fbus, fpath, _))) = a11y.frame_for_window(&window).await else { return None };
@@ -4951,7 +4434,7 @@ async fn browser_focus(a11y: &SessionA11y, bus: &str, path: &str) -> Option<(Str
 /// `text_unconfirmed` if it does not: the keys went elsewhere, or the field did not take all of them or changed them,
 /// and Return would submit what the field has. Does not look (`None`) where the focus is not in a browser, and does not
 /// read (`Verified::Unreadable`, and does not fail) where it is not in a text field (keys a page takes itself), in a
-/// password field, in a window a secret was typed into, or without an accessibility tree. `address_bar`: the text came
+/// password field, or without an accessibility tree. `address_bar`: the text came
 /// right after a shortcut into the address bar, so that no text field with the focus is a failure too: the browser did
 /// not act on the shortcut, and the text went nowhere.
 pub fn browser_field_shows(
@@ -4971,11 +4454,6 @@ pub fn browser_field_shows(
         let Some(window) = a11y.windows.iter().find(|w| w.focused).cloned() else { return unread };
         if !crate::domain::is_browser_app_id(window.app_id.as_deref()) {
             return Ok(None);
-        }
-        if !a11y.guards_of(&window).is_empty()
-            || !guards_of(&a11y.retired, &a11y.windows, window.id).is_empty()
-        {
-            return unread;
         }
         let Ok(Some((fbus, fpath, _))) = a11y.frame_for_window(&window).await else { return unread };
         let until = Instant::now() + patience;
@@ -5060,188 +4538,6 @@ const RETURN_STILL: Duration = Duration::from_millis(400);
 fn field_shows(text: &str) -> String {
     const SHOWN: usize = 80;
     if text.chars().count() <= SHOWN { format!(" (it shows {text:?})") } else { String::new() }
-}
-
-const SECRET_PROTECTED: &str = "the window a secret was typed into may still show it, so its text is not given out, and \
-    pictures cover it. That ends once its page was replaced by another one (not only changed), or the window closed; \
-    else use unlock_screenshots when you are sure the secret is not shown";
-
-/// Refuses while a page a secret was typed into may still be shown in `window`.
-async fn check_pages_gone(a11y: &mut SessionA11y, session: &str, window: &WindowInfo) -> Result<(), Failure> {
-    for guard in &a11y.guards_of(window) {
-        if !page_gone(a11y, guard).await {
-            return Err(Failure::new("secret_protected", SECRET_PROTECTED));
-        }
-    }
-    let retired = guards_of(&a11y.retired, &a11y.windows, window.id);
-    let seen = check_retired(a11y, session, &retired).await?;
-    if seen.len() < retired.len() || seen.iter().any(|(_, state)| *state != Retired::Hidden) {
-        return Err(Failure::new("secret_protected", SECRET_PROTECTED));
-    }
-    Ok(())
-}
-
-/// Whether a page whose guard ri3 lifted is shown again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Retired {
-    /// Its field or its document is part of the app's tree again: a browser brought it back from its cache.
-    Shown,
-    Hidden,
-    /// Both are gone for good: the app says there are no such objects.
-    Gone,
-    Unclear,
-}
-
-async fn page_back(a11y: &SessionA11y, guard: &Guard) -> Retired {
-    let mut gone = 0;
-    for id in [guard.element.as_deref(), guard.doc.as_deref()] {
-        let Some((bus, path)) = id.and_then(decode_id) else { return Retired::Unclear };
-        match a11y.ask::<_, Vec<u32>>(&bus, &path, IFACE_ACCESSIBLE, "GetState", &()).await {
-            Ok(None) => gone += 1,
-            Err(Unclear) => return Retired::Unclear,
-            Ok(Some(_)) => match a11y.attached(&bus, &path).await {
-                Some(true) => return Retired::Shown,
-                Some(false) => {}
-                None => return Retired::Unclear,
-            },
-        }
-    }
-    if gone == 2 { Retired::Gone } else { Retired::Hidden }
-}
-
-/// Looks at pages whose guards were lifted: forgets those gone for good, and puts the guard back up for those back in
-/// the tree. Returns the others, as seen.
-async fn check_retired(a11y: &SessionA11y, session: &str, retired: &[Guard]) -> Result<Vec<(u64, Retired)>, Failure> {
-    let mut seen = Vec::new();
-    for guard in retired {
-        seen.push((guard.serial, page_back(a11y, guard).await));
-    }
-    let with = |state: Retired| seen.iter().filter(|(_, s)| *s == state).map(|(serial, _)| *serial).collect::<Vec<u64>>();
-    let (gone, back) = (with(Retired::Gone), with(Retired::Shown));
-    if !gone.is_empty() {
-        to_session(session, json!({ "action": "secret_guard_forget", "serials": gone }))?;
-    }
-    if !back.is_empty() {
-        to_session(session, json!({ "action": "secret_guard_rearm", "serials": back }))?;
-    }
-    seen.retain(|(_, state)| matches!(state, Retired::Hidden | Retired::Unclear));
-    Ok(seen)
-}
-
-/// What a picture may show, as an AT-SPI look sees it now.
-#[derive(Debug, Default)]
-pub struct Look {
-    /// Guards whose pages are gone: their windows may be shown.
-    pub gone: Vec<u64>,
-    /// Lifted guards whose pages are still away: their windows may be shown too.
-    pub away: Vec<u64>,
-    /// The keyboard focus as ri3 told before the look; a picture shows the windows only if it is still so.
-    pub focus_serial: Option<u64>,
-    /// How often the picture had changed when ri3 told that: what the look saw holds while it is the same, for ri3 to
-    /// keep (`secret_looked`, see [`Look::release`]).
-    pub drawn: Option<u64>,
-    /// It ran out of time (an app did not answer in time): a look in the background may see more.
-    pub cut_short: bool,
-}
-
-impl Look {
-    /// The `release` of a request that shows what this look saw gone or still away (see `actions::released_picture`).
-    pub fn release(&self) -> Value {
-        json!({ "serials": self.gone, "retired": self.away, "focus_serial": self.focus_serial, "drawn": self.drawn })
-    }
-}
-
-/// Looks, within `budget`, at the pages of the windows secrets were typed into: which are gone (see [`page_gone`]),
-/// and which lifted ones are still away; one that came back gets its guard back. Whatever it cannot tell in time, or at
-/// all, counts as shown.
-pub fn look(session: &str, budget: Duration) -> Result<Look, Failure> {
-    zbus::block_on(async {
-        let mut a11y = match SessionA11y::connect_to(session, false, budget, budget, false).await {
-            Ok(a11y) => a11y,
-            Err(err) if matches!(err.code, "no_session" | "no_ri3") => return Err(err),
-            Err(_) => return Ok(Look { cut_short: true, ..Look::default() }),
-        };
-        let mut gone = Vec::new();
-        for guard in a11y.guards.clone() {
-            if guard.doc.is_some() && page_gone(&mut a11y, &guard).await {
-                gone.push(guard.serial);
-            }
-        }
-        let retired = a11y.retired.clone();
-        let seen = check_retired(&a11y, session, &retired).await?;
-        let away = seen.iter().filter(|(_, state)| *state == Retired::Hidden).map(|(serial, _)| *serial).collect();
-        Ok(Look { gone, away, focus_serial: a11y.focus_serial, drawn: a11y.drawn, cut_short: a11y.is_expired() })
-    })
-}
-
-/// Looks without hurry, twice, and lifts the guards whose pages were gone both times; runs in the background when a
-/// picture's look ran out of time (`ri3-agent verify-secret-pages`), so that the next picture shows those windows.
-pub fn verify_pages(session: &str) -> Result<(), Failure> {
-    let first = look(session, VERIFY_DEADLINE);
-    let second = look(session, VERIFY_DEADLINE);
-    let result = match (first, second) {
-        (Ok(first), Ok(second)) => {
-            let lifted: Vec<u64> = first.gone.into_iter().filter(|serial| second.gone.contains(serial)).collect();
-            if lifted.is_empty() {
-                Ok(())
-            } else {
-                to_session(session, json!({ "action": "secret_guard_lift", "serials": lifted })).map(drop)
-            }
-        }
-        (Err(err), _) | (_, Err(err)) => Err(err),
-    };
-    let _ = to_session(session, json!({ "action": "secret_verify_done" }));
-    result
-}
-
-/// Whether the page a secret was typed into is gone: its window closed, or, in a browser, neither the field it went into
-/// nor the document it was in is part of the app's accessibility tree any more (a browser keeps a page it left for a
-/// while, cut off from the tree), and the window shows another document (another AT-SPI object), which finished loading.
-/// A page that only changed its address or its content, as single-page apps do, is still the same page; a window outside
-/// a browser stays one a secret was typed into. Anything unclear counts as not gone.
-async fn page_gone(a11y: &mut SessionA11y, guard: &Guard) -> bool {
-    let window = a11y.windows.iter().find(|w| w.id == guard.window).cloned();
-    let (Some(doc), Some(element)) = (guard.doc.as_deref(), guard.element.as_deref()) else {
-        // Outside a browser: with its window.
-        return window.is_none();
-    };
-    // The document first: a page still shown keeps its document in the tree.
-    for id in [doc, element] {
-        let Some((bus, path)) = decode_id(id) else { return false };
-        if a11y.attached(&bus, &path).await != Some(false) {
-            return false;
-        }
-    }
-    // Its window closed, and no other window of the app has the page: nothing shows it.
-    let Some(window) = window else { return true };
-    let Some((dbus, dpath)) = new_document(a11y, &window, guard).await else {
-        return false;
-    };
-    if encode_id(&dbus, &dpath) == doc {
-        return false;
-    }
-    // Loaded: Chromium shows the old page's picture only until the new one first draws, which a finished page has done.
-    a11y.get_states_strict(&dbus, &dpath).await.is_some_and(|st| !st.is_defunct() && !st.has(STATE_BUSY))
-}
-
-/// The document the window shows now: where the old one was held (a browser puts a new page in its place, which takes a
-/// few calls), else the first one in the window's tree.
-async fn new_document(a11y: &mut SessionA11y, window: &WindowInfo, guard: &Guard) -> Option<(String, String)> {
-    if let Some((hbus, hpath)) = guard.holder.as_deref().and_then(decode_id) {
-        let children = a11y.get_children_capped(&hbus, &hpath, MAX_CHILDREN_PER_NODE).await;
-        for (cbus, cpath) in children.list {
-            if a11y.get_role_name(&cbus, &cpath).await.is_some_and(|role| is_document_role(&role)) {
-                return Some((cbus, cpath));
-            }
-        }
-    }
-    let (fbus, fpath) = a11y.secret_frame(window).await.ok()??;
-    let mut visited = 0usize;
-    let mut seen = HashSet::new();
-    match find_top_document(a11y, &fbus, &fpath, 0, &mut visited, &mut seen).await {
-        Scan::Found(found) => Some(found),
-        _ => None,
-    }
 }
 
 /// What a search of a window's accessibility tree found: the thing, or for sure nothing, or nothing as far as it could
@@ -5375,12 +4671,8 @@ fn static_code(code: &str) -> &'static str {
         "timeout" => "timeout",
         "no_ri3" => "no_ri3",
         "a11y_unavailable" => "a11y_unavailable",
-        "domain_mismatch" => "domain_mismatch",
-        "domain_changed" => "domain_changed",
         "not_editable" => "not_editable",
-        "not_password_field" => "not_password_field",
         "not_focused" => "not_focused",
-        "secret_protected" => "secret_protected",
         "ambiguous_window" => "ambiguous_window",
         "window_gone" => "window_gone",
         "not_responding" => "not_responding",
@@ -5574,53 +4866,6 @@ mod tests {
     }
 
     #[test]
-    fn ancestor_chain_validation_fails_closed_on_incomplete_or_missing_urls() {
-        let step = |bus: &str, path: &str, role: &str, url: Option<&str>| AncestorStep {
-            bus: bus.into(),
-            path: path.into(),
-            role: role.into(),
-            document_url: url.map(String::from),
-        };
-        let frame = (":1.1", "/org/a11y/atspi/accessible/1");
-
-        // Valid chain: password input -> iframe doc -> top doc -> frame.
-        let valid = vec![
-            step(":1.1", "/org/a11y/atspi/accessible/20", "password text", Some("https://example.test/inner")),
-            step(":1.1", "/org/a11y/atspi/accessible/10", "document web", Some("https://example.test/inner")),
-            step(":1.1", "/org/a11y/atspi/accessible/2", "document web", Some("https://example.test/login")),
-            step(":1.1", "/org/a11y/atspi/accessible/1", "frame", None),
-        ];
-        assert_eq!(
-            validate_ancestor_chain(&valid, frame, true).unwrap(),
-            (vec!["https://example.test/inner".into(), "https://example.test/login".into()], Some("1.1/2".into()))
-        );
-
-        // Broken chain (Parent failed before reaching frame) -> rejected even when inner doc had a valid URL!
-        let broken = vec![
-            step(":1.1", "/org/a11y/atspi/accessible/20", "password text", Some("https://example.test/inner")),
-            step(":1.1", "/org/a11y/atspi/accessible/10", "document web", Some("https://example.test/inner")),
-        ];
-        assert_eq!(validate_ancestor_chain(&broken, frame, false).unwrap_err().code, "domain_mismatch");
-
-        // Outer document missing URL -> rejected (prevents iframe bypass when outer document fails to report URL)!
-        let missing_outer_url = vec![
-            step(":1.1", "/org/a11y/atspi/accessible/20", "password text", Some("https://example.test/inner")),
-            step(":1.1", "/org/a11y/atspi/accessible/10", "document web", Some("https://example.test/inner")),
-            step(":1.1", "/org/a11y/atspi/accessible/2", "document web", None),
-            step(":1.1", "/org/a11y/atspi/accessible/1", "frame", None),
-        ];
-        assert_eq!(validate_ancestor_chain(&missing_outer_url, frame, true).unwrap_err().code, "domain_mismatch");
-
-        // Wrong frame reached -> rejected!
-        let wrong_frame = vec![
-            step(":1.1", "/org/a11y/atspi/accessible/20", "password text", Some("https://example.test/login")),
-            step(":1.1", "/org/a11y/atspi/accessible/2", "document web", Some("https://example.test/login")),
-            step(":1.1", "/org/a11y/atspi/accessible/99", "frame", None),
-        ];
-        assert_eq!(validate_ancestor_chain(&wrong_frame, frame, true).unwrap_err().code, "domain_mismatch");
-    }
-
-    #[test]
     fn match_window_for_frame_rejects_unrelated_and_ambiguous_windows() {
         let windows = vec![
             WindowInfo {
@@ -5721,7 +4966,7 @@ mod tests {
     }
 
     #[test]
-    fn secret_frames_are_bound_to_their_window_beyond_doubt() {
+    fn frames_are_bound_to_their_window_beyond_doubt() {
         let window = |id: u64, pid: u32, title: &str| WindowInfo {
             id,
             app_id: Some("chromium".into()),
@@ -5732,7 +4977,7 @@ mod tests {
             surface_origin: (0.0, 0.0),
         };
         let frame = |path: &str, name: Option<&str>| (":1.5".to_string(), path.to_string(), name.map(String::from));
-        let bound = |windows: &[WindowInfo], frames| bind_frame(windows, &windows[0], frames, false);
+        let bound = |windows: &[WindowInfo], frames| bind_frame(windows, &windows[0], frames);
 
         let one = [window(1, 100, "Login - Chromium")];
         assert_eq!(bound(&one, vec![frame("/f1", Some("Login - Chromium"))]).unwrap(), Some((":1.5".into(), "/f1".into())));
@@ -5804,7 +5049,7 @@ mod tests {
             surface_origin: (0.0, 0.0),
         };
         let frame = |path: &str, name: &str| (":1.5".to_string(), path.to_string(), Some(name.to_string()));
-        let bound = |windows: &[WindowInfo], at: usize, frames| bind_frame(windows, &windows[at], frames, false);
+        let bound = |windows: &[WindowInfo], at: usize, frames| bind_frame(windows, &windows[at], frames);
         let at = |path: &str| Some((":1.5".to_string(), path.to_string()));
 
         // Astra's Incognito window: the compositor has its title, AT-SPI adds "(Incognito)"; also translated.
@@ -5900,23 +5145,22 @@ mod tests {
         let frame = |path: &str, name: &str| (":1.5".to_string(), path.to_string(), Some(name.to_string()));
         let windows = [window(1, None), window(2, Some("Doc"))];
         let frames = || vec![frame("/doc", "Doc"), frame("/question", "")];
-        // Never for a secret; for a pinned batch the one untitled window of its process and the one unnamed frame.
-        assert_eq!(bind_frame(&windows, &windows[0], frames(), false).unwrap_err().code, "ambiguous_window");
-        assert_eq!(bind_frame(&windows, &windows[0], frames(), true).unwrap(), Some((":1.5".into(), "/question".into())));
+        // The one untitled window of its process and the one unnamed frame.
+        assert_eq!(bind_frame(&windows, &windows[0], frames()).unwrap(), Some((":1.5".into(), "/question".into())));
         let two = [window(1, None), window(2, Some(""))];
-        assert_eq!(bind_frame(&two, &two[0], frames(), true).unwrap_err().code, "ambiguous_window");
+        assert_eq!(bind_frame(&two, &two[0], frames()).unwrap_err().code, "ambiguous_window");
         let unnamed = vec![frame("/doc", "Doc"), frame("/a", ""), frame("/b", "")];
-        assert_eq!(bind_frame(&windows, &windows[0], unnamed, true).unwrap_err().code, "ambiguous_window");
+        assert_eq!(bind_frame(&windows, &windows[0], unnamed).unwrap_err().code, "ambiguous_window");
         // GTK's question: no title, named after its kind in AT-SPI; the one frame named like no window.
         let question = vec![frame("/doc", "Doc"), frame("/q", "Question")];
-        assert_eq!(bind_frame(&windows, &windows[0], question, true).unwrap(), Some((":1.5".into(), "/q".into())));
+        assert_eq!(bind_frame(&windows, &windows[0], question).unwrap(), Some((":1.5".into(), "/q".into())));
         assert_eq!(match_window_for_frame(&windows, 100, "Question", false).unwrap().unwrap().id, 1);
         // A frame of a window that is not shown besides it: two such frames, refused.
         let hidden = vec![frame("/doc", "Doc"), frame("/q", "Question"), frame("/h", "Preferences")];
-        assert_eq!(bind_frame(&windows, &windows[0], hidden, true).unwrap_err().code, "ambiguous_window");
+        assert_eq!(bind_frame(&windows, &windows[0], hidden).unwrap_err().code, "ambiguous_window");
         // A titled window still binds only by its title.
         let doc = vec![frame("/doc", "Doc"), frame("/q", "Question")];
-        assert_eq!(bind_frame(&windows, &windows[1], doc, true).unwrap(), Some((":1.5".into(), "/doc".into())));
+        assert_eq!(bind_frame(&windows, &windows[1], doc).unwrap(), Some((":1.5".into(), "/doc".into())));
     }
 
     #[test]
@@ -5967,28 +5211,6 @@ mod tests {
         // The text before the selection changed, or the cursor is not after what was typed.
         assert!(!check("ab🚀cd", 2, "aXXYZ", 5, "XYZ"));
         assert!(!check("ab🚀cd", 2, "abXYZ", 4, "XYZ"));
-    }
-
-    #[test]
-    fn guards_concern_their_window_and_its_process() {
-        let window = |id: u64, pid: Option<u32>| WindowInfo {
-            id,
-            app_id: None,
-            title: None,
-            pid,
-            focused: false,
-            transient_for: None,
-            surface_origin: (0.0, 0.0),
-        };
-        let windows = [window(1, Some(100)), window(2, Some(100)), window(3, Some(200)), window(4, None)];
-        let guard = Guard { serial: 7, window: 1, doc: None, element: None, holder: None, pid: None };
-        let of = |id| guards_of(std::slice::from_ref(&guard), &windows, id).len();
-        // The window itself and another of its browser (a window the page opened); not other apps.
-        assert_eq!((of(1), of(2), of(3), of(4), of(99)), (1, 1, 0, 0, 0));
-        // Once its own window closed, by the process it was made for.
-        let gone = Guard { window: 50, pid: Some(100), ..guard.clone() };
-        let of = |id| guards_of(std::slice::from_ref(&gone), &windows, id).len();
-        assert_eq!((of(1), of(2), of(3)), (1, 1, 0));
     }
 
     /// A node that answers as told, counting the calls.
@@ -6052,12 +5274,6 @@ mod tests {
         assert!(!c.matches("0", 1));
         assert!(!c.matches("", 0));
         assert!(c.matches("42", 2));
-
-        // Password role selector is refused upfront without touching D-Bus.
-        assert_eq!(
-            wait_for_value("nowhere", &json!({ "role": "password text", "non_empty": true })).unwrap_err().code,
-            "secret_protected"
-        );
     }
 
     #[test]

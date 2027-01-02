@@ -167,10 +167,9 @@ tell the developer what to try, remove the worktree.
   real use. Not done: a line about ri3 in the developer's private agent instructions, `kvm.enable_pmu=1` on the host
   (the nightly suite catches regressions that about double the cost without it), pasystray rebuilt with its icon (the
   volume keys work without it). `immediate_resize` stays off until it can be measured on the real monitor.
-- 2026-12-18 A secret typed by an agent (`type` with `from_command`) is guarded against the web page and against coming
-  back to the model by accident (screenshots, titles, error messages), not against native programs in the agent
-  session: they run as the user, like everything on ri3's IPC socket. Guarding must not make anything wait: what is not
-  known to be safe yet is masked in the picture, not waited for.
+- 2027-01-02 Decided by the developer: nothing is hidden from an agent after it typed a secret, no covered pictures, titles
+  or texts, and no conditions on where it may go. `type` with `from_command` types what the program prints, and that is
+  all. Agents are not attackers; do not build this again.
 - 2026-12-18 Portals guard against sandboxed apps (Flatpak, snap) and ask the user; they are no barrier against the
   user's own unsandboxed programs, which can already do anything through ri3's IPC socket (`exec`, as on i3). Grants
   remembered in files of the user are therefore fine.
@@ -193,6 +192,10 @@ tell the developer what to try, remove the worktree.
 
 Older entries: `git log -p BOARD.md`.
 
+- 2027-01-02 Agents work on after a login again (reported the same day: an agent saw only a covered window after it typed a
+  password into a bank's page). ri3 hid the window until another document loaded, which never comes where the login
+  stays in the same one. All of that is gone: covered pictures, hidden titles and texts, `unlock_screenshots`,
+  `expect_domain` and the other conditions (from 9bcae55, c72b816, 6c7bc39, 5c9650a, 2b9c8f3, 45afafa).
 - 2027-01-01 The bar's controls are one button (reported the same day: the separate symbols all opened the same panel):
   always the volume, at the very end, and beside it only what there is to tell (a microphone in use or muted, Wi-Fi or no
   connection, a connected Bluetooth device, a shared screen).

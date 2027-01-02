@@ -119,7 +119,7 @@ wrapper=""
 # Services a session must not start, on a bus like the user's.
 wrapper="env XDG_DATA_HOME=/tmp/ri3-e2e/session-data dbus-run-session --"
 run session 1280x720 test.config
-# AT-SPI accessibility tree, session privacy, and domain-verified secret typing.
+# AT-SPI accessibility tree, session privacy, and a login with a typed secret.
 wrapper="dbus-run-session --"
 run a11y 1280x720 test.config
 # The tray's icons come over D-Bus.

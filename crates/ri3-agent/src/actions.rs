@@ -153,7 +153,7 @@ fn element_selector() -> Value {
 pub const ACTIONS: &[Action] = &[
     Action {
         name: "screenshot",
-        description: "Take a settled screenshot of the session (default full 1280x800). Coordinates of all other actions are always in full 1280x800 pixels. Prefer ending a batch with screenshot: true instead of calling this separately after actions. While a window a secret was typed into may still show it, that window is covered (listed in redacted).",
+        description: "Take a settled screenshot of the session (default full 1280x800). Coordinates of all other actions are always in full 1280x800 pixels. Prefer ending a batch with screenshot: true instead of calling this separately after actions.",
         params: || json!({
             "scale": { "type": "number", "description": "optional scale factor 0.25-1.0 for a smaller preview image (default 1.0); action coordinates stay in 1280x800 pixels" },
             "settle": settle_param(),
@@ -199,7 +199,7 @@ pub const ACTIONS: &[Action] = &[
         description: "Type text into the focused window. Any Unicode works, emoji included, regardless of the keyboard layout, \
                       also in X11 apps; an X11 window that cannot confirm keys (no _NET_WM_PING, like xterm) refuses \
                       characters the layout lacks with x11_unsupported, nothing typed. Line ends and tabs press Return and Tab. Give text, or from_command for a secret: the program's output \
-                      is typed but never shown to you, and only where expect_domain, expect_url or expect_window says. \
+                      is typed but never shown to you. \
                       Right after a shortcut into a browser (Ctrl+L) it waits until the browser acted on it; Return right \
                       after typing into a browser's text field (a line end at the end of text, or key Return after it) \
                       waits until the field shows exactly what it had with the text in place of its selection (the \
@@ -216,42 +216,10 @@ pub const ACTIONS: &[Action] = &[
                 "type": "array",
                 "items": { "type": "string" },
                 "description": "a program and its arguments, run without a shell, e.g. [\"op\", \"read\", \"op://Private/GitHub/password\"]. \
-                                Its output without the last line end is typed, one character at a time, into the focused \
-                                field. Needs exactly one of expect_domain, expect_url (a web page) or expect_window (an app \
-                                that is no browser). It may ask the user first, e.g. for approval in 1Password. Errors only \
-                                say that it failed. Afterwards screenshots and that page's text are withheld until the page \
-                                is replaced by another one (see unlock_screenshots).",
+                                Its output without the last line end is typed into the focused field. It may ask the user first, e.g. for approval in 1Password. Errors only \
+                                say that it failed.",
             },
             "timeout": { "type": "number", "description": "seconds from_command may take, default 120" },
-            "expect_domain": {
-                "type": "string",
-                "description": "with from_command: the focused field has to be in an https:// page of exactly this host \
-                                (e.g. \"github.com\"; Unicode or punycode), and so has every frame it is in",
-            },
-            "expect_url": {
-                "type": "string",
-                "description": "with from_command: as expect_domain, from a URL: its host, and its port and path (as a \
-                                prefix) if given; http:// only for localhost, 127.0.0.1 and [::1]",
-            },
-            "include_subdomains": {
-                "type": "boolean",
-                "description": "with expect_domain or expect_url: also allow subdomains (*.host); refused for public suffixes \
-                                (com, co.uk, github.io …), IP addresses and localhost",
-            },
-            "allow_http_localhost": {
-                "type": "boolean",
-                "description": "with expect_domain localhost, 127.0.0.1 or ::1: also allow http://",
-            },
-            "expect_window": {
-                "type": "object",
-                "description": "with from_command, for an app that is no browser (a terminal, pinentry): the focused \
-                                window has to have exactly this app_id and/or title",
-                "properties": { "app_id": { "type": "string" }, "title": { "type": "string" } },
-            },
-            "expect_password": {
-                "type": "boolean",
-                "description": "with from_command: the focused element has to be a password field",
-            },
         }),
         required: &[],
     },
@@ -339,7 +307,7 @@ pub const ACTIONS: &[Action] = &[
                       number, passes with verify: \"formatted\"): Return right after it is not pressed then either. \
                       The reply says how it was checked: verified exact, formatted, unreadable (its text cannot be \
                       read; not checked) or skipped (verify: false). Refuses password fields: use focus_element and \
-                      type with from_command and expect_domain for secrets.",
+                      type with from_command for secrets.",
         params: || {
             let mut p = element_selector();
             p["text"] = json!({ "type": "string", "description": "new text for the field (never pass secrets here)" });
@@ -347,15 +315,6 @@ pub const ACTIONS: &[Action] = &[
             p
         },
         required: &["text"],
-    },
-    Action {
-        name: "unlock_screenshots",
-        description: "Show the window a secret was typed into again in screenshots, and give out its page's text, although \
-                      the page is still there (a single-page app, a terminal). Only when you are sure the secret is not \
-                      shown: e.g. a terminal that does not echo it. Replacing the page or closing its window does it by \
-                      itself.",
-        params: none,
-        required: &[],
     },
     Action {
         name: "session_status",
@@ -427,8 +386,7 @@ pub const ACTIONS: &[Action] = &[
         description: "Wait until an AT-SPI accessibility element matching id or role/name appears in the focused (or \
                       specified) window, or with absent: true until none is left (a dialog or spinner went away). Useful \
                       inside batch after clicks or navigation instead of blind sleeps. A timeout says tree_incomplete: \
-                      true where the tree was too large to search in full, so there may be one. Refuses \
-                      secret-protected windows with secret_protected.",
+                      true where the tree was too large to search in full, so there may be one.",
         params: || json!({
             "absent": { "type": "boolean", "description": "wait until no matching element is left (the whole tree was searched, the element is gone, or its window closed), default false" },
             "id": { "type": "string", "description": "short element id from elements" },
@@ -449,8 +407,7 @@ pub const ACTIONS: &[Action] = &[
                       not_equals, contains, length, min_length, or non_empty). Reliable way to wait for a browser \
                       renderer (Chromium/Firefox) to finish processing heavy input or DOM updates: equals or length \
                       that did not hold when it began confirms the keys before it (or any condition with \
-                      confirm_renderer: true). Refuses secret-protected windows and password fields with \
-                      secret_protected.",
+                      confirm_renderer: true).",
         params: || {
             let mut p = element_selector();
             p["equals"] = json!({ "type": "string", "description": "element text/value must equal this string" });
@@ -674,9 +631,6 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
         }
         "type" if params.get("from_command").is_some() => crate::secret::type_output(session, params),
         "type" => {
-            if crate::domain::TargetPolicy::has_policy_params(params) {
-                return Err("expect_domain, expect_url, expect_window and expect_password go with from_command".into());
-            }
             let guard = TypeGuard::from_params(params);
             let text = params["text"].as_str().ok_or("type needs text or from_command")?;
             let verify = Verify::from_param(&params["verify"]).map_err(|e| Failure::new("invalid_params", e))?;
@@ -727,7 +681,7 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
             if !params["settle"].is_string() {
                 request["settle"] = json!(true);
             }
-            let reply = picture(session, request)?;
+            let reply = to_session(session, request)?;
             // Older ri3 versions ignore `settle` and omit `"settled"` in the reply.
             if reply["success"] == true && reply.get("settled").is_none() && !unsettled {
                 let _guard = crate::timings::enter_settle();
@@ -737,31 +691,14 @@ fn run_action(session: &str, name: &str, params: &Value) -> Reply {
                     retry = json!({});
                 }
                 retry["action"] = json!(name);
-                return picture(session, retry);
+                return to_session(session, retry);
             }
             Ok(reply)
         }
         "session_status" => {
-            let mut status = with_titles(session, json!({ "action": "status" }))?;
+            let mut status = to_session(session, json!({ "action": "status" }))?;
             status["session"] = json!(session);
             Ok(status)
-        }
-        "windows" => with_titles(session, json!({ "action": "windows" })),
-        "wait_for_window" => wait_for_window(session, request),
-        // By a title: one ri3 hides after a secret counts where its page is gone, as `windows` shows it.
-        "expect_focus" if params["title"].is_string() => {
-            request["action"] = json!(name);
-            with_titles(session, request)
-        }
-        "unlock_screenshots" => {
-            let status = to_session(session, json!({ "action": "status" }))?;
-            let guards = crate::a11y::guards(&status).into_iter().chain(crate::a11y::retired_guards(&status));
-            let serials: Vec<u64> = guards.map(|g| g.serial).collect();
-            let reply = to_session(session, json!({ "action": "secret_guard_clear", "serials": serials }))?;
-            if reply["success"] != true {
-                return Ok(reply);
-            }
-            Ok(json!({ "success": true, "unlocked": reply["cleared"] }))
         }
         "wait_for_control" => wait_for_control(session, params["timeout"].as_f64().unwrap_or(CONTROL_WAIT)),
         "wait_for_idle" => {
@@ -1001,6 +938,12 @@ pub fn type_text_exact(session: &str, text: &str, window: u64, focus_serial: Opt
     )
 }
 
+/// Types text only into `window`, or the window the batch step `params` is from is pinned to.
+pub fn type_into_window(session: &str, text: &str, window: u64, params: &Value) -> Reply {
+    let guard = TypeGuard::from_params(params);
+    type_text_with_guard(session, text, TypeGuard { target_window: guard.target_window.or(Some(window)), ..guard })
+}
+
 fn type_text_with_guard(session: &str, text: &str, mut guard: TypeGuard) -> Reply {
     let text: Vec<char> = text.replace("\r\n", "\n").chars().collect();
     let mut typed = 0;
@@ -1050,7 +993,7 @@ fn type_text_with_guard(session: &str, text: &str, mut guard: TypeGuard) -> Repl
 }
 
 /// Waits until ri3 has typed everything: text for a field waits for the app.
-pub(crate) fn typed_out(session: &str) -> Result<(), Failure> {
+fn typed_out(session: &str) -> Result<(), Failure> {
     let started = Instant::now();
     // A session from before it said doesn't make anything wait.
     loop {
@@ -1065,241 +1008,6 @@ pub(crate) fn typed_out(session: &str) -> Result<(), Failure> {
             return Err(Failure::new("failed", "the text is still being typed"));
         }
         std::thread::sleep(TYPING_POLL);
-    }
-}
-
-/// How long a picture may look at AT-SPI, each time: a frame or two. Whatever an app does not answer by then counts as
-/// shown, so a slow or stuck app never holds up a picture; a look in the background takes over (see `verify_later`).
-const LOOK_BUDGET: Duration = Duration::from_millis(40);
-
-/// A screenshot or zoom (`request`), at once. ri3 covers windows a secret was typed into (and the other windows of their
-/// processes) while their pages may show it, and windows whose guard was lifted, as a page may come back. Where an AT-SPI
-/// look sees a page gone, or a lifted one still away, the picture is asked for with that window shown; it is given out
-/// only if a second look, after it was taken, still sees that, and then the guard is lifted. Else the picture is taken
-/// again with everything covered.
-///
-/// A picture that waits until the screen settles (`settle`) has ri3 wait first, and is taken after the looks: a page a
-/// click replaces is gone by then.
-fn picture(session: &str, mut request: Value) -> Reply {
-    let status = to_session(session, json!({ "action": "status" }))?;
-    let (guards, retired) = (crate::a11y::guards(&status), crate::a11y::retired_guards(&status));
-    // Nothing to look at: no pages that may come back, and guards outside browsers end only with their window or an
-    // unlock.
-    if retired.is_empty() && guards.iter().all(|g| g.doc.is_none()) {
-        return to_session(session, request);
-    }
-    let settled = match std::mem::take(&mut request["settle"]) {
-        Value::Null | Value::Bool(false) => None,
-        mode if mode == "none" => None,
-        mode => {
-            let _guard = crate::timings::enter_settle();
-            let mut settle_req = json!({ "action": "settle", "settle": mode });
-            for key in ["renderer_caught_up", "settle_from_now"] {
-                if let Some(v) = request.as_object_mut().and_then(|o| o.remove(key)) {
-                    settle_req[key] = v;
-                }
-            }
-            let reply = to_session(session, settle_req)?;
-            if reply["success"] != true {
-                return Ok(reply);
-            }
-            Some(reply)
-        }
-    };
-    // A session's ri3 that keeps looks says how often its picture changed.
-    let mut reply = released_picture(session, request, status["drawn"].is_u64())?;
-    // The picture itself was taken at once (`settle_reason: "settle_none"`): what counts is how the screen settled
-    // before it, also where a field is not there (round 7: `settled: true` with the picture's `settle_none`).
-    if let Some(settled) = settled.filter(|_| reply["success"] == true)
-        && let Some(reply) = reply.as_object_mut()
-    {
-        for key in ["input_acked", "settled", "settle_reason", "waited_ms", "window_gone"] {
-            match settled.get(key) {
-                Some(val) => reply.insert(key.into(), val.clone()),
-                None => reply.remove(key),
-            };
-        }
-    }
-    Ok(reply)
-}
-
-/// A picture (`request`, at once) with the windows of pages seen gone shown, see [`picture`].
-///
-/// What a look saw holds while nothing is drawn, and the guards and the keyboard focus stay as they were: ri3 keeps it
-/// (`secret_looked`, where `keeps`), and a picture asks for it first (`"looked": true`), which ri3 checks as it takes
-/// the picture. Only where it does not hold (`look_needed`) does the picture look, which costs it 10 ms or more of
-/// AT-SPI; a picture by itself takes about one.
-fn released_picture(session: &str, mut request: Value, keeps: bool) -> Reply {
-    if keeps {
-        request["release"] = json!({ "looked": true });
-        let reply = to_session(session, request.clone())?;
-        if reply["code"] != "look_needed" {
-            return Ok(reply);
-        }
-    }
-    let before = crate::a11y::look(session, LOOK_BUDGET)?;
-    if before.cut_short {
-        verify_later(session);
-    }
-    request["release"] = before.release();
-    let reply = to_session(session, request.clone())?;
-    if (before.gone.is_empty() && before.away.is_empty()) || reply["success"] != true {
-        if keeps && reply["success"] == true {
-            keep_look(session, &before, None);
-        }
-        return Ok(reply);
-    }
-    let after = crate::a11y::look(session, LOOK_BUDGET)?;
-    let still = |seen: &[u64], now: &[u64]| seen.iter().all(|serial| now.contains(serial));
-    if still(&before.gone, &after.gone) && still(&before.away, &after.away) {
-        if !before.gone.is_empty() {
-            to_session(session, json!({ "action": "secret_guard_lift", "serials": before.gone }))?;
-        } else if keeps {
-            keep_look(session, &before, Some(&after));
-        }
-        return Ok(reply);
-    }
-    if after.cut_short {
-        verify_later(session);
-    }
-    request["release"] = Value::Null;
-    to_session(session, request)
-}
-
-/// Has ri3 keep what `look` saw (and `after` saw again) for the pictures after it, see [`released_picture`]. Not a look
-/// that ran out of time, which saw less than there is, nor one that saw pages gone: their guards are lifted, and the
-/// next look sees them as they are then.
-fn keep_look(session: &str, look: &crate::a11y::Look, after: Option<&crate::a11y::Look>) {
-    if look.cut_short || after.is_some_and(|after| after.cut_short) || !look.gone.is_empty() || look.drawn.is_none() {
-        return;
-    }
-    let _ = to_session(session, json!({ "action": "secret_looked", "release": look.release() }));
-}
-
-/// `windows`, `status` or `expect_focus` (`request`). ri3 hides the titles of apps a secret was typed into, also of
-/// those whose page was replaced but may come back; where looks before and after the request see the pages gone or
-/// still away, as for pictures, it is asked for with them shown, and the guards of pages gone are lifted.
-fn with_titles(session: &str, mut request: Value) -> Reply {
-    let status = to_session(session, json!({ "action": "status" }))?;
-    let (guards, retired) = (crate::a11y::guards(&status), crate::a11y::retired_guards(&status));
-    if retired.is_empty() && guards.iter().all(|g| g.doc.is_none()) {
-        return to_session(session, request);
-    }
-    let before = crate::a11y::look(session, LOOK_BUDGET)?;
-    if before.cut_short {
-        verify_later(session);
-    }
-    if before.gone.is_empty() && before.away.is_empty() {
-        return to_session(session, request);
-    }
-    request["release"] = json!({ "serials": before.gone, "retired": before.away, "focus_serial": before.focus_serial });
-    let reply = to_session(session, request.clone())?;
-    let after = crate::a11y::look(session, LOOK_BUDGET)?;
-    let still = |seen: &[u64], now: &[u64]| seen.iter().all(|serial| now.contains(serial));
-    if still(&before.gone, &after.gone) && still(&before.away, &after.away) {
-        if !before.gone.is_empty() {
-            to_session(session, json!({ "action": "secret_guard_lift", "serials": before.gone }))?;
-        }
-        return Ok(reply);
-    }
-    request["release"] = Value::Null;
-    to_session(session, request)
-}
-
-/// How long a wait for a window pauses at first, and at most, before it looks again at a page whose window would match
-/// by its hidden title (see [`wait_for_window`]).
-const HIDDEN_PAUSE: Duration = Duration::from_millis(20);
-const HIDDEN_PAUSE_MOST: Duration = Duration::from_millis(250);
-/// What ri3 waits for a window by default.
-const WINDOW_WAIT: f64 = 5.0;
-
-/// `wait_for_window` (`request`). ri3 hides the titles of apps a secret was typed into; by its title such a window is
-/// found, as `windows` shows it, only where looks before and after see its page gone (or a lifted one still away), and
-/// its guard is lifted then. ri3 says when only such a window would match by its own title (`title_hidden`, never
-/// passed on): the wait looks then, and again after a pause that grows while the page is still there, until its time is
-/// up. A title that may still show the secret is never matched, also not by a pattern that would tell what is in it.
-fn wait_for_window(session: &str, mut request: Value) -> Reply {
-    request["action"] = json!("wait_for_window");
-    if !request["title"].is_string() {
-        return to_session(session, request);
-    }
-    let status = to_session(session, json!({ "action": "status" }))?;
-    let (guards, retired) = (crate::a11y::guards(&status), crate::a11y::retired_guards(&status));
-    let timeout = match &request["timeout"] {
-        Value::Null => Some(WINDOW_WAIT),
-        value => value.as_f64().filter(|t| t.is_finite() && (0.0..=300.0).contains(t)),
-    };
-    // Nothing to look at; or a timeout ri3 refuses, which it says.
-    let Some(timeout) = timeout.filter(|_| !retired.is_empty() || guards.iter().any(|g| g.doc.is_some())) else {
-        return to_session(session, request);
-    };
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs_f64(timeout);
-    let mut pause = HIDDEN_PAUSE;
-    let ask = |release: &Value, until: Instant, hidden_matches: bool| {
-        let mut ask = request.clone();
-        ask["release"] = release.clone();
-        ask["hidden_matches"] = json!(hidden_matches);
-        ask["timeout"] = json!(until.saturating_duration_since(Instant::now()).as_secs_f64());
-        ask["waited_ms"] = json!(started.elapsed().as_millis() as u64);
-        ask["timeout_total"] = json!(timeout);
-        to_session(session, ask)
-    };
-    loop {
-        let before = crate::a11y::look(session, LOOK_BUDGET)?;
-        if before.cut_short {
-            verify_later(session);
-        }
-        let release = json!({ "serials": before.gone, "retired": before.away, "focus_serial": before.focus_serial });
-        let mut reply = ask(&release, deadline, true)?;
-        if reply["code"] == "title_hidden" {
-            // Its page may be about to go (a browser names the new page before it finished loading): another look after
-            // a pause, and meanwhile any window that matches as things are. The last stretch has no look, so that the
-            // wait ends when its time is up, as one that matches nothing does: how long it took tells nothing of the
-            // hidden title.
-            let last = Instant::now() + pause + 2 * LOOK_BUDGET >= deadline;
-            reply = ask(&release, if last { deadline } else { Instant::now() + pause }, false)?;
-            pause = (pause * 2).min(HIDDEN_PAUSE_MOST);
-            if reply["code"] == "timeout" && !last {
-                continue;
-            }
-        }
-        if reply["success"] != true || (before.gone.is_empty() && before.away.is_empty()) {
-            return Ok(reply);
-        }
-        let after = crate::a11y::look(session, LOOK_BUDGET)?;
-        let still = |seen: &[u64], now: &[u64]| seen.iter().all(|serial| now.contains(serial));
-        if still(&before.gone, &after.gone) && still(&before.away, &after.away) {
-            if !before.gone.is_empty() {
-                to_session(session, json!({ "action": "secret_guard_lift", "serials": before.gone }))?;
-            }
-            return Ok(reply);
-        }
-        // The page came back meanwhile: as things are now, once the time is up.
-        if Instant::now() >= deadline {
-            return ask(&Value::Null, deadline, false);
-        }
-    }
-}
-
-/// Starts a look in the background (`verify-secret-pages`), unless one runs: it lifts the guards whose pages it sees
-/// gone, so that the next picture shows their windows without a look of its own running out of time.
-fn verify_later(session: &str) {
-    let claimed = to_session(session, json!({ "action": "secret_verify_claim" }));
-    if !claimed.is_ok_and(|reply| reply["claimed"] == true) {
-        return;
-    }
-    let Ok(program) = std::env::current_exe() else { return };
-    let child = std::process::Command::new(program)
-        .args(["--session", session, "verify-secret-pages"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    match child {
-        // Waited for, so that a long-running MCP server leaves no zombie.
-        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-        Err(_) => drop(to_session(session, json!({ "action": "secret_verify_done" }))),
     }
 }
 
@@ -1354,48 +1062,6 @@ struct AnchorWindow {
     is_dialog: bool,
 }
 
-/// Checks `anchor` before running a secret command: when `pinned` (`target_window_id`), requires focus to stay on
-/// `anchor` (or a dialog of it if `allow_dialogs`); otherwise only fails if a non-dialog window of another
-/// process disappeared (`window_gone`), while `secret::type_output` enforces its own strict domain/window and
-/// `TypingGuard::Exact` checks. Uses fixed messages so nothing from a window leaks.
-fn check_secret_anchor(session: &str, anchor: AnchorWindow, pinned: bool, allow_dialogs: bool) -> Result<(), Value> {
-    let Ok(reply) = to_session(session, json!({ "action": "windows" })) else { return Ok(()) };
-    if reply["success"] != true {
-        return Ok(());
-    }
-    let Some(windows) = reply["windows"].as_array() else { return Ok(()) };
-    let target = windows.iter().find(|w| w["id"].as_u64() == Some(anchor.id));
-    let focused = windows.iter().find(|w| w["focused"] == true);
-    if !pinned {
-        if target.is_some() {
-            return Ok(());
-        }
-        let same_process = anchor.pid.is_some()
-            && focused.and_then(|w| w["pid"].as_u64()).map(|p| p as u32) == anchor.pid;
-        if anchor.is_dialog || same_process {
-            return Ok(());
-        }
-        return Err(Failure::new("window_gone", "the target window went away; nothing was typed").reply());
-    }
-    if focused.and_then(|w| w["id"].as_u64()) == Some(anchor.id) {
-        return Ok(());
-    }
-    // A dialog of the pinned window: transient for it, also through other dialogs, of its process.
-    if allow_dialogs && let Some(fw) = focused {
-        let list = crate::a11y::WindowInfo::list(&reply);
-        if let Some(fw) = list.iter().find(|w| Some(w.id) == fw["id"].as_u64())
-            && crate::a11y::is_dialog_of(&list, fw, anchor.id)
-        {
-            return Ok(());
-        }
-    }
-    if target.is_none() {
-        Err(Failure::new("window_gone", "the target window went away; nothing was typed").reply())
-    } else {
-        Err(Failure::new("focus_changed", "the focused window is not the expected one; nothing was typed").reply())
-    }
-}
-
 /// What a batch step's condition came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Condition {
@@ -1412,8 +1078,9 @@ fn check_condition(session: &str, condition: &Value, pinned: Option<u64>, allow_
     let timeout = condition["timeout"].as_f64().unwrap_or(0.0);
     let reply = if let Some(window) = condition.get("window") {
         let mut request = window.clone();
+        request["action"] = json!("wait_for_window");
         request["timeout"] = json!(timeout);
-        wait_for_window(session, request).unwrap_or_else(|failure| failure.reply())
+        to_session(session, request).unwrap_or_else(|failure| failure.reply())
     } else {
         let (selector, absent) = match condition.get("element") {
             Some(element) => (element, false),
@@ -1580,12 +1247,8 @@ fn validate_batch_action(name: &str, action: &Value) -> Result<(), String> {
                 if cmd.as_ref().is_none_or(Vec::is_empty) {
                     return Err("from_command must be a non-empty array of strings".into());
                 }
-                crate::domain::TargetPolicy::from_params_required(action).map_err(|f| f.message)?;
                 check_timeout(&action["timeout"], 3600.0)?;
             } else {
-                if crate::domain::TargetPolicy::has_policy_params(action) {
-                    return Err("expect_domain, expect_url, expect_window and expect_password go with from_command".into());
-                }
                 let Some(text) = action["text"].as_str() else {
                     return Err("type needs text or from_command".into());
                 };
@@ -1998,7 +1661,7 @@ fn batch(session: &str, params: &Value) -> Reply {
         }
         let optional = action_params.as_object_mut().and_then(|o| o.remove("optional")) == Some(Value::Bool(true));
         let condition = action_params.as_object_mut().and_then(|o| o.remove("if"));
-        // A step whose condition does not hold is skipped; one that cannot be told (a secret-protected window, the
+        // A step whose condition does not hold is skipped; one that cannot be told (the
         // focus outside a pinned batch's window) stops the batch like a failing step.
         let condition_error = match condition.as_ref().map(|c| check_condition(session, c, config.pinned_id, allow_dialogs)) {
             Some(Ok(outcome @ (Condition::False | Condition::TreeIncomplete))) => {
@@ -2018,7 +1681,6 @@ fn batch(session: &str, params: &Value) -> Reply {
             Some(Err(reply)) => Some(reply),
             Some(Ok(Condition::Holds)) | None => None,
         };
-        let is_secret = name == "type" && action_params.get("from_command").is_some();
         let is_input = INPUT.contains(&name);
         // Return can follow the text only if the next input is more text or Return: else what the field had before
         // need not be read (see `FieldBefore`).
@@ -2035,19 +1697,7 @@ fn batch(session: &str, params: &Value) -> Reply {
             browser_baseline = crate::a11y::capture_browser_field_baseline(session);
         }
 
-        if is_secret
-            && let Some(a) = anchor
-            && let Err(mut err_reply) = check_secret_anchor(session, a, pinned, allow_dialogs)
-        {
-            reply = json!({ "success": false, "failed_at": index, "error": err_reply["error"], "code": err_reply["code"] });
-            if compact {
-                err_reply["index"] = json!(index);
-                err_reply["action"] = json!(name);
-            }
-            results.push(err_reply);
-            break;
-        }
-        if is_input && !is_secret {
+        if is_input {
             action_params["report_focus"] = json!(true);
             if pinned {
                 if let Some(a) = anchor {
@@ -2150,7 +1800,7 @@ fn batch(session: &str, params: &Value) -> Reply {
                     focused_is_browser = Some(crate::domain::is_browser_app_id(Some(app_id)));
                 }
             }
-            if name == "type" && !is_secret {
+            if name == "type" && action_params.get("from_command").is_none() {
                 let text = action_params["text"].as_str().unwrap_or("");
                 if text.chars().all(|c| !matches!(c, '\n' | '\r' | '\t')) {
                     plain_typed_chars = plain_typed_chars.saturating_add(text.chars().count());
@@ -2209,7 +1859,7 @@ fn batch(session: &str, params: &Value) -> Reply {
     }
     reply["results"] = json!(results);
     let gave_input = actions.iter().any(|a| INPUT.contains(&a["action"].as_str().unwrap_or("")));
-    // The picture shows how far it got, also after a failure; not while a page a secret was typed into is shown.
+    // The picture shows how far it got, also after a failure.
     let mut picture_request = match (&params["zoom"], params["screenshot"] == true) {
         (region @ Value::Array(_), _) => Some(json!({ "action": "zoom", "region": region })),
         (_, true) => {
@@ -2317,7 +1967,7 @@ fn batch(session: &str, params: &Value) -> Reply {
             }
         }
         request["settle"] = if pre_settled.is_some() || skip_settle { json!("none") } else { mode.clone() };
-        let shot = picture(session, request.clone())?;
+        let shot = to_session(session, request.clone())?;
         // The app went away with input it never took: the batch did not do what it was for.
         if let Some(note) = pre_settled
             .as_ref()
@@ -2334,7 +1984,7 @@ fn batch(session: &str, params: &Value) -> Reply {
                     reply[key] = value.clone();
                 }
             }
-            for key in ["width", "height", "png", "redacted"] {
+            for key in ["width", "height", "png"] {
                 if let Some(value) = shot.get(key) {
                     reply[key] = value.clone();
                 }
@@ -2349,7 +1999,7 @@ fn batch(session: &str, params: &Value) -> Reply {
             }
         } else if shot["success"] == true && (shot.get("settled").is_some() || mode == "none" || skip_settle) {
             reply["settled"] = shot.get("settled").cloned().unwrap_or(json!(false));
-            for key in ["input_acked", "settle_reason", "waited_ms", "width", "height", "png", "redacted"] {
+            for key in ["input_acked", "settle_reason", "waited_ms", "width", "height", "png"] {
                 if let Some(value) = shot.get(key) {
                     reply[key] = value.clone();
                 }
@@ -2365,9 +2015,9 @@ fn batch(session: &str, params: &Value) -> Reply {
         } else if shot["success"] == true {
             // Older ri3 that does not settle on its own.
             reply["settled"] = json!(settle(session)?);
-            let shot = picture(session, request)?;
+            let shot = to_session(session, request)?;
             if shot["success"] == true {
-                for key in ["input_acked", "settle_reason", "waited_ms", "width", "height", "png", "redacted"] {
+                for key in ["input_acked", "settle_reason", "waited_ms", "width", "height", "png"] {
                     if let Some(value) = shot.get(key) {
                         reply[key] = value.clone();
                     }

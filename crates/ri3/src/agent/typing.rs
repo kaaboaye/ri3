@@ -241,8 +241,6 @@ pub struct Typing {
     guard: Option<TypingGuard>,
     /// Set when a guarded typing queue was aborted due to focus/window change; cleared on the next `type` call.
     aborted: Option<AbortReason>,
-    /// The guarded text is a secret: failures do not quote it.
-    secret: bool,
 }
 
 impl Typing {
@@ -373,7 +371,6 @@ impl Ri3 {
     pub fn type_text(&mut self, text: &str) -> Result<(), String> {
         keysyms(text)?;
         self.agent.typing.failure = None;
-        self.agent.typing.secret = false;
         self.agent.typing.queue.extend(pieces(text));
         Ok(())
     }
@@ -428,12 +425,11 @@ impl Ri3 {
         prev_dialog: bool,
         expected_focus_serial: Option<u64>,
         allow_dialogs_pid: Option<u32>,
-        is_secret: bool,
         exact_window: bool,
         guard_alive_focused: bool,
     ) -> Result<(), Failure> {
         let live_serial = self.sync_focus_serial();
-        let exact = is_secret || expected_focus_serial.is_some() || exact_window;
+        let exact = expected_focus_serial.is_some() || exact_window;
         if let Some(window) = expected_window {
             if exact {
                 if self.tree.focused(&Owner::User).map(|con| con.0) != Some(window) {
@@ -454,8 +450,7 @@ impl Ri3 {
             return Err(Failure::new("focus_changed", "no surface has keyboard focus; nothing was typed"));
         }
         if let Err(err) = keysyms(text) {
-            // The message quotes the character.
-            return Err(if is_secret { Failure::new("invalid_params", "cannot type one of the characters") } else { Failure::from(err) });
+            return Err(Failure::from(err));
         }
         // Nothing of it is typed where the keymap the text needs would be gone before the window looked its keys up.
         if self.keyboard_x11().is_some() && self.needs_keymap(text) && self.x11_keymap_barrier().is_err() {
@@ -463,7 +458,6 @@ impl Ri3 {
         }
         self.agent.typing.aborted = None;
         self.agent.typing.failure = None;
-        self.agent.typing.secret = is_secret;
         self.agent.typing.guard = if exact {
             self.agent.typing.last_focus.clone().map(TypingGuard::Exact)
         } else if let Some(w) = expected_window {
@@ -475,37 +469,6 @@ impl Ri3 {
         };
         self.agent.typing.queue.extend(pieces(text));
         Ok(())
-    }
-
-    /// Types one character of a secret (`ri3-agent` checks the field between them), only into `window` and only while the
-    /// focus is still as it was at `focus_serial`. Accepting it marks the window as one a secret was typed into, before
-    /// anything of it is shown (see [`super::SecretGuard`]); `page` is kept with that for `ri3-agent`.
-    pub(super) fn type_secret(&mut self, text: &str, r: &serde_json::Value) -> Result<serde_json::Value, Failure> {
-        let (Some(window), Some(focus_serial)) = (r["window"].as_u64(), r["focus_serial"].as_u64()) else {
-            return Err("a secret needs window and focus_serial".into());
-        };
-        // Return or Tab would send a form or run a line in a terminal with only part of it.
-        if text.chars().count() != 1 || text.chars().any(char::is_control) {
-            return Err("a secret goes one character at a time, without control characters".into());
-        }
-        // Xwayland keeps an X11 window's own title (`_NET_WM_NAME`), where ri3 cannot hide it from X11 tools.
-        if self.tree.all_windows().into_iter().any(|con| con.0 == window && self.tree.get(con).window.as_ref().is_some_and(|w| w.x11_id.is_some())) {
-            return Err(Failure::new("x11_unsupported", "no secrets into X11 windows"));
-        }
-        self.type_text_guarded(text, Some(window), None, None, false, Some(focus_serial), None, true, true, false)?;
-        let page = r["page"].clone();
-        let known = self.agent.secret_guards.iter().find(|guard| guard.window == window && guard.page == page);
-        let serial = match known {
-            Some(guard) => guard.serial,
-            None => {
-                self.agent.secret_serial += 1;
-                let serial = self.agent.secret_serial;
-                let pid = self.window_pid(ri3_tree::ConId(window));
-                self.agent.secret_guards.push(super::SecretGuard::new(serial, window, pid, page));
-                serial
-            }
-        };
-        Ok(serde_json::json!({ "success": true, "secret_guard": serial }))
     }
 
     /// Types what is waiting: into a text field with text-input where the focus is in one, else with keys. `hurry`: also
@@ -546,11 +509,7 @@ impl Ri3 {
                     }
                     Some(false) => {
                         let left = self.agent.typing.queue.len() + 1;
-                        // A secret is not quoted.
-                        let from = match self.agent.typing.secret {
-                            true => "there".to_string(),
-                            false => format!("{:?}", text.chars().take(20).collect::<String>()),
-                        };
+                        let from = format!("{:?}", text.chars().take(20).collect::<String>());
                         let mut text = text;
                         // Safety: zeroing the bytes of an owned String right before it is dropped.
                         unsafe { text.as_bytes_mut().fill(0) };

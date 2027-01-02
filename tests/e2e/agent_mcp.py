@@ -702,12 +702,6 @@ area.addEventListener('keydown', (e) => {
             ])
             check("wait_for_element waits for delayed DOM button", r_dyn.get("success"), True)
 
-            # Test password field refusal in wait_for_value
-            r_pw = mcp.call("wait_for_value", role="password text", contains="super", timeout=1)
-            check("wait_for_value refuses password field",
-                  (r_pw.get("success"), r_pw.get("code") in ("secret_protected", "invalid_params")),
-                  (False, True))
-
             # Test 10/50/250 chars in settle="input", 2000/4000 chars in settle="reaction"
             for label, n_chars, settle_mode in [
                 ("10 chars input", 10, "input"),
@@ -853,27 +847,6 @@ area.addEventListener('keydown', (e) => {
             check("set_text aborts with focus_changed when JS steals focus to password field",
                   (r_steal.get("success"), r_steal.get("code"), (r_steal.get("typed") or 0) < 4000),
                   (False, "focus_changed", True))
-
-            # Test secret_protected refusal on wait_for_element and wait_for_value
-            mcp.call("focus_element", role="password text")
-            r_sec = mcp.call(
-                "type",
-                from_command=["printf", "MYSECRET123"],
-                expect_domain="127.0.0.1",
-                allow_http_localhost=True,
-                expect_password=True,
-            )
-            print(f"     secret: {r_sec}", file=sys.stderr)
-            check("secret typed into localhost password field", r_sec.get("success"), True)
-            r_we_sec = mcp.call("wait_for_element", role="button", name="Appeared Button", timeout=1)
-            r_wv_sec = mcp.call("wait_for_value", role="entry", name="editor", non_empty=True, timeout=1)
-            check("wait_for_element refuses secret_protected window",
-                  (r_we_sec.get("success"), r_we_sec.get("code")),
-                  (False, "secret_protected"))
-            check("wait_for_value refuses secret_protected window",
-                  (r_wv_sec.get("success"), r_wv_sec.get("code")),
-                  (False, "secret_protected"))
-            mcp.call("unlock_screenshots")
 
         mcp.call("session_stop", name=SESSION)
     finally:

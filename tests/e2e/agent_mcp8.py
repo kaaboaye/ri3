@@ -230,17 +230,16 @@ AFTER_PAGE = "<!doctype html><meta charset=utf-8><title>after-test</title><p>aft
 
 
 def settled(mcp):
-    """settle_reason only with settled: false, also while a window with a typed secret is guarded and on a page opened
-    after it (round 7: 14 replies said settled: true with settle_reason settle_none)."""
-    print("== settled: settle_reason only where it did not settle, with a guarded secret")
+    """settle_reason only with settled: false, also after a typed secret and on a page opened after it (round 7: 14
+    replies said settled: true with settle_reason settle_none)."""
+    print("== settled: settle_reason only where it did not settle, after a secret")
     after = base.serve(AFTER_PAGE)
     win = r5.open_page(mcp, LOGIN_PAGE, "login-test", "user")
     r = mcp.call("batch", screenshot=False, actions=[
         {"action": "focus_element", "name": "user", "document": True},
         {"action": "type", "text": "alice", "verify": False},
         {"action": "focus_element", "role": "password text", "document": True},
-        {"action": "type", "from_command": ["printf", "Sekret-8"], "expect_domain": "127.0.0.1",
-         "allow_http_localhost": True, "expect_password": True}])
+        {"action": "type", "from_command": ["printf", "Sekret-8"]}])
     check("a secret is typed", (r.get("success"), r.get("code")), (True, None))
     r = mcp.call("key", text="Return")
     check("Return after it: not skipped by the verify: false of the text before",
@@ -258,17 +257,14 @@ def settled(mcp):
         return r
 
     for i in range(3):
-        r = look(f"guarded {i}")
-        check(f"guarded {i}: covered", r.get("redacted") is not None, True)
+        look(f"login {i}")
         time.sleep(0.2)
-    batch_look("batch, guarded", [{"action": "mouse_move", "coordinate": [900, 600]}])
-    look("guarded, settle input", settle="input")
-    # Another page: the window is shown again, its process still has a guard that was lifted.
+    batch_look("batch, login", [{"action": "mouse_move", "coordinate": [900, 600]}])
+    look("login, settle input", settle="input")
     r = mcp.call("batch", screenshot=False, actions=[
         {"action": "left_click", "coordinate": [640, 500]}, {"action": "key", "text": "ctrl+l"},
         {"action": "type", "text": after + "\n"}])
     check("to another page", (r.get("success"), r.get("code")), (True, None))
-    # Its title stays hidden in ri3's tree (wait_for_window) until a look of windows sees the page gone.
     check("which opens", wait_for(lambda: find_win(mcp, title="after-test - Chromium") is not None, 10), True)
     for i in range(3):
         look(f"after {i}")
@@ -278,7 +274,6 @@ def settled(mcp):
     check("a reason only where it did not settle",
           [s for s in seen if (s[1] is True) == (s[2] is not None)], [])
     check("most did settle", sum(1 for s in seen if s[1] is True) >= len(seen) // 2, True)
-    mcp.call("unlock_screenshots")
     mcp.call("i3_command", command=f"[con_id={win}] kill")
     wait_for(lambda: find_win(mcp, contains="-test") is None, 10)
 

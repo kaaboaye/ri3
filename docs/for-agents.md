@@ -36,8 +36,7 @@ step in. It looks the same to you whatever they do with that window, also while 
     ri3-agent set_text --name "Username" --text alice        # replace text in a non-password field
     ri3-agent left_click 640 400                    # pixels of the full 1280x800 screenshot
     ri3-agent type 'some text'                      # any text, emoji included
-    ri3-agent type --command --expect-domain github.com --expect-password \
-        op read op://Private/GitHub/password        # a secret, only into a page of that domain (see below)
+    ri3-agent type --command op read op://Private/GitHub/password   # a secret, see below
     ri3-agent key ctrl+l
     ri3-agent windows
     ri3-agent expect_focus --title 'Editor'         # fail with focus_changed if another window has the focus (--window-id ID too)
@@ -87,7 +86,7 @@ step in. It looks the same to you whatever they do with that window, also while 
   a step is skipped with `"if": "unknown", "reason": "tree_incomplete"`, not taken as false (look with `elements`, or
   give the element a `role` and `name` that are on the screen). In a browser a `role` avoids that: all elements of the
   role (up to 500) are asked of it at once, so then it is known whether there is one, also on a long article. A condition that cannot be checked otherwise
-  (`secret_protected`, the focus outside a pinned window) stops the batch.
+  (the focus outside a pinned window) stops the batch.
 - **Batches stop if the window receiving input disappears.** By default, if the window that received previous input in
   a `batch` closes or crashes before a later input action, the batch stops immediately with `window_gone` and captures
   a screenshot (unless `"screenshot": false` was given) so nothing leaks into another window. Clean closure of a dialog
@@ -127,7 +126,7 @@ step in. It looks the same to you whatever they do with that window, also while 
   order, so type the digits without separators. `"verify": false` does not check at all. What pressed Return says how
   the field was checked in `verified`: `exact`, `formatted`, `contains` (the focus came to the field only while typing,
   so what it had before is not known: it contains the text), `unreadable` (there was no text to read, e.g. keys a page
-  takes itself, or a window a secret was typed into: not checked) or `skipped` (`verify: false`); after Ctrl+L, Alt+D
+  takes itself, or a password field: not checked) or `skipped` (`verify: false`); after Ctrl+L, Alt+D
   or Ctrl+T it is `text_unconfirmed` too where no text field has the focus, as the text was meant for the address bar;
   outside a browser
   there is none. A compact batch keeps such a step in `results` unless it was `exact` or `skipped`. After
@@ -195,76 +194,24 @@ step in. It looks the same to you whatever they do with that window, also while 
   `equals`, `not_equals`, `contains`, `length`, `min_length` or `non_empty` (the value of a dropdown is the option
   chosen; a control is preferred to its label); `wait_for_state` waits until an element is `checked`, `selected`,
   `enabled`, `focused`, `expanded`, `pressed`, `editable`, `busy`, `indeterminate`, `invalid` or `visible`, or with
-  `"value": false` is not (the waits refuse secret-protected windows, and `wait_for_value` password fields, with
-  `secret_protected`). Your session has its own private D-Bus and AT-SPI bus, so you only see windows of your own
+  `"value": false` is not. Your session has its own private D-Bus and AT-SPI bus, so you only see windows of your own
   session.
 - `user_in_control`: the user clicked or typed in your session and is working in it, for example to log in for you.
   Nothing was done. `ri3-agent wait_for_control [SECONDS]` waits until they leave its window, or until two minutes
   without input; take a new screenshot then, as they changed things. Screenshots work meanwhile. `session_status` and
   `windows` say who is in control.
-- Secrets: `type --command TARGET PROGRAM ARGS…` (`from_command` in MCP) types what the program prints, without its last
-  line end, into the focused field. You never see it, not even in errors. The program runs with your environment, so
-  `op` can ask the user for approval in 1Password first. TARGET says where it may go, and is required:
-  - A web page: `--expect-domain DOMAIN` (or `--expect-url URL`, whose host, and port and path if given, have to match),
-    usually with `--expect-password`. The field and every frame it is in, up to the tab, have to be `https://` pages of
-    exactly that host; Unicode and punycode names are the same (`münchen.de`, `xn--mnchen-3ya.de`). Subdomains only
-    with `--include-subdomains`, which is refused for public suffixes (`com`, `co.uk`, `github.io`: the list is the one
-    built into this version of `ri3-agent`), IP addresses and `localhost`. `http://` only for `localhost`, `127.0.0.1`
-    and `[::1]`, through `--expect-url http://localhost…` or `--expect-domain localhost --allow-http-localhost`.
-  - An app that is no browser (`sudo` in a terminal, `pinentry`): `--expect-app-id ID` and/or `--expect-title TITLE`
-    (`expect_window: {"app_id": …, "title": …}` in MCP), exactly as `windows` shows them; prefer the app id, as a title
-    can come from what runs in the window. Refused for browsers and for apps that show a web page, and for an app whose
-    accessibility tree is too large to search in full (`a11y_unavailable`).
-  - Not into X11 windows (`x11_unsupported`; `windows` says `"x11": true`): Xwayland keeps their titles for every X11
-    tool (`wmctrl -l`), where a program could put what was typed and ri3 cannot hide it. Run the app on Wayland.
-  - The page is checked through the browser's accessibility tree before the program runs (so `op` does not even ask for
-    a wrong page), again before the first character, and after every character: the same field still has the focus, in
-    the same window, in pages of that domain, and has one character more. Characters go one at a time, each only into
-    the window, surface and text field the check before it saw. Anything unclear refuses: the address bar, a frame of
-    another site, a page that navigated while `op` waited, two windows of the browser with the same title
-    (`ambiguous_window`). Characters already typed cannot be taken back: if the page moves the focus while you type, it
-    gets at most the character on its way (the accessibility tree learns of a move only after the page made it), and
-    `type` stops with `domain_changed` and `typed`, so a `batch` stops before pressing Return or clicking Submit:
+- Secrets: `type --command PROGRAM ARGS…` (`from_command` in MCP) types what the program prints, without its last line
+  end, into the window that has the focus now, and nothing if another one gets it meanwhile. You never see the output,
+  not even in errors. The program runs with your environment, so `op` can ask the user for approval in 1Password first,
+  and has the time of `--timeout` (120 s). Focus the field first (`focus_element`), and go on as usual after it:
 
         echo '{"actions": [
           {"action": "set_text", "name": "Username", "text": "alice"},
           {"action": "focus_element", "role": "password text"},
-          {"action": "type", "from_command": ["op", "read", "op://Private/Example/password"],
-           "expect_domain": "example.com", "expect_password": true},
+          {"action": "type", "from_command": ["op", "read", "op://Private/Example/password"]},
           {"action": "click_element", "role": "button", "name": "Sign in"}
         ], "screenshot": true}' | ri3-agent batch
 
-  - Afterwards the page may show the secret (a "show password" button, a page that repeats what was typed, in its text
-    or its title). So while the window it went into shows that page, `screenshot` and `zoom` come as always but cover
-    that window with grey stripes and list it in `redacted` (also a `batch`'s picture), `elements` gives none of that
-    window's text (`secret_protected`), and its title is hidden: `windows` and `session_status` say `"title": null,
-    "secret_protected": true`, and the session's own `ri3-msg -t get_tree`, its events and window lists show a
-    placeholder, as do errors that name the window (`window_gone`). Pictures programs inside the session take (`grim`) are covered the same way. All of that holds for
-    every other window of that browser too, and a window it opens afterwards stays covered until it closes.
-    `wait_for_window`, `expect_focus` and a batch's `"if": {"window": …}` match such a window by its title only once
-    its page is gone, by the title `windows` shows then, so a `wait_for_window` for the page after the login (`"title":
-    "Dashboard - Chromium"`) finds it without a screenshot before. A title that may still show the secret never
-    matches, also not a pattern; by `app_id` or `window_id` the window is found as always, with `"title": null`.
-  - That ends by itself once the browser shows another page: a new document that finished loading, with that field and
-    its page gone (a single-page app that only changes its address or content does not count). The next screenshot
-    shows the window then, without waiting; if the browser does not answer within a few hundredths of a second, that
-    picture covers it and a later one shows it. Closing the window does not end it: the page can go on in another
-    window of the browser (a tab dragged out), so its windows stay covered until the browser shows another page or ends.
-    After a secret typed into an app that is no browser (`expect_window`) its window is covered until it closes. Else
-    `ri3-agent unlock_screenshots` ends it, which you do only when you know the secret is not shown, e.g. in a terminal
-    that does not echo it. Going back to the page covers it again, and as long as the browser runs and may still bring it back,
-    in any of its windows, pictures that programs inside the session take (`grim`) keep its windows covered and
-    `ri3-msg -t get_tree` keeps their titles hidden; `ri3-agent` looks first, and its screenshots, `windows` and
-    `session_status` show them. `unlock_screenshots` ends that too.
-    Only what a picture shows is covered: another window in front of a covered one's tab stays as it is.
-  - That protects against a secret coming back to you by accident, and against pages; not against programs you run in
-    the session, which can lift it like `unlock_screenshots` (and could run `op read` themselves).
-  - Not caught: a page that sends what was typed on to the next page or to another site; a page that moves the focus
-    while a character is on its way gets that one character; and the user's own screen (a screenshot of it shows the
-    session's window as it is).
-  - `--command` gives the program the time of `--timeout` (120 s) for all of it, its output included; what it leaves
-    running goes with it.
-  - Never pass secrets to `set_text` (it refuses password fields) or pipe them into `type --stdin`: those type anywhere.
 - File choosers and dialogs open inside the session; type a path into them.
 - Your files, `op`, ssh and gpg work in the session as outside. The keyring, `systemctl --user` and notifications do not.
 - Everything you start with `launch` ends with the session.
@@ -281,14 +228,11 @@ step in. It looks the same to you whatever they do with that window, also while 
   `command_failed` (`launch` or `--command`); `focus_changed` (`expect_focus` failed, or a secret was not typed, or only
   `typed` characters); `window_gone` (the window went away before it took your input: take a screenshot);
   `not_responding` (the app did not take its input for 10 s; nothing more was sent); `no_text_field`;
-  `a11y_unavailable` (no accessibility tree to look at); `domain_mismatch` (the field is not in a page of the expected
-  domain; nothing was typed); `domain_changed` (the page or field changed while typing; the rest of the batch was not
-  run); `ambiguous_window`; `x11_unsupported` (no secret into an X11 window, or characters the layout lacks into one
-  that cannot confirm keys; nothing was typed); `not_editable`; `not_password_field`; `not_focused`; `disabled` (an
+  `a11y_unavailable` (no accessibility tree to look at); `ambiguous_window`; `x11_unsupported` (characters the layout
+  lacks into an X11 window that cannot confirm keys; nothing was typed); `not_editable`; `not_focused`; `disabled` (an
   element or an option that is disabled; nothing was done); `not_focusable` and `focus_unconfirmed` (the element did not
   take the focus; no key was sent); `text_unconfirmed` (the field does not show what was typed or set: `set_text`, or
-  Return after them, which was not pressed); `secret_protected`
-  (`elements`, `wait_for_element`, or `wait_for_value` on a secret-protected window or password field); `timeout`; `session_stopping`; `no_ri3`; `failed` for
+  Return after them, which was not pressed); `timeout`; `session_stopping`; `no_ri3`; `failed` for
   anything else.
 
 ## Which tools work

@@ -322,8 +322,7 @@ impl Ri3 {
         (Peer::X11(Box::new(surface.clone())), self.window_name(id, Some(&surface.class())))
     }
 
-    /// A window as the tree has it, a placeholder where its title is hidden after a secret: never what the app calls it
-    /// meanwhile. Outside the tree only by its app.
+    /// A window as the tree has it. Outside the tree only by its app.
     fn window_name(&self, id: Option<WindowId>, app_id: Option<&str>) -> (Option<ConId>, String) {
         let con = id.and_then(|id| self.tree.find_window(id));
         match con.and_then(|con| self.tree_name(con)) {

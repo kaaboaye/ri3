@@ -40,13 +40,9 @@ actions (coordinates are pixels of the session's screenshots):
   cursor_position
   scroll X Y up|down|left|right [AMOUNT]
   type TEXT...                         type text (any Unicode)
-  type --stdin                         type text read from stdin, unchecked: secrets go through --command
-  type --command [--timeout S] TARGET [--expect-password] PROGRAM [ARGS...]
-                                       type a secret a program prints, e.g. `op read op://…`, into the focused field, only
-                                       where TARGET says: --expect-domain DOMAIN or --expect-url URL [--include-subdomains]
-                                       [--allow-http-localhost] for a web page, --expect-app-id ID and/or --expect-title T
-                                       for an app that is no browser
-  unlock_screenshots                   allow screenshots again although a page a secret was typed into is still shown
+  type --stdin                         type text read from stdin
+  type --command [--timeout S] PROGRAM [ARGS...]
+                                       type what a program prints, e.g. `op read op://…`, without showing it to you
   key COMBO [--repeat N]               e.g. Return, ctrl+l, ctrl+shift+t
   hold_key COMBO SECONDS
   wait SECONDS
@@ -338,13 +334,6 @@ fn main() -> ExitCode {
         rest.remove(i);
     }
 
-    // A look in the background a picture started (see `actions::picture`), not for agents.
-    if action == "verify-secret-pages" {
-        return match a11y::verify_pages(&session) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
-        };
-    }
     let mut settle = None;
     if matches!(action.as_str(), "screenshot" | "zoom")
         && let Some(i) = rest.iter().position(|a| a == "--settle")
@@ -375,7 +364,7 @@ fn main() -> ExitCode {
             (None, _) => json!({}),
             _ => return usage(),
         },
-        "cursor_position" | "windows" | "session_status" | "unlock_screenshots" => json!({}),
+        "cursor_position" | "windows" | "session_status" => json!({}),
         "wait_for_control" => match rest.first().map(|s| s.parse::<f64>()) {
             Some(Ok(secs)) => json!({ "timeout": secs }),
             Some(Err(_)) => return usage(),
@@ -490,34 +479,6 @@ fn main() -> ExitCode {
                     Some("--timeout") => {
                         let Some(secs) = command.get(1).and_then(|s| s.parse::<f64>().ok()) else { return usage() };
                         p["timeout"] = json!(secs);
-                        command = &command[2..];
-                    }
-                    Some("--expect-domain" | "--domain") => {
-                        let Some(domain) = command.get(1) else { return usage() };
-                        p["expect_domain"] = json!(domain);
-                        command = &command[2..];
-                    }
-                    Some("--expect-url") => {
-                        let Some(url) = command.get(1) else { return usage() };
-                        p["expect_url"] = json!(url);
-                        command = &command[2..];
-                    }
-                    Some("--include-subdomains") => {
-                        p["include_subdomains"] = json!(true);
-                        command = &command[1..];
-                    }
-                    Some("--allow-http-localhost") => {
-                        p["allow_http_localhost"] = json!(true);
-                        command = &command[1..];
-                    }
-                    Some("--expect-password") => {
-                        p["expect_password"] = json!(true);
-                        command = &command[1..];
-                    }
-                    Some(flag @ ("--expect-app-id" | "--expect-title")) => {
-                        let Some(value) = command.get(1) else { return usage() };
-                        let key = if flag == "--expect-app-id" { "app_id" } else { "title" };
-                        p["expect_window"][key] = json!(value);
                         command = &command[2..];
                     }
                     Some("--") => {

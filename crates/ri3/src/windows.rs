@@ -345,13 +345,11 @@ impl Ri3 {
 
         self.timings.cause(format!("{} opens", info.class.as_deref().unwrap_or("a window")));
         info.id = Some(id);
-        info.title = self.title_for_tree(id, info.title.take());
         info.owner = Owner::User;
         // Nothing an agent does takes the user's focus.
         info.opens_unfocused = info.class.as_deref() == Some(crate::agent::APP_ID);
         let con = self.tree.manage(info);
         tracing::debug!(?id, ?con, "managed window");
-        self.guard_new_window(con);
         if let Some(surface) = self.windows.get(id).and_then(|w| w.wl_surface()).map(|s| s.into_owned()) {
             self.apply_session_restore(con, &surface, id);
             self.toplevel_drag_managed(con, &surface);
@@ -371,9 +369,8 @@ impl Ri3 {
         self.windows.insert_managed(id, window);
         self.layouts.window_back();
         self.scales_dirty = true;
-        let title = self.title_for_tree(id, info.title);
         self.tree.update_window(con, |w| {
-            w.title = title;
+            w.title = info.title;
             (w.min_size, w.max_size) = (info.min_size, info.max_size);
         });
         if !self.map_x11_in_place(id, con, false) {
@@ -440,12 +437,8 @@ impl Ri3 {
         let Some(con) = Windows::id_of(&window).and_then(|id| self.tree.find_window(id)) else { return };
         self.timings.cause("a title");
         let fresh = toplevel_info(surface);
-        let title = match Windows::id_of(&window) {
-            Some(id) => self.title_for_tree(id, fresh.title),
-            None => fresh.title,
-        };
         self.tree.update_window(con, |w| {
-            w.title = title;
+            w.title = fresh.title;
             w.class = fresh.class;
             w.instance = fresh.instance;
         });

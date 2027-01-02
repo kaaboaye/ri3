@@ -86,8 +86,7 @@ def focus(mcp):
           (r.get("success"), r.get("code"), r.get("failed_at"), r.get("done")), (False, "disabled", 0, 0))
     r = mcp.call("batch", screenshot=False, actions=[
         {"action": "focus_element", "role": "entry", "name": "Disabled input"},
-        {"action": "type", "from_command": ["echo", "Sekret 789"], "expect_domain": "127.0.0.1",
-         "allow_http_localhost": True},
+        {"action": "type", "from_command": ["echo", "Sekret 789"]},
     ])
     check("and before a secret", (r.get("success"), r.get("code"), r.get("failed_at")), (False, "disabled", 0))
     unchanged("focus_element and type")
